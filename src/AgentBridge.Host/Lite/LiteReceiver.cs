@@ -52,7 +52,6 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
-    public RateCap Rates { get; } = new(time ?? TimeProvider.System);
     readonly RateCap receiptRates = new(time ?? TimeProvider.System);
     internal Action<LiteChannel, VerifiedEnvelope>? AuthenticatedActivity { get; set; }
     internal Func<VerifiedEnvelope, Guid, bool, string?>? ClaimReply { get; init; }
@@ -154,9 +153,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             case ReplayStore.Result.Conflict: return Stopped(Refuse(Replay, body.Request));
             case ReplayStore.Result.Full: return Stopped(Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull));
         }
-        long rateToken = 0;
-        // Before reading durable history, a refusal (rate, or a reply marker used before a restart) cannot certify that an earlier attempt never typed.
-        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { Replays.Record(key, generation, "unconfirmed", Rate); return Stopped(Refuse(Rate, body.Request)); }
+        // There is no per-pair rate refusal (#6402). Before reading durable history, a reply marker used before a restart cannot certify that an earlier attempt never typed.
         if (!replay) { AuthenticatedActivity?.Invoke(channel, verified); }
         LiteDelivery result; try
         {
@@ -167,9 +164,6 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
         catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
-        // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
-        // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
-        if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         var attention = (deliver as ILiteAttention)?.Attention;
         // #8536: a message that went typed or was held, to a session this host's setting covers but whose reader never proved itself, says so.
         // #8562 review: the reason the deliverer recorded as it routed the message (inbox mail has none), never the reader's state read now.
@@ -249,7 +243,7 @@ public sealed class ReplayStore(TimeProvider time)
     }
 }
 
-// Per sending session to receiving session: 6 a minute, 60 an hour, in memory. An active pair keeps its window; only idle
+// Per peer and key (receipt probes, fleet launch and end; lite delivery has no per-pair cap since #6402): 6 a minute, 60 an hour, in memory. An active pair keeps its window; only idle
 // pairs are dropped. One peer holds at most MaxPerPeer pairs, so it cannot starve the rest.
 // Every accepted hit has its own token, so a delivery that typed nothing gives back exactly the hit its own request took. Giving back
 // "the newest hit" instead would take a later, typed send's and free the budget too early (an overlapping send admits a seventh).

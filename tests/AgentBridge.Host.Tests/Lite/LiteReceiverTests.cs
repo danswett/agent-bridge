@@ -358,17 +358,6 @@ public class LiteReceiverTests
         Assert.Equal(("refused", LiteReceiver.DeliveryFailed, delivery.Attention), (ack.Status, ack.Code, ack.Attention));
     }
 
-    // Pending sends can spend the rate budget before the pump stops; the rate refusal must not hide the stop.
-    [Fact]
-    public async Task A_rate_refusal_from_a_stopped_host_still_carries_attention()
-    {
-        var delivery = new Stopped(new LiteDelivery(false, null) { Outcome = LiteKind.Pending });
-        using var r = new Rig(custom: delivery);
-        for (var i = 1; i <= RateCap.PerMinute; i++) { await r.Send(r.Request(id: Id(i.ToString()))); }
-        var ack = await r.Send(r.Request(id: Id("7")));
-        Assert.Equal(("refused", LiteReceiver.Rate, delivery.Attention), (ack.Status, ack.Code, ack.Attention));
-    }
-
     // Audit item 5: the receipt says the receiving host stopped lane delivery, without changing the outcome or its code.
     [Theory]
     [InlineData("delivered", null)]
@@ -537,65 +526,16 @@ public class LiteReceiverTests
         Assert.Equal("lite refused: target=- request=- cause=Rate", r.Log[^1]);
     }
 
+    // #6402: the receiver has no per-pair rate refusal. Seven sends from one sender to one session in a minute, and seven senders
+    // to that session, are all delivered; size and validation checks still apply, and the per-request receipt-probe cap stays.
     [Fact]
-    public async Task A_pair_is_capped_at_6_a_minute_and_60_an_hour_()
+    public async Task Seven_sends_from_one_pair_and_seven_senders_in_a_minute_are_all_delivered()
     {
         using var r = new Rig();
-        for (var i = 1; i <= 6; i++) { Assert.Equal("delivered", (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
-        Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);
-        Assert.Contains(r.Log, l => l.EndsWith("cause=Rate", StringComparison.Ordinal) && l.Contains(Id("7")));
-        r.Time.Advance(TimeSpan.FromSeconds(61));
-        Assert.Equal("delivered", (await r.Send(r.Request(id: Id("8")))).Status);
-    }
-    // #1117: the budget counts deliveries that may have typed. A refusal that typed nothing (busy, notReplyTarget, composerNotEmpty, ...) gives it back,
-    // so busy retries cannot lock a pair out with `rate`.
-    sealed class Scripted(Func<int, LiteDelivery> next) : ILiteDeliver
-    {
-        public int Calls;
-        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(next(Calls++));
-    }
-    sealed class Throwing : ILiteDeliver
-    {
-        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => throw new InvalidOperationException("boom");
-    }
-    [Theory]
-    [InlineData("busy")]
-    [InlineData("notReplyTarget")]
-    [InlineData("composerNotEmpty")]
-    public async Task Refusals_that_typed_nothing_never_spend_the_pairs_rate_budget(string code)
-    {
-        using var r = new Rig(new LiteDelivery(false, code));
-        for (var i = 1; i <= RateCap.PerMinute * 3; i++) { Refused(await r.Send(r.Request(id: Id(i.ToString()))), code); }
-    }
-    [Fact]
-    public async Task Busy_refusals_between_deliveries_leave_the_full_budget_for_the_deliveries()
-    {
-        var deliver = new Scripted(n => n % 2 == 0 ? new LiteDelivery(false, "busy") : new LiteDelivery(true, null));
-        using var r = new Rig(custom: deliver);
-        var delivered = 0;
-        for (var i = 1; i <= RateCap.PerMinute * 2; i++) { var ack = await r.Send(r.Request(id: Id(i.ToString()))); if (ack.Status == "delivered") { delivered++; } else { Refused(ack, "busy"); } }
-        Assert.Equal(RateCap.PerMinute, delivered);
-        Refused(await r.Send(r.Request(id: Id("99"))), LiteReceiver.Rate); // six deliveries really did fill the minute
-        r.Time.Advance(TimeSpan.FromSeconds(61));
-        Refused(await r.Send(r.Request(id: Id("100"))), "busy"); // reached and refused by delivery, then refunded
-        Assert.Equal("delivered", (await r.Send(r.Request(id: Id("101")))).Status);
-    }
-    [Theory]
-    [InlineData(LiteKind.Unconfirmed)]
-    [InlineData(LiteKind.Queued)]
-    [InlineData(LiteKind.Pending)]
-    public async Task A_delivery_that_may_have_typed_or_was_accepted_keeps_the_budget_spent(LiteKind kind)
-    {
-        using var r = new Rig(new LiteDelivery(false, null) { Outcome = kind });
-        for (var i = 1; i <= RateCap.PerMinute; i++) { Assert.Equal(kind.ToString().ToLowerInvariant(), (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
-        Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);
-    }
-    [Fact]
-    public async Task A_delivery_that_throws_may_have_typed_so_it_keeps_the_budget_spent()
-    {
-        using var r = new Rig(custom: new Throwing());
-        for (var i = 1; i <= RateCap.PerMinute; i++) { Refused(await r.Send(r.Request(id: Id(i.ToString()))), LiteReceiver.DeliveryFailed); }
-        Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);
+        for (var i = 1; i <= 7; i++) { Assert.Equal("delivered", (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
+        for (var i = 1; i <= 7; i++) { Assert.Equal("delivered", (await r.Send(r.Request(id: Id((10 + i).ToString()), session: "agent-s" + i))).Status); }
+        Assert.Equal(14, r.Deliver.Calls);
+        Assert.DoesNotContain(r.Log, l => l.EndsWith("cause=Rate", StringComparison.Ordinal));
     }
     sealed class RefusingQuery(string code = "busy", Task<LiteDelivery>? first = null, Exception? error = null) : ILiteDeliver, ILiteReplayQuery
     {
@@ -606,22 +546,6 @@ public class LiteReceiverTests
         { Queries++; if (error is not null) { throw error; } return Task.FromResult(new LiteDelivery(false, code)); }
     }
     [Fact]
-    public async Task A_replay_query_never_spends_and_never_refunds_even_when_it_is_refused()
-    {
-        using var r = new Rig(custom: new RefusingQuery());
-        var first = r.Request(id: Id("1"));
-        Assert.Equal("delivered", (await r.Send(first)).Status);             // one hit spent
-        for (var i = 0; i < RateCap.PerMinute; i++) { Refused(await r.Send(first), "busy"); }   // replays: refused, and they must not refund that hit
-        for (var i = 2; i <= RateCap.PerMinute; i++) { Assert.Equal("delivered", (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
-        Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);    // six deliveries in the minute: the seventh is limited
-    }
-    [Fact]
-    public async Task A_result_that_did_not_type_and_carries_no_code_stays_spent()
-    {
-        using var r = new Rig(new LiteDelivery(false, null));
-        for (var i = 1; i <= RateCap.PerMinute; i++) { Refused(await r.Send(r.Request(id: Id(i.ToString()))), LiteReceiver.DeliveryFailed); }
-        Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);
-    }    [Fact]
     public void A_refund_gives_back_exactly_the_hit_it_was_issued_for_and_a_second_or_stale_refund_is_a_no_op()
     {
         var time = new FakeTimeProvider(Start); var cap = new RateCap(time);
@@ -661,27 +585,7 @@ public class LiteReceiverTests
         cap.Refund("peer", "a", old);
         Assert.False(cap.TryAllow("peer", "a", out _));
     }
-    sealed class Gated(Func<int, Task<LiteDelivery>> next) : ILiteDeliver
-    {
-        public int Calls;
-        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => next(Calls++);
-    }
     [Fact]
-    public async Task An_in_flight_refusal_gives_back_its_own_old_hit_so_the_seventh_typed_send_in_a_minute_is_still_rate_limited()
-    {
-        var gate = new TaskCompletionSource<LiteDelivery>();
-        using var r = new Rig(custom: new Gated(n => n == 0 ? gate.Task : Task.FromResult(new LiteDelivery(true, null))));
-        var first = r.Send(r.Request(id: Id("1")));                 // in flight, holding the t=0 hit
-        r.Time.Advance(TimeSpan.FromSeconds(30));
-        for (var i = 2; i <= 6; i++) { Assert.Equal("delivered", (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
-        r.Time.Advance(TimeSpan.FromSeconds(1));
-        gate.SetResult(new LiteDelivery(false, "busy"));
-        Refused(await first, "busy");
-        r.Time.Advance(TimeSpan.FromSeconds(1));
-        Assert.Equal("delivered", (await r.Send(r.Request(id: Id("7")))).Status);   // sixth typed in the minute
-        r.Time.Advance(TimeSpan.FromSeconds(29));                                    // t=61
-        Refused(await r.Send(r.Request(id: Id("8"))), LiteReceiver.Rate);            // the seventh is refused
-    }    [Fact]
     public void The_hourly_cap_holds_and_one_peer_cannot_fill_the_table_or_reset_an_active_pair()
     {
         var time = new FakeTimeProvider(Start); var cap = new RateCap(time);

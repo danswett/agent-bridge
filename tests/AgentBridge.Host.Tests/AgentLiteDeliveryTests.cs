@@ -1704,13 +1704,14 @@ public sealed partial class AgentLiteDeliveryTests
         public void TurnOff(string why) => throw new InvalidOperationException(why);
         public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected kill");
     }
-    [Theory, InlineData("rate"), InlineData("busy"), InlineData("queueHeld")]
+    // "handedOff": with no per-pair rate refusal (#6402) a re-offer of a request the lane already took reaches the lane, which answers from its record and types nothing again.
+    [Theory, InlineData("handedOff"), InlineData("busy"), InlineData("queueHeld")]
     public async Task A_refused_reoffer_after_receiver_restart_cannot_certify_a_delivered_or_queued_request_refused(string refusal)
     {
         var f = new Fixture { Account = new string('a', 32) }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
         if (refusal == "queueHeld") { f.Agent = AgentKind.Claude; f.Rows = ClaudeBox; f.Status = SessionStatus.Working; f.BusyQueue = true; f.Stage = ReplyStage.Queued; }
-        var deliver = refusal == "rate" ? r.Deliver : f.Build();
+        var deliver = refusal == "handedOff" ? r.Deliver : f.Build();
         byte[] stat = new byte[32]; var peer = AgentBridge.Transport.Wire.DeviceId(stat);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256); var q = key.ExportParameters(false).Q;
         var sender = new LiteSender(f.Account, peer, AgentBridge.Roster.Codec.Base64Url(SHA256.HashData(stat)), "sess-9",
@@ -1723,8 +1724,8 @@ public sealed partial class AgentLiteDeliveryTests
             text = probe ? "" : "hi", signPoint = AgentBridge.Roster.Codec.Base64Url([0x04, .. q.X!, .. q.Y!])
         });
         var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
-        Assert.Equal(refusal == "rate" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
-        if (refusal == "rate")
+        Assert.Equal(refusal == "handedOff" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
+        if (refusal == "handedOff")
         {
             Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
             // Before the restart the lane took this body against its record (#7458), so the durable answer lends this text's digest.
@@ -1733,14 +1734,11 @@ public sealed partial class AgentLiteDeliveryTests
         }
         else if (refusal == "busy") { f.Status = SessionStatus.Working; }
         receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
-        if (refusal == "rate")
-        { for (var i = 0; i < RateCap.PerMinute; i++) { Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Guid.NewGuid().ToString("D")), default)).Status); } }
-        var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
-        Assert.Equal(("refused", refusal), (refused.Status, refused.Code));
+        var reoffer = await receiver.ReceiveAsync(channel, Request(Req), default);
+        Assert.Equal(refusal == "handedOff" ? ("delivered", null) : ("refused", refusal), (reoffer.Status, reoffer.Code));
         var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
         // With a lane its durable record answers what the request became (delivered, Eng Dec 14), never refused; without one, the replay memory.
-        // The rate-refused re-offer never reached the lane, so the durable answer lends it no digest (P1, #7458): no sender can take it as proof.
-        Assert.Equal(("receipt", refusal == "rate" ? "delivered" : "unconfirmed", refusal == "rate" ? null : EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
+        Assert.Equal(("receipt", refusal == "handedOff" ? "delivered" : "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
         Assert.Single(f.Typed);
     }
 
