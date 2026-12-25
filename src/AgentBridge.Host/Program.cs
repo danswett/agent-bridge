@@ -695,7 +695,10 @@ async Task<int> ServeAsync(HostHandover handover)
                 return keeper.Process;
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
-        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; })
+        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
+        // agents.headless.claude: only what a Claude keeper's ack names for now; no launch path admits Claude yet.
+        claude: () => Launchers.Find("claude") is { } claudeLauncher ? agentLocator.Find(claudeLauncher, settings.Launch.Agent(claudeLauncher.Id)) : null,
+        claudeEnabled: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessClaude: true })
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
@@ -1544,7 +1547,8 @@ async Task<int> ServeAsync(HostHandover handover)
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers,
             // Headless launch (L1a-2b): admitted while agents.headless.copilot is on; the registration is composed with the launch path (L3).
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
-                details: headless.Details, registered: headless.Channels.Registered, forms: () => KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(identity.Folder))),
+                details: headless.Details, registered: headless.Channels.Registered, forms: () => KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(identity.Folder)),
+                mcp: standaloneHooks is null ? null : standaloneHooks.KeeperMcp),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),

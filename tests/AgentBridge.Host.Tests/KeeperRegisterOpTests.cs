@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Local;
@@ -235,6 +236,29 @@ public sealed class KeeperRegisterOpTests : IDisposable
         var ack = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(("registered", "acct", @"C:\store", @"C:\tools\copilot.exe"), (ack.GetProperty("result").GetString(),
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
+        // Without a claude the ack is the one it always was.
+        Assert.Equal(["result", "account", "store", "copilot", "forms"], ack.EnumerateObject().Select(p => p.Name));
+
+        // CK R2: and a claude only on a host that serves Claude keepers, read back by one as the executable it runs.
+        var claude = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Claude = @"C:\tools\claude.exe" });
+        var named = JsonSerializer.SerializeToElement(await claude.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(["result", "account", "store", "copilot", "forms", "claude"], named.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(@"C:\tools\claude.exe", KeeperCommand.ReadAck(named).Host!.Claude);
+
+        // #8542: beside the claude, the slipgates server the host runs now, resolved on each registration (a shim restaged by an
+        // update is the one named next); never asked for, and never in the ack, without a claude.
+        var shims = new Queue<string>([@"C:\p\runtime\mcp\aa\agent-bridge-mcp.exe", @"C:\p\runtime\mcp\bb\agent-bridge-mcp.exe"]);
+        var env = new Dictionary<string, string> { ["AGENT_BRIDGE_ROOT"] = @"C:\", ["AGENT_BRIDGE_PROFILE"] = "p" };
+        KeeperMcp Next() => new(shims.Dequeue(), [], env);
+        var withMcp = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Claude = @"C:\tools\claude.exe" }, mcp: Next);
+        foreach (var shim in new[] { "aa", "bb" })
+        {
+            var acked = JsonSerializer.SerializeToElement(await withMcp.HandleAsync(new Chan(), Body(request, nonce)));
+            Assert.Equal(["result", "account", "store", "copilot", "forms", "claude", "mcp"], acked.EnumerateObject().Select(p => p.Name));
+            Assert.Equal(ClaudePermissions.McpConfig(JsonSerializer.SerializeToElement(new { command = $@"C:\p\runtime\mcp\{shim}\agent-bridge-mcp.exe", args = Array.Empty<string>(), env })), KeeperCommand.ReadAck(acked).Host!.ClaudeMcp);
+        }
+        var noClaude = JsonSerializer.SerializeToElement(await new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, mcp: () => throw new InvalidOperationException("asked")).HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(["result", "account", "store", "copilot", "forms"], noClaude.EnumerateObject().Select(p => p.Name));
         Assert.True(ack.GetProperty("forms").GetBoolean());
     }
 
