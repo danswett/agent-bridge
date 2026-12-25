@@ -92,6 +92,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Func<string, bool>? Headless { get; set; }
     // A headless session's Error attention its keeper raised (keeper.attention): shown while the transcript names none of its own.
     public Func<string, Attention?>? KeeperAttention { get; set; }
+    public Func<string, string, bool?>? KeeperFormOpen { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -1368,6 +1369,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
     public Task KeeperAttentionChangedAsync(string id) => RecommitDriverAsync(id);
+    public Task KeeperQuestionChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
     {

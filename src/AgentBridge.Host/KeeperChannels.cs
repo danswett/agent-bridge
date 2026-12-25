@@ -24,6 +24,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // N6b (#8288 row 6): and the form its session has open (Guid.Empty: none), forgotten likewise.
     readonly ConcurrentDictionary<Guid, (Guid Question, DateTimeOffset At)> openQuestions = new();
     public Action<string> Log { get; init; } = _ => { };
+    public Action<Guid>? OpenQuestionChanged { get; set; }
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
     readonly ConcurrentDictionary<Guid, string?> releases = new();
