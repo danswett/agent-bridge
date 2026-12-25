@@ -472,6 +472,21 @@ suites:
     where: ci.yml product
     status: exists
 
+  # #2925: quality-tool has no design triggers, so a canvas-only change doesn't select it. This focused suite runs only
+  # the canvas machine-name guard on those changes (#9632's review).
+  - id: canvas-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['design/canvas/**/*.html', 'design/canvas/**/*.json', tests/AgentBridge.Quality.Tests/CanvasMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~CanvasMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
   - id: product-crash-diagnostics
     validation_plan: native
     kind: unit

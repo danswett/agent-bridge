@@ -32,7 +32,7 @@ public sealed class MachineNameScanCommandTests
     {
         // Fixtures and the areas not yet cleaned are exempt from the repository rule.
         Assert.False(MachineNameScan.Names("tests/AgentBridge.Quality.Tests/Fixtures/x.json", Vm));
-        Assert.False(MachineNameScan.Names("design/x.md", Vm));
+        Assert.True(MachineNameScan.Names("design/x.md", Vm));
         Assert.True(MachineNameScan.Names("docs/design/x.md", Vm));
         Assert.False(MachineNameScan.Names("pwa/test/a.spec.mjs", Vm));
         Assert.True(MachineNameScan.Names("docs/x.md", Vm));
