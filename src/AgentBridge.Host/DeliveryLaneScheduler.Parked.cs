@@ -90,6 +90,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     var wire = reason is "composer-unverified" or "foreign-draft" ? reason : entry.Deferral.LaneError;
                     parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = wire } };
+                    WatchBox(session, screen(session), reason);
                     return LaneResult.Waiting;
                 }
                 // #4791 item 4: the agent recorded the host's own recovery Enter, so the parked sends end delivered, not a
@@ -108,6 +109,7 @@ internal sealed partial class DeliveryLaneScheduler
                     fences.Remove((session, header.Id));
                 }
                 parked.Remove(session);
+                boxHeld.Remove(session); // the park got through, so the box let it go: a draft from now on starts its own stretch (#7294 review)
             }
             var offered = Reoffer(session, redeliver);
             // #8504: the original's journal reason and notice still said "not retried"; each now names the fresh id it went out
@@ -208,7 +210,9 @@ internal sealed partial class DeliveryLaneScheduler
         foreach (var (header, body) in sent)
         {
             if (journal.Uncertain) { break; }
-            if (journal.Write(session, header, body, DeliveryState.Delivered) == DeliveryState.Delivered) { Collect(header.Id); }
+            var written = journal.Write(session, header, body, DeliveryState.Delivered);
+            Log?.Invoke(Outcome(session, header, written, null));
+            if (written == DeliveryState.Delivered) { Collect(header.Id); }
         }
         if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
     }
