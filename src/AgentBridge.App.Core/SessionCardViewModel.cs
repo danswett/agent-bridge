@@ -46,6 +46,8 @@ public sealed class CardContext
     public Func<DateTimeOffset, StatusLine?> Away { get; internal set; } = _ => null;
     // Set by MainViewModel: what an action on a session says once its card has gone (Convert to headless), over every page.
     public Action<string, Tone> Notice { get; internal set; } = (_, _) => { };
+    // Set by MainViewModel: a card's next time change moved sooner than the timer was armed for (a delegate chosen).
+    public Action TimesMoved { get; internal set; } = () => { };
 }
 
 public sealed record ToolRow(StatusGlyph Glyph, string Status, string Name, string? Summary, string When);

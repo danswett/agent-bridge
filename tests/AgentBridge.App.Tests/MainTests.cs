@@ -774,6 +774,77 @@ public sealed class MainTests : IAsyncLifetime
         Assert.True(TestUi.Read(() => main.NextDue) <= TimeSpan.FromSeconds(5));
     }
 
+    // Whether text drawn now is what the clock read at most five seconds ago: the sweep's staleness and no more (#7700).
+    internal static bool Fresh(string drawn, Func<DateTimeOffset, string> words, DateTimeOffset now) =>
+        Enumerable.Range(0, 51).Any(k => words(now - TimeSpan.FromMilliseconds(100 * k)) == drawn);
+
+    async Task IdleAsync()
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("asking", response: "Done.", updated: Make.T0.AddMinutes(1)));
+        await Wait.UntilAsync(() => TestUi.Read(() => main.NeedsYou.Count) == 0, "the question answered");
+    }
+
+    // Choosing a delegate re-arms the timer (#7700): its detail is then fetched again, and its time counted, at the
+    // sweep, not at an idle wake a minute off.
+    [Fact]
+    public async Task Choosing_a_delegate_rearms_the_due_timer()
+    {
+        await IdleAsync();
+        var longAgo = Make.T0 - TimeSpan.FromDays(3);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", updated: Make.T0) with
+        {
+            Subagents = [new Subagent { Id = "d1", Kind = SubagentKind.Background, Status = SubagentStatus.Ended, Outcome = SubagentOutcome.Done, StartedAt = longAgo - TimeSpan.FromHours(1), EndedAt = longAgo }],
+        });
+        var card = main.Sessions.Single(c => c.Id == "old");
+        await Wait.UntilAsync(() => TestUi.Read(() => card.Delegates.Events.Count) == 1, "the delegate listed");
+        // Past every card's seconds: nothing on screen moves for a while.
+        clock.Advance(TimeSpan.FromMinutes(3));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        for (var i = 0; i < 5 && TestUi.Read(() => main.NextDue) is { } wait && wait <= TimeSpan.FromSeconds(5); i++)
+        {
+            clock.Advance(wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+        Assert.True(TestUi.Read(() => main.NextDue) > TimeSpan.FromSeconds(5));
+        var told = 0;
+        TestUi.Read(() => { main.DueChanged += () => told++; return 0; });
+
+        TestUi.Read(() => { card.Delegates.Select("d1"); return 0; });
+
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.True(TestUi.Read(() => main.NextDue) <= TimeSpan.FromSeconds(5));
+    }
+
+    // A delegate's "· 2s" since it reported back, or since it started while not yet reported, counts in seconds: the
+    // card's next time change is never later than either label next reads differently (#7700), though "finished
+    // just now" beside the first reads the same for ten.
+    [Fact]
+    public async Task A_delegates_time_since_it_reported_back_or_started_wakes_the_sweep_as_it_changes()
+    {
+        await IdleAsync();
+        var at = clock.GetUtcNow();
+        var ended = at - TimeSpan.FromSeconds(2);
+        var started = at - TimeSpan.FromSeconds(1);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", updated: Make.T0) with
+        {
+            Subagents =
+            [
+                new Subagent { Id = "d1", Kind = SubagentKind.Background, Status = SubagentStatus.Ended, Outcome = SubagentOutcome.Done, StartedAt = ended - TimeSpan.FromMinutes(1), EndedAt = ended },
+                new Subagent { Id = "d2", Kind = SubagentKind.Background, Status = SubagentStatus.Idle, StartedAt = started },
+            ],
+        });
+        var card = main.Sessions.Single(c => c.Id == "old");
+        await Wait.UntilAsync(() => TestUi.Read(() => card.Delegates.Events.Count) == 2, "the delegates listed");
+        string Labels(DateTimeOffset t) => $"{Words.Duration(ended, t)}|{Words.Duration(started, t)}";
+        for (var now = at; now < at + TimeSpan.FromMinutes(3); now += TimeSpan.FromMilliseconds(250))
+        {
+            var next = TestUi.Read(() => card.Delegates.NextChange(now));
+            Assert.NotNull(next);
+            var drawn = Labels(now);
+            for (var t = now; t < next; t += TimeSpan.FromMilliseconds(250)) { Assert.Equal(drawn, Labels(t)); }
+        }
+    }
     // An age reads differently first at the time NextAgeChange gives (#7700).
     [Fact]
     public void An_age_changes_next_when_NextAgeChange_says()
