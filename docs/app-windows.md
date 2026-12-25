@@ -396,10 +396,9 @@ This is not yet a complete first-run wizard or a clean-machine qualification.
 * **Who may connect:** the pipe's DACL grants the current user only and denies `NETWORK`;
   the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a pipe someone
   else created first under the name makes the host fail loudly rather than share it; the
-  client opens with `CurrentUserOnly`, which checks the pipe's owner; the host refuses a
-  client process of another user, or of a different elevation (a medium-integrity app
-  must not drive an elevated host, and an elevated app talking to an unelevated host is
-  a sign something is wrong). macOS and Linux use a Unix socket in the profile folder,
+  client talks only to a pipe served by its own user; the host refuses a client process of
+  another user, or an unelevated one when the host is elevated (a medium-integrity app
+  must not drive an elevated host). The same user elevated is served (#9085). macOS and Linux use a Unix socket in the profile folder,
   which is `0700`.
 * **Host management ops are local-only** (`host.status`, `host.subscribe`, `host.signIn`,
   `host.settings`, `host.restart`, `host.stop`): the relay path never dispatches them.
@@ -523,7 +522,7 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
 * A host that crashes is started again by the launcher, not by Task Scheduler: the task's
   restart-on-failure acts only when the task fails to launch, never when its process exits
   with an error, so a crash used to leave the machine without a host until the next sign-in
-  (#106). The launcher starts it again after 3 s, 6 s and 12 s (each under the app's 20 s
+  (#106). The launcher starts it again after 3 s, 6 s and 12 s (each under the app's 60 s
   start timeout, so a Start pressed meanwhile gets that host), then gives up and says so in
   the host's log, which the app shows. A host that ran 10 minutes before crashing has its
   attempts back. Only a crash counts, by exit code: an unhandled exception (0xE0434352) or
@@ -548,7 +547,7 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   time (Settings' Stop and Restart, an update's), so a second waits for the first and finds the
   host stopped, rather than clearing the first's marker (#238). The app then
   waits until the task's run has ended, stopping a host that opens its pipe meanwhile; and ends
-  the run itself if it is still there after the 20 s start timeout, then waits up to the stop
+  the run itself if it is still there after the 60 s start timeout, then waits up to the stop
   timeout for the launcher and its host to be gone, so a Start or Restart after it never takes a
   host on its way out for one that runs. The host is created in the launcher's kill-on-close job
   object (`PROC_THREAD_ATTRIBUTE_JOB_LIST`, never added afterwards), so it ends with the
@@ -612,7 +611,7 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   outlives the host it waits for by a moment. Task Scheduler drops a run asked for meanwhile
   without a word, so a start right after a stop (Restart, an update that failed to apply, the
   app quitting during one) runs the task only once its last instance has ended, waiting up to
-  the 20 s start timeout for that, and then gives the host it starts the start timeout of its
+  the 60 s start timeout for that, and then gives the host it starts the start timeout of its
   own (#280). A host that instance is still bringing up counts as started.
 
 ### Updates: Velopack, one version for app and host
@@ -698,6 +697,15 @@ controls consume that same contract; this extraction does not disable or remove 
   It never uninstalls a CLI, signs out an account or takes over migrated/unowned hooks.
   Failure is logged and recovery data remains; reinstall and use Settings to repair.
   Private hook binaries/runtime and profile data are retained for existing sessions.
+  Velopack runs this hook from `root\current`, which slot activation does not refresh, so on an
+  activated install it is the version from before activation that runs it (#8416).
+* Setup run over an existing install (#8416): Velopack 1.2.161 ends every process under the root,
+  moves the root aside and extracts a fresh legacy one (`current`, its root `AgentBridge.exe`
+  stub), so `slots\`, the slot pointer and settings, the bootstrap ledger and the root
+  `agent-bridge-hostw.exe` alias are all gone. `OnAfterInstallFastCallback` registers PATH and then
+  registers each profile's enabled logon task that runs from this root again, onto
+  `current`, so the hosts start at the next sign-in. Disabled tasks and another copy's are left as
+  they are. Velopack starts the app (unless silent), and the app starts the host.
 * Feed: GitHub Releases of `danswett/agent-bridge` (pre-releases included unless turned
   off; every merge to main publishes one, below), or a folder or URL holding
   `releases.<channel>.json` (`releases.win.json` for x64, `releases.win-arm64.json` for Arm64) in
@@ -914,7 +922,9 @@ controls consume that same contract; this extraction does not disable or remove 
   sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
   `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
   hosts and headless sessions keep running and move at their next start (from a terminal:
-  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`; this switch is being
+  removed: [#8400](https://github.com/danswett/agent-bridge/issues/8400), owner decision D1, gives every machine
+  one layout with no setting, and until it lands the switch works as described here); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
@@ -1287,6 +1297,16 @@ controls consume that same contract; this extraction does not disable or remove 
     A durable probe owner is spared the hold, never the account check; one whose pipe is dead
     goes on as before but is not restored.
     A demo app is a separate blocking instance, even when it names the updating profile.
+    A window swap (#8404) is a second way: `AgentBridge.exe --take-over --profile <profile>` starts
+    beside the running window, loads hidden, claims `Local\AgentBridgeApp.<profile>.next` (one
+    take-over at a time) and sets `.ready`. The old window, if nothing has quit it, saves its
+    placement and whether it was shown (`<profile>-view.<Windows session>.json`, read once; per
+    session, as the `Local\` objects are), releases the profile's
+    lock and quits; the new one takes the lock and shows as the old one was (or stays in the tray).
+    It answers `.show` (a shortcut launch) only after it has the lock, so a take-over that gives up
+    never swallows one.
+    No lock within 5 s, or another take-over first, and the new one quits without saving its
+    placement, leaving the old window up. Nothing starts a take-over yet (#8401).
     An Install pressed on
     another device also waits while the host is not running or its sessions are not yet read in
     full (`sessions.synced`), so that it cannot say whether they are busy. Just before stopping the
@@ -1455,10 +1475,20 @@ controls consume that same contract; this extraction does not disable or remove 
   start. Hence a read-only host serves no Install button, and an agent's press of it is refused. Update.exe outlives the host
   that started it, so the update hooks may find their ancestry incomplete and leave the host
   alone (`LifecycleGuard`); the app's own start brings it back either way.
-* Uninstall (`OnBeforeUninstallFastCallback`) stops the host and removes the logon task,
+* Uninstall (`OnBeforeUninstallFastCallback`) stops the host and removes every profile's logon
+  task that runs from this installation's root (#8416; another copy's stays, and this profile's
+  own goes even when Task Scheduler cannot show its action),
   the app's `Run` entry, the toast registration and the host's empty logon markers
   (`HKCU\Software\AgentBridge\logon-*`, volatile, [host-launch.md](host-launch.md#restoring-after-a-reboot-or-a-crash)),
-  and that key once nothing else is in it. The host's profile (device key,
+  and that key once nothing else is in it. Once the host has stopped and its owned hooks
+  are removed, it also deletes the default profile's staged copies
+  ([#8716](https://github.com/danswett/agent-bridge/issues/8716)): `app-update-coordinator`,
+  `app-update-helper`, and `runtime\mcp` when its `host.json` points into this install's
+  root (a shim another copy serves stays). A folder with a link anywhere on its path from the
+  volume root down (a parent of the profile, the profile itself, `runtime`, or the folder) is
+  kept unread; each folder on that path is held open, not followed, while the delete runs, so none can be swapped for a
+  link after the check, and a link inside is removed itself, never entered. A file
+  in use stays and is logged. The host's profile (device key,
   account, `config.json`, logs) stays in `%LOCALAPPDATA%\AgentBridge`, like any app's
   data, so a reinstall picks up where it was.
 
@@ -1768,6 +1798,8 @@ so a green run publishes its own commit without waiting for the train.
   a no-op.
 
   **Policy (owner decision relayed by Chief, recorded at [#2454](https://github.com/danswett/agent-bridge/issues/2454#issuecomment-7092103546); it replaces Chief's strict-selector ruling of the same evening):** Arm64 jobs no longer gate merge-rule, quality-gate, publish-gate or the train. A train release still needs both architectures' package artifacts, so an Arm64 job that produced no package is skipped for the next newest commit, not published without Arm64.
+
+  **Publishing never ships a failed Arm64 package ([#8412](https://github.com/danswett/agent-bridge/issues/8412)):** the waiver above is for merging and for releasing x64. When the run's `app-installer (win-arm64)` (Arm64's own installed self-test, retried once) did not pass, `publish-gate` says so in its summary and the release goes out x64-only (`publish-prerelease.ps1 -Omit win-arm64`): its notes say why, the Beta download manifest stays on the last release that has both installers, and Arm64 copies stay on the last release that carries Arm64, which pruning keeps and Arm64's next delta is built from. x64 is never left out.
 * **How (design).** The train is to download that commit's FULL run's packages (the bytes CI built and checked, never a
   rebuild) and runs `build/publish-prerelease.ps1` for them with `-MainHead` set to the chosen
   commit. It is to share `ci.yml`'s `publish-prerelease` concurrency group, and the script still
@@ -2219,6 +2251,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   status and equal count-column widths for 1 and 8, and reuses a counted row for sign-in. Other
   metadata and the changing age remain tabular; the bundled font and shared type ramp are unchanged.
   Its progress gallery (#600, ui.md §6.5) puts a reply and an answer through each receipt state against the demo host, which holds a request or picks its outcome for the gallery's sessions (`DemoHost.Script`): Send's ring in the quiet window, Still sending…, Send's check, a failed reply with Send again, a tapped option's ring, unconfirmed and stale (the tapped option pressed, and heard as pressed through its Toggle pattern, the rest disabled), busy and refused (every option again), and You answered for a tap, free text and a form. It checks each and saves `result.progress.<state>.<pass>.png` in light, dark, at the narrowest window and in high contrast. A reply's receipt line on screen as high contrast turns on must turn to the window's text without being bound again: receipt lines and Send's held ring repaint on a theme or system colour change.
+  Its Launch gallery (#7717, ui.md §6.15) draws the Launch page's approved states on the second demo machine in Light and Dark: More options closed with a choice that differs from the default named beside it (`.launch-more-closed`), open at Resume with that line gone (`.launch-more-open`), and a launch refused, busy and unconfirmed (`.launch-refused`, `.launch-busy`, `.launch-unconfirmed`), each from a real request whose outcome the demo host scripts (`DemoHost.NextLaunch`, used once). It checks each line is drawn before it saves `result.launch-<state>.<theme>.png`. Started is `.launched.png`. An offline machine's disabled entry is checked in the list but not drawn: it is in the machine list's popup, which the window's capture leaves out.
   Last, it measures a live resize (#765): it resizes the window a step a frame, 8 px at a time, from 1560 px to
   400 and back, and keeps every interval between the UI thread's frames (`CompositionTarget.Rendering`) by the window's width
   class, once with the demo's own sessions and once with a window as heavy as a real one (16 more sessions, a conversation of
@@ -2279,9 +2312,12 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   in the job by `build/app-notices.ps1`; a mismatch still fails the job. The local
   `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
   exact archive file lists, installed file hashes and source identity, but is no longer published.
-  The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
+  The hosted `app-installer-self-test-<runtime>` artifact contains `attempt-1.json`,
   reconstructed by native `stage-ci-diagnostics` with typed `failed`, `exitCode`,
   `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
+  When the self-test drew the Launch page gallery (#7717), `gallery-1/` also carries those demo-host
+  pictures: only the ten allowlisted `result.launch-<state>.<light|dark>.png` names, each a plain
+  file with a PNG signature and at most 8 MiB, copied byte-for-byte; anything else is refused.
   The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its
   notice manifest, paths and SHA-256 inventory, then adds package-declared

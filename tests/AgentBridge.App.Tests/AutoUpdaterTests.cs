@@ -33,6 +33,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // probe's, #238) advances this clock itself.
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
+    // The connection's own log, said when a wait for it runs out (#8319).
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> linkLog = new();
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
     // The app's folder when it is a slot of an installation built under `app`.
     string? appFolder;
@@ -99,6 +101,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         public DateTimeOffset? DiscoveredAt { get; set; }
         public string? CheckSource { get; set; }
         public int? GitHubRemaining { get; set; }
+        public string? SkippedPrerelease { get; set; }
         public DateTimeOffset? GitHubQuotaAt { get; set; }
         public string? PendingNotes => Found is null ? null : $"What {Found} changes";
         public int Probes;
@@ -266,34 +269,39 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Restart));
     }
 
-    // Owner, Dec 14 15:09: busy hosts still apply. A turn running, a question or an approval waiting never holds the heal
-    // (sessions re-attach after the restart), as they never hold an install between turns.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_busy_host_is_healed_over_a_running_turn_a_question_and_an_approval()
+    public async Task It_waits_for_a_quiet_moment_a_turn_running_or_a_question_waiting_is_not_one()
     {
-        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working), Make.Session("s2", SessionStatus.Waiting),
-            Make.Session("s3") with { Status = SessionStatus.Idle, Question = Make.Approval() });
+        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working), Make.Session("s2", SessionStatus.Waiting));
 
+        await QuietTicksAsync(4);
+        Assert.Empty(host.Sent(HostOps.Restart));
+
+        await GoIdleAsync("s1");
+        await GoIdleAsync("s2");
         await QuietTicksAsync();
 
         Assert.Single(host.Sent(HostOps.Restart));
     }
 
-    // Only a snapshot not read in full holds it: whether a question waits cannot be told.
+    // A question or an approval waiting is not a quiet moment whatever its session's status says: the host carries it,
+    // and a restart would take it from the devices it is waiting on (the owner's "quiet", not only "no turn running").
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_host_whose_sessions_cannot_be_read_in_full_is_not_healed_yet()
+    public async Task A_question_or_an_approval_waiting_is_not_a_quiet_moment_even_with_no_turn_running()
     {
-        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working));
-        var unreadable = JsonSerializer.SerializeToNode(Make.Session("s1", SessionStatus.Working), ProtocolJson.Options)!.AsObject();
-        unreadable["status"] = 3;
-        await host.SendAsync(Events.SessionUpsert, unreadable);
-        await Wait.UntilAsync(() => connection.Sessions.Unsure, "the session read past its status");
+        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1") with { Status = SessionStatus.Idle, Question = Make.Approval() });
 
         await QuietTicksAsync(4);
-
         Assert.Empty(host.Sent(HostOps.Restart));
+
+        await GoIdleAsync("s1");
+        // The session was idle already: wait for its question to be gone from what the app reads.
+        await Wait.UntilAsync(() => connection.Sessions.Get("s1")?.Question is null, "the question answered");
+        await QuietTicksAsync();
+
+        Assert.Single(host.Sent(HostOps.Restart));
     }
 
     [Theory]
@@ -816,7 +824,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         connection = linkConnect is { } connect
             ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
-            : host.Connect(new LockedDispatcher(), start: false);
+            : host.Connect(new LockedDispatcher(), start: false, log: l => linkLog.Enqueue($"{DateTime.UtcNow:HH:mm:ss.fff} {l}"));
         connection.Start();
         manager = new HostManager(new InstallLayout(appFolder ?? app, host.Folder, "test"), tasks, processes,
             ct => managerConnect?.Invoke(ct) ?? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
@@ -2986,7 +2994,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     {
         connection = new(_ => throw new InvalidOperationException("no host connection expected"), new LockedDispatcher());
         manager = new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
-            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")));
+            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")))
+        { StartTimeout = TimeSpan.FromMilliseconds(200), Poll = TimeSpan.FromMilliseconds(10) };
         auto = new(shared ?? new ObservedUpdater(updater, time), connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
     }
 
@@ -3338,6 +3347,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(state.CheckSource);
         Assert.Null(state.GitHubRemaining);
         Assert.Null(state.GitHubQuotaAt);
+    }
+
+    [Fact]
+    public void A_skipped_pre_release_is_kept_to_a_version_s_length()
+    {
+        Assert.Equal("0.6.0", UpdateProtocol.Fit(new UpdateState { Skipped = "0.6.0" }).Skipped);
+        Assert.True(UpdateProtocol.Fit(new UpdateState { Skipped = new string('9', 500) }).Skipped!.Length <= 64);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_check_that_skipped_a_newer_pre_release_reports_it_with_nothing_available()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0";
+        await StartAsync();
+
+        await AskedAsync(UpdateAskKind.Check);
+        await TwoIdleTicksAsync();
+
+        Assert.Equal(((string?)null, "0.3.0"), (auto.State.Available, auto.State.Skipped));
     }
 
     [Fact]

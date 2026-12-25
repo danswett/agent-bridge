@@ -102,9 +102,11 @@ internal sealed class MailboxReader
         var entries = journal.Mailbox(bound.Id);
         // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
         // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
+        // The same pid and account on a start mismatch alone (any size, #8927) is held, never dropped: held mail is durable, a drop is permanent.
         var flight = InFlight(bound.Id);
         var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !flight.Contains(e.Id) &&
-                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks)
+                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks &&
+                !(e.Accepted.Mailbox.Pid == bound.Process.Id && e.Accepted.Mailbox.Account == bound.Account))
             .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
         if (moved.Length > 0)
         {
@@ -259,8 +261,10 @@ internal sealed class MailboxReader
     // The named session and the caller's process ancestry must resolve to the same one live session. Start
     // times match within a second, as AgentAncestry does, since sessions and process chains read them apart.
     internal InboxSession? Resolve(string? session, ProcessAncestry caller, out InboxReply refused) => Bind(session, caller, out refused);
+    // #7699: whether a registration would bind now, without logging a refusal (asked on every session change).
+    internal bool Binds(string session, ProcessAncestry caller) => Bind(session, caller, out _, quiet: true) is not null;
 
-    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null)
+    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null, bool quiet = false)
     {
         sessions ??= live();
         var matches = sessions.Where(s => s.Process.StartedAt is { } x && caller.Processes.Any(p => p.Id == s.Process.Id &&
@@ -271,6 +275,7 @@ internal sealed class MailboxReader
             : matches.Length > 1 ? "ancestry-ambiguous"
             : matches.Length == 0 || !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
+        if (quiet) { refused = new(Refused: reason); return null; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
         var named = sessions.FirstOrDefault(s => FleetSessionId.Names(session, s.Id))?.Id ?? "unknown";
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
@@ -332,8 +337,9 @@ internal sealed class MailboxReader
         return [.. ends];
     }
 
-    // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
-    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && f.Pid == b.Process.Id && f.StartedAt == b.Process.StartedAt?.UtcTicks;
+    // The journal record's authenticated account, pid and start (within SessionProcess.StartSlack, #8927): a message or expiry is only its own
+    // binding's. A restart's re-estimated start is the same binding, so a start mismatch inside the slack never drops mail as target-ended.
+    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && b.Process.Is(f.Pid, f.StartedAt);
     // Counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
     static string Summary(MailboxEntry[] expired)
     {

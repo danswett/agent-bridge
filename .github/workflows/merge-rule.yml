@@ -179,7 +179,14 @@ jobs:
     # request's code has run there (Dec 17: a full hosted queue held each verdict 9-31 minutes for 4 minutes of work).
     # Unset, or anything else, is the hosted runner as before: that is also the way back if the control runner is down.
     runs-on: ${{ vars.AB_CI_CONTROL_RUNNER == 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-control"]') || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    # Scoped judges keep 10 minutes (each holds its head's lock); a sweep reads every open pull request, and at ~564
+    # one ran past 10 and was cancelled (run 51076699086), so it gets 30. Same test as the name above, pinned by tests.
+    timeout-minutes: >-
+      ${{ vars.FLEET_MERGERULE != 'off'
+      && (github.event.pull_request.head.sha || github.event.sha
+      || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
+      || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
+      && 10 || 30 }}
     # The merge-rule App's key lives in this environment, which only main may deploy from
     # (docs/merge-rule-app.md): a pull request's own workflow can't reach it, so it can't post a
     # merge-rule the ruleset accepts. With GITHUB_TOKEN it could, since every workflow posts as
@@ -372,7 +379,9 @@ jobs:
     # After each judgement, passed or failed: its statuses stand either way and each candidate is read afresh. Never after
     # a skipped one, but for one event: the checkpoint the carry job below has just carried to a merge commit (a status
     # whose target_url says carried-from), which is when the next candidate can merge. That event judges nothing, so it
-    # waits in no queue. !cancelled(), not always(): cancelling is safe (GitHub's merge is atomic; the next run reads again).
+    # waits in no queue. !cancelled(), not always(): cancelling is safe (GitHub's merge is atomic; the next run reads again),
+    # and the step execs merge-step, so the runner's SIGINT/SIGTERM reaches it: it then starts no close (D6 refresh) and
+    # finishes one it began with its reopen (review, Dec 19).
     if: >-
       !cancelled() && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
       && (needs.evaluate.result == 'success' || needs.evaluate.result == 'failure'
@@ -445,6 +454,30 @@ jobs:
           private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+      # The landing train (docs/design/landing-train.md, slice T5): one step of it a run, here, so it holds this job's group
+      # and only one run acts at a time. Off unless LANDING_TRAIN is shadow or on and AB_LANDING_TRAIN_LOGIN names the
+      # train's bot (the login ci.yml knows a candidate by). shadow is a dry run to this job's summary: it opens, closes,
+      # comments on and merges nothing. on opens a candidate, and lands a green one (landing-land). A step that
+      # fails is an error on the run and does not stop the merge step below, which is what lands pull requests when the
+      # train does not. After a landing main has no checkpoint yet, so that merge step merges nothing in the same run.
+      # With the train on, the merge step below merges nothing (MERGE_STEP_HOLD), whatever the train's step did.
+      - name: One step of the landing train
+        if: (vars.LANDING_TRAIN == 'shadow' || vars.LANDING_TRAIN == 'on') && vars.AB_LANDING_TRAIN_LOGIN != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MERGE_STEP_READ_TOKEN: ${{ github.token }}
+          CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
+          AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
+          MERGE_RULE_STACK_TOPS: ${{ vars.MERGE_RULE_STACK_TOPS }}
+          FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
+          FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
+          TRAIN_LOGIN: ${{ vars.AB_LANDING_TRAIN_LOGIN }}
+          TRAIN_MODE: ${{ vars.LANDING_TRAIN == 'on' && 'on' || 'shadow' }}
+          TRAIN_MAX: ${{ vars.LANDING_TRAIN_MAX || '8' }}
+        run: >-
+          "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" landing-train --repository "$GITHUB_REPOSITORY" --repo .
+          --login "$TRAIN_LOGIN" --mode "$TRAIN_MODE" --max "$TRAIN_MAX" --summary "$GITHUB_STEP_SUMMARY"
       # Its merged output (pr, head, main, generation, commit per merge) is what carrying the generation checkpoint to the
       # merge commit will read, in a step after this one with the merge-rule App's statuses token (not in this slice).
       - name: Merge what the rule passes
@@ -458,8 +491,16 @@ jobs:
           MERGE_RULE_STACK_TOPS: ${{ vars.MERGE_RULE_STACK_TOPS }}
           FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
           FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
+          # Refresh (#8304 D6): closes and reopens a pull request arm-check refuses only as stale, so CI tests it on today's
+          # main; FRESHNESS_REFRESH=on acts, otherwise it only logs; at most FRESHNESS_REFRESH_MAX (default 2) a run.
+          FRESHNESS_REFRESH: ${{ vars.FRESHNESS_REFRESH }}
+          FRESHNESS_REFRESH_MAX: ${{ vars.FRESHNESS_REFRESH_MAX }}
+          # With the landing train on, the train lands pull requests and this step merges none; it still disarms and refreshes.
+          # One ordinary merge would move main under an open candidate, or land a head the train's candidate run rejected.
+          # From the variables, not the train's step, so a train step that fails cannot let a merge through.
+          MERGE_STEP_HOLD: ${{ vars.LANDING_TRAIN == 'on' && vars.AB_LANDING_TRAIN_LOGIN != '' && 'the landing train is on and lands pull requests into main' || '' }}
         run: >-
-          "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
+          exec "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"
   # Carrying the checkpoint (publication barrier, S-A). Engineering, Dec 17: "put the carry in a THIRD job. The merge job
   # holds only the automation App's token, which merges. The carry job runs after it, in the merge-rule environment on

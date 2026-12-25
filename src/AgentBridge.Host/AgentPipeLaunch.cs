@@ -222,7 +222,15 @@ public sealed class AgentPipeLaunch
         try { held = store.Enqueue(key, binding, request); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { throw Refusal("the launch request record could not be written; nothing was launched"); }
-        if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!, LaunchId(principal, request.Request)); }
+        if (held.Status == EnqueueStatus.Existing)
+        {
+            // #9431: one a restart left failed "restarted" is matched to its audited start (same launcher id and binding) and settled.
+            if (held.Record is { State: LaunchRequestState.Failed, Code: "restarted" }
+                && await sessions.RecoverAgentLaunchAsync(request with { Request = LaunchId(principal, request.Request).ToString("D") },
+                    principal, audit, fleet?.Input.Grant.ToString()) is { Outcome: LaunchOutcome.Started, Session: { } recovered })
+            { Save(() => store.Recovered(key, recovered)); }
+            return Told(store.Get(key) ?? held.Record!, LaunchId(principal, request.Request));
+        }
         if (held.Status != EnqueueStatus.Added)
         {
             throw Refusal(held.Status switch
