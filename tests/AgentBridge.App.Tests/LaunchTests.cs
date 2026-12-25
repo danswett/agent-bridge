@@ -158,6 +158,32 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Null(launch.Settings().Headless);
     }
 
+    // L1b: while the person's agents.headless.forms is off, the host says headlessForms false; the form says so beside a ticked Headless tick,
+    // since such a session's forms are cancelled. Unticked, or a console launch, the hint hides; forms on (absent) shows none.
+    [Fact]
+    public async Task A_ticked_headless_tick_says_forms_are_off_while_the_host_says_so()
+    {
+        options = options with { Headless = true, Workspaces = [new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.ShowFormsOff);
+
+        options = options with { HeadlessForms = false };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
+        Assert.True(launch.ShowFormsOff);
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Headless = false);
+        Assert.False(launch.ShowFormsOff);
+        Assert.Contains(nameof(launch.ShowFormsOff), changed);
+        ui.Post(() => launch.Headless = true);
+        Assert.True(launch.ShowFormsOff);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        Assert.False(launch.ShowFormsOff);
+    }
+
     // #8558: a headless session cannot answer permission prompts yet, so the host refuses a headless Ask launch (#8539). With Ask picked the
     // tick hides, says it needs Allow all, and nothing headless is sent; Allow all shows it again, ticked.
     [Fact]
@@ -482,6 +508,51 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("", again.ModelNote);
     }
 
+    // #7711 L7e (Q6): the Profile picked is remembered on the machine for that agent, the offered id only; another machine's and
+    // another agent's are never used, and one no longer offered falls back with its note and is never sent.
+    [Fact]
+    public async Task Launch_remembers_the_profile_picked_for_each_agent_on_a_machine_and_nothing_else_about_it()
+    {
+        options = options with
+        {
+            Agents =
+            [
+                new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Profiles = ["work", "home"], Defaults = new LaunchTuning { Profile = "home" } },
+                new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Profiles = ["home"] },
+            ],
+        };
+        await launch.RefreshAsync();
+        var prefs = new AppPreferences
+        {
+            LaunchChoices = new Dictionary<string, LaunchMemory> { ["elsewhere"] = new() { Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Profile: "work") } } },
+        };
+        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        var first = Page();
+        await Wait.UntilAsync(() => first.ShowForm, "the choices");
+        Assert.Equal("home", first.Profile!.Value);
+        ui.Post(() => { first.Profile = Pick(first.Profiles, "work"); first.Agent = Pick(first.Agents, "claude"); });
+        Assert.Equal("", first.Profile!.Value); // Claude starts from its own default, not Copilot's pick
+        Assert.Equal(new LaunchAgentMemory(Profile: "work"), prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"]);
+        var stored = JsonSerializer.Serialize(prefs.LaunchChoices[Machine.LocalKey]);
+        Assert.DoesNotContain("credit", stored, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("token", stored, StringComparison.OrdinalIgnoreCase);
+
+        var again = Page();
+        await Wait.UntilAsync(() => again.ShowForm, "the choices again");
+        ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
+        Assert.Equal(("work", ""), (again.Profile!.Value, again.ProfileNote));
+
+        options = options with { Agents = [options.Agents[0] with { Profiles = ["home"] }, options.Agents[1]] };
+        await launch.RefreshAsync();
+        var gone = Page();
+        await Wait.UntilAsync(() => gone.ShowForm, "the choices without it");
+        Assert.Equal("home", gone.Profile!.Value);
+        Assert.Equal("work is no longer offered on Test PC. Using the default.", gone.ProfileNote);
+        Assert.Equal("home", gone.Settings().Profile);
+        ui.Post(() => gone.Profile = Pick(gone.Profiles, ""));
+        Assert.Equal("", gone.ProfileNote);
+    }
+
     // A remembered value no longer offered falls back to the default, says so once at its control, and is never sent.
     [Fact]
     public async Task A_remembered_choice_no_longer_offered_falls_back_with_a_note_and_is_never_sent()
@@ -631,6 +702,98 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "busy", "busy");
         Assert.Equal(expected, launch.StatusText);
         Assert.Equal(Tone.Warn, launch.StatusTone);
+    }
+
+    // #7712: a refusal in the person's words, read from the host's reason or code.
+    [Theory]
+    [InlineData("no workspace is approved on this machine; approve a folder first", null, "Not launched: no approved folder on Test PC.")]
+    [InlineData("model not offered by Test PC: 'gpt-x' for Copilot; it offers a, b", null, "Not launched: Test PC doesn't offer gpt-x.")]
+    [InlineData("Unknown effort 'max' for Copilot; it offers low", null, "Not launched: Test PC doesn't offer max.")]
+    [InlineData("launching is turned off on this machine", "kill-switch", "Test PC isn't taking launches: launching is turned off on this machine.")]
+    [InlineData("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope", "kill-switch",
+        "Not launched: agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope.")]
+    [InlineData("Unknown profile 'Bob's work' - this machine has default", null, "Not launched: Test PC doesn't offer Bob's work.")]
+    [InlineData("profile not offered by Test PC: 'Bob's work'; it offers default", null, "Not launched: Test PC doesn't offer Bob's work.")]
+    [InlineData("the prompt names a file", "bad-argument", "Not launched: the prompt names a file.")]
+    [InlineData(null, null, "Not launched: Test PC gave no reason. Nothing was started.")]
+    public async Task A_refusal_says_what_to_do_next(string? reason, string? code, string expected)
+    {
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, reason) { Code = code };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal(expected, launch.StatusText);
+        Assert.Equal(Tone.Bad, launch.StatusTone);
+    }
+
+    [Fact]
+    public async Task A_refusal_naming_a_choice_no_longer_offered_reads_the_choices_again_and_focuses_that_picker()
+    {
+        string? focused = null;
+        launch.FocusRequested += f => focused = f;
+        var listed = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "model not offered by Test PC: 'gpt-x' for Copilot; it offers a");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => focused is not null && Volatile.Read(ref optionsAsked) > listed, "focus and a fresh listing");
+        Assert.Equal("model", focused);
+        Assert.True(launch.MoreOpen);
+    }
+
+    // #7967: a machine name holding ": '" is taken off by the name shown; without it the value is in doubt and the host's words stay.
+    [Fact]
+    public void A_not_offered_reason_from_a_machine_whose_name_holds_quotes_reads_the_value_by_that_name()
+    {
+        const string reason = "model not offered by Desk: 'Work': 'gpt-x' for Copilot; it offers gpt-y";
+        Assert.Equal((LaunchViewModel.Refusal.NotOffered, "model", "gpt-x"), LaunchViewModel.Classify(reason, null, "Desk: 'Work'"));
+        Assert.Equal((LaunchViewModel.Refusal.Other, (string?)null, (string?)null), LaunchViewModel.Classify(reason, null, "Other PC"));
+        Assert.Equal((LaunchViewModel.Refusal.NotOffered, "profile", "Bob's work"), LaunchViewModel.Classify("profile not offered by Test PC: 'Bob's work'; it offers default", null, null));
+    }
+
+    [Fact]
+    public async Task A_refusal_focuses_its_picker_only_once_the_choices_read_again_are_applied()
+    {
+        string? focused = null;
+        launch.FocusRequested += f => focused = f;
+        var listed = Volatile.Read(ref optionsAsked);
+        var release = new TaskCompletionSource();
+        host.OnAsync(LaunchProtocol.Options, async _ => { Interlocked.Increment(ref optionsAsked); await FakeHost.Until(release.Task); return options; });
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "model not offered by Test PC: 'gpt-x' for Copilot; it offers a");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused" && Volatile.Read(ref optionsAsked) > listed, "refused and listing again");
+        await Task.Delay(200);
+        Assert.Null(focused);
+        release.SetResult();
+        await Wait.UntilAsync(() => focused is not null, "focus after the listing");
+        Assert.Equal("model", focused);
+        Assert.True(launch.MoreOpen);
+    }
+
+    [Fact]
+    public async Task A_refusal_that_arrives_after_the_page_is_left_neither_opens_nor_focuses_anything()
+    {
+        string? focused = null;
+        launch.FocusRequested += f => focused = f;
+        var gate = new TaskCompletionSource();
+        held = async _ => { await gate.Task; return new LaunchResult(LaunchOutcome.Refused, "model not offered by Test PC: 'gpt-x' for Copilot; it offers a"); };
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => Sent().Length > 0, "sent");
+        ui.Post(launch.Closed);
+        gate.SetResult();
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal((null, false), (focused, launch.MoreOpen));
+    }
+
+    [Fact]
+    public async Task A_failed_start_names_the_agent_and_a_missing_program_says_what_was_not_found()
+    {
+        outcome = _ => new LaunchResult(LaunchOutcome.Failed, "not found") { Code = "executableNotFound" };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "failed", "failed");
+        Assert.Matches("^Couldn't start [A-Z][^:]*: Test PC couldn't find a program it needs to start it\\.", launch.StatusText);
     }
 
     // Chief S54 (Dec 18, owner P1): plain words in place of the code, and the session to open; a host from before sends the code alone.
@@ -795,7 +958,7 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(launch.Launch);
 
         await Wait.UntilAsync(() => launch.State == "unconfirmed", "unconfirmed");
-        Assert.Equal("Not confirmed whether the session started. Check at the machine before launching again.", launch.StatusText);
+        Assert.Equal("Not confirmed whether the session started. Check Test PC before launching again.", launch.StatusText);
     }
 
     [Fact]
@@ -1088,15 +1251,23 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_machine_with_no_approved_folder_says_how_to_approve_one_at_the_machine()
+    public async Task This_machine_with_no_approved_folder_offers_Approve_a_folder_which_only_asks_for_Settings()
     {
+        var asked = 0;
+        launch.ApproveFolderRequested += () => asked++;
+        launch.ApproveFolder();
+        Assert.Equal(0, asked);
+
         options = options with { Workspaces = [], Resumable = [] };
         await launch.RefreshAsync();
 
-        Assert.Equal($"No folder on Test PC is approved for launching yet. Use {LaunchViewModel.ApproveHint}.", launch.Note);
-        Assert.True(launch.NoteWarns);
+        Assert.Equal("No approved folders on Test PC.", launch.Note);
+        Assert.True(launch.NoteWarns && launch.ShowApproveFolder);
         ui.Post(launch.Launch);
-        Assert.Equal($"Not launched: no workspace is approved on this machine yet; use {LaunchViewModel.ApproveHint}.", launch.Problem);
+        Assert.Equal("Not launched: no approved folder on Test PC; use Approve a folder.", launch.Problem);
+        Assert.Empty(Sent());
+        launch.ApproveFolder();
+        Assert.Equal(1, asked);
         Assert.Empty(Sent());
     }
 
@@ -1112,8 +1283,8 @@ public sealed class LaunchTests : IAsyncLifetime
         options = options with { Workspaces = [], Resumable = [] };
         launch.Opened();
         await launch.RefreshAsync();
-        Assert.Contains("workspace add", launch.Note);
-        Assert.DoesNotContain("Windows app", launch.Note);
+        Assert.Equal("No approved folders on Test PC. At Test PC, run: agent-bridge-host workspace add <folder>.", launch.Note);
+        Assert.False(launch.ShowApproveFolder);
     }
 
     [Fact]
@@ -1354,6 +1525,25 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.Available);
         Assert.True(launch.ShowMachines);
         Assert.False(launch.CanLaunch);
+    }
+
+    [Fact]
+    public async Task Approve_a_folder_is_not_offered_once_the_machine_cannot_launch()
+    {
+        var asked = 0;
+        launch.ApproveFolderRequested += () => asked++;
+        options = options with { Workspaces = [], Resumable = [] };
+        await launch.RefreshAsync();
+        Assert.True(launch.ShowApproveFolder);
+
+        host.Capabilities.Remove(LaunchProtocol.Capability);
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => launch.Machines is [{ Why: "Can't take launches" }], "the reason");
+
+        Assert.False(launch.ShowApproveFolder);
+        launch.ApproveFolder();
+        Assert.Equal(0, asked);
     }
 }
 
@@ -1953,6 +2143,28 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Task.Delay(300);
         Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
     }
+    [Fact]
+    public async Task Approve_a_folder_goes_when_another_machine_is_picked_whose_choices_cannot_be_had()
+    {
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Defaults = new LaunchDefaults { Agent = "claude", Permissions = LaunchProtocol.Ask },
+        });
+        remoteHost.On(LaunchProtocol.Options, _ => throw new InvalidOperationException("the host could not list them"));
+        var asked = 0;
+        var launch = LaunchPage.Open(main, ui);
+        launch.ApproveFolderRequested += () => asked++;
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowApproveFolder, "this machine with no folder");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Note.StartsWith("Couldn't get the choices from Build server", StringComparison.Ordinal), "the other machine's failure");
+
+        Assert.False(launch.ShowApproveFolder);
+        TestUi.Read(() => { launch.ApproveFolder(); return true; });
+        Assert.Equal(0, asked);
+    }
+
     [Fact]
     public async Task A_picked_machine_still_on_the_offline_roster_stays_picked_after_its_connection_is_let_go()
     {

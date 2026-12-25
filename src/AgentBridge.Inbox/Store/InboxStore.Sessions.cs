@@ -51,7 +51,12 @@ public sealed partial class InboxStore
                 Exec("DELETE FROM ended WHERE session = $0", logicalSession);
                 Exec("INSERT INTO sessions VALUES($0, $1)", logicalSession, clock().UtcTicks);
             }
-            else { Exec("DELETE FROM sessions WHERE session = $0", logicalSession); }
+            else
+            {
+                // #8288 row 1 (N1c): a session that leaves the inbox takes its keeper schedules with it; none is re-armed for it again.
+                Exec("DELETE FROM sessions WHERE session = $0", logicalSession);
+                Exec("DELETE FROM keeper_schedules WHERE session = $0", logicalSession);
+            }
             Commit();
             return (string?)null;
         });

@@ -244,6 +244,14 @@ public partial class App : Application
         // demo's is a second pretend host). Remote folds are not kept across restarts.
         IFleetLink? link = null;
         DemoFleetLink? demoFleet = null;
+        // Timing reports go as turns settle; one held by the relay's once-a-minute gate wakes the app when it opens, and one
+        // settled before the relay link is made, or while it is not connected, goes once it connects.
+        var timingsDue = new DispatcherTimer();
+        var timings = new TimingReports(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray(),
+            () => main.AllCards.Any(c => c.Reply?.Turns.Pending == true),
+            due => { timingsDue.Stop(); if (due is { } d) { timingsDue.Interval = d + TimeSpan.FromMilliseconds(50); timingsDue.Start(); } }, ui.Post);
+        timingsDue.Tick += UiCallbacks.TimerTicks((_, _) => timings.Report());
+        main.TurnsSettled += timings.Report;
         Machine Remote(FleetHost h) =>
             Build(h.Id, new HostConnection(ct => link!.OpenAsync(h.Id, ct), ui, AppLog.Write) { RetryDelay = TimeSpan.FromSeconds(options.Demo ? 0.5 : 5), RefusedRetryDelay = Fleet.RefusedRetryDelay }, new FoldStore(null), () => null, link!.Blobs, link);
         if (options.Demo)
@@ -254,7 +262,7 @@ public partial class App : Application
             fleet = new Fleet(link, main, ui, Remote);
             fleet.Start();
         }
-        else { _ = StartFleetAsync(connection, ui, Remote, l => link = l); }
+        else { _ = StartFleetAsync(connection, ui, Remote, l => { link = l; if (l is ITimingsLink t) { timings.LinkMade(t); } }); }
         var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
@@ -380,10 +388,6 @@ public partial class App : Application
         {
             main.Tick();
             window.TryShowRecovery();
-            if (link is RelayFleetLink relay)
-            {
-                _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
-            }
         });
         timer.Start();
 
