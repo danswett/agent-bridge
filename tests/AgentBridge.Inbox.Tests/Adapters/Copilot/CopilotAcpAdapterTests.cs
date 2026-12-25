@@ -1209,6 +1209,48 @@ public sealed class CopilotAcpAdapterTests
         Assert.DoesNotContain("question-resolved", kinds);
     }
 
+    // N7c1 (#9730): the host answers an approval as the form {"decision":"approve"|"deny"}; it selects the offered allow_once or reject_once
+    // option. A decision naming no such option, or any other field or value, has no effect and leaves the question open.
+    [Theory]
+    [InlineData("""{"decision":"approve"}""", "allow_once")]
+    [InlineData("""{"decision":"deny"}""", "reject_once")]
+    [InlineData("""{"decision":"maybe"}""", null)]
+    [InlineData("""{"decision":"approve","also":"x"}""", null)]
+    [InlineData("""{"choice":"approve"}""", null)]
+    [InlineData("""{"decision":true}""", null)]
+    public async Task A_hosts_approve_or_deny_selects_the_offered_once_option(string payload, string? option)
+    {
+        await Working();
+        AskPermission();
+        var q = await Asked();
+        var result = await adapter.AnswerAsync(q, Answer(q, payload), default);
+        if (option is null)
+        {
+            Assert.Equal((Outcome.Refused, true), (result.Outcome, result.ProvenNoEffect));
+            Assert.NotNull(adapter.Question(q));
+            Assert.True(await agent.Silent());
+            return;
+        }
+        Assert.Equal(Outcome.Answered, result.Outcome);
+        var response = await agent.Next();
+        Assert.Equal(("selected", option), (response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString(),
+            response.GetProperty("result").GetProperty("outcome").GetProperty("optionId").GetString()));
+    }
+
+    [Theory]
+    [InlineData("approve")]
+    [InlineData("deny")]
+    public async Task A_hosts_decision_with_no_matching_once_option_fails_closed(string decision)
+    {
+        await Working();
+        agent.Say("""{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"toolu_1","title":"Set-Content probe.txt hi","kind":"execute"},"options":[{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_always","kind":"reject_always","name":"Never"}]}}""");
+        var q = await Asked();
+        var result = await adapter.AnswerAsync(q, Answer(q, $$"""{"decision":"{{decision}}"}"""), default);
+        Assert.Equal((Outcome.Refused, true), (result.Outcome, result.ProvenNoEffect));
+        Assert.NotNull(adapter.Question(q));
+        Assert.True(await agent.Silent());
+    }
+
     [Theory]
     [InlineData("unknown-question")]
     [InlineData("not-offered")]
@@ -2278,6 +2320,21 @@ public sealed class CopilotAcpAdapterTests
         Assert.Null(adapter.Running); // a commands update is not turn content
     }
 
+    // #8425: the runtime may list a new session's commands before session/new answers, so before its id is known. They are that session's.
+    [Fact]
+    public async Task Slash_commands_listed_before_session_new_answers_are_the_new_sessions()
+    {
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        var session = await agent.Next();
+        Commands("""{"name":"compact"}""");
+        Commands("""{"name":"other"}""", session: "sess_2"); // another session's list is not this one's
+        agent.Reply(session, """{"sessionId":"sess_1"}""");
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal<string>(["compact"], adapter.Commands);
+        Assert.True(adapter.IsCommand("/compact"));
+    }
+
     [Fact]
     public async Task A_listed_slash_command_goes_as_a_session_prompt_when_the_session_is_idle()
     {
@@ -2347,12 +2404,33 @@ public sealed class CopilotAcpAdapterTests
         await Ready();
         Runtime("assistant.usage", """{"model":"claude-opus-5.5","inputTokens":900,"outputTokens":40,"cacheReadTokens":800,"cost":1}""");
         await Synced();
-        Assert.Equal(new AcpUsage(null, null, new AcpCall("claude-opus-5.5", 900, 40, 800, null)), adapter.Usage);
+        Assert.Equal((null, null, new AcpCall("claude-opus-5.5", 900, 40, 800, null)), (adapter.Usage?.Used, adapter.Usage?.Size, adapter.Usage?.LastCall));
         UsageUpdate("\"used\":1200,\"size\":200000");
         Runtime("assistant.usage", """{"model":"gpt-6-sol","inputTokens":10,"outputTokens":2}""", agentId: "agent-1");
         Runtime("assistant.usage", """{"model":"other","inputTokens":1,"outputTokens":1}""", session: "sess_2");
         await Synced();
-        Assert.Equal(new AcpUsage(1200, 200000, new AcpCall("gpt-6-sol", 10, 2, null, null)), adapter.Usage);
+        Assert.Equal((1200L, 200000L, new AcpCall("gpt-6-sol", 10, 2, null, null)), (adapter.Usage?.Used, adapter.Usage?.Size, adapter.Usage?.LastCall));
+    }
+
+    // #9758 N10c: the total sums every assistant.usage of this session since the adapter's first one (since-start, never carried over): a part
+    // no call reported stays unknown, never 0; another session's and a malformed one are not counted.
+    [Fact]
+    public async Task The_total_sums_every_call_of_this_session_since_its_first()
+    {
+        var at = new DateTimeOffset(2026, 12, 24, 9, 0, 0, TimeSpan.Zero);
+        var now = at;
+        adapter = new(new AcpClient(agent), @"C:\work") { Clock = () => now };
+        await Ready();
+        Runtime("assistant.usage", """{"model":"a","inputTokens":900,"outputTokens":40}""");
+        await Synced();
+        Assert.Equal(new AcpTotal(1, 900, 40, null, null, at), adapter.Usage?.Total);
+        now = at.AddMinutes(5);
+        Runtime("assistant.usage", """{"model":"b","inputTokens":10,"outputTokens":2,"cacheReadTokens":800}""", agentId: "agent-1");
+        Runtime("assistant.usage", """{"model":"c","inputTokens":1,"outputTokens":1}""", session: "sess_2");
+        Runtime("assistant.usage", """{"model":"d","inputTokens":-3}""");
+        await Synced();
+        Assert.Equal(new AcpTotal(2, 910, 42, 800, null, at), adapter.Usage?.Total);
+        Assert.Equal(new AcpCall("b", 10, 2, 800, null), adapter.Usage?.LastCall);
     }
 
     [Theory]

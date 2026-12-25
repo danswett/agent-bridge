@@ -73,6 +73,7 @@ internal sealed class MailboxReader
     // #9085 S3: the line a doorbell would type for this binding's unread mail (r=0: no ring is recorded), or "" when there is none.
     // Nothing is read, expired, acked or proven, so an elevated session can wait on its mailbox with no key typed into it.
     // Like the doorbell it counts only what a read would show: held mail, and overdue mail a read expires first, ring nothing.
+    // #9085 S3b-2: an omitted session binds the caller by its ancestry alone (only here), so `send` can ask for its caller's own mail.
     internal InboxReply Unread(string? session, ProcessAncestry caller) => Locked(session, caller, (bound, alive) =>
     {
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
@@ -82,14 +83,14 @@ internal sealed class MailboxReader
         if (unread.Length == 0) { return new(Text: ""); }
         var line = Doorbell.Format(new(0, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), bound.Id));
         return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line);
-    });
+    }, byAncestry: session is null);
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
     // session that ended or changed account or incarnation while this waited is never served nor acknowledged.
     // A refused bind still ages the grace (gate only, as InFlight takes it), so an omitted session's own calls prune its pages.
-    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run)
+    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run, bool byAncestry = false)
     {
-        if (Bind(session, caller, out var refused) is not { } bound) { Age(); return refused; }
+        if (Bind(session, caller, out var refused, byAncestry: byAncestry) is not { } bound) { Age(); return refused; }
         return store.Locked(bound.Id, () => { lock (gate) { var alive = live(); Prune(alive);
             return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
     }
@@ -116,9 +117,10 @@ internal sealed class MailboxReader
         var entries = journal.Mailbox(bound.Id);
         // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
         // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
+        // #6760: the same account's reliable message is the newer incarnation's own (Inherits), so a resume never drops it.
         // The same pid and account on a start mismatch alone (any size, #8927) is held, never dropped: held mail is durable, a drop is permanent.
         var flight = InFlight(bound.Id);
-        var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !flight.Contains(e.Id) &&
+        var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !Inherits(bound, e) && !flight.Contains(e.Id) &&
                 !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks &&
                 !(e.Accepted.Mailbox.Pid == bound.Process.Id && e.Accepted.Mailbox.Account == bound.Account))
             .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
@@ -241,10 +243,13 @@ internal sealed class MailboxReader
     Page? Durable(InboxSession bound, string? token)
     {
         if (journal.Uncertain) { return null; }
-        var own = journal.Mailbox(bound.Id).Where(e => e.Page is not null && Owns(bound, e.Accepted.Mailbox!)).ToArray();
-        token ??= own.Where(e => e.State == "read").MaxBy(e => e.Order)?.Page!.Split(' ')[0];
+        var paged = journal.Mailbox(bound.Id).Where(e => e.Page is not null).ToArray();
+        var own = paged.Where(e => Owns(bound, e.Accepted.Mailbox!)).ToArray();
+        // #8824 Q19 P2: `last` counts inherited messages too; a page that read one never rebuilds, so it is refused, never an older page.
+        token ??= paged.Where(e => e.State == "read" && (Owns(bound, e.Accepted.Mailbox!) || Inherits(bound, e))).MaxBy(e => e.Order)?.Page!.Split(' ')[0];
         // Only when no committed page read a message may a cached empty page stand in for `last`.
         if (token is null) { return pages.LastOrDefault(p => p.Bound == bound); }
+        if (paged.Any(e => e.Page!.Split(' ')[0] == token && !Owns(bound, e.Accepted.Mailbox!))) { return null; }
         var members = own.Where(e => e.Page!.Split(' ')[0] == token).ToArray();
         if (members.Length == 0 || members.Any(e => e.Page != members[0].Page) || members[0].Page!.Split(' ') is not [_, var through, var more, var hash])
         { return null; }
@@ -278,7 +283,7 @@ internal sealed class MailboxReader
     // #7699: whether a registration would bind now, without logging a refusal (asked on every session change).
     internal bool Binds(string session, ProcessAncestry caller) => Bind(session, caller, out _, quiet: true) is not null;
 
-    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null, bool quiet = false)
+    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null, bool quiet = false, bool byAncestry = false)
     {
         sessions ??= live();
         var matches = sessions.Where(s => s.Process.StartedAt is { } x && caller.Processes.Any(p => p.Id == s.Process.Id &&
@@ -287,7 +292,7 @@ internal sealed class MailboxReader
         var reason = caller.Processes.Count == 0 || !caller.Complete || sessions.Any(s => caller.Processes.Any(p => p.Id == s.Process.Id &&
                 (p.StartedAt is null || s.Process.StartedAt is null))) ? "ancestry-unreadable"
             : matches.Length > 1 ? "ancestry-ambiguous"
-            : matches.Length == 0 || !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
+            : matches.Length == 0 || !(byAncestry && session is null) && !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
         if (quiet) { refused = new(Refused: reason); return null; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
@@ -304,7 +309,7 @@ internal sealed class MailboxReader
         // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
         return item is null || item.Request != e.Id ? 0
             : journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ? 1
-            : !Owns(bound, e.Accepted.Mailbox!) ? 2 : !authorized(item) ? 3 : -1;
+            : !Owns(bound, e.Accepted.Mailbox!) && (!Inherits(bound, e) || Elsewhere(bound, e.Id)) ? 2 : !authorized(item) ? 3 : -1;
     }
 
     // Checked from the journal (never the index); anything unverifiable is held, logged by id, counted in `tally` by its
@@ -359,6 +364,13 @@ internal sealed class MailboxReader
     // The journal record's authenticated account, pid and start (within SessionProcess.StartSlack, #8927): a message or expiry is only its own
     // binding's. A restart's re-estimated start is the same binding, so a start mismatch inside the slack never drops mail as target-ended.
     static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && b.Process.Is(f.Pid, f.StartedAt);
+    // #6760: a reliable message bound to a known, not newer incarnation (another pid; the same pid outside the slack may be a reused one, #8927) of the same session and account is also a newer
+    // incarnation's to read (the binding proved the session and account); a notice is not, and Durable rebuilds only Owns.
+    static bool Inherits(InboxSession b, MailboxEntry e) => e.Accepted.Mailbox is { } f && f.Account == b.Account && f.Pid is not null && f.Pid != b.Process.Id &&
+        f.StartedAt <= b.Process.StartedAt?.UtcTicks && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null;
+    // Held by another binding's unacked page: it stays that binding's until its grace ends.
+    bool Elsewhere(InboxSession b, Guid id) => pages.Any(p => p.Bound.Id == b.Id && p.Bound != b && !p.Committed && p.Ids.Contains(id)) ||
+        held.Any(h => h.Bound.Id == b.Id && h.Bound != b && h.Id == id);
     // Counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
     static string Summary(MailboxEntry[] expired)
     {

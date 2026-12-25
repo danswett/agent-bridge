@@ -208,20 +208,21 @@ public sealed partial class InboxStore
 
     // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
     // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
-    // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
-    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends. Each is
+    // held as SuspendIdle holds it, so one whose keeper then finds a turn open (#9148) is given back (Unsuspend).
+    public (string? Busy, IReadOnlyList<KeeperHold> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
     {
         using var t = Begin();
         var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
-            ? (k.Request, k.Keeper, session) : default).Where(k => k.session is not null).ToList();
-        if (named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
-        foreach (var (request, keeper, session) in named)
+            ? new KeeperHold(k.Request, k.Keeper, session, row.Nonce, Guid.NewGuid()) : null).OfType<KeeperHold>().ToList();
+        if (named.FirstOrDefault(k => InFlight(k.Session)) is { } busy) { return (busy.Session, (IReadOnlyList<KeeperHold>)[]); }
+        foreach (var h in named)
         {
-            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
-                $"{keeper} {session}");
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", h.Request, $"{LaunchRow.SuspendedMark} {h.Session}", h.Held,
+                $"{h.Keeper} {h.Session}");
         }
         Commit();
-        return ((string?)null, (IReadOnlyList<Guid>)[.. named.Select(k => k.Request)]);
+        return ((string?)null, (IReadOnlyList<KeeperHold>)named);
     });
 
     // #8864, a person's update waiting out turns: each given keeper registered to its named session and between turns is suspended now (so

@@ -286,7 +286,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         JsonElement? healthRecord = null;
         IReadOnlyList<bool>? pageComplete = null;
         // Malformed machine metadata refuses the publication (InvalidDataException), never a partial view.
-        JsonElement? machineMetadata = rec is { ValueKind: JsonValueKind.Object } mr && mr.TryGetProperty(RosterMachineMetadata.Member, out var mm) ? RosterMachineMetadata.Read(mm, reencoded: true) : null;
+        JsonElement? machineMetadata = rec is { ValueKind: JsonValueKind.Object } mr && mr.TryGetProperty(RosterMachineMetadata.Member, out var mm) ? RosterMachineMetadata.Read(mm, retain: true, reencoded: true) : null;
         if (rec is { ValueKind: JsonValueKind.Object } sr && sr.TryGetProperty("view", out _))
         {
             // Cut 6 (#6121): a shard-carrier revision, assembled whole or not at all; incomplete is never a negative answer.
@@ -327,8 +327,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         && sq.TryGetInt64(out var seq) && seq >= 1 && r.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String && at.TryGetDateTimeOffset(out var stamp)
             ? (epoch, seq, stamp) : null;
 
-    static JsonElement SessionMetadata(JsonElement metadata, JsonElement row) =>
-        RosterRoleMetadata.Read(metadata, row.TryGetProperty("name", out _), RosterRoleMetadata.Groups, reencoded: true);
+    static JsonElement? SessionMetadata(JsonElement metadata, JsonElement row) =>
+        RosterRoleMetadata.Read(metadata, row.TryGetProperty("name", out _), RosterRoleMetadata.Groups, retain: true, reencoded: true);
 
     // A pure function of the row's bytes, so the reducer may reuse it for an identical row.
     // Relay ingress gates metadata groups by advertisement; the host retains every group it validates (#4969 R2), on rows the
@@ -660,15 +660,17 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var role = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("role", out var named) ? RoleSelector(data, named) : null;
         // #6865 slice 4b: a class and a typed subject resolve the subject's custody holder, custody first.
         var custody = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("roleClass", out var custodyClass) ? CustodySelector(data, custodyClass) : ((string RoleClass, JsonElement Subject)?)null;
+        // A seat named directly by its canonical ID (#6866): its holder now, found as by a role.
+        var seatId = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("roleId", out var seatNamed) ? SeatIdSelector(data, seatNamed) : null;
         var follow = false;
         if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("followSuccessor", out var f))
         {
-            if (f.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || f.GetBoolean() && (discovery is not null || role is not null || custody is not null))
+            if (f.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || f.GetBoolean() && (discovery is not null || role is not null || custody is not null || seatId is not null))
             { throw new InvalidOperationException("refused: fleet.find followSuccessor is a boolean and needs a sessionId"); }
             follow = f.GetBoolean();
         }
         var target = JsonSerializer.Serialize(sessionId is { Length: > 64 } ? sessionId[..(char.IsHighSurrogate(sessionId[63]) ? 63 : 64)] + "..." : sessionId ?? "<missing>");
-        if (discovery is null && role is null && custody is null && (sessionId is null || !FleetSessionMatch.IsId(sessionId) || data.TryGetProperty("name", out _) || data.TryGetProperty("machineName", out _)))
+        if (discovery is null && role is null && custody is null && seatId is null && (sessionId is null || !FleetSessionMatch.IsId(sessionId) || data.TryGetProperty("name", out _) || data.TryGetProperty("machineName", out _)))
         { throw new InvalidOperationException($"refused: fleet.find sessionId {target} needs an exclusive session ID; names never route"); }
         string? machine = null;
         if (data.TryGetProperty("machine", out var m) && m.ValueKind != JsonValueKind.Null)
@@ -690,6 +692,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
         SeatHolder? seat = null;
         if (role is not null) { seat = await HolderAsync(role, ct); sessionId = seat.HolderSessionId; }
+        if (seatId is not null) { seat = await IdHolderAsync(seatId, ct); sessionId = seat.HolderSessionId; }
         long? custodyRevision = null;
         string? custodyAccount = null;
         Func<bool>? custodyCurrent = null;
@@ -915,6 +918,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             : throw new InvalidOperationException("refused: fleet.find role needs one catalog role name (letters, digits and hyphens, up to 64) and no other selector");
     }
 
+    // fleet.find { roleId }: one seat by its canonical ID (lowercase version-4 UUID), never mixed with another selector.
+    static string SeatIdSelector(JsonElement data, JsonElement roleId)
+    {
+        var id = roleId.ValueKind == JsonValueKind.String ? roleId.GetString() : null;
+        return RoleSeatId.IsCanonical(id) && !new[] { "role", "roleClass", "subject", "sessionId", "displayRole", "name", "machineName" }.Any(x => data.TryGetProperty(x, out _)) ? id!
+            : throw new InvalidOperationException("refused: fleet.find roleId needs one canonical seat ID (lowercase UUID v4) and no other selector");
+    }
+
     // fleet.find { roleClass, subject }: exactly those two, and no other selector. The subject is the relay's typed object
     // ({kind:pr|issue, provider, repository, number} or {kind:lane, namespace, key}), rebuilt here under the relay's own member rules,
     // so only a small canonical object is ever forwarded: one that escaping grows past a relay frame would cost this host its relay.
@@ -972,6 +983,15 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (seat.Error is { } why) { throw new InvalidOperationException($"refused: fleet.find role {name}: seat {why}"); }
         return seat.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) && seat.Epoch >= 1 ? seat
             : throw new InvalidOperationException($"refused: fleet.find role {name} has no holder");
+    }
+
+    async Task<SeatHolder> IdHolderAsync(string roleId, CancellationToken ct)
+    {
+        if (Seats is null) { throw new InvalidOperationException("refused: fleet.find roleId: this host reads no role seats"); }
+        var seat = await Seats.ReadIdAsync(roleId, ct);
+        if (seat.Error is { } why) { throw new InvalidOperationException($"refused: fleet.find roleId {roleId}: seat {why}"); }
+        return seat.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) && seat.Epoch >= 1 && seat.RoleId == roleId ? seat
+            : throw new InvalidOperationException($"refused: fleet.find roleId {roleId} has no holder");
     }
 
     // A row or coverage refusal may clear with the next publication, so it gets the same bounded backoff as an outage.
