@@ -136,6 +136,64 @@ public sealed class KeeperTranscriptPlanTests : IDisposable
         Assert.Equal(string.Concat(Enumerable.Repeat("é", 256)), part.Plan[0].Content);
     }
 
+    // A capped turn is big enough that one page holds only one, so these read every page.
+    List<HistoryTurn> All(KeeperTranscript kept)
+    {
+        kept.Flush();
+        var turns = new List<HistoryTurn>();
+        for (string? before = null; ;)
+        {
+            var page = KeeperTranscript.Read(folder, "sess_1", before, 50);
+            turns.InsertRange(0, page.Turns!);
+            if ((before = page.Before) is null) { return turns; }
+        }
+    }
+
+    // #9776: a capped plan cuts the turn and makes it big, yet loses no response, so its answer stays strict.
+    static JsonElement Capped(string name) => Plan([.. Enumerable.Range(0, 51).Select(i => (name + string.Concat(Enumerable.Repeat("x", 511)) + i, "low", "pending"))]);
+
+    [Fact]
+    public void A_capped_plan_turn_still_needs_the_same_answer()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "p");
+        kept.Apply(Capped("A"));
+        kept.Apply(Chunk("agent_message_chunk", "OK"));
+        kept.End("sess_1");
+        Assert.True(Assert.Single(All(kept)).Truncated);
+        var resumed = new KeeperTranscript(folder, () => now);
+        resumed.BeginReplay();
+        foreach (var update in new[] { Chunk("user_message_chunk", "p"), Capped("A"), Chunk("agent_message_chunk", "NOT OK") }) { resumed.ApplyReplay(update); }
+        resumed.CommitReplay("sess_1");
+        Assert.Equal<string>(["OK", "NOT OK"], All(resumed).Select(t => t.Parts.Single(p => p.Kind == HistoryPartKind.Response).Text!));
+    }
+
+    [Fact]
+    public void Capped_plans_never_turn_a_false_overlap_into_an_overwrite()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        foreach (var name in new[] { "A", "B" })
+        {
+            kept.Begin(TurnKind.User, "p");
+            kept.Apply(Capped(name));
+            kept.Apply(Chunk("agent_message_chunk", "OK"));
+            kept.End("sess_1");
+        }
+        var saved = All(kept);
+        var resumed = new KeeperTranscript(folder, () => now.AddHours(1));
+        resumed.BeginReplay();
+        foreach (var (name, said) in new[] { ("B", "NOT OK"), ("C", "OK") })
+        {
+            resumed.ApplyReplay(Chunk("user_message_chunk", "p"));
+            resumed.ApplyReplay(Capped(name));
+            resumed.ApplyReplay(Chunk("agent_message_chunk", said));
+        }
+        resumed.CommitReplay("sess_1");
+        var turns = All(resumed);
+        Assert.Equal((saved[1].Id, saved[1].At, "OK"), (turns[1].Id, turns[1].At, turns[1].Parts.Single(p => p.Kind == HistoryPartKind.Response).Text));
+        Assert.Contains(turns.Skip(2), t => t.Parts.Single(p => p.Kind == HistoryPartKind.Response).Text == "NOT OK");
+    }
+
     [Fact]
     public void A_plan_at_exactly_50_entries_of_512_bytes_is_kept_whole_and_not_cut()
     {

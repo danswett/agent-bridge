@@ -68,6 +68,8 @@ using AgentBridge.Transport;
 //                                               read known audit metadata, without changing the profile
 //   agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]
 //                                               print this session's unread mailbox page, then commit it
+//   agent-bridge-host inbox readiness [--profile <name>]
+//                                               say whether this host could turn messageDelivery.mailbox on
 //   agent-bridge-host sends list [--since <time>] [--json] [--profile <name>]
 //   agent-bridge-host doctor [--json]
 //                                               report agent.send audit records and per-outcome counts
@@ -137,6 +139,7 @@ if (command == "bundles")
 // Headless launch (L3c): the keeper the host spawns for a headless session; never run by a person.
 if (command == "keeper") { return await KeeperCommand.RunAsync(arguments, Identity.DefaultRoot, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "read") { return await InboxReadCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
+if (command == "inbox" && args.ElementAtOrDefault(1) == "readiness") { return await InboxReadinessCommand.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "wait") { return await InboxWaitCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
 if (command == "inbox" && arguments.ElementAtOrDefault(1) == "clear-ended")
 { return await InboxCommands.ClearEndedAsync(arguments, Identity.DefaultRoot, () => Refused("clear ended sessions' inbox rows"), Console.IsInputRedirected ? null : Console.In, Console.Out, Console.Error); }
@@ -883,6 +886,7 @@ async Task<int> ServeAsync(HostHandover handover)
     plannedStops.StopAborted = () => liteDeliver.Pump?.AbortStop();
     using var laneComposition = liteDeliver.Composition;
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
+    source.MailboxStuck = laneComposition is null ? null : laneComposition.ReadStuck;
     await using var lanePump = liteDeliver.Pump;
     using var laneNotices = liteDeliver.Notices;
     launcher.SeenReadyLate += restore.SeenReadyLate;
@@ -1101,7 +1105,9 @@ async Task<int> ServeAsync(HostHandover handover)
         stopIntents: AgentBridge.Host.Reaping.SessionReaperStopIntents.Cached(agentAudit, TimeProvider.System),
         // #9062 B2c: bound when the activation is minted, so only with rosterDurableErrorV1 (off today); read by nothing yet.
         activated: (id, process, activation) =>
-            fleetLaunches is not { } launches || AgentBridge.Host.Fleet.FleetLaunchBinding.Settle(fleetAssignments, launches.All(), launches.OwnProcess, id, process, activation));
+            fleetLaunches is not { } launches || AgentBridge.Host.Fleet.FleetLaunchBinding.Settle(fleetAssignments, launches.All(), launches.OwnProcess, id, process, activation),
+        // N10b (#9758): a headless session's context use, from its keeper's fresh usage report.
+        contextUse: id => headless.Channels.ContextOf(id, DateTimeOffset.UtcNow));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1462,11 +1468,16 @@ async Task<int> ServeAsync(HostHandover handover)
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
         if (grantPipe.Requests is { } reviewLaunches)
         {
-            // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here.
+            // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here. P2b: one
+            // released claim is relaunched once as the reader-<family> class, as this host's review-sweeper caller; the ledger is the fence.
+            var reviewHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
             _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
                 () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
                     ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
-                hostMeter.Time.For("ReviewClaimSweeper"), Log).RunAsync(stop.Token);
+                hostMeter.Time.For("ReviewClaimSweeper"), Log,
+                new ReviewRelaunchLedger(Path.Combine(identity.Folder, ReviewRelaunchLedger.FileName), hostMeter.Time.For("ReviewRelaunchLedger")),
+                new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
+                    identity.Folder)).RunAsync(stop.Token);
         }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
