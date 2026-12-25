@@ -461,13 +461,16 @@ public sealed class OrderRoamingTests
     }
 
     // #9985 item 8: a key only this device may hold (a staged create, or one whose own wrap never landed) survives sign-out.
+    // A wrap already on the relay that is not of this key (stale or malformed) backs nothing either.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Signing_out_keeps_a_key_no_wrap_yet_backs(bool staged)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Signing_out_keeps_a_key_no_wrap_yet_backs(bool staged, bool stale)
     {
         var a = new Device(time);
         a.Roaming.SetOptedIn([Account]);
+        if (stale) { records.Rows[$"{AccountKeyring.KeywrapKind}/{a.Identity.DeviceId}"] = (1, new byte[163]); }
         if (staged)
         {
             await a.Kept.PutAsync(AccountKeyring.StoreKey(Account), [.. new byte[48], 1]);

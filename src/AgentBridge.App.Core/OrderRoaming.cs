@@ -359,7 +359,8 @@ public sealed class OrderRoaming
         starting = true;
         var guarded = new Guarded(this, mine, records);
         AccountKeyringPull got;
-        try { got = await new AccountKeyring(guarded, identity, account, guarded).PullAsync(); }
+        var ring = new AccountKeyring(guarded, identity, account, guarded);
+        try { got = await ring.PullAsync(); }
         catch (Exception e) when (e is not OutOfMemoryException) { got = new(AccountKeyringState.Unavailable, null, "keyring"); }
         if (mine != run) { return; }
         starting = false;
@@ -368,8 +369,8 @@ public sealed class OrderRoaming
             Report(got.State == AccountKeyringState.Waiting ? OrderRoamState.Waiting : OrderRoamState.Unavailable);
             return;
         }
-        await Backed(guarded, identity, account, mine);
         if (mine != run) { return; }
+        Backed(ring, epochKey, account);
         if (floors?.Epoch != epochKey.Epoch) { floors = new(epochKey.Epoch); }
         var sealer = new OrderSealer(epochKey, account, identity.DeviceId, floors, time);
         sync = new(new CommitTransport(new OrderTransport(guarded), sealer), sealer, guarded, time);
@@ -384,24 +385,22 @@ public sealed class OrderRoaming
         try
         {
             var guarded = new Guarded(this, mine, records);
-            if ((await new AccountKeyring(guarded, identity, account, guarded).PullAsync()).State == AccountKeyringState.Ready)
-            {
-                await Backed(guarded, identity, account, mine);
-            }
+            var ring = new AccountKeyring(guarded, identity, account, guarded);
+            if (await ring.PullAsync() is { State: AccountKeyringState.Ready, Key: { } key } && mine == run) { Backed(ring, key, account); }
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         finally { serving = false; }
     }
 
-    // The account whose key this device's own wrap is known to back on the relay (account-key.md §4). Until a pass sees
-    // that wrap, the kept key may be the only copy (a staged create, or a self-wrap that failed), so Stop keeps it.
+    // The account whose key this device's own wrap is known to back on the relay (account-key.md §4). Until a pass proves
+    // that wrap opens to the current epoch's key, the kept key may be the only copy (a staged create, a self-wrap that
+    // failed, or a stale or malformed wrap left in its place), so Stop keeps it.
     string? backed;
     Task? polling;
 
-    async Task Backed(Guarded guarded, AccountKeyringIdentity identity, string account, int mine)
+    void Backed(AccountKeyring ring, AccountEpochKey key, string account)
     {
-        var wrap = await guarded.GetAsync(AccountKeyring.KeywrapKind, identity.DeviceId);
-        if (mine == run && wrap.Error is null) { backed = account; }
+        if (ring.SelfWrapped == key.Epoch) { backed = account; }
     }
 
     sealed class CommitTransport(IOrderTransport inner, OrderSealer sealer) : IOrderTransport
