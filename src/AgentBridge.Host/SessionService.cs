@@ -751,7 +751,7 @@ public sealed class SessionService
             // Under the answerer's request memory (#9077 review): a resend, listed still or not, or after a restart, is given its request's
             // outcome, a refusal included; a request that is not a canonical UUID is refused, never given one made up here.
             var held = await answers.HeldAsync(request, channel.PeerId, key => HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed, readOnlyNow,
-                audit is null || asked is null ? null : question => Prepare(key, asked, question), () => source.Get(request.Id)?.Question), watch);
+                audit is null || asked is null ? null : question => Prepare(key, asked, question), () => source.Get(request.Id)?.Question, source.GetUnbudgeted(request.Id)?.Question), watch);
             if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
             return held;
         }
@@ -772,13 +772,15 @@ public sealed class SessionService
     // from a person through the relay, for the text that person was shown, once. Nothing is typed.
     internal static AnswerResult HeldAnswer(ClaudeApprovalBroker broker, (string Session, string Request, string Digest, HeldApproval Listing) listed,
         Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed,
-        Func<string?>? readOnly = null, Func<Question, Action<AnswerOutcome>?>? prepare = null, Func<Question?>? now = null)
+        Func<string?>? readOnly = null, Func<Question, Action<AnswerOutcome>?>? prepare = null, Func<Question?>? now = null, Question? whole = null)
     {
         if (!string.Equals(listed.Session, request.Id, StringComparison.OrdinalIgnoreCase) || asked is not { Kind: QuestionKind.Approval } question || question.Id != listed.Listing.Id)
         {
             return new(AnswerOutcome.Stale, "the session is no longer asking that question");
         }
         if (Answers.Check(question, request) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
+        // A whole digest is checked as AnswerService.Whole checks it: one naming any other question than the whole one held now settles nothing.
+        if (request.Whole is { } digest && (whole is not { Truncated: not true } all || all.Id != question.Id || QuestionProtocol.Digest(all) != digest)) { return new(AnswerOutcome.Refused, AnswerService.WholeChanged); }
         if (AnswerService.EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return new(AnswerOutcome.Refused, unconfirmed); }
         // Read-only or agent-ha-bridge active: refused, and the prompt stays held with no verdict, as a typed answer types nothing.
         if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }

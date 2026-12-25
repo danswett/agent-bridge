@@ -718,7 +718,7 @@ public sealed class AnswerService : ISessionAnswerer
         return listed.Truncated == true ? whole with { AnswerAtMachine = listed.AnswerAtMachine } : listed;
     }
 
-    const string WholeChanged = "the question no longer reads as the whole one fetched; fetch it again";
+    public const string WholeChanged = "the question no longer reads as the whole one fetched; fetch it again";
 
     // Why a Copilot form held to be answered at the machine is held there, from its own schema:
     // the field, and what about it the keys cannot drive (CopilotFieldSchema), as typing it would
