@@ -209,6 +209,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Only what the launch asked for, and only an option the runtime advertises with that value; a refused value is recorded and logged
     // (ConfigRefusals, Log), never retried.
     public AcpLaunchOptions? Options { get; init; }
+    // N7b #9730: the launch's Permissions choice (true: allowAll, false: Ask) mirrored onto the session's allow_all option before the other options
+    // and before any prompt, as a loaded session may carry it from before and the spawn flag (AcpPermissions) does not reset it. Never widened:
+    // a set the runtime refuses, or does not answer, fails the launch, and so does an Ask launch whose advertised allow_all offers no off value.
+    // A runtime that does not advertise allow_all keeps the spawn flag alone (an Ask spawn has none), logged. Null: left as the runtime has it.
+    public bool? AllowAll { get; init; }
     public Action<string>? Log { get; init; }
     // Each set must be answered within this, or it is refused as a timeout and the next option is sent; the launch is not failed for it.
     public const int ConfigureSeconds = 15;
@@ -319,7 +324,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // A failed load leaves no session, so the runtime is never reported up, and no commands the replay listed are kept.
             lock (gate)
             {
-                if (failure is null) { sessionId = resume; Transcript?.CommitReplay(resume); Emit("negotiated", null, null); Replay(); }
+                if (failure is null) { Permitted(); sessionId = resume; Transcript?.CommitReplay(resume); Emit("negotiated", null, null); Replay(); }
                 else { resumeFailure = failure; commands = []; abandoned = true; Replay(keep: false); loading = false; Transcript?.AbortReplay(); }
             }
             Transcript?.Flush();
@@ -328,7 +333,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         var id = session.GetProperty("sessionId").GetString()!;
         if (await ConfigureAsync(id, session) is { } modeRefused) { lock (gate) { modeRefusal = modeRefused; } return Unnamed(); }
-        lock (gate) { sessionId = id; Emit("negotiated", null, null); Replay(); }
+        lock (gate) { Permitted(); sessionId = id; Emit("negotiated", null, null); Replay(); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
     // #9322: the session is never named, as for a failed load, so the keeper sends nothing and ends.
@@ -349,8 +354,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             configuring = id;
             Advertised(result);
             if (pendingConfig is { } e && e.Of == id) { config = e.Options; }
+            permissionAdvertised |= pendingAdvertised.Contains(id);
+            pendingAdvertised.Clear();
             pendingConfig = null;
         }
+        await PermitAsync(id);
         if (Options is not { } o) { return null; }
         // The model first: what a model offers (its efforts, its context tiers) is read again after it changes.
         foreach (var (configId, wanted) in new[] { ("model", o.Model), ("reasoning_effort", o.Effort), ("mode", o.Mode), ("contextTier", o.Context) })
@@ -366,7 +374,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 try
                 {
                     var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
-                    lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
+                    lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } else { Superseded(answer); } }
                 }
                 // The runtime's error text may echo anything, and this goes to host.log: a fixed label and its code only, as AcpTrace logs shapes.
                 catch (AcpException e) { reason = $"acp:config-refused: code {e.Code}"; }
@@ -381,8 +389,93 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     void Advertised(JsonElement result)
     {
-        if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("configOptions", out var o) && o.ValueKind == JsonValueKind.Array) { lock (gate) { config = o.Clone(); } }
+        if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("configOptions", out var o) && o.ValueKind == JsonValueKind.Array) { lock (gate) { config = o.Clone(); Seen(o); } }
     }
+    public const string AllowAllOption = "allow_all";
+    static readonly string[] AllowAllOn = ["true", "on", "enabled"], AllowAllOff = ["false", "off", "disabled"];
+    // N7b: an exception here fails negotiation (Bounded), so no session is reported and nothing is prompted.
+    async Task PermitAsync(string id)
+    {
+        if (AllowAll is not { } allow) { return; }
+        var wanted = allow ? "on" : "off";
+        var (found, current, value) = Permission(allow);
+        lock (gate) { permissionAdvertised |= found; }
+        if (!found)
+        {
+            // The spawn alone decides (AcpPermissions): an Ask spawn carries no allow flag, and one that would is refused before it starts.
+            Refused(AllowAllOption, wanted, "acp:config-not-offered");
+            return;
+        }
+        if (current == allow) { return; }
+        if (value is null)
+        {
+            Refused(AllowAllOption, wanted, "acp:config-not-offered");
+            // Ask is never left on, or at a value this cannot read as off; allowAll without an on value keeps the spawn flag.
+            if (!allow) { throw new InvalidOperationException("acp:permissions-unmatched: allow_all offers no off value"); }
+            return;
+        }
+        using var bound = new CancellationTokenSource(ConfigureWithin, clock);
+        try
+        {
+            var answer = await acp.RequestAsync("session/set_config_option", new(id, AllowAllOption, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
+            lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } else { Superseded(answer); } }
+        }
+        catch (AcpException e)
+        {
+            Refused(AllowAllOption, wanted, $"acp:config-refused: code {e.Code}");
+            throw new InvalidOperationException($"acp:permissions-refused: code {e.Code}");
+        }
+        catch (OperationCanceledException) when (bound.IsCancellationRequested)
+        {
+            Refused(AllowAllOption, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s");
+            throw new TimeoutException($"acp:permissions-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s");
+        }
+    }
+    // #9783 CCR: latched by every configOptions taken for the session being configured (an answer, an update, or one held as pending for it),
+    // so allow_all advertised and then withdrawn still counts as advertised: nothing then says it is off.
+    bool permissionAdvertised;
+    readonly HashSet<string> pendingAdvertised = new(StringComparer.Ordinal);
+    // An answer an update overtook is not the config, but what it advertised was still advertised.
+    void Superseded(JsonElement result) { if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("configOptions", out var o)) { Seen(o); } }
+    void Seen(JsonElement options) { if (Offers(options)) { permissionAdvertised = true; } }
+    static bool Offers(JsonElement options) => options.ValueKind == JsonValueKind.Array && options.EnumerateArray().Any(o => Text(o, "id") == AllowAllOption);
+    // #9783 P1: under gate, just before the session is named. A later set's answer or a config_option_update after the last answer can put
+    // allow_all back on, or advertise it on where it was absent, so an Ask launch is named only if the latest advertised allow_all reads off:
+    // on or unreadable fails it, and so does one since withdrawn after it was advertised. Absent throughout keeps the spawn flag (PermitAsync).
+    void Permitted()
+    {
+        if (AllowAll != false) { return; }
+        var (found, current, _) = Permission(false);
+        if (found ? current != false : permissionAdvertised) { throw new InvalidOperationException("acp:permissions-reverted: allow_all is not off when the session is named"); }
+    }
+    // Whether allow_all is advertised, what it is now (null: unreadable), and the advertised value that reads as the launch's choice.
+    (bool Found, bool? Current, string? Value) Permission(bool allow)
+    {
+        lock (gate)
+        {
+            if (config is not { } all) { return (false, null, null); }
+            foreach (var option in all.EnumerateArray())
+            {
+                if (Text(option, "id") != AllowAllOption) { continue; }
+                bool? current = option.TryGetProperty("currentValue", out var c) ? c.ValueKind switch
+                {
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    JsonValueKind.String => Reads(c.GetString()),
+                    _ => null,
+                } : null;
+                string? value = null;
+                if (option.TryGetProperty("options", out var values) && values.ValueKind == JsonValueKind.Array)
+                {
+                    value = Values(values).Select(v => Text(v, "value")).FirstOrDefault(v => Reads(v) == allow);
+                }
+                return (true, current, value);
+            }
+            return (false, null, null);
+        }
+    }
+    static bool? Reads(string? value) => value is null ? null
+        : AllowAllOn.Contains(value, StringComparer.OrdinalIgnoreCase) ? true : AllowAllOff.Contains(value, StringComparer.OrdinalIgnoreCase) ? false : null;
     string Refused(string configId, string wanted, string reason)
     {
         var refusal = $"{configId}={wanted}: {reason}";
@@ -975,8 +1068,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (method == "session/update" && Text(update, "sessionUpdate") == "config_option_update" && Text(p, "sessionId") is { } of
                 && update.TryGetProperty("configOptions", out var options) && options.ValueKind == JsonValueKind.Array)
             {
-                if (of == (sessionId ?? configuring)) { config = options.Clone(); updates++; return; }
-                if (sessionId is null && configuring is null) { pendingConfig = (of, options.Clone()); return; }
+                if (of == (sessionId ?? configuring)) { config = options.Clone(); Seen(options); updates++; return; }
+                if (sessionId is null && configuring is null) { pendingConfig = (of, options.Clone()); if (Offers(options)) { pendingAdvertised.Add(of); } return; }
             }
             // Kept for session.history. A load's replay, read before its answer (it is held, then dropped on the answer), only rebuilds the
             // transcript; the session's updates held after the answer are applied once, when they are replayed with sessionId set.
@@ -1257,7 +1350,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Retire(Guid question, string turn) => retired[question] = turn;
     void Lose(Turn t) { lock (gate) { (t.Op.Now.Reconciling, early) = (true, false); t.Stall.Cancel(); Emit("unknown", t, null); } }
     // A response read during negotiation supersedes any config update read before it (a load's replay); only later ones are kept.
-    void OnAnswered() { lock (gate) { if (sessionId is null && configuring is null) { pendingConfig = null; Replay(keep: false); loading = false; } updatesAtAnswer = updates; } }
+    void OnAnswered() { lock (gate) { if (sessionId is null && configuring is null) { pendingConfig = null; pendingAdvertised.Clear(); Replay(keep: false); loading = false; } updatesAtAnswer = updates; } }
     void OnClosed()
     {
         Op[] dropped;

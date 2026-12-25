@@ -83,6 +83,7 @@ public static class KeeperCommand
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: host!.Forms)
                     {
                         NegotiateWithin = NegotiateWithin, Options = new(launch.Model, launch.Effort, launch.Mode, launch.Context),
+                        AllowAll = launch.Permissions == AcpPermissions.AllowAll,
                         Log = refusal => error.WriteLine($"keeper: launch option not applied: {refusal}"),
                         // #8288 row 16: the session's turns, kept beside its store for the host's session.history.
                         Transcript = new KeeperTranscript(Path.Combine(host!.Store, KeeperTranscript.Folder)),
