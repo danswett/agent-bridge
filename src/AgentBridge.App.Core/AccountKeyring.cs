@@ -71,7 +71,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         try
         {
             var text = new UTF8Encoding(false, true).GetString(bytes);
-            if (JsonNode.Parse(text) is not JsonObject v || Keys(v) != "account,commitment,epoch,holders,pending,v") return null;
+            if (OrderRecord.ParseKeeping(bytes) is not JsonObject v || Keys(v) != "account,commitment,epoch,holders,pending,v") return null;
             if (Text(v["v"]) != "p1" || Text(v["account"]) != account || Text(v["epoch"]) is not { } epoch || !Codec.IsId(epoch)) return null;
             if (Text(v["commitment"]) is not { } commitment || !Codec.TryBase64Url(commitment, out var c) || c.Length != 32) return null;
             if (v["holders"] is not JsonArray h || h.Count is < 1 or > MaxHolders) return null;
@@ -91,7 +91,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
             return new(account, epoch, commitment, holders!, valid, pending.Count - valid.Count);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException
-            or System.Text.Json.JsonException or DecoderFallbackException) { return null; }
+            or System.Text.Json.JsonException or DecoderFallbackException or OrderRecordException) { return null; }
     }
 
     byte[] Point => AccountKey.PublicPoint(identity.Key);
@@ -164,7 +164,12 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         var hash = ManifestHash(m);
         var listed = m.Holders.Contains(Me) || m.Pending.Any(p => p.Id == Me);
         var key = await KeptAsync(m);
-        if (key is null && listed && (key = await UnwrapAsync(m, hash)) is not null) selfWrapped = m.Epoch;
+        if (key is null && listed)
+        {
+            var (unwrapped, error) = await UnwrapAsync(m, hash);
+            if (error is not null) return Unavailable(error);
+            if ((key = unwrapped) is not null) selfWrapped = m.Epoch;
+        }
         if (key is null)
         {
             if (!listed && await AskAsync(m, got.Version) is { } refused) return Unavailable(refused);
@@ -221,18 +226,20 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         return await WrapToAsync(m, hash, epochKey, new(Me, Codec.Base64Url(Point)));
     }
 
-    async Task<AccountEpochKey?> UnwrapAsync(P1Manifest m, string hash)
+    // A wrap the relay refused to read is that error; a missing or unusable one is no key yet.
+    async Task<(AccountEpochKey? Key, string? Error)> UnwrapAsync(P1Manifest m, string hash)
     {
         var wrap = await records.GetAsync(KeywrapKind, Me);
-        if (wrap.Error is not null || wrap.Body?.Length != 163) return null;
+        if (wrap.Error is not null and not "not-found") return (null, wrap.Error);
+        if (wrap.Body?.Length != 163) return (null, null);
         try
         {
             var epochKey = AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash),
                 wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment"));
             await Keep(m.Epoch, epochKey);
-            return new(epochKey, m.Epoch);
+            return (new(epochKey, m.Epoch), null);
         }
-        catch (Exception e) when (e is AccountKeyException or CryptographicException) { return null; }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException) { return (null, null); }
     }
 
     async Task<AccountKeyringPull> CreateAsync()

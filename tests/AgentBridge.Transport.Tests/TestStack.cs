@@ -201,10 +201,10 @@ public sealed class TestRelay : IAsyncDisposable
     public Task<SignInResult> SignInAsync(GitHubUser user) =>
         SignIn.DeviceFlowAsync(Http, Url, (code, _) => GitHub.Approve(code, user));
 
-    public async Task<Device> ConnectAsync(string token, string name,     string kind = "test", P256KeyPair? key = null, string? start = null, bool registryShards = false)
+    public async Task<Device> ConnectAsync(string token, string name,     string kind = "test", P256KeyPair? key = null, string? start = null, bool registryShards = false, IReadOnlyList<string>? caps = null)
     {
         key ??= P256KeyPair.Generate();
-            var relay = await RelayClient.ConnectAsync(Url, token, key, name, kind, start: start, registryShards: registryShards);
+            var relay = await RelayClient.ConnectAsync(Url, token, key, name, kind, start: start, registryShards: registryShards, caps: caps);
         var hub = new ChannelHub(relay, key, name, kind) { Handler = (_, op, data) => Demo(op, data) };
         var d = new Device(key, relay, hub);
         devices.Add(d);

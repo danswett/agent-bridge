@@ -8,7 +8,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Transport;
 
-public sealed record PresenceEntry(string Id, string Name, string Kind, DateTimeOffset Since);
+// Caps: what the host says it answers (PeerCaps), as the relay repeats it; null when it said nothing or the relay is older.
+public sealed record PresenceEntry(string Id, string Name, string Kind, DateTimeOffset Since, IReadOnlyList<string>? Caps = null);
 
 // One of the account's machines that is not connected, as the relay's roster remembers it
 // (docs/protocol/roster.md).
@@ -313,16 +314,22 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     public Task<RecordResult> RecordPutAsync(string kind, string id, long expectedVersion, byte[] body, CancellationToken ct = default) =>
         RecordRequestAsync("records.put-result", request => new { t = "records.put", kind, id, expectedVersion, body = Convert.ToBase64String(body), request }, ct);
 
+    // How long a record request may take, its send included. Test use: shorter.
+    internal TimeSpan RecordRequestFor { get; set; } = TimeSpan.FromSeconds(30);
+
     async Task<RecordResult> RecordRequestAsync(string resultType, Func<long, object> message, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref nextPush);
         var tcs = new TaskCompletionSource<RecordResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         records[id] = (resultType, tcs);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(RecordRequestFor);
         try
         {
-            await SendTextAsync(message(id), ct);
-            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await SendTextAsync(message(id), deadline.Token);
+            return await tcs.Task.WaitAsync(deadline.Token);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"{resultType} took longer than {RecordRequestFor}"); }
         finally { records.TryRemove(id, out _); }
     }
 
@@ -351,7 +358,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     }.Uri;
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false)
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false, IReadOnlyList<string>? caps = null)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -367,10 +374,13 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             // challenge after the hello, as always.
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
-            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
+            var hello = JsonSerializer.SerializeToNode(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
                 // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them: the host's serving connection (cut 6).
                 registry = registryShards ? (object)new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true, shards = true }
-                    : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
+                    : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } })!.AsObject();
+            // caps (#9133) only when there are some, so every other hello is as before.
+            if (caps is { Count: > 0 }) { hello["caps"] = JsonSerializer.SerializeToNode(caps); }
+            await c.SendTextAsync(hello, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);
             var eph = Wire.Unhex(challenge.GetProperty("eph").GetString()!);
             var nonce = Wire.Unhex(challenge.GetProperty("nonce").GetString()!);
@@ -646,7 +656,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     {
         IReadOnlyList<PresenceEntry> presence = [.. j.GetProperty("devices").EnumerateArray().Select(d => new PresenceEntry(
             d.GetProperty("id").GetString()!, d.GetProperty("name").GetString()!,
-            d.GetProperty("kind").GetString()!, d.GetProperty("since").GetDateTimeOffset()))];
+            d.GetProperty("kind").GetString()!, d.GetProperty("since").GetDateTimeOffset(),
+            d.TryGetProperty("caps", out var cp) ? PeerCaps.Clean(cp) : null))];
         IReadOnlyList<KnownMachine>? known = j.TryGetProperty("known", out var k) && k.ValueKind == JsonValueKind.Array
             ? [.. k.EnumerateArray().Select(d => new KnownMachine(
                 d.GetProperty("id").GetString()!, d.GetProperty("name").GetString()!,
