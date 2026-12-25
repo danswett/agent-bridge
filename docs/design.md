@@ -471,10 +471,12 @@ Each connection tries, in order:
    person signed it in again. Now `ready` carries `renewal: { token, expiresAt }` to a **host** that has
    just passed both the token and the key proof, when its token is still valid with under 10 days left,
    its device is admitted (open, or approved by an enforced roster; never pending or removed) and was
-   already in the account's machine roster before this connection, at most once a day per device. The
+   already in the account's machine roster (as stored, on a relay just started too) before this connection,
+   at most once a day per device per relay process. The
    fresh token is the same account's, for a new 30 days. It travels only in that frame, is never logged
    (the relay logs a fixed `token renewed` line naming the account and device by keyed digests), and the
-   host saves it whole beside the old one and moves it over, keeping the old one if that fails. An
+   host saves it whole beside the old one and moves it over, keeping the old one if that fails, under a
+   lock the CLI's sign-in shares, so a sign-in made meanwhile is never overwritten. An
    expired token is never renewed: a person signs in again. Older hosts ignore the member;
    `Relay:TokenRenewal:Enabled` turns it off. Tokens are not bound to a device (a machine's app connects
    with its host's token and its own key), so a token taken from a machine and used as a new host is
