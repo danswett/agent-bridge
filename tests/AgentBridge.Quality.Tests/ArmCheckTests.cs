@@ -664,7 +664,7 @@ public sealed class ArmCheckTests : IDisposable
     public void Guard7_the_observed_clean_gpt_and_claude_sonnet_receipts_arm_a_sensitive_change() =>
         Clear(Run(pr => SetFile(pr, "AGENTS.md", 10)));
 
-    // Owner decision: any claude- model, Opus included, counts as the second review.
+    // Owner decision: Sonnet and Opus count as the second review; it is an allowlist, so no other claude- model does.
     [Theory]
     [InlineData("claude-opus-5.5 CLEAN FULL exact head (verdict file)")]
     [InlineData("claude-opus-5.6: CLEAN FULL, no P1")]
@@ -678,6 +678,9 @@ public sealed class ArmCheckTests : IDisposable
     [Theory]
     [InlineData("sonnet-5 CLEAN FULL exact head (verdict file)")]
     [InlineData("claude-haiku-5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-haiku5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-other-1 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-sonnetx-5 CLEAN FULL exact head (verdict file)")]
     [InlineData("gpt-6.2-sol CLEAN FULL exact head (verdict file)")]
     [InlineData(null)]
     [InlineData("gemini-4-neon CLEAN FULL exact head (verdict file)", "title")]
