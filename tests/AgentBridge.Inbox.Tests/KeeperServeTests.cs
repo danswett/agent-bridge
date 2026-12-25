@@ -44,7 +44,39 @@ public sealed class KeeperServeTests
         s => { steps.Add($"drain {s}"); return drainable ? wrap(Drain()) : null; },
         events.Reader,
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
-        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited);
+        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween);
+
+    Func<CancellationToken, Task<bool>>? endIfBetween;
+
+    // #9148: the host's end-if-between is the keeper's to decide: a turn open (false) leaves the runtime and its drain running, and a later
+    // request that finds the session between turns ends it as keeper.end does. A keeper without the decision ignores the request.
+    [Fact]
+    public async Task End_if_between_ends_the_runtime_only_when_the_keeper_finds_no_turn_open()
+    {
+        var answers = new Queue<bool>([false, true]);
+        endIfBetween = _ => { lock (steps) { steps.Add("asked"); } return Task.FromResult(answers.Dequeue()); };
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
+        Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("asked"); } }, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => { events.Writer.TryWrite(KeeperServe.Wake); Thread.Sleep(20); return Volatile.Read(ref drains) >= 2; }, TimeSpan.FromSeconds(10)));
+        Assert.False(serving.IsCompleted);
+        Assert.DoesNotContain("end", steps);
+
+        await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["asked", "asked", "end", "dispose"], steps.Where(s => s is "asked" or "end" or "dispose"));
+    }
+
+    [Fact]
+    public async Task A_keeper_that_cannot_end_between_turns_ignores_the_request()
+    {
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
+        Assert.True(SpinWait.SpinUntil(() => { events.Writer.TryWrite(KeeperServe.Wake); Thread.Sleep(20); return Volatile.Read(ref drains) >= 2; }, TimeSpan.FromSeconds(10)));
+        Assert.False(serving.IsCompleted);
+        await events.Writer.WriteAsync(KeeperServe.End);
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
 
     // Self-review: the host's end is heard while a pass waits on the runtime (here the start's first drain never finishes).
     [Fact]

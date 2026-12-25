@@ -515,6 +515,8 @@ public sealed class SessionService
                 return await HistoryAsync(data, Person);
             case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
                 return await ThumbnailAsync(data);
+            case QuestionProtocol.Op when answers?.Available == true:
+                return WholeQuestion(data, Person());
             default:
                 return null;
         }
@@ -543,6 +545,22 @@ public sealed class SessionService
         var request = data.Deserialize<ThumbnailRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.attachment.thumbnail needs a session and a ref");
         if (ThumbnailProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         return await Thumbnails!.GetAsync(request, before => source.HistoryAsync(request.Session, before, HistoryLimits.MaxTurns));
+    }
+
+    // session.question (#1010): the question as the host holds it, before the listing's budget cut it.
+    // Another reader gets it without Input ([Sensitive]), as session.get sends it, and then with no digest: an answer is
+    // checked against the question as held, Input included, so a digest of the stripped one could never match it.
+    QuestionResult WholeQuestion(JsonElement data, bool person)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.question needs a session id and a question id"); }
+        var request = data.Deserialize<QuestionRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.question needs a session id and a question id");
+        if (QuestionProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
+        if (source.GetUnbudgeted(request.Id)?.Question is not { } whole || whole.Id != request.Question) { return new() { Outcome = QuestionProtocol.NotAsking }; }
+        if (whole.Truncated == true) { return new() { Outcome = QuestionProtocol.Cut }; }
+        var result = person || whole.Input is null ? new QuestionResult { Question = whole, Digest = QuestionProtocol.Digest(whole) }
+            : new QuestionResult { Question = whole with { Input = null } };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(result, ProtocolJson.Options).Length;
+        return bytes <= QuestionProtocol.MaxBytes ? result : new() { Outcome = QuestionProtocol.TooLarge, Bytes = bytes, MaxBytes = QuestionProtocol.MaxBytes };
     }
 
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
@@ -933,7 +951,7 @@ public sealed class SessionService
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
         if (source.ServesHistory && source.ServesReplies) { offered.Add(HistoryProtocol.RepliesCapability); }
         if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
-        if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
+        if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); offered.Add(QuestionProtocol.Capability); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); offered.Add(QuestionInputs.Capability); }
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
         if (offered.Contains(Capabilities.SessionsAnswer) || offered.Contains(Capabilities.SessionsReply)) { offered.Add(Capabilities.SessionsProgress); }

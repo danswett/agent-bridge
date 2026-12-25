@@ -17,7 +17,7 @@ test('choices are kept by machine, tuning by machine and agent, and never shared
   remember(s, 'h2', 'workspace', 'docs');
   assert.deepEqual(recall(s, 'h1'), {
     workspace: undefined, agent: 'claude', agentLabel: 'Claude', permissions: 'ask',
-    agents: { claude: { model: 'sonnet', effort: undefined, context: undefined }, copilot: { model: 'gpt', effort: undefined, context: undefined } },
+    agents: { claude: { profile: undefined, model: 'sonnet', effort: undefined, context: undefined }, copilot: { profile: undefined, model: 'gpt', effort: undefined, context: undefined } },
   });
   assert.equal(recall(s, 'h2').agent, undefined);
   assert.equal(recall(s, 'h2').workspace, 'docs');
@@ -37,4 +37,17 @@ test('stored data that is not what was written reads as nothing remembered', () 
     assert.equal(r.agent, undefined);
     assert.equal(r.agents.a?.model, undefined);
   }
+});
+
+test('the profile picked is kept by machine and agent, as the offered id only (#7711 L7e)', () => {
+  const s = store();
+  remember(s, 'h1', 'profile', 'work', { agentId: 'copilot', label: 'work' });
+  remember(s, 'h1', 'profile', 'home', { agentId: 'claude' });
+  remember(s, 'h2', 'profile', 'home');
+  assert.equal(recall(s, 'h1').agents.copilot.profile, 'work');
+  assert.equal(recall(s, 'h1').agents.claude.profile, 'home');
+  assert.deepEqual(recall(s, 'h2').agents, {});
+  assert.deepEqual(JSON.parse(s.getItem(MEMORY_KEY)).h1.agents.copilot, { profile: 'work' });
+  assert.doesNotMatch(s.getItem(MEMORY_KEY), /credit|token/i);
+  assert.equal(recall(store({ [MEMORY_KEY]: '{"h1":{"agents":{"a":{"profile":{"token":"x"}}}}}' }), 'h1').agents.a.profile, undefined);
 });

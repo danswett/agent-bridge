@@ -1602,6 +1602,8 @@ public sealed class LocalApiTests : IAsyncLifetime
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(HistoryProtocol.Op, new { id = Id }));
         Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's history is for the person, from the app or a phone", refused.Message);
         lock (logged) { Assert.Contains("local pipe: refused session.history from pid 4242, inside the copilot session 77777777", logged); }
+        var question = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(QuestionProtocol.Op, new { id = Id, question = "q1" }));
+        Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's whole question is for the person, from the app or a phone", question.Message);
         // A sent image is part of the history, for the same readers.
         var thumbnail = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(ThumbnailProtocol.Op, new { session = Id, @ref = "@x" }));
         Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);

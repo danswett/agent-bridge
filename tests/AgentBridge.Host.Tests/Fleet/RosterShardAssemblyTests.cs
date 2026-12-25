@@ -164,6 +164,41 @@ public sealed class RosterShardAssemblyTests
         Apply(mixed[1]);
         Assert.Equal(1, resyncs);
     }
+    // #9117 review: a shard row is checked with every group the host validates, not only the ones the relay advertises.
+    [Fact]
+    public void A_shard_row_carrying_any_validated_metadata_group_keeps_the_machine_and_its_metadata()
+    {
+        string[] metadata = [AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Shared, AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Provenance,
+            AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Meter];
+        var rows = metadata.Select((m, i) =>
+        {
+            var row = JsonNode.Parse(AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Record(m, i == 0 ? "builder-7" : null).GetProperty("sessions")[0].GetRawText())!;
+            row["id"] = $"{i + 1:x16}";
+            row["node"] = $"agent_bridge_{i + 1:x16}";
+            return ($"session-{i + 1:x64}", row.ToJsonString());
+        }).ToList();
+        var machine = Read(Pages([.. rows, ("launch", """{"v":1}""")], pages: 2));
+        Assert.False(machine.Truncated);
+        Assert.Equal(3, machine.Sessions.Count);
+        Assert.All(machine.Sessions, s => Assert.NotNull(s.Metadata));
+    }
+
+    // #9117 review: shard rows are parsed from the relay's bytes, not re-encoded, so their metadata is budgeted on those bytes.
+    [Fact]
+    public void A_shard_row_whose_metadata_is_over_budget_only_as_sent_refuses_its_machine()
+    {
+        var row = JsonNode.Parse(AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Record(AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Shared, "builder-7").GetProperty("sessions")[0].GetRawText())!;
+        row["id"] = "00000000000000aa";
+        row["node"] = "agent_bridge_00000000000000aa";
+        var text = row.ToJsonString();
+        var at = text.IndexOf("\"metadata\":{", StringComparison.Ordinal) + "\"metadata\":{".Length;
+        Assert.True(at > "\"metadata\":{".Length);
+        var padded = text[..at] + new string(' ', 1100) + text[at..];
+        var machine = Read(Pages([("session-" + new string('c', 64), padded), .. Roster(2)], pages: 1));
+        Assert.True(machine.Truncated);
+        Assert.Empty(machine.Sessions);
+        Assert.Equal(3, Read(Pages([("session-" + new string('c', 64), text), .. Roster(2)], pages: 1)).Sessions.Count);
+    }
     [Theory]
     [InlineData("{}")]
     [InlineData("""{"id":"00000000000000aa","node":null,"state":"idle","since":"2026-12-12T08:00:00Z"}""")]
