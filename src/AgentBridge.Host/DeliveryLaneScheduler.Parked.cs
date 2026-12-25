@@ -185,7 +185,9 @@ internal sealed partial class DeliveryLaneScheduler
                 var saved = durable ? QueueStore?.TryLoad(Guid.Parse(header.Id)) : null;
                 // A durable send whose payload cannot be read now is never downgraded to a memory-only offer: it stays unconfirmed.
                 if (durable && saved is null) { continue; }
-                var priority = header.Priority == "fyi" ? new DeliveryPriorityRequest("fyi") : null;
+                // #6850: an owner's normal reply stays normal, so its replacement still waits for the turn the owner chose to wait for.
+                var priority = header.Priority == "fyi" ? new DeliveryPriorityRequest("fyi")
+                    : authority.Sender.Owner && header.Priority == "normal" ? new DeliveryPriorityRequest() : null;
                 if (generation > 0) { lock (sync) { if (!CountReoffer(fresh, generation)) { continue; } } }
                 try
                 {
@@ -206,7 +208,9 @@ internal sealed partial class DeliveryLaneScheduler
         foreach (var (header, body) in sent)
         {
             if (journal.Uncertain) { break; }
-            if (journal.Write(session, header, body, DeliveryState.Delivered) == DeliveryState.Delivered) { Collect(header.Id); }
+            var written = journal.Write(session, header, body, DeliveryState.Delivered);
+            Log?.Invoke(Outcome(session, header, written, null));
+            if (written == DeliveryState.Delivered) { Collect(header.Id); }
         }
         if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
     }

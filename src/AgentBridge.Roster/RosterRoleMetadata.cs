@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace AgentBridge.Roster;
 
-// The session metadata envelope (fleet-registry-extension.md): displayRole, name, lifecycle, launch and assignment so far.
+// The session metadata envelope (fleet-registry-extension.md): displayRole, name, lifecycle, launch, assignment, queue and usage.
 // A valid host claim is still descriptive and untrusted. Any problem refuses the whole record.
 public static class RosterRoleMetadata
 {
@@ -14,7 +14,10 @@ public static class RosterRoleMetadata
         ["name"] = ["launcher-claim", "person-claim", "host-observed"],
         ["lifecycle"] = ["launcher-claim"],
         ["launch"] = ["launcher-claim", "host-observed"],
-        ["assignment"] = ["launcher-claim", "person-claim", "host-observed"],
+        // #9727: session-claim is the session's own fleet.assign, for assignment only; untrusted like every host-origin source.
+        ["assignment"] = ["launcher-claim", "person-claim", "host-observed", "session-claim"],
+        ["queue"] = ["host-observed"],
+        ["usage"] = ["host-observed"],
     };
 
     // Every group this reader validates; fixtures pass it to exercise a group before the relay admits it.
@@ -24,18 +27,38 @@ public static class RosterRoleMetadata
     public static IReadOnlySet<string> Advertised { get; } = new HashSet<string>(["displayRole"], StringComparer.Ordinal);
 
     // `named`: the row carries a top-level name, which a known name group describes.
-    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null)
+    // `reencoded`: the value has been rewritten since the relay measured it (RelayRegistryCache), so its budget is the shortest encoding.
+    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null, bool reencoded = false) =>
+        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o), reencoded);
+
+    static int Shortest(JsonElement e) => e.ValueKind switch
     {
-        groups ??= Advertised;
+        JsonValueKind.Object => 1 + e.EnumerateObject().Sum(p => Text(p.Name) + 2 + Shortest(p.Value)) + (e.EnumerateObject().Any() ? 0 : 1),
+        JsonValueKind.Array => 1 + e.EnumerateArray().Sum(v => Shortest(v) + 1) + (e.GetArrayLength() > 0 ? 0 : 1),
+        JsonValueKind.String => Text(e.GetString()!),
+        _ => e.GetRawText().Length,
+    };
+
+    static int Text(string s) => 2 + Encoding.UTF8.GetByteCount(s) + s.Sum(c => c is '"' or '\\' or '\b' or '\f' or '\n' or '\r' or '\t' ? 1 : c < ' ' ? 5 : 0);
+
+    // The shared envelope: `o` plus closed groups, each [index, value] using an observation from that group's sources.
+    // `charged` is the key, its colon and the comma before it; `admitted` filters the groups this caller accepts.
+    internal static JsonElement Envelope(JsonElement value, string what, int charged, int budget, int maxObservations,
+        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload, bool reencoded = false)
+    {
         var raw = value.GetRawText();
-        if (Encoding.UTF8.GetByteCount(raw) + 12 > 1024) { throw new InvalidDataException("session metadata exceeds its byte budget"); }
+        int size;
+        // A re-encoder may escape what the wire sent plain (`+` as \u002B); the shortest encoding never exceeds what the relay measured.
+        try { size = reencoded ? Shortest(value) : Encoding.UTF8.GetByteCount(raw); }
+        catch (InvalidOperationException) { throw new InvalidDataException($"invalid {what} metadata text"); }
+        if (size + charged > budget) { throw new InvalidDataException($"{what} metadata exceeds its byte budget"); }
         try
         {
             using var doc = StrictJson.Parse(Encoding.UTF8.GetBytes(raw), "metadata");
             var m = StrictJson.Object(doc.RootElement, "metadata");
-            StrictJson.Members(m, ["o", .. Sources.Keys.Where(groups.Contains)], ["o"], "metadata");
+            StrictJson.Members(m, ["o", .. sources.Keys.Where(admitted)], ["o"], "metadata");
             var observations = m.GetProperty("o");
-            if (observations.ValueKind != JsonValueKind.Array || observations.GetArrayLength() is < 1 or > 7)
+            if (observations.ValueKind != JsonValueKind.Array || observations.GetArrayLength() < 1 || observations.GetArrayLength() > maxObservations)
             { throw new InvalidDataException("invalid metadata observations"); }
             var used = new bool[observations.GetArrayLength()];
             foreach (var g in m.EnumerateObject())
@@ -48,38 +71,46 @@ public static class RosterRoleMetadata
                 used[index] = true;
                 var o = observations[index];
                 if (o.ValueKind != JsonValueKind.Array || o.GetArrayLength() != 5
-                    || o[2].ValueKind != JsonValueKind.String || !Sources[g.Name].Contains(o[2].GetString()))
+                    || o[2].ValueKind != JsonValueKind.String || !sources[g.Name].Contains(o[2].GetString()))
                 { throw new InvalidDataException("invalid metadata observation"); }
-                var payload = group[1];
-                if (o[4].ValueKind == JsonValueKind.String && o[4].GetString() == "unknown")
+                Observation(o);
+                if (o[4].GetString() == "unknown")
                 {
-                    if (payload.ValueKind != JsonValueKind.Null) { throw new InvalidDataException("unknown group has a value"); }
+                    if (group[1].ValueKind != JsonValueKind.Null) { throw new InvalidDataException("unknown group has a value"); }
                 }
-                else { Payload(g.Name, payload, named); }
+                else if (o[4].GetString() == "partial" && g.Name != "usage") { throw new InvalidDataException("only usage may be partial"); }
+                else { payload(g.Name, StrictJson.Object(group[1], g.Name), o); }
             }
             foreach (var o in observations.EnumerateArray()) { Observation(o); }
             if (used.Contains(false)) { throw new InvalidDataException("unused metadata observation"); }
             return value.Clone();
         }
-        catch (RosterFormatException e) { throw new InvalidDataException("invalid session metadata", e); }
+        catch (RosterFormatException e) { throw new InvalidDataException($"invalid {what} metadata", e); }
     }
 
     static void Observation(JsonElement o)
     {
         if (o.ValueKind != JsonValueKind.Array || o.GetArrayLength() != 5
-            || o[0].ValueKind != JsonValueKind.Number || o[0].GetRawText().Any(c => c is < '0' or > '9')
-            || !o[0].TryGetInt64(out var number) || number is < 0 or > 9007199254740991
-            || o[1].ValueKind != JsonValueKind.String || o[1].GetString() is not { Length: 20 } at
-            || !DateTimeOffset.TryParseExact(at, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _)
+            || !IsCount(o[0]) || !IsTime(o[1], out _)
             || o[3].ValueKind != JsonValueKind.String || o[3].GetString() != "untrusted"
-            || o[4].ValueKind != JsonValueKind.String || o[4].GetString() is not ("known" or "unknown"))
+            || o[4].ValueKind != JsonValueKind.String || o[4].GetString() is not ("known" or "unknown" or "partial"))
         { throw new InvalidDataException("invalid metadata observation"); }
     }
 
-    static void Payload(string group, JsonElement payload, bool named)
+    // An integer 0..2^53-1 in plain digits.
+    internal static bool IsCount(JsonElement e) => e.ValueKind == JsonValueKind.Number && e.GetRawText().All(c => c is >= '0' and <= '9')
+        && e.TryGetInt64(out var n) && n <= 9007199254740991;
+
+    internal static bool IsTime(JsonElement e, out DateTimeOffset at)
     {
-        StrictJson.Object(payload, group);
+        at = default;
+        return e.ValueKind == JsonValueKind.String && e.GetString() is { Length: 20 } s
+            && DateTimeOffset.TryParseExact(s, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out at);
+    }
+
+    static void Payload(string group, JsonElement payload, bool named, JsonElement o)
+    {
         switch (group)
         {
             case "displayRole":
@@ -109,7 +140,7 @@ public static class RosterRoleMetadata
                 var refs = payload.GetProperty("refs");
                 if (StrictJson.String(payload.GetProperty("provider"), "provider") is not ("github" or "ado" or "other")
                     || !IsId(StrictJson.String(payload.GetProperty("project"), "project"))
-                    || !IsId(StrictJson.String(payload.GetProperty("repository"), "repository"))
+                    || !IsRepository(StrictJson.String(payload.GetProperty("repository"), "repository"))
                     || !Optional(payload, "worktreeId", IsId) || !Optional(payload, "statusRef", IsId)
                     || !Optional(payload, "head", IsSha) || !Optional(payload, "branch", IsBranch)
                     || refs.ValueKind != JsonValueKind.Array || refs.GetArrayLength() > 4)
@@ -122,6 +153,33 @@ public static class RosterRoleMetadata
                     if (refKind is not ("issue" or "pr") || !IsId(StrictJson.String(r.GetProperty("id"), "id"))
                         || (r.TryGetProperty("head", out _) && refKind != "pr") || !Optional(r, "head", IsSha))
                     { throw new InvalidDataException("invalid assignment reference"); }
+                }
+                break;
+            case "queue":
+                StrictJson.Members(payload, ["depth", "oldestAt"], ["depth", "oldestAt"], group);
+                IsTime(o[1], out var observed);
+                var oldest = payload.GetProperty("oldestAt");
+                if (StrictJson.Integer(payload.GetProperty("depth"), "depth") is not { } depth
+                    || (depth == 0 ? oldest.ValueKind != JsonValueKind.Null : !IsTime(oldest, out var since) || since > observed))
+                { throw new InvalidDataException("invalid queue metadata"); }
+                break;
+            case "usage":
+                StrictJson.Members(payload, ["buckets", "coverage"], ["buckets", "coverage"], group);
+                var buckets = payload.GetProperty("buckets");
+                var coverage = StrictJson.String(payload.GetProperty("coverage"), "coverage");
+                if (coverage is not ("complete" or "partial" or "unknown") || (coverage == "partial") != (o[4].GetString() == "partial")
+                    || buckets.ValueKind != JsonValueKind.Array || buckets.GetArrayLength() > 4
+                    || (buckets.GetArrayLength() == 0 && coverage != "complete"))
+                { throw new InvalidDataException("invalid usage metadata"); }
+                foreach (var u in buckets.EnumerateArray())
+                {
+                    string[] fields = ["provider", "unit", "used", "scale", "windowId"];
+                    StrictJson.Object(u, "buckets");
+                    StrictJson.Members(u, fields, fields, "buckets");
+                    if (!IsId(StrictJson.String(u.GetProperty("provider"), "provider")) || !IsId(StrictJson.String(u.GetProperty("windowId"), "windowId"))
+                        || StrictJson.String(u.GetProperty("unit"), "unit") is not ("tokens" or "credits")
+                        || !IsCount(u.GetProperty("used")) || StrictJson.Integer(u.GetProperty("scale"), "scale") is not (>= 0 and <= 9))
+                    { throw new InvalidDataException("invalid usage bucket"); }
                 }
                 break;
             default:
@@ -152,9 +210,14 @@ public static class RosterRoleMetadata
 
     static bool IsSha(string s) => s.Length is 40 or 64 && s.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
+    // An id, or an owner/name label as a provider names it (#8950): two 1-100 character segments of [A-Za-z0-9_.-], neither starting with `.`, 128 characters in all, never a path or URL.
+    static bool IsRepository(string s) => IsId(s) || s.Length <= 128 && s.Split('/') is [var owner, var name]
+        && new[] { owner, name }.All(seg => seg.Length is > 0 and <= 100 && seg[0] != '.'
+            && seg.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '.' or '-'));
+
     // A branch label: slash-separated segments of [A-Za-z0-9_.-], none `.` or `..`, never a path.
     static bool IsBranch(string s) => s.Length is >= 1 and <= 128 && s.Split('/').All(seg => seg.Length > 0 && seg is not ("." or "..")
         && seg.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '.' or '-'));
 
-    static bool IsId(string s) => s.Length is >= 1 and <= 128 && s.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-');
+    internal static bool IsId(string s) => s.Length is >= 1 and <= 128 && s.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-');
 }
