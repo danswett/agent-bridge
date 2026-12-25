@@ -32,13 +32,13 @@ internal static class QueueSubmitPolicy
         return new Restore(() => busyQueue.Value = prior);
     }
 
-    public static bool CanEnqueue(AgentKind agent, DeliveryTerminalKind kind) =>
+    public static bool CanEnqueue(AgentKind agent, DeliveryTerminalKind kind, bool owner = false) =>
         Inputs.GetValueOrDefault(agent)?.Enqueue is not null &&
         (Capabilities.GetValueOrDefault((agent, kind), QueueCapability.Unknown) == QueueCapability.Verified || (agent == AgentKind.Copilot && busyQueue.Value));
 
     // The one key choice for agent messages and doorbell rings: an urgent send to a busy session that can queue steers (Enter) at
     // most once a minute per session, and queues (Ctrl+Q for Copilot) after that.
-    public static SubmitKey? Choose(SteerBudget steers, string session, AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false)
+    public static SubmitKey? Choose(SteerBudget steers, string session, AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false, bool owner = false)
     {
         var key = Select(agent, kind, idle, empty, urgent);
         if (!urgent || idle != false || key is null || !CanEnqueue(agent, kind)) { return key; }
@@ -47,7 +47,7 @@ internal static class QueueSubmitPolicy
 
     sealed class Restore(Action undo) : IDisposable { public void Dispose() => undo(); }
 
-    public static SubmitKey? Select(AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false)
+    public static SubmitKey? Select(AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false, bool owner = false)
     {
         if (!Inputs.TryGetValue(agent, out var input) || empty != true || idle is null) { return null; }
         if (urgent) { return input.Steer; }

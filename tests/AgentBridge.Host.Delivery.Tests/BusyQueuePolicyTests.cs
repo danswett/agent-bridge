@@ -25,6 +25,26 @@ public sealed class BusyQueuePolicyTests
         Assert.False(QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, Unknown));
     }
 
+    // #6805, owner Dec 11: the person's normal message to a working Copilot is enqueued at once (Ctrl+Q) whatever the setting; agent
+    // mail, other adapters, a box that is not the plain empty prompt (a question card) and urgent sends keep today's choice.
+    [Fact]
+    public void An_owner_message_to_a_working_copilot_queues_with_the_setting_off()
+    {
+        Assert.Equal(SubmitKey.Queue, QueueSubmitPolicy.Select(AgentKind.Copilot, Unknown, false, true, owner: true));
+        Assert.True(QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, Unknown, owner: true));
+        Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Select(AgentKind.Copilot, Unknown, true, true, owner: true));
+        Assert.Null(QueueSubmitPolicy.Select(AgentKind.Copilot, Unknown, null, true, owner: true));
+        Assert.Null(QueueSubmitPolicy.Select(AgentKind.Copilot, Unknown, false, false, owner: true));
+        Assert.Null(QueueSubmitPolicy.Select(AgentKind.Copilot, Unknown, false, null, owner: true));
+        Assert.Null(QueueSubmitPolicy.Select(AgentKind.Codex, Unknown, false, true, owner: true));
+        Assert.Null(QueueSubmitPolicy.Select(AgentKind.Claude, Unknown, false, true, owner: true));
+        Assert.Null(QueueSubmitPolicy.Select(AgentKind.Copilot, Unknown, false, true));
+        var steers = new SteerBudget(new FakeTimeProvider());
+        Assert.Equal(SubmitKey.Queue, QueueSubmitPolicy.Choose(steers, "a", AgentKind.Copilot, Unknown, false, true, owner: true));
+        for (var i = 0; i < 3; i++)
+        { Assert.Equal(SubmitKey.Enter, QueueSubmitPolicy.Choose(steers, "a", AgentKind.Copilot, Unknown, false, true, urgent: true, owner: true)); }
+    }
+
     [Fact]
     public void An_urgent_send_steers_once_a_minute_per_session_then_queues()
     {
