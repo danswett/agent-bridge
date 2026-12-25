@@ -85,6 +85,34 @@ public sealed partial class FleetListTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => expired.ReadDisplayAsync(default));
     }
 
+    sealed class JumpClock(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        public TimeSpan Jump { get; set; }
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Jump;
+        public override long GetTimestamp() => base.GetUtcNow().UtcTicks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
+    // Copilot review (#9119): restored rows age on the reader's monotonic clock as the retained view does, so a wall-clock jump
+    // neither drops a live checkpoint row nor keeps one whose time has elapsed.
+    [Fact]
+    public async Task Restored_checkpoint_rows_expire_on_elapsed_time_not_wall_time()
+    {
+        var clock = new JumpClock(DateTimeOffset.Parse("2026-11-30T00:00:00Z"));
+        var path = Path.Combine(root, "checkpoint.json");
+        var original = new RelayFleetRoster(time: clock, currentAccount: () => "account", checkpointPath: path);
+        original.AttachRegistry(new LocalFleetRegistryTests.Connection());
+        await original.FlushCheckpointAsync();
+        clock.Advance(TimeSpan.FromHours(23));
+        var reader = new RelayFleetRoster(time: clock, currentAccount: () => "account", checkpointPath: path);
+        Assert.Single(reader.Restored("account"));
+        clock.Jump = TimeSpan.FromHours(2);
+        Assert.Single(reader.Restored("account"));
+        clock.Jump = TimeSpan.FromHours(-2);
+        clock.Advance(TimeSpan.FromHours(2));
+        Assert.Empty(reader.Restored("account"));
+    }
+
     [Fact]
     public async Task Restarted_reader_does_not_promote_a_replayed_lower_order_baseline()
     {
@@ -203,5 +231,51 @@ public sealed partial class FleetListTests
         reader.AttachRegistry(null);
         await reader.FlushCheckpointAsync();
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadDisplayAsync(default));
+    }
+
+    // #6577: right after a host restart, a session known before it is found as its last-known row, marked stale and never
+    // routable, rather than refused as an outage; an unknown ID or another account's history still refuses; fresh data then
+    // answers with the live row.
+    [WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task A_restarted_host_finds_a_known_session_as_its_stale_last_known_row_until_fresh_data_arrives()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-11-30T00:00:00Z"));
+        var path = Path.Combine(root, "checkpoint.json");
+        var account = "account";
+        var original = new RelayFleetRoster(time: clock, currentAccount: () => account, checkpointPath: path);
+        original.AttachRegistry(new LocalFleetRegistryTests.Connection());
+        await original.FlushCheckpointAsync();
+        var gate = new object();
+        var reader = new RelayFleetRoster(time: clock, accountGate: gate, currentAccount: () => account, checkpointPath: path);
+        var connection = new LocalFleetRegistryTests.Connection { RegistrySnapshot = null };
+        reader.AttachRegistry(connection);
+        // As the host wires it (Program.cs): lookups route through the Lite roster, which pins the signed-in account before reading.
+        var lite = new LiteFleetRoster(reader.CaptureMessagingConnection, new RetentionMode(), () => account, gate, displayRoster: reader);
+        var op = new FleetList(store, reader, clock, new AgentAuditLog(root), messagingRoster: lite) { LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<JsonElement> Find(string id) => JsonSerializer.SerializeToElement(await op.FindAsync(caller, Body($$"""{"sessionId":"{{id}}"}""")), Web);
+        var held = await Find("aaaaaaaaaaaaaaaa");
+        Assert.Equal("stale", held.GetProperty("result").GetString());
+        Assert.Equal("account", held.GetProperty("fleetScope").GetString());
+        Assert.Equal("agent_bridge_aaaaaaaaaaaaaaaa", held.GetProperty("session").GetProperty("node").GetString());
+        Assert.False(held.GetProperty("session").GetProperty("online").GetBoolean());
+        using (var output = new StringWriter())
+        using (var error = new StringWriter())
+        {
+            Assert.Equal(5, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--session-id", "aaaaaaaaaaaaaaaa"], output, error, "fixture-token",
+                (verb, _) => Task.FromResult(verb == FleetList.FindOp ? held : Body("{}"))));
+            Assert.Contains("is stale", error.ToString());
+        }
+        Assert.Equal("refused: " + FleetLookupOutcome.LookupUnavailable,
+            (await Assert.ThrowsAsync<InvalidOperationException>(() => Find("bbbbbbbbbbbbbbbb"))).Message);
+        account = "other";
+        Assert.DoesNotContain("stale", (await Assert.ThrowsAnyAsync<Exception>(() => Find("aaaaaaaaaaaaaaaa"))).Message);
+        account = "account";
+        connection.RegistrySnapshot = new LocalFleetRegistryTests.Connection().RegistrySnapshot;
+        connection.Registry();
+        // Fresh data answers from the live row, own-account trusted as the host's Lite roster reads it.
+        var live = await Find("aaaaaaaaaaaaaaaa");
+        Assert.Equal("found", live.GetProperty("result").GetString());
+        Assert.True(live.GetProperty("session").GetProperty("online").GetBoolean());
     }
 }

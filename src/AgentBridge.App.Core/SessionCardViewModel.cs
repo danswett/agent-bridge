@@ -44,6 +44,8 @@ public sealed class CardContext
     // machine, through the relay (#803); null for this machine's own, reached through its pipe.
     public Func<string, string, string, string, DateTimeOffset, SignedCommand?>? SignEscaped { get; init; }
     public Func<DateTimeOffset, StatusLine?> Away { get; internal set; } = _ => null;
+    // Set by MainViewModel: what an action on a session says once its card has gone (Convert to headless), over every page.
+    public Action<string, Tone> Notice { get; internal set; } = (_, _) => { };
 }
 
 public sealed record ToolRow(StatusGlyph Glyph, string Status, string Name, string? Summary, string When);
@@ -70,6 +72,7 @@ public sealed partial class SessionCardViewModel : Observable
     ReplyViewModel? reply;
     EndSessionViewModel? end;
     SessionWindowViewModel? window;
+    SessionHeadlessViewModel? headless;
     ClearInputViewModel? clearInput;
     FleetNameViewModel? fleetName;
     string? orphanText;
@@ -282,6 +285,12 @@ public sealed partial class SessionCardViewModel : Observable
     public string Response => !string.IsNullOrEmpty(session.Activity.ResponseId) && stored is not null
         ? (stored.RepliesFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Length: > 0 } replies ? replies : Voice.Response ?? "")
         : Voice.Response ?? HeldReply?.Text ?? "";
+    // The replies Response joins, each with when it was sent (none for words only the live session holds),
+    // so the live turn draws them apart (#4581).
+    public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies =>
+        !string.IsNullOrEmpty(session.Activity.ResponseId) && stored?.ReplyPartsFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Count: > 1 } parts
+            ? [.. parts.Select(p => (p.Text!, p.At == default ? null : (DateTimeOffset?)p.At))]
+            : [(Response, null)];
     public bool HasResponse => Response.Length > 0;
     public bool ResponseTruncated => Voice.Response is null ? HeldReply?.Truncated == true : Voice.ResponseTruncated;
     // The main agent had a response, but the session budget left it out to make room for its
@@ -387,6 +396,7 @@ public sealed partial class SessionCardViewModel : Observable
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public SessionHeadlessViewModel? Headless { get => headless; private set => Set(ref headless, value); }
     public ClearInputViewModel? ClearInput { get => clearInput; private set => Set(ref clearInput, value); }
     public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
@@ -641,6 +651,16 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();
+        var converts = session.Agent == AgentKind.Copilot && caps.Contains(SessionHeadlessViewModel.Capability);
+        if (converts && headless is null)
+        {
+            Headless = new(() => ctx.Host is { } host ? host.CallAsync(SessionHeadlessViewModel.Op, new { id = session.Id }, SessionHeadlessViewModel.Wait)
+                : Task.FromException<System.Text.Json.JsonElement>(new IOException("the machine is not connected")),
+                () => ctx.Current() && ctx.SnapshotCurrent() && ctx.Host?.State == LinkState.Connected, ctx.MachineName,
+                () => Title, (text, tone) => ctx.Notice(text, tone));
+        }
+        else if (!converts && headless is not null) { headless.Dispose(); Headless = null; }
+        headless?.Refresh();
         var clears = caps.Contains(SessionInput.Capability) && session.Agent == AgentKind.Copilot;
         if (clears && clearInput is null)
         {
@@ -807,6 +827,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Detach();
         end?.Dispose();
         window?.Dispose();
+        headless?.Removed();
         clearInput?.Dispose();
         fleetName?.Dispose();
         receipt?.Dispose();

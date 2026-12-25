@@ -400,7 +400,11 @@ public sealed class Fleet : IAsyncDisposable
         {
             if (machines.TryGetValue(id, out var known))
             {
-                known.PresenceName = h.Name;
+                if (known.PresenceName != h.Name)
+                {
+                    known.PresenceName = h.Name;
+                    main.Renamed(known);
+                }
                 if (known.Offline)
                 {
                     known.BackOnline();

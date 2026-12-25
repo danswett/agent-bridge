@@ -276,6 +276,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     public event EventHandler<string>? UnbudgetedChanged;
+    // A member only the fleet roster publishes moved with nothing a client sees (lastActivityAt, a person's NamedTitle): no upsert
+    // and no revision, so the roster's publisher is told here, or it waits for its heartbeat.
+    public event Action? RosterOnlyChanged;
 
     // Tests: how many times a session was fitted and serialised (Commit), and built (its tracker).
     internal int Commits { get; private set; }
@@ -1640,6 +1643,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var json = JsonSerializer.Serialize(getForm, ProtocolJson.Options);
         // Only a session Fit trimmed has another form to tell apart.
         var unbudgetedJson = ReferenceEquals(getForm, shown) ? null : JsonSerializer.Serialize(shown, ProtocolJson.Options);
+        bool rosterMoved = false, unbudgetedMoved = false;
         lock (_gate)
         {
             entry.GuardForm = guardForm;
@@ -1647,19 +1651,30 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             {
                 // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
                 // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
-                // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move.
-                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle)
+                // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move,
+                // and the roster's lastActivityAt (#5728): a tool result whose call the tracker does not hold moves it alone.
+                // TurnStartedAt (the roster's turn.startedAt) and AnsweredAt (its lastProgressAt) are checked too: a client's own JSON
+                // cannot tell a time that moved alone, and the publisher must still be woken for it (#7589 review).
+                // BackgroundUnaged too: the last aged-out shell ending moves it alone, and the stuck-turn quiet timer reads it (#8174 review).
+                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
+                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt
+                    || entry.Unbudgeted?.BackgroundUnaged != shown.BackgroundUnaged)
                 {
+                    rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt
+                        || entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt;
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
                     entry.Unbudgeted = shown;
                 }
-                if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for
                 // GetUnbudgeted, and said to its readers below.
-                entry.Unbudgeted = shown;
-                entry.UnbudgetedJson = unbudgetedJson;
+                if (unbudgetedJson != entry.UnbudgetedJson)
+                {
+                    entry.Unbudgeted = shown;
+                    entry.UnbudgetedJson = unbudgetedJson;
+                    unbudgetedMoved = true;
+                }
             }
             else
             {
@@ -1677,7 +1692,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 return;
             }
         }
-        if (UnbudgetedChanged is not { } handlers) { return; }
+        if (rosterMoved) { try { RosterOnlyChanged?.Invoke(); } catch (Exception) { } }
+        if (!unbudgetedMoved || UnbudgetedChanged is not { } handlers) { return; }
         // Each on its own, as Changed's are: one that throws must not keep the rest from hearing.
         foreach (var handler in handlers.GetInvocationList().Cast<EventHandler<string>>())
         {
