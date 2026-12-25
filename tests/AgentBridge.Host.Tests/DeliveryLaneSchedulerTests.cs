@@ -260,6 +260,34 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
+    public async Task A_lane_typed_lite_send_logs_one_terminal_line_per_request()
+    {
+        // #6258: the Offer's "accepted" line is not delivery; the lane logs the journal outcome once it types.
+        using var f = new Fake(dispatch: true) { Screen = (false, true) };
+        List<string> lines = []; f.Scheduler.Log = lines.Add;
+        var id = Guid.NewGuid(); var sender = new DeliverySender("sender");
+        f.Scheduler.Offer(id, "target", sender, "later", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.DoesNotContain(lines, l => l.Contains(id.ToString("D"), StringComparison.Ordinal));
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
+        Assert.Equal([$"lane deliver: to target request {id:D}: delivered"], lines.Where(l => l.StartsWith("lane deliver:", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task A_native_queued_lite_send_logs_unconfirmed_with_its_reason()
+    {
+        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Delivered) { Stage = ReplyStage.Queued, Reason = "queued in the agent" } };
+        List<string> lines = []; f.Scheduler.Log = lines.Add;
+        var id = Guid.NewGuid();
+        f.Scheduler.Offer(id, "target", new("sender"), "next turn", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        Assert.Equal([$"lane deliver: to target request {id:D}: unconfirmed (queued in the agent)"],
+            lines.Where(l => l.StartsWith("lane deliver:", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task Draft_blocking_starts_at_two_minutes_and_a_fresh_empty_screen_drains_in_order()
     {
         using var f = new Fake(dispatch: true) { Screen = (true, false) };
