@@ -650,6 +650,8 @@ A queued item's acknowledgement says `accepted; typing at next safe point`, or `
 has held the lane for 2 min; past 30 s a same-ID reoffer's also names the lane's
 deferral and since when, with `lane-stopped` outranking `busy`, `composerNotEmpty`, `screenUnreadable`
 and `lane-parked`, including a parked doorbell ahead of it (audit item 6, [agent-lite.md](protocol/agent-lite.md)).
+That acknowledgement is not delivery: once the lane types the item, host.log gets one line per request,
+`lane deliver: to <session> request <id>: delivered` or `unconfirmed (<reason>)` (#6258).
 Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
 pending items. Their authenticated status and same-UUID sender result retain the cause;
 no pending items means no retry timer. Known deferral diagnostics name `noBinding`,

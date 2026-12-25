@@ -19,6 +19,7 @@ public sealed class InboxRepliesTests : IDisposable
     InboxReplies Replies()
     {
         store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+        store.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox); // a reply is admitted only to an inbox-owned session (#8306)
         return new("acct", () => store, woken.Add, () => now);
     }
 
