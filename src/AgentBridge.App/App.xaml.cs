@@ -34,6 +34,7 @@ public partial class App : Application
     MainWindow? window;
     TrayIcon? tray;
     DispatcherTimer? timer;
+    ResumeNotifier? dueResume;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
     HostConnection? connection;
@@ -383,13 +384,33 @@ public partial class App : Application
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
         main.TrayTipChanged += tip => tray?.SetTip(tip);
-        timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += UiCallbacks.TimerTicks((_, _) =>
+        // Due-time, not a fixed tick (#7700): every second while the window is on screen; off
+        // screen only when a toast is due, and not at all while none is.
+        var tick = timer = new DispatcherTimer();
+        var due = new DueTimerPolicy(TimeProvider.System, () => main.NextDue, () => tick.IsEnabled,
+            wait => { tick.Interval = wait; tick.Start(); }, tick.Stop);
+        void Arm() => due.Arm(force: true);
+        tick.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
-            main.Tick();
-            window.TryShowRecovery();
+            tick.Stop();
+            // Re-armed whatever the tick throws: the guard swallows it, and a stopped timer would stay stopped.
+            try
+            {
+                main.Tick();
+                window.TryShowRecovery();
+            }
+            finally { Arm(); }
         });
-        timer.Start();
+        // Moved earlier only: off screen every session update says NextDue may have changed (Q24, #9888).
+        main.DueChanged += () => due.Arm(force: false);
+        // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
+        dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
+        // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
+        tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
+        // Shown or hidden, the wait changes from a second to a toast's due time or back: armed afresh.
+        window.OnScreenChanged += shown => { try { main.OnScreen = shown; } finally { Arm(); } };
+        main.OnScreen = window.IsOpen;
+        Arm();
 
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
@@ -705,6 +726,7 @@ public partial class App : Application
         if (quitting) { return; }
         quitting = true;
         timer?.Stop();
+        dueResume?.Dispose();
         autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
