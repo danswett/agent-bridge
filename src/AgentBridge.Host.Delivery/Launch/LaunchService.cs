@@ -1428,7 +1428,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
             // #8484 review: before the resume list, so a slow folder check elsewhere does not hold the refusal.
-            if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal) { return heldRefusal; }
+            // #10076: one whose keeper an update, a crash or a reboot ended is reopened headless instead (ReopenAsync).
+            if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal)
+            {
+                return heldRefusal.Reason == HeadlessUnavailableReason
+                    ? await ReopenAsync(Guid.TryParseExact(ownedId, "D", out var owned) ? owned.ToString("D") : ownedId, key, heldRefusal, fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal), ct)
+                    : heldRefusal;
+            }
             // #9537: a resume resolves only the session it names, not the whole resume list, whose folder checks (git, per worktree)
             // could hold it; Settle and StartAsync still check that session's folder and that it is not running.
             var resolved = await ResolveAsync(ct, listResumable: false, ownership: false);
@@ -1873,6 +1879,30 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var resumed = await ResumeOneAsync(headless, settings, "converted from its console", ct, () => source.OtherHolder(sessionId, console));
         return resumed is { } r && r.StartsWith(HeldPrefix, StringComparison.Ordinal)
             ? $"its console exited but another process may hold it ({r[HeldPrefix.Length..]}); resume it at the machine" : resumed;
+    }
+
+    // #10076: a resume (from Launch, or a restore) of a headless session whose keeper is proven gone is reopened headless: a new keeper loads
+    // it (ACP session/load) under a launch adopted from its ended one, in the folder and with the settings that launch kept, so it keeps its
+    // id, its roles and its inbox input owner. A keeper that may still run, or cannot be told, is refused as before (refused); the folder must
+    // still be approved (and, for an agent, not excluded), and a session that asks only where the keepers can answer it.
+    async Task<LaunchResult> ReopenAsync(string id, Guid key, LaunchResult refused, bool agent, CancellationToken ct)
+    {
+        if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return refused; }
+        var (kept, why) = headless.Reopenable(id);
+        if (kept is null) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({why})"); return refused; }
+        if (Approved(kept.Directory, ct) is not { } workspace) { return Refused("workspace"); }
+        if (agent && (options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true || InExcluded(kept.Directory))) { return Refused("scope"); }
+        if (!kept.AllowAll && !headless.AnswersPermissions) { return Refused(AskCannotAnswer); }
+        if (headless.Reopen(key, kept) is { } notAdopted) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({notAdopted})"); return refused; }
+        var failed = await ResumeOneAsync(headless, kept with { Key = key }, "reopened after its keeper ended", ct,
+            () => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>()));
+        return failed is null
+            ? new(LaunchOutcome.Started)
+            {
+                Session = id,
+                Launched = new() { Agent = "copilot", Resume = id, Cwd = kept.Directory, Model = kept.Model, Permissions = kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask },
+            }
+            : new(LaunchOutcome.Failed, failed);
     }
 
     bool KeeperAlive(IHeadlessLauncher headless, Guid key)

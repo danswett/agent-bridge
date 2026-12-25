@@ -2,6 +2,7 @@ using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Core.Restore;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Lite;
@@ -354,6 +355,88 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     sealed class Hold : IDisposable { public bool Disposed; public void Dispose() => Disposed = true; }
+
+    sealed class OwnedByInbox(string id) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == id;
+    }
+
+    // Plays HeadlessLauncher for a session whose keeper ended: its kept launch, and the adopt and resume it is reopened through.
+    sealed class Reopening(HeadlessSuspended kept) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public bool AnswersPermissions { get; init; }
+        public string? Refusal, ReopenAnswer, ResumeAnswer;
+        public readonly List<string> Asked = [];
+        public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
+        public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) { Asked.Add(session); return Refusal is null ? (kept, null) : (null, Refusal); }
+        public string? Reopen(Guid key, HeadlessSuspended k) { Reopened.Add((key, k)); return ReopenAnswer; }
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { Resumed.Add((start, session)); return Task.FromResult(ResumeAnswer); }
+    }
+
+    // #10076 (owner P1): an update, a crash or a reboot ended a headless session's keeper; its input is still the inbox's. A resume from
+    // Launch or from a restore reopens it headless (a new keeper loads it under a launch adopted from its ended one, with the settings that
+    // launch kept) instead of refusing it; never into a console, and never while its keeper may still run.
+    [Theory]
+    [InlineData("launch", null)]
+    [InlineData("restore", null)]
+    [InlineData("ask-answered", null)]
+    [InlineData("live", LaunchService.HeadlessUnavailableReason)]
+    [InlineData("off", LaunchService.HeadlessUnavailableReason)]
+    [InlineData("not-adopted", LaunchService.HeadlessUnavailableReason)]
+    [InlineData("ask", "a headless session cannot answer permission prompts yet")]
+    [InlineData("unapproved", "workspace")]
+    [InlineData("resume-fails", "its keeper ended without loading the session")]
+    [InlineData("running", LaunchService.StillHeadlessReason)]
+    public async Task A_headless_session_whose_keeper_ended_is_reopened_headless(string how, string? expected)
+    {
+        if (how == "running") { Live(Session, 7400); await source.RefreshAsync(); }
+        var ended = Guid.NewGuid();
+        var kept = new HeadlessSuspended(ended, Session, how == "unapproved" ? @"C:\elsewhere" : app, "gpt-6.1-sol", how is not ("ask" or "ask-answered"), 2, "xhigh");
+        var reopening = new Reopening(kept)
+        {
+            AnswersPermissions = how == "ask-answered",
+            Refusal = how == "live" ? "live" : null,
+            ReopenAnswer = how == "not-adopted" ? "stale-source" : null,
+            ResumeAnswer = how == "resume-fails" ? expected : null,
+        };
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => how != "off", inputOwnership: new OwnedByInbox(Session),
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+
+        var result = how == "restore"
+            ? await launcher.ResumeAsync(new ResumeAsk(Session, AgentKind.Copilot, null, RestoreRecorder.RestorePrincipal))
+            : await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Prompt = "carry on" }, "phone");
+
+        Assert.Empty(starter.Specs);
+        Assert.Equal(how is "off" or "running" ? 0 : 1, reopening.Asked.Count);
+        Assert.Equal(how is "launch" or "restore" or "ask-answered" or "not-adopted" or "resume-fails" ? 1 : 0, reopening.Reopened.Count);
+        if (expected is null)
+        {
+            Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+            Assert.Equal(("copilot", Session, app, "gpt-6.1-sol", kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask),
+                (result.Launched?.Agent, result.Launched?.Resume, result.Launched?.Cwd, result.Launched?.Model, result.Launched?.Permissions));
+        }
+        else
+        {
+            Assert.Equal(how == "resume-fails" ? LaunchOutcome.Failed : LaunchOutcome.Refused, result.Outcome);
+            Assert.StartsWith(expected, result.Reason);
+        }
+        if (reopening.Reopened is [var (key, reopened)])
+        {
+            Assert.Equal(kept, reopened);
+            Assert.NotEqual(ended, key);
+            Assert.Equal(how == "not-adopted" ? 0 : 1, reopening.Resumed.Count);
+        }
+        if (reopening.Resumed is [var (start, session)])
+        {
+            Assert.Equal((reopening.Reopened[0].Key, Session, app, "gpt-6.1-sol", kept.AllowAll, 2, "xhigh"),
+                (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort));
+            Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
+        }
+        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running", how); }
+    }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher

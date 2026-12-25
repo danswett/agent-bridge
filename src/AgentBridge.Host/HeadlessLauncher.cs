@@ -462,14 +462,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // Convert to headless (inbox-contract §7.6): a typed session whose console has exited becomes a launch born suspended, its input the
     // inbox's, with s kept as its spawn settings for the resume that follows. Null, or why not: then nothing is kept and its input is unchanged.
-    public string? Adopt(HeadlessSuspended s)
+    public string? Adopt(HeadlessSuspended s) => Adopt(s, null);
+
+    string? Adopt(HeadlessSuspended s, AdoptSource? from)
     {
         string? refused;
         try
         {
             if (Compose() is null || Existing() is not { } current) { return "no inbox store is open"; }
             refused = KeepSpawn(s)
-                ? current.Adopt(s.Key, Guid.NewGuid(), s.Session) : "its spawn settings could not be kept";
+                ? current.Adopt(s.Key, Guid.NewGuid(), s.Session, from) : "its spawn settings could not be kept";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { refused = $"the inbox store could not adopt it ({e.GetType().Name})"; }
         if (refused is not null)
@@ -477,6 +479,47 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             try { File.Delete(SpawnFile(s.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
         return refused;
+    }
+
+    // #10076: an ended headless session (its keeper proven gone by an update, a crash or a reboot, its input still the inbox's) with the
+    // spawn settings its launch kept; else why not, as a fixed code (ResumeSource).
+    public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session)
+    {
+        try
+        {
+            var (why, from) = ResumeSource(session);
+            return why is not null ? (null, why) : ReadSpawn(from.Request, session) is { } kept ? (kept, null) : (null, "spawn-not-kept");
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: session {session[..Math.Min(8, session.Length)]} could not be read ({e.GetType().Name})"); return (null, "keeper-unknown"); }
+    }
+
+    // #10076: that session made a launch born suspended under key with its kept settings, its ended launch given up in the same transaction
+    // (InboxStore.Adopt with from, compared with the keeper column read again now), so its input never leaves the inbox. Null, or why not.
+    public string? Reopen(Guid key, HeadlessSuspended kept)
+    {
+        try
+        {
+            var (why, from) = ResumeSource(kept.Session);
+            if ((why ?? (from.Request != kept.Key ? "stale-source" : Adopt(kept with { Key = key }, from))) is { } refused) { return refused; }
+            try { File.Delete(SpawnFile(from.Request)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            return null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return $"the inbox store could not adopt it ({e.GetType().Name})"; }
+    }
+
+    // Where an ended headless session's resume comes from: the one launch that names it, read as the store holds it, and only once its
+    // keeper is proven gone; else why not, as a fixed code.
+    (string? Refusal, AdoptSource Source) ResumeSource(string session)
+    {
+        if (Compose() is null || Existing() is not { } current) { return ("no-store", default); }
+        if (current.LaunchOf(session) is not { } request || current.Launch(request) is not { Keeper: { } column, Session: { } named } row || named != session)
+        { return ("not-headless", default); }
+        if (current.OwnerOf(session) != InputOwner.Inbox) { return ("session-released", default); }
+        if (row.ResumeFailed) { return (LaunchRow.ResumeFailedCode, default); }
+        if (!row.Registered || pending.ContainsKey(request)) { return ("resuming", default); }
+        if (Stored(request) is not { } keeper || gone is null) { return ("keeper-unknown", default); }
+        if (!gone(keeper)) { return (alive?.Invoke(keeper) == true ? "live" : "keeper-unknown", default); }
+        return (null, new(request, $"{column} {named}"));
     }
 
     HeadlessSuspended? ReadSpawn(Guid key, string session)

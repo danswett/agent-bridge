@@ -610,6 +610,41 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(headless.SessionsOf([runtime]));
     }
 
+    // #10076 (owner P1): a session whose keeper an update, a crash or a reboot ended is reopened from the launch that named it, with that
+    // launch's kept settings, only once its keeper is proven gone: adopted under a new launch born suspended, its input still the inbox's,
+    // and only once. A keeper that runs, or that cannot be told, is never resumed again.
+    [Fact]
+    public async Task A_session_whose_keeper_is_proven_gone_is_reopened_once_under_a_new_launch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var launcher = Open();
+        var (key, _, launching) = await Begin(launcher);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(launcher.Launch()!.CommitSession(key, Keeper.Identity, session));
+        launcher.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+
+        Assert.Equal((null, "live"), Open(alive: _ => true, gone: _ => false).Reopenable(session));
+        Assert.Equal((null, "keeper-unknown"), Open(gone: _ => false).Reopenable(session));
+        Assert.Equal((null, "not-headless"), Open(gone: _ => true).Reopenable(Guid.NewGuid().ToString("D")));
+        var headless = Open(gone: _ => true);
+        var (kept, why) = headless.Reopenable(session);
+        Assert.Null(why);
+        Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0), kept);
+
+        var reopened = Guid.NewGuid();
+        Assert.Equal("stale-source", headless.Reopen(reopened, kept! with { Key = Guid.NewGuid() }));
+        Assert.Null(headless.Reopen(reopened, kept!));
+        Assert.True(Store()!.Launch(reopened)!.Suspended);
+        Assert.True(Store()!.Launch(key)!.GivenUp);
+        Assert.Equal((reopened, InputOwner.Inbox), (Store()!.LaunchOf(session), Store()!.OwnerOf(session)));
+        Assert.Equal(kept with { Key = reopened }, Assert.Single(headless.Suspended()));
+        Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        // Its ended launch is no longer its source: a second resume is not adopted again.
+        Assert.Equal("resuming", headless.Reopen(Guid.NewGuid(), kept with { Key = reopened }));
+        Assert.Equal((null, "resuming"), headless.Reopenable(session));
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {

@@ -46,6 +46,12 @@ public interface IHeadlessLauncher
     // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
     // inbox's. Null, or why not (then nothing is kept).
     string? Adopt(HeadlessSuspended s) => "unsupported";
+    // #10076: a headless session whose keeper is proven gone (an update, a crash or a reboot), its input still the inbox's, with the spawn
+    // settings its launch kept (Key: that launch); else why not, a fixed code: live and keeper-unknown while its keeper may still run.
+    (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) => (null, "unsupported");
+    // #10076: that session made a launch born suspended under key with kept's settings, its ended launch given up in one transaction, so its
+    // input stays the inbox's; the caller then resumes it as an update's (ResumeAsync). Null, or why not (then nothing changed).
+    string? Reopen(Guid key, HeadlessSuspended kept) => "unsupported";
 }
 
 // A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
