@@ -49,7 +49,7 @@ public static partial class InboxReadinessCommand
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
-        Func<string, object?, Task<JsonElement>> request, string? mailbox)
+        Func<string, object?, Task<JsonElement>> request, string? mailbox, bool laneDelivery = true)
     {
         if (Parse(args) is not { } profile) { error.WriteLine("usage: " + Usage); return Exit.Usage; }
         try { await request(Ops.Hello, null); }
