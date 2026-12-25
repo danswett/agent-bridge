@@ -58,6 +58,26 @@ public sealed partial class FleetPublisherTests
         Assert.Equal(["fleet model/context: invalid metadata omitted"], logs);
     }
 
+    // N10b (#9758): a headless session's context use comes from its keeper's fresh report; a session with none stays without (never 0), and
+    // a session that measures its own keeps its own.
+    [Fact]
+    public async Task A_headless_keepers_usage_reaches_the_row_and_none_leaves_it_out()
+    {
+        source.Sessions = [NewSession(1), NewSession(2), NewSession(3) with { ContextUse = new(100, 25, 25, "partial") }];
+        var keeper = new ContextWindowUse(200000, 1200, 0.6, "complete");
+        var publication = new FleetPublication(source, "machine", share: true, time: time,
+            contextUse: id => id == source.Sessions[1].Id ? null : keeper);
+        Assert.True(await publication.PollAsync(Put, relaySupportsModelContext: true));
+        var rows = Published(sent[^1]).ToDictionary(r => r.GetProperty("id").GetString()!);
+        JsonElement Row(int i) => rows[AgentBridge.HomeAssistant.HaContract.NodeId(source.Sessions[i].Id)["agent_bridge_".Length..]];
+        Assert.Equal(1200, Row(0).GetProperty("contextUse").GetProperty("usedTokens").GetInt64());
+        Assert.Equal("complete", Row(0).GetProperty("contextUse").GetProperty("coverage").GetString());
+        Assert.False(Row(1).TryGetProperty("contextUse", out _));
+        Assert.Equal("partial", Row(2).GetProperty("contextUse").GetProperty("coverage").GetString());
+        Assert.True(await publication.PollAsync(Put, force: true));
+        Assert.All(Published(sent[^1]), r => Assert.False(r.TryGetProperty("contextUse", out _)));
+    }
+
     [Theory]
     [InlineData(16384)]
     [InlineData(98304)]

@@ -99,7 +99,9 @@ internal sealed partial class MailboxStore
             if ((deferred = due.Length > 0 && TtlBatchedNow(session)) || due.Length == 0) { return 0; }
             journal.CommitMailbox(session, due);
             WriteIndex(session);
-            log($"mailbox expiry: session={session}, expired={due.Length}");
+            var ids = due.Select(d => d.Id).ToHashSet();
+            var unrung = journal.Mailbox(session).Count(e => ids.Contains(e.Id) && journal.Unrung(e));
+            log($"mailbox expiry: session={session}, expired={due.Length}" + (unrung > 0 ? $", unrung={unrung}" : ""));
             return due.Length;
         }
     }
