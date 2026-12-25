@@ -550,13 +550,49 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         (await ResolveAsync(cancellationToken, listResumable: false)).Options;
 
     // OptionsAsync with what was left out kept on the result (client-visible disclosure is #95 S2 to S4).
+    // #7698 S3: askers at the same version share one read, which no one asker's cancellation stops; each stops waiting on its own.
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<Resolved> read;
+        lock (versionGate)
+        {
+            if (reading is not { IsCompleted: false } || readingAt != optionsVersion)
+            {
+                var before = readingAt = optionsVersion;
+                reading = Task.Run(() => ReadAsync(before), CancellationToken.None);
+                _ = reading.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            read = reading;
+        }
+        return await read.WaitAsync(cancellationToken);
+    }
+
+    Task<Resolved>? reading;
+    int readingAt;
+    // While a channel watches, the last whole read at the version it was stamped with; the recheck keeps it current (S2b).
+    (int Version, Scan Scan)? held;
+
+    async Task<Resolved> ReadAsync(int before)
+    {
         using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
-        int before;
-        lock (versionGate) { before = optionsVersion; }
-        var resolved = await ResolveAsync(cancellationToken, logged: true, budget.Token);
-        return resolved with { Options = resolved.Options with { Version = Compared(before, resolved.Options) } };
+        Scan? scan;
+        lock (versionGate) { scan = recheck is not null && held is { } h && h.Version == before ? h.Scan : null; }
+        var resolved = scan is null
+            ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
+            : await FinishAsync(scan, CancellationToken.None, budget.Token);
+        var version = Compared(before, resolved.Options);
+        Hold(resolved, version);
+        return resolved with { Options = resolved.Options with { Version = version } };
+    }
+
+    // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept.
+    void Hold(Resolved resolved, int version)
+    {
+        lock (versionGate)
+        {
+            if (resolved.Omitted is null && resolved.Scan is { } scan && recheck is not null && version == optionsVersion) { held = (version, scan); }
+        }
     }
 
     int Compared(int before, LaunchOptions answer)
@@ -584,8 +620,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
 
-    // #7698 S3 turns this on, announcing LaunchProtocol.Notice in hello; until then the notice is sent but not advertised.
-    public bool Notices => false;
+    // #7698 S3: hello announces LaunchProtocol.Notice.
+    public bool Notices => true;
 
     public void Watched(int count)
     {
@@ -601,7 +637,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 recheck.Dispose();
                 settle?.Dispose();
                 configWatch?.Dispose();
-                (recheck, settle, configWatch) = (null, null, null);
+                (recheck, settle, configWatch, held) = (null, null, null, null);
             }
         }
     }
@@ -649,7 +685,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 int before;
                 lock (versionGate) { before = optionsVersion; }
                 var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
-                if (resolved.Omitted is null) { Compared(before, resolved.Options); }
+                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options)); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
             if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
@@ -719,7 +755,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // The options, with what a launch needs that a client is not sent: each launcher's
     // executable and each resumable session's entry.
-    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null);
+    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null, Scan? Scan = null);
 
     // logged: launch.options, the only call logged.
     // budget: expires the folder checks of launch.options; a launch has none.
@@ -801,6 +837,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             UpdatedAt = e.Entry.Updated,
         }).ToList();
 
+        var resolved = await FinishAsync(new Scan(agents, workspaces, resumableList, executables, [.. entries.Select(e => e.Entry)], omitted), ct, budget);
+        if (logged)
+        {
+            // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
+            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({resolved.Options.Resumable.Count} sessions)");
+        }
+        ct.ThrowIfCancellationRequested();
+        return resolved;
+    }
+
+    // #7698 S3: what a read finds by looking (agents, workspaces, resumable sessions), which a held answer keeps.
+    internal sealed record Scan(IReadOnlyList<LaunchAgent> Agents, IReadOnlyList<LaunchWorkspace> Workspaces, IReadOnlyList<ResumableSession> Resumable,
+        IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Entries, Omission? Omitted);
+
+    // The parts read at every ask, held or not: defaults, busy, trust, agent launch and headless, then the byte budget.
+    async Task<Resolved> FinishAsync(Scan scan, CancellationToken ct, CancellationToken budget)
+    {
+        var (agents, workspaces, executables, omitted) = (scan.Agents, scan.Workspaces, scan.Executables, scan.Omitted);
         var defaultAgent = Config.DefaultAgent != "auto" && executables.ContainsKey(Config.DefaultAgent) ? Config.DefaultAgent : agents.FirstOrDefault()?.Id;
         var defaultWorkspace = workspaces.FirstOrDefault(w => w.Label == Config.DefaultWorkspace)?.Label ?? workspaces.FirstOrDefault()?.Label;
         var headlessOffered = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && await HeadlessAdmitsAsync(options.Headless, ct, budget);
@@ -808,7 +862,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Agents = agents,
             Workspaces = workspaces,
-            Resumable = resumableList,
+            Resumable = scan.Resumable,
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
@@ -829,13 +883,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = result with { Agents = [.. result.Agents.Select(a => a with { Models = [.. a.Models.Take(Math.Max(8, a.Models.Count - 8))] })] };
         }
-        if (logged)
-        {
-            // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
-            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions)");
-        }
-        ct.ThrowIfCancellationRequested();
-        return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
+        return new Resolved(result, executables, scan.Entries, omitted, scan);
     }
 
     // Model, effort and context for a launcher, as agent-ha-bridge's Get-BridgeTuningOptions
