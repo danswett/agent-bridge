@@ -40,7 +40,8 @@ public sealed class RelayMessageCompositionTests : IDisposable
     {
         public readonly List<RelayLaneMessage> Offers = [];
         public DeliveryOfferState Answer = DeliveryOfferState.Queued;
-        public DeliveryOfferStatus Offer(RelayLaneMessage message) { lock (Offers) { Offers.Add(message); } return new(Answer); }
+        public Action<RelayLaneMessage>? Observing;
+        public DeliveryOfferStatus Offer(RelayLaneMessage message) { Observing?.Invoke(message); lock (Offers) { Offers.Add(message); } return new(Answer); }
     }
     // A signed-in relay socket that answers every message control as the relay would.
     sealed class Socket(string device) : IRelayMessageSocket
@@ -48,6 +49,7 @@ public sealed class RelayMessageCompositionTests : IDisposable
         public readonly List<JsonElement> Sent = [];
         public bool Disposed;
         public Func<Guid, string, object>? PutAnswer;
+        public Action<string?>? Sending;
         public string AccountId => Account;
         public string DeviceId => device;
         public Task Completion { get; } = new TaskCompletionSource().Task;
@@ -55,8 +57,9 @@ public sealed class RelayMessageCompositionTests : IDisposable
         public Task SendMessageControlAsync(object control, CancellationToken ct)
         {
             var frame = JsonSerializer.SerializeToElement(control);
-            lock (Sent) { Sent.Add(frame); }
             var type = frame.GetProperty("t").GetString();
+            Sending?.Invoke(type);
+            lock (Sent) { Sent.Add(frame); }
             object answer = type == "message-subscribe" ? new { t = "message-result", state = "subscribed" }
                 : PutAnswer?.Invoke(frame.GetProperty("request").GetGuid(), frame.GetProperty("host").GetString()!)
                 ?? new { t = "message-result", request = frame.GetProperty("request").GetGuid(), host = frame.GetProperty("host").GetString(), state = "queued" };
@@ -89,7 +92,12 @@ public sealed class RelayMessageCompositionTests : IDisposable
     public void Dispose()
     {
         key.Dispose(); sender.Dispose(); target.Dispose(); signer.Dispose();
-        if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
+        // A dispatch thread may still be admitting a record when a test returns; retry until its write settles.
+        for (var attempt = 0; Directory.Exists(folder); attempt++)
+        {
+            try { Directory.Delete(folder, recursive: true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && attempt < 50) { Thread.Sleep(20); }
+        }
     }
 
     [Fact]
@@ -329,6 +337,136 @@ public sealed class RelayMessageCompositionTests : IDisposable
         var sent = await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: put),
             put, (_, _) => [1], () => true, () => true, CancellationToken.None);
         Assert.Equal((kind, code), (sent.Kind, sent.Code));
+    }
+
+    // S9b: once the relay holds the host's ack, the host owes it the session outcome; a pass sends the lane's settled outcome.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task An_acknowledged_delivery_reports_its_session_outcome()
+    {
+        Directory.CreateDirectory(folder);
+        DeliveryOfferStatus? lane = new(DeliveryOfferState.Queued);
+        // A clock that never moves keeps the 5 s background pass from racing the explicit ones.
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => lane, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        socket.Raise(Frame(request));
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+        lane = new(DeliveryOfferState.Delivered);
+        // The ack's answer is raised on another thread; a pass that lands while its waiter is pending skips the record, so retry.
+        var sent = 0;
+        for (var i = 0; i < 100 && sent == 0; i++) { sent = await composed.ReportOutcomesAsync(CancellationToken.None); if (sent == 0) { await Task.Delay(10); } }
+        Assert.Equal(1, sent);
+        var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
+        Assert.Equal((request, Self, TargetSession, "delivered"), (report.GetProperty("request").GetGuid(), report.GetProperty("host").GetString(),
+            report.GetProperty("session").GetString(), report.GetProperty("outcome").GetString()));
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+    }
+
+    // S9b: the outcome is tracked before the ack is sent, so the relay never holds an ack this host does not owe a report for.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task The_outcome_is_tracked_before_the_ack_is_sent()
+    {
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => null, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        int? trackedAtAck = null;
+        socket.Sending = type => { if (type == "message-ack") { trackedAtAck = Directory.Exists(owed) ? Directory.EnumerateFiles(owed, "*.json").Count() : 0; } };
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        await Until(() => socket.Types().Contains("message-ack"));
+        Assert.Equal(1, trackedAtAck);
+    }
+
+    // #7394 thread: the offer wakes dispatch, which may deliver before the ack; a crash then must not lose the owed outcome.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task The_outcome_is_tracked_before_the_lane_is_offered()
+    {
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => null, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        int? trackedAtOffer = null;
+        handoff.Observing = _ => trackedAtOffer = Directory.Exists(owed) ? Directory.EnumerateFiles(owed, "*.json").Count() : 0;
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        await Until(() => socket.Types().Contains("message-ack"));
+        Assert.Equal(1, trackedAtOffer);
+    }
+
+    // #7394 thread: a busy refusal never admitted the request, so it owes no outcome; the relay's retry still reports its own.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_refused_offer_reports_no_outcome_and_its_retry_still_does()
+    {
+        Directory.CreateDirectory(folder);
+        DeliveryOfferStatus? lane = new(DeliveryOfferState.Refused, "no such request", "unknownRequest");
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => lane, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        handoff.Answer = DeliveryOfferState.Refused;
+        socket.Raise(Frame(request));
+        for (var i = 0; i < 200 && (handoff.Offers.Count == 0 || composed.RoutingHeld != 0); i++) { await Task.Delay(25); }
+        Assert.Single(handoff.Offers);
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+        Assert.DoesNotContain("message-outcome", socket.Types());
+
+        handoff.Answer = DeliveryOfferState.Queued;
+        socket.Raise(Frame(request));
+        await Until(() => socket.Types().Contains("message-ack"));
+        lane = new(DeliveryOfferState.Delivered);
+        var sent = 0;
+        for (var i = 0; i < 100 && sent == 0; i++) { sent = await composed.ReportOutcomesAsync(CancellationToken.None); if (sent == 0) { await Task.Delay(10); } }
+        Assert.Equal(1, sent);
+        var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
+        Assert.Equal((request, "delivered"), (report.GetProperty("request").GetGuid(), report.GetProperty("outcome").GetString()));
+    }
+
+    // S9b: a pass that fails on the filesystem is logged and the next tick runs another; it never ends the reporting loop.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_failed_reporting_pass_does_not_stop_the_next()
+    {
+        Directory.CreateDirectory(folder);
+        var calls = 0;
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => Interlocked.Increment(ref calls) == 1 ? throw new IOException("journal busy") : new(DeliveryOfferState.Delivered), Time = clock })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await Until(() => Volatile.Read(ref calls) >= 1);
+        for (var i = 0; i < 200 && !socket.Types().Contains("message-outcome"); i++) { clock.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(25); }
+        Assert.Contains("message-outcome", socket.Types());
+    }
+
+    // S9b: any other error in a pass (here a throwing status callback) also fails only that pass; the loop keeps reporting.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_pass_that_throws_any_error_does_not_stop_the_next()
+    {
+        Directory.CreateDirectory(folder);
+        var calls = 0;
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => Interlocked.Increment(ref calls) == 1 ? throw new InvalidOperationException("status broke") : new(DeliveryOfferState.Delivered), Time = clock })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await Until(() => Volatile.Read(ref calls) >= 1);
+        for (var i = 0; i < 200 && !socket.Types().Contains("message-outcome"); i++) { clock.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(25); }
+        Assert.Contains("message-outcome", socket.Types());
     }
 
     // One host's signed-in relay socket joined in process to the relay's real message handlers: what the host's connection sends goes to

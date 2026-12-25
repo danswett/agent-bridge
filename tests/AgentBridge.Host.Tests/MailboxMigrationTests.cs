@@ -254,7 +254,8 @@ public sealed class MailboxMigrationTests : IDisposable
         time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal(1, store.Sweep());
         using var replayed = Replayed();
-        var expected = new DeliveryOfferStatus[] { new(DeliveryOfferState.Queued), new(DeliveryOfferState.Delivered), new(DeliveryOfferState.Dropped, Code: "deliveryDropped") };
+        var expected = new DeliveryOfferStatus[] { new(DeliveryOfferState.Queued) { Mailbox = true }, new(DeliveryOfferState.Delivered) { Mailbox = true },
+            new(DeliveryOfferState.Dropped, Code: "deliveryDropped") { Mailbox = true } };
         foreach (var l in new[] { lane, Restored(replayed) })
         {
             // Never the typed history left behind: no Pending, no restart drop, no typed write that latches the lane.

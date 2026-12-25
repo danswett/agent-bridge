@@ -55,6 +55,9 @@ internal sealed class RelayMessageConnection(string account, string device,
 
     public RelayMessageClose Closed { get { lock (gate) { return closed; } } }
 
+    // The relay account this connection signs in as.
+    public string Account => account;
+
     // Raised on the socket's receive loop for a delivery addressed to this device.
     public event Action<RelayMessageDelivery>? Delivered;
 
@@ -126,6 +129,13 @@ internal sealed class RelayMessageConnection(string account, string device,
     {
         if (request == Guid.Empty || !Named(session)) { throw new ArgumentException("no request or session, or too long"); }
         return RequestAsync(request, device, new { t = "message-ack", request, host = device, session }, ct);
+    }
+
+    // S9: this host's session outcome for a request in its own mailbox (O3); the relay answers with the stored state.
+    public Task<RelayMessageResult> OutcomeAsync(Guid request, string session, string outcome, string? reason, CancellationToken ct = default)
+    {
+        if (request == Guid.Empty || !Named(session)) { throw new ArgumentException("no request or session, or too long"); }
+        return RequestAsync(request, device, new { t = "message-outcome", request, host = device, session, outcome, reason }, ct);
     }
 
     async Task<RelayMessageResult> RequestAsync(Guid request, string host, object control, CancellationToken ct)
