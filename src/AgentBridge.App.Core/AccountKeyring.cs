@@ -223,7 +223,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
             }
             catch (Exception e) when (e is AccountKeyException or CryptographicException) { }
         }
-        return await WrapToAsync(m, hash, epochKey, new(Me, Codec.Base64Url(Point)));
+        return await WrapToAsync(m, hash, epochKey, new(Me, Codec.Base64Url(Point))) == WrapOutcome.Wrapped;
     }
 
     // A wrap the relay refused to read is that error; a missing or unusable one is no key yet.
@@ -262,7 +262,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         if (put.Error is not null) return Unavailable(put.Error);
         await Keep(epoch, epochKey);
         // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
-        if (await WrapToAsync(m, ManifestHash(m), epochKey, new(Me, Codec.Base64Url(Point)))) selfWrapped = epoch;
+        if (await WrapToAsync(m, ManifestHash(m), epochKey, new(Me, Codec.Base64Url(Point))) == WrapOutcome.Wrapped) selfWrapped = epoch;
         return new(AccountKeyringState.Ready, new(epochKey, epoch));
     }
 
@@ -275,7 +275,10 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         return put.Error is null or "conflict" ? null : put.Error;
     }
 
-    async Task<bool> WrapToAsync(P1Manifest m, string hash, byte[] epochKey, P1Pending to)
+    enum WrapOutcome { Wrapped, Refused, Retry }
+
+    // Refused means no retry can succeed: the wrap can't be built, or the relay rejects it as malformed.
+    async Task<WrapOutcome> WrapToAsync(P1Manifest m, string hash, byte[] epochKey, P1Pending to)
     {
         byte[] wrapped;
         try
@@ -283,26 +286,37 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
             var point = Codec.FromBase64Url(to.Dh, 65, "dh");
             wrapped = AccountKey.WrapEpochKey(epochKey, Context(m, to.Id, AddHash(point), hash), point);
         }
-        catch (Exception e) when (e is AccountKeyException or CryptographicException or RosterFormatException) { return false; }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException or RosterFormatException) { return WrapOutcome.Refused; }
         var current = await records.GetAsync(KeywrapKind, to.Id);
-        if (current.Error is not null && current.Error != "not-found") return false;
-        return (await records.PutAsync(KeywrapKind, to.Id, current.Error is null ? current.Version : 0, wrapped)).Error is null;
+        if (current.Error is not null && current.Error != "not-found") return WrapOutcome.Retry;
+        return (await records.PutAsync(KeywrapKind, to.Id, current.Error is null ? current.Version : 0, wrapped)).Error switch
+        {
+            null => WrapOutcome.Wrapped,
+            "bad-request" or "too-large" => WrapOutcome.Refused,
+            _ => WrapOutcome.Retry,
+        };
     }
 
-    // Wraps to every pending device, then moves those it wrapped to into holders (§6 Flow 3).
+    // Wraps to every pending device, then moves those it wrapped to into holders and drops those
+    // the relay refused (§6 Flow 3).
     async Task ServeAsync(P1Manifest m, string hash, long version, byte[] epochKey)
     {
         var moved = new List<string>();
+        var refused = new List<string>();
         foreach (var p in m.Pending)
         {
             if (m.Holders.Count + moved.Count >= MaxHolders) break;
             // Phase 2 hook: require p.Id's ACTIVE roster admission here before wrapping (account-key.md §6).
-            if (await WrapToAsync(m, hash, epochKey, p)) moved.Add(p.Id);
+            switch (await WrapToAsync(m, hash, epochKey, p))
+            {
+                case WrapOutcome.Wrapped: moved.Add(p.Id); break;
+                case WrapOutcome.Refused: refused.Add(p.Id); break;
+            }
         }
-        if (moved.Count == 0 && m.Dropped == 0) return;
+        if (moved.Count == 0 && refused.Count == 0 && m.Dropped == 0) return;
         await records.PutAsync(ManifestKind, ManifestId, version, EncodeManifest(m with
         {
-            Holders = [.. m.Holders, .. moved], Pending = [.. m.Pending.Where(p => !moved.Contains(p.Id))],
+            Holders = [.. m.Holders, .. moved], Pending = [.. m.Pending.Where(p => !moved.Contains(p.Id) && !refused.Contains(p.Id))],
         }));
     }
 }
