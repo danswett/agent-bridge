@@ -4,7 +4,8 @@ using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #7698 S3: launch.options is read once for everyone asking at the same time, and while a channel watches (so the recheck keeps it
-// current) an ask at an unmoved version is answered from the last read, its live parts read again. Unwatched, every ask reads afresh.
+// current) an ask at an unmoved version and unmoved mark (agents found, workspaces, resumable candidates, git, the checked sessions'
+// ownership) is answered from the last read, its live parts read again. Unwatched, every ask reads afresh.
 public sealed partial class LaunchFlowTests
 {
     [Fact]
@@ -33,16 +34,37 @@ public sealed partial class LaunchFlowTests
     [Fact]
     public async Task While_watched_an_ask_at_an_unmoved_version_is_answered_without_reading_again()
     {
-        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow));
+        Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        var checks = 0;
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), folderCheck: _ => Interlocked.Increment(ref checks));
         launcher.Watched(1);
         var first = await launcher.OptionsAsync();
-        var finds = 0;
-        locator.Finding = () => Interlocked.Increment(ref finds);
+        Assert.NotEqual(0, Interlocked.Exchange(ref checks, 0));
 
         var second = await launcher.OptionsAsync();
 
-        Assert.Equal(0, finds);
+        Assert.Equal(0, Volatile.Read(ref checks));
         Assert.Equal(Json(first), Json(second));
+    }
+
+    [Fact]
+    public async Task While_watched_git_changing_is_found_on_the_next_ask()
+    {
+        Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        var stamp = "git 1";
+        var checks = 0;
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), gitStamp: () => stamp, folderCheck: _ => Interlocked.Increment(ref checks));
+        launcher.Watched(1);
+        await launcher.OptionsAsync();
+        Interlocked.Exchange(ref checks, 0);
+        await launcher.OptionsAsync();
+        var unmoved = Interlocked.Exchange(ref checks, 0);
+
+        stamp = "git 2";
+        await launcher.OptionsAsync();
+
+        Assert.Equal(0, unmoved);
+        Assert.NotEqual(0, Volatile.Read(ref checks));
     }
 
     [Fact]
@@ -63,7 +85,9 @@ public sealed partial class LaunchFlowTests
         starter.Registers = false;
         var headless = new Admitting();
         var (agentLaunch, headlessOn) = (false, false);
-        var launcher = Launcher(Config(), headless: headless, headlessOn: () => headlessOn, agentLaunchCheck: () => agentLaunch);
+        Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        var checks = 0;
+        var launcher = Launcher(Config(), headless: headless, headlessOn: () => headlessOn, agentLaunchCheck: () => agentLaunch, folderCheck: _ => Interlocked.Increment(ref checks));
         launcher.Watched(1);
         await launcher.OptionsAsync();
         screens.Rows =
@@ -92,13 +116,12 @@ public sealed partial class LaunchFlowTests
         // The launch's trust question arrives after it returns: settle until two asks agree.
         int? last = null;
         await WaitAsync(async () => { var v = (await launcher.OptionsAsync()).Version; (var same, last) = (v == last, v); return same; });
-        var finds = 0;
-        locator.Finding = () => Interlocked.Increment(ref finds);
+        Interlocked.Exchange(ref checks, 0);
 
         var held = await launcher.OptionsAsync();
         headless.Full = "full";
         var heldAfter = await launcher.OptionsAsync();
-        Assert.Equal(0, finds);
+        Assert.Equal(0, Volatile.Read(ref checks));
         launcher.Watched(0);
         var fresh = await launcher.OptionsAsync();
 
@@ -135,6 +158,30 @@ public sealed partial class LaunchFlowTests
         locator.Finding = () => Interlocked.Increment(ref finds);
         await launcher.OptionsAsync();
         Assert.NotEqual(0, finds);
+    }
+
+    [Fact]
+    public async Task A_trust_question_that_cannot_be_read_is_one_question_while_it_stays()
+    {
+        starter.Registers = false;
+        var launcher = Launcher(Config());
+        screens.Rows =
+        [
+            "╭──────────────────────────╮",
+            "│ Confirm folder trust     │",
+            "│ Do you trust the files in this folder?                                                                               │",
+            "│ ❯ 1. Yes                 │",
+            "│   3. No (Esc)            │",
+            "╰──────────────────────────╯",
+        ];
+        var launched = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Workspace = "App", Prompt = "fixture" }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, launched.Outcome);
+        await Task.Delay(300);
+        var before = (await launcher.OptionsAsync()).Version;
+
+        await Task.Delay(500);
+
+        Assert.Equal(before, (await launcher.OptionsAsync()).Version);
     }
 
     sealed class Admitting : IHeadlessLauncher
