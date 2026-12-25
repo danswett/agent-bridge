@@ -81,6 +81,19 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
             if (i > 0 && agent == AgentKind.Codex) { while (at < words.Length && words[at] is ' ' or '\n') { at++; } }
             else if (i > 0)
             {
+                // #8504: Code wraps with wrap-ansi's trim:false; spaces fill a row, and only the overflow of a full row opens
+                // the next, drawn. Read the row above out to full width (its trailing spaces are not told from padding),
+                // then this row's leading spaces as typed.
+                if (line.StartsWith(' '))
+                {
+                    var pad = Rows[^1].Text.Length - 4 - Cells(previous);
+                    if (pad < 0 || Cells(previous) < 0 || Cells(words) < 0 || at + pad > words.Length || !words.AsSpan(at, pad).Trim(' ').IsEmpty) { return -1; }
+                    at += pad;
+                    if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return -1; }
+                    at += line.Length;
+                    previous = line;
+                    continue;
+                }
                 var rest = words[at..];
                 var gap = rest.StartsWith(' ') ? 1 : 0;
                 // Past a space, the whole next word must not have fit; cut without one, its next character.
@@ -134,7 +147,9 @@ public static class ClaudeComposer
     const string QueuedHint = "Press up to edit queued messages";
     internal static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
 
-    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null)
+    // `anyWords` reads a dialog phrase inside the box as typed words whatever they are, so a box is found only to be shown
+    // not to hold someone's words; it never proves a box safe to type or press into.
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null, bool anyWords = false)
     {
         var bottom = rows.Count - 1;
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
@@ -158,7 +173,7 @@ public static class ClaudeComposer
                 : content.Length == 0 || content == QueuedHint || IsPlaceholder(content) ? box with { Content = "", Empty = true, Caret = at }
                 : box;
         }
-        var proven = reserved is not null && box.Holds(reserved);
+        var proven = anyWords || (reserved is not null && box.Holds(reserved));
         for (var r = top; r < rows.Count; r++)
         {
             if (proven && r > top && r < bottom) { continue; }

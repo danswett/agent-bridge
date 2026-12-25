@@ -1,11 +1,13 @@
 # Agent principals: session-to-session messaging, signed by hosts, and cross-account federation (#519)
 
-**Status: design investigation, not built.** No product code is changed by this note. Next
-steps, from #519: an independent security review, then a discussion with the owner. Nothing is
-implemented before the owner approves it. It refines design.md
+**Status: partly built; the owner's answers are recorded under each question in [§12](#12-open-questions-for-the-owner).**
+Own-account `agent.send` and agent launch are live (Phase 1, `agents.restrictions` `off`, the
+[host-config.md](../host-config.md) default). The grants, pins and per-target checks here are Phase 2
+(owner decision, Dec 8, 2026 21:28 PT, [#6382](https://github.com/danswett/agent-bridge/issues/6382)).
+This note was written as a design investigation for #519. It refines design.md
 [§5.5](../design.md#55-command-envelope) and [§5.6](../design.md#56-authorization). Where they
-disagree, this note is the newer reasoning, and design.md will be updated once the decisions are
-made. It builds on the signed device roster proposed for #55 in PR #391,
+disagree, this note is the newer reasoning. design.md §5.6 now marks its `agent@session` rows Phase 2;
+its other sections are not yet rewritten to match the owner's answers recorded here. It builds on the signed device roster proposed for #55 in PR #391,
 [`docs/design/device-approval.md`](https://github.com/danswett/agent-bridge/blob/ed9ca862f4cbffc08dc754f9cccd64cb779f00b0/docs/design/device-approval.md)
 (revision 2, head `ed9ca862`, not yet merged). In this note, "#391 §n" means a section of that
 note, and a bare "§n" means a section of this one.
@@ -165,7 +167,7 @@ bytes. Every field is UTF-8; `pid` and `processStartUtc` (UTC ticks) are invaria
 
 **Display string.** `driverPrincipal` becomes `agent:<machine>/<session>`, at most 75 ASCII bytes
 (6 + 32 + 1 + 36), which fits v1-sessions.md:833's 128-byte limit. It is an identifier. What a
-person reads ("from copilot on *DSWETT-HOME*") is built from verified structured fields
+person reads ("from copilot on *Desktop*") is built from verified structured fields
 (§6.1, §6.3).
 
 ### 3.2 Who gets one (decision 3)

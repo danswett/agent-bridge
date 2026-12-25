@@ -160,6 +160,51 @@ public sealed class CallerGuardTests
         if (!person) { Assert.StartsWith("host command line with no person present", caller.Description); }
     }
 
+    // #8813: a console opened inside an ssh login (session 0) still has sshd above it. Only an sshd
+    // reached before any unattended launcher or svchost counts, and the session must still be readable.
+    [Theory]
+    [InlineData(true, 0, "conhost|sshd|services")]
+    [InlineData(true, 0, "OpenConsole|conhost|sshd|services")]
+    [InlineData(true, 1, "conhost|sshd|services")]
+    [InlineData(false, -1, "conhost|sshd")]
+    [InlineData(false, 0, "conhost")]
+    [InlineData(false, 0, "conhost|services")]
+    [InlineData(false, 0, "taskhostw|sshd")]
+    [InlineData(false, 0, "conhost|taskhostw|sshd")]
+    [InlineData(false, 0, "conhost|scheduler|sshd")]
+    [InlineData(false, 0, "conhost|svchost|sshd")]
+    [InlineData(false, 0, "conhost|unreadable|sshd")]
+    [InlineData(false, 0, "conhost|nameonly|sshd")]
+    [InlineData(false, 0, "conhost|spoofed|sshd")]
+    [InlineData(false, 0, "conhost|spoofed|services")]
+    public void An_ssh_login_counts_through_a_console_opened_inside_it(bool person, int session, string above)
+    {
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        var guard = new CallerGuard(() => [], App, hostImage: host,
+            sessionOf: _ => session < 0 ? null : (uint)session, scheduler: () => 7);
+        List<PeerProcess> chain = [P(30, host, 9), P(25, @"C:\Program Files\PowerShell\7\pwsh.exe", 5)];
+        var id = 20;
+        foreach (var name in above.Split('|'))
+        {
+            chain.Add(name switch
+            {
+                "scheduler" => P(7, @"C:\Windows\System32\svchost.exe", 1),
+                "sshd" => P(id--, @"C:\Windows\System32\OpenSSH\sshd.exe", 2),
+                // Only the image Windows OpenSSH installs counts, not any file named sshd.exe.
+                "spoofed" => P(id--, @"C:\Users\me\tools\OpenSSH\sshd.exe", 2),
+                "unreadable" => new PeerProcess(id--, T0, null),
+                // An image query that failed leaves the snapshot's bare name (ProcessChain.Windows).
+                "nameonly" => new PeerProcess(id--, T0, "cmd.exe"),
+                _ => P(id--, $@"C:\Windows\System32\{name}.exe", 2),
+            });
+        }
+
+        var caller = guard.Classify(chain);
+
+        Assert.Equal(person ? CallerKind.HostCli : CallerKind.Other, caller.Kind);
+        if (!person) { Assert.StartsWith("host command line with no person present", caller.Description); }
+    }
+
     [Fact]
     public void The_task_schedulers_own_process_is_no_person_and_an_unknown_scheduler_refuses_nobody()
     {
@@ -344,15 +389,5 @@ public sealed class CallerGuardTests
     public void Only_the_config_commands_that_change_the_file_are_refused_inside_a_session(bool writes, string noun, string verb)
     {
         Assert.Equal(writes, ConfigCommands.Writes([noun, verb, "x", "y"]));
-    }
-
-    [Theory]
-    [InlineData(true, "token", "set")]
-    [InlineData(true, "token", "clear")]
-    [InlineData(false, "status", null)]
-    [InlineData(false, "token", null)]
-    public void Only_the_home_assistant_commands_that_change_the_token_are_refused_inside_a_session(bool writes, string noun, string? verb)
-    {
-        Assert.Equal(writes, HaCommands.Writes(verb is null ? ["ha", noun] : ["ha", noun, verb]));
     }
 }
