@@ -49,6 +49,8 @@ public struct NativePushKeyCustody: Sendable {
     private static let keyPrefix = "pushkey:"
     private static let indexPrefix = "pushbind:"
     private static let version: UInt8 = 1
+    /// Serializes compound operations across every instance in the process, so a check and its publish are atomic.
+    private static let lock = NSRecursiveLock()
 
     private let store: any PushKeyStore
     private let newKeyId: @Sendable () -> Data
@@ -73,16 +75,20 @@ public struct NativePushKeyCustody: Sendable {
 
     /// Records consent and returns the existing binding, or creates one.
     public func provision(origin: String, accountId: String) throws -> PushKeyBinding {
-        if let current = binding(origin: origin, accountId: accountId) { return current }
-        return try replace(origin: origin, accountId: accountId)
+        try Self.lock.withLock {
+            if let current = binding(origin: origin, accountId: accountId) { return current }
+            return try replace(origin: origin, accountId: accountId, rotating: false)
+        }
     }
 
     /// Issues a new key pair and secret under a higher generation; the old key stops working at once.
     /// Throws unless the binding exists with consent on; only provision grants consent.
     public func rotate(origin: String, accountId: String) throws -> PushKeyBinding {
-        let name = Self.indexName(origin: origin, accountId: accountId)
-        guard try readIndex(name)?.consent == true else { throw PushKeyCustodyError.consent }
-        return try replace(origin: origin, accountId: accountId)
+        try Self.lock.withLock {
+            let name = Self.indexName(origin: origin, accountId: accountId)
+            guard try readIndex(name)?.consent == true else { throw PushKeyCustodyError.consent }
+            return try replace(origin: origin, accountId: accountId, rotating: true)
+        }
     }
 
     /// Index-gated lookup, used by the extension to pick the decryption key.
@@ -101,28 +107,36 @@ public struct NativePushKeyCustody: Sendable {
     /// Turns the binding off before deleting it, so a failed delete still leaves no usable key.
     /// Throws unless the binding is confirmed absent or off; a read fault is never taken as absence.
     public func withdrawConsent(origin: String, accountId: String) throws {
-        let name = Self.indexName(origin: origin, accountId: accountId)
-        guard let index = try readIndex(name) else { return }
-        try writeIndex(name, keyId: index.keyId, generation: index.generation, consent: false)
-        try? store.remove(Self.keyName(index.keyId))
+        try Self.lock.withLock {
+            let name = Self.indexName(origin: origin, accountId: accountId)
+            guard let index = try readIndex(name) else { return }
+            try writeIndex(name, keyId: index.keyId, generation: index.generation, consent: false)
+            try? store.remove(Self.keyName(index.keyId))
+        }
     }
 
     public func remove(origin: String, accountId: String) throws {
-        let name = Self.indexName(origin: origin, accountId: accountId)
-        let index = try? readIndex(name)
-        try mapStore { try store.remove(name) }
-        if let index { try? store.remove(Self.keyName(index.keyId)) }
+        try Self.lock.withLock {
+            let name = Self.indexName(origin: origin, accountId: accountId)
+            let index = try? readIndex(name)
+            try mapStore { try store.remove(name) }
+            if let index { try? store.remove(Self.keyName(index.keyId)) }
+        }
     }
 
     public func removeAll() throws {
-        try mapStore {
-            for name in try store.names(prefix: Self.indexPrefix) { try store.remove(name) }
-            for name in try store.names(prefix: Self.keyPrefix) { try store.remove(name) }
+        try Self.lock.withLock {
+            try mapStore {
+                for name in try store.names(prefix: Self.indexPrefix) { try store.remove(name) }
+                for name in try store.names(prefix: Self.keyPrefix) { try store.remove(name) }
+            }
         }
     }
 
     /// Deletes key records that no index points at, such as the old key after a failed delete.
     public func sweepOrphans() {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         guard let names = try? store.names(prefix: Self.keyPrefix) else { return }
         for name in names {
             guard let data = try? store.load(name) else { continue }
@@ -132,7 +146,7 @@ public struct NativePushKeyCustody: Sendable {
         }
     }
 
-    private func replace(origin: String, accountId: String) throws -> PushKeyBinding {
+    private func replace(origin: String, accountId: String, rotating: Bool) throws -> PushKeyBinding {
         let owner = Self.indexName(origin: origin, accountId: accountId)
         let previous = try readIndex(owner)
         let keyId = try freshKeyId()
@@ -141,6 +155,8 @@ public struct NativePushKeyCustody: Sendable {
         let keyName = Self.keyName(keyId)
         try mapStore { try store.save(Self.encodeKey(binding, owner: owner), name: keyName) }
         do {
+            // A rotate never grants consent: re-check it before publishing the new key.
+            if rotating, try readIndex(owner)?.consent != true { throw PushKeyCustodyError.consent }
             try writeIndex(owner, keyId: keyId, generation: binding.generation, consent: true)
         } catch {
             try? store.remove(keyName)
