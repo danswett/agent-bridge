@@ -84,7 +84,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
-            var question = CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
+            var question = request.ToolCall is { Length: > 0 } call ? CopilotAcpAdapter.PermissionQuestionId(request.Id, call) : CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
             if (replies.Answered(request, peer, question) is { } known) { return Task.FromResult(known); }
             if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
@@ -106,7 +106,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             return inbox.OrCreate() is not { } store ? null
-                : new InboxReplies(owner, () => store, _ => { }, clock).Answered(request, peer, CopilotAcpAdapter.FormQuestionId(request.Id, request.Question));
+                : new InboxReplies(owner, () => store, _ => { }, clock).Answered(request, peer, request.ToolCall is { Length: > 0 } call
+                    ? CopilotAcpAdapter.PermissionQuestionId(request.Id, call) : CopilotAcpAdapter.FormQuestionId(request.Id, request.Question));
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {

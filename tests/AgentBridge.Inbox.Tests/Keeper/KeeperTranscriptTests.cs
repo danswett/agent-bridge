@@ -74,6 +74,41 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // Admitted steering is never replayed: a replay of the turn it went into and those after it, keeps the steer where it
+    // was and never repeats the turn (#9828). A runtime notification (a system notice, with a response) is replayed and matches.
+    [Theory]
+    [InlineData(new[] { "p", "notice" }, new[] { "p:a", "steer:", "notice:n" })]
+    [InlineData(new[] { "p", "notice", "next" }, new[] { "p:a", "steer:", "notice:n", "next:a" })]
+    public void A_replay_keeps_admitted_steering_in_place(string[] replay, string[] expected)
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("agent_message_chunk", "a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.End("sess_1");
+            kept.Begin(AgentBridge.Protocol.TurnKind.Notification, "notice", AgentBridge.Protocol.UserMessageFrom.Notification);
+            kept.Apply(Update("agent_message_chunk", "n"));
+            kept.End("sess_1");
+            kept.Flush();
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            foreach (var prompt in replay)
+            {
+                resumed.ApplyReplay(Update("user_message_chunk", prompt));
+                resumed.ApplyReplay(Update("agent_message_chunk", prompt == "notice" ? "n" : "a"));
+            }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(expected, after.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text))));
+            Assert.Equal(AgentBridge.Protocol.TurnKind.Notification, after[1].Kind);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
     // A replay sharing no prompt with what was kept follows it: no saved turn is replaced by one it was not shown to cover.
     [Fact]
     public void A_replay_with_no_overlap_keeps_every_saved_turn()
