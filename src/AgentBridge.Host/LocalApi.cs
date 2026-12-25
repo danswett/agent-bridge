@@ -300,7 +300,7 @@ public static class LocalApi
             if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit, person: PersonRead()); }
             if (op == AgentBridge.Host.Fleet.RoleSeatSelfClaim.Op)
             { return fleet?.SeatClaim is { } seatClaim ? await seatClaim.HandleAsync(channel, data) : throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
-            if (op is InboxReadOps.Read or InboxReadOps.Commit) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
+            if (op is InboxReadOps.Read or InboxReadOps.Commit or InboxReadOps.Unread) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
             // Headless launch (L1a-2b): the keeper is identified by the pipe itself, so no credential is asked for here.
             if (op == KeeperRegisterOp.Op)
             {
@@ -527,9 +527,11 @@ public static class LocalApi
         // A whole past conversation of every session, words the person pasted into other sessions
         // included, is more than an agent reading the latest exchange needs, until agents have a
         // principal of their own (design §5.5, #45; docs/protocol/v1-history.md).
-        if (op is HistoryProtocol.Op or ThumbnailProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
+        if (op is HistoryProtocol.Op or ThumbnailProtocol.Op or QuestionProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
         {
-            throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
+            throw Refuse(op, reader, op == QuestionProtocol.Op
+                ? "reading a session's whole question is for the person, from the app or a phone"
+                : "reading a session's history is for the person, from the app or a phone", log);
         }
         if (op == Ops.SessionGet && data.ValueKind == JsonValueKind.Object
             && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue"
@@ -542,6 +544,8 @@ public static class LocalApi
         ReplyIntent ReplyIntentNow() => replyCaller is (CallerKind.App or CallerKind.HostCli)
             && !channel.Closed.IsCompleted && credentials?.Of(channel) is null
             && callers.Classify(channel, fresh: true).Kind == replyCaller ? ReplyIntent.Steer : ReplyIntent.Unknown;
+        // #7699: a host with a mailbox tells an inbox reader when to register, so the reader need not poll.
+        string[] Signals() => mailbox is not null && channel is LocalChannel ? [InboxReadOps.SignalCapability] : [];
         // Shaped inside the service, so hello.changed compares what this caller is told (#651).
         return await sessions.HandleAsync(channel, op, data, hello => callers.Classify(channel).Kind switch
         {
@@ -554,8 +558,8 @@ public static class LocalApi
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
-                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : []] },
-            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability))] },
+                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : [], .. Signals()] },
+            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability)), .. Signals()] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,

@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.Host.Core;
@@ -14,8 +14,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null,
     Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
     Func<string, SessionProcess?, string?>? replaces = null,
-    Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null,
-    Action<string, SessionProcess, string>? activated = null)
+    Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null, Func<string, SessionProcess?, string?>? doorbell = null,
+    Func<string, SessionProcess, string, bool>? activated = null, Func<string, ContextWindowUse?>? contextUse = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -37,7 +37,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false, bool relaySupportsStopIntent = false, bool relaySupportsActivityTimes = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false, bool relaySupportsStopIntent = false, bool relaySupportsActivityTimes = false, bool relaySupportsDoorbell = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -104,6 +104,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     var proof = proofs[s.Id];
                     var counters = relaySupportsSessionHealth ? sessionHealth[s.Id].Known() : null;
                     (string Activation, string Support, object? Error)? durableRow = durable is not null && durable.TryGetValue(s.Id, out var found) ? found : null;
+                    var bell = relaySupportsDoorbell && RosterDoorbell.IsCode(doorbell?.Invoke(s.Id, fields.Process)) ? RosterDoorbell.ReaderUnproven : null;
                     var row = Admissible(JsonSerializer.SerializeToElement(new
                     {
                         id, node, name = fields.Name,
@@ -113,7 +114,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         model = (relaySupportsModelContext || relaySupportsSessionHealth) && RosterModelContext.ValidModel(s.Model) ? s.Model : null,
                         compactions = counters?.Compactions, transcriptBytes = counters?.TranscriptBytes,
                         transcriptBytesUnavailable = counters?.TranscriptBytesUnavailable, effort = counters?.Effort, contextTier = counters?.ContextTier,
-                        contextUse = relaySupportsModelContext && s.ContextUse is { Valid: true } usage ? usage : null,
+                        // N10b (#9758): a headless session measures nothing itself; its keeper's fresh usage report stands in.
+                        contextUse = relaySupportsModelContext && (s.ContextUse ?? contextUse?.Invoke(s.Id)) is { Valid: true } usage ? usage : null,
                         fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
@@ -131,6 +133,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         error = durable is not null ? durableRow?.Error
                             : relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
+                        doorbell = bell,
                         agentKind = relaySupportsExecutionIdentity ? RosterExecutionIdentity.KindOf(s.Agent) : null,
                         hostVersion = relaySupportsExecutionIdentity ? hostVersion : null,
                         cliVersion = relaySupportsExecutionIdentity && s.Agent == AgentKind.Copilot ? RosterExecutionIdentity.Clean(cliVersion?.Invoke(s.Id, fields.Process)) : null,

@@ -42,8 +42,13 @@ public sealed class FleetActivations
 
     public int Count { get { lock (gate) { return entries.Count; } } }
 
-    public string Get(string sessionId, SessionProcess? process, string? errorGeneration = null)
+    public string Get(string sessionId, SessionProcess? process, string? errorGeneration = null) => Get(sessionId, process, errorGeneration, out _);
+
+    // Saved: this call minted and saved the activation; a reused one (this process seen before, perhaps by an earlier host
+    // run) is false, so whatever is done once per activation (#9062 B2c: binding its launch) is never redone after a restart.
+    public string Get(string sessionId, SessionProcess? process, string? errorGeneration, out bool saved)
     {
+        saved = false;
         if (process is not { Id: > 0 }) { return Mint(); }
         if (process.StartedAt is not { } started) { return Uncertain(sessionId, process.Id); }
         var start = Stamp(started);
@@ -58,6 +63,7 @@ public sealed class FleetActivations
             // Saved before it is kept: an id the file does not hold is never handed out as one that survives a restart.
             Save(next);
             entries = next;
+            saved = true;
             return minted.ActivationId;
         }
     }
@@ -83,15 +89,12 @@ public sealed class FleetActivations
         lock (gate) { return entries.TryGetValue(sessionId, out var e) && e.ActivationId == activationId ? e.ErrorGeneration : null; }
     }
 
-    // #9062 B2d: the saved activation of this session, and with a process only that exact process (pid and start); never mints.
-    public string? Current(string sessionId, SessionProcess? process = null)
+    // #9062 B2d: the saved activation of this session for exactly this process (pid and start); never mints.
+    public string? Current(string sessionId, SessionProcess process)
     {
-        var start = process is { StartedAt: { } started } ? Stamp(started) : null;
-        if (process is not null && (process.Id <= 0 || start is null)) { return null; }
-        lock (gate)
-        {
-            return entries.TryGetValue(sessionId, out var e) && (process is null || e.Pid == process.Id && e.StartedAt == start) ? e.ActivationId : null;
-        }
+        if (process is not { Id: > 0, StartedAt: { } started }) { return null; }
+        var start = Stamp(started);
+        lock (gate) { return entries.TryGetValue(sessionId, out var e) && e.Pid == process.Id && e.StartedAt == start ? e.ActivationId : null; }
     }
 
     // Drops the records of sessions the host no longer lists.

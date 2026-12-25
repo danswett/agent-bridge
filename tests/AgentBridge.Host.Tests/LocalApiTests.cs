@@ -272,7 +272,9 @@ public sealed class LocalApiTests : IAsyncLifetime
         var assignments = new AgentBridge.Host.Fleet.FleetAssignments(profile, TimeProvider.System);
         var target = activations.Get("sess-2", new SessionProcess(200, Fixture.T0));
         var fleet = new AgentBridge.Host.Fleet.FleetList(credentials, null)
-        { Assign = new AgentBridge.Host.Fleet.FleetAssign(credentials, activations, assignments) };
+        { Assign = new AgentBridge.Host.Fleet.FleetAssign(credentials, activations, assignments, processOf: id => id == "sess-2" ? new SessionProcess(200, Fixture.T0) : null) };
+        var held = new AgentBridge.Host.Fleet.FleetAssignment("agent-bridge", "danswett/agent-bridge", [8000], []);
+        Assert.Equal(AgentBridge.Host.Fleet.AssignmentWrite.Written, assignments.Bind(target, held));
         var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
         var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials, fleet: fleet);
         await using var local = PriorityChannel(ancestry);
@@ -283,7 +285,9 @@ public sealed class LocalApiTests : IAsyncLifetime
             assignment = new { project = "agent-bridge", repository = "danswett/agent-bridge", workItems = new[] { 9062 } } });
         if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body))).Message); }
         else { await handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body); }
-        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : null, assignments.Read(target)?.By);
+        // A refusal leaves the bound assignment exactly as it was.
+        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : target, assignments.Read(target)!.By);
+        Assert.Equal(accepted ? [9062] : [8000], assignments.Read(target)!.Assignment!.WorkItems);
     }
 
     // #8568 item 4: the person's own terminal (no desktop-shell parent, which PersonInvocation would need) may clear; nothing else may.
@@ -1598,6 +1602,8 @@ public sealed class LocalApiTests : IAsyncLifetime
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(HistoryProtocol.Op, new { id = Id }));
         Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's history is for the person, from the app or a phone", refused.Message);
         lock (logged) { Assert.Contains("local pipe: refused session.history from pid 4242, inside the copilot session 77777777", logged); }
+        var question = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(QuestionProtocol.Op, new { id = Id, question = "q1" }));
+        Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's whole question is for the person, from the app or a phone", question.Message);
         // A sent image is part of the history, for the same readers.
         var thumbnail = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(ThumbnailProtocol.Op, new { session = Id, @ref = "@x" }));
         Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);

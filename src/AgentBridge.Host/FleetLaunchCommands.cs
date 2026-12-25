@@ -273,9 +273,6 @@ public static class FleetLaunchCommands
             (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
             roleLaunch = settings;
         }
-        // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
-        if (values.GetValueOrDefault("headless") is true && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
-        { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", "headless"); }
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null
@@ -400,8 +397,10 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
         }
         var confirmed = receipt.Result.Outcome == LaunchOutcome.Started && receipt.Registered;
+        // Legacy grant replays keep their recorded session and permissions without inventing caps or remaining capacity.
+        var legacy = receipt.Caps is null && receipt.Reason == "policy";
         if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null
-            || input.Grant != Guid.Empty && (receipt.Generation <= 0 || receipt.Caps is null || receipt.Usage is null)
+            || input.Grant != Guid.Empty && (receipt.Generation <= 0 || receipt.Caps is null && !legacy || receipt.Usage is null)
             || input.Permissions is not null && input.Permissions != receipt.Permissions))
         { throw new JsonException("invalid registration"); }
         var outcome = confirmed ? "started" : receipt.Result.Outcome switch

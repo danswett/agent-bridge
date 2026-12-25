@@ -12,7 +12,7 @@ activating slice updates it in the same PR.
 ## Why
 
 Today the host types every queued message into the session's input box, one batch per safe
-point. On Dec 5 the Chief session on VM4 held about 305 queued messages and was still receiving
+point. On Dec 5 the Chief session held about 305 queued messages and was still receiving
 01:19 PT messages one at a time at 16:40 PT, each costing a model turn and each obsolete on arrival
 ([evidence](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7448545362)).
 Long typed text is also what gets interrupted and left half-typed, parking the lane (#4791).
@@ -61,7 +61,8 @@ priority, mailbox only and never typed. Its UUID is the journal's keyed derivati
 predict and take it first), so a repeat is `Known`, not filed twice.
 It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code that writes no journal
 record, so a later try may still file it. The codes: `invalidNotice` (bad session, key or text), `sessionResolutionIncomplete`,
-`incarnationUnknown`, `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
+`incarnationUnknown`,
+`incarnationChanged` (a caller bound the notice to a process the session no longer runs), `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
 `laneUnavailable`, `noAuthority` (this lane has no restart fence to file under), `deliveryHeld`, `requestReused` (the key
 was filed with other words), `notMailbox`, `journalUncertain`, `mailbox-damaged`, `authorityChanged`, the mailbox's own
 admission codes (`storeFull`, `lowDisk`, ...), and `mailboxUnavailable` (the mailbox neither took nor typed it, with no code).
@@ -577,9 +578,18 @@ return to that exact incarnation. CLI read evidence is kept in `inbox-readers.tx
 (owner P0, Dec 12, 2026), so a host restart or update keeps a reader whose process lives on; it is
 restored only when the session's live process has the same PID and start time.
 A registration alone is enough: the session does not have to call `read_inbox` first.
-The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
-registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
-to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
+A host that advertises `inbox.register.signal` (#7699) is registered with once per connection. It
+remembers each pipe that registered for a session and may yet bind: one refused only because the
+mailbox was not open or the caller did not bind yet, or one whose proof was lost. When the mailbox opens
+or the session source changes, it sends that pipe an `inbox.register` event once the pipe's ancestry
+binds to the session's live incarnation (checked without logging), at most once for each incarnation; a
+refusal or an acknowledgement re-arms the pipe, so an ambiguity that clears without a new incarnation is
+still signalled. The MCP server registers again only then. A repeat registration while
+that pipe's proof is live is acknowledged without walking ancestry again or logging. Against an older
+host the MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews
+live registrations, and reconciles after a successful same-pipe read. Each acknowledgement that binds
+requires the host to bind that open pipe to the current incarnation again; none of these retries creates
+CLI evidence.
 Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
 proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 
@@ -646,7 +656,13 @@ of the typed route, not a fallback, so it releases the hold. A hold still standi
 `mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
 beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
 running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
-reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. A restarted process gets its own probe at once. Owner
+reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing.
+Typed words are watched the same way (owner, Dec 14): words waiting on the typed route (queued, a
+parked unconfirmed send, or behind a parked doorbell) behind a box that every look has seen holding text
+at a prompt for 10 minutes log `typed stuck: session=<id> reason=<why> pending=<count> since=<time>` once
+and flag the Chief the same way ("input box stuck ... Clear the box at the machine"), retried until the
+hourly per-session limit takes it; a busy turn is not stuck, and an empty box ends the stretch.
+A restarted process gets its own probe at once. Owner
 words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.
