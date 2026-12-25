@@ -78,3 +78,6 @@ export const urgentNote = (result, urgent) => {
   const agentQueued = !steered && result?.stage === 'queued';
   return agentQueued ? 'Queued for after the current turn' : !steered ? '' : urgent ? 'Sent as urgent' : "Sent as urgent: this machine can't queue it";
 };
+
+// The mark on the sent message's own row (#6850): how the host took it, by the same rule.
+export const sentMark = (result) => (result?.mode ?? (result?.stage === 'queued' ? 'queue' : 'steer')) === 'steer' ? 'Urgent' : 'Normal';

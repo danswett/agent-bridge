@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm, urgentNote } from '../../js/replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, sentMark, typedForm, urgentNote } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { readReplyResult } from '../../js/protocol.js';
@@ -294,4 +294,11 @@ test('the note says how a reply went: steer wins, only the agent queuing it says
   assert.equal(urgentNote({ outcome: 'delivered', mode: 'queue' }, false), '');
   assert.equal(urgentNote({ outcome: 'delivered', mode: 'steer' }, true), 'Sent as urgent');
   assert.equal(urgentNote({ outcome: 'delivered' }, false), "Sent as urgent: this machine can't queue it");
+});
+test('the sent row is marked with how the reply went: steer is urgent, anything waiting is normal', () => {
+  assert.equal(sentMark({ outcome: 'delivered', mode: 'steer', stage: 'queued' }), 'Urgent');
+  assert.equal(sentMark({ outcome: 'delivered', mode: 'steer' }), 'Urgent');
+  assert.equal(sentMark({ outcome: 'delivered' }), 'Urgent');
+  assert.equal(sentMark({ outcome: 'delivered', mode: 'queue' }), 'Normal');
+  assert.equal(sentMark({ outcome: 'delivered', stage: 'queued' }), 'Normal');
 });
