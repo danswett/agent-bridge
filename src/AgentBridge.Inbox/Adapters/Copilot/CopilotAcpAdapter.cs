@@ -116,7 +116,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // It holds prompts as our own turn does, and its questions bind to it. Never one while ours is writing or running.
     sealed record RuntimeTurn(string Id, DateTimeOffset Since) { public readonly List<Op> Steered = []; }
     RuntimeTurn? runtime;
-    string? pendingPrompt;
+    string? pendingPrompt, pendingSource; // a runtime turn's prompt and its sender (#9828)
     long runs;
     // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
     // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet
@@ -1103,7 +1103,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // #8303 HIAAC: a schedule made shows the prompt ran, so an error answering it never sends it again (that would make it twice).
             if (notice is { Fired: false } && (current ?? writing) is { } at) { at.Acted = true; }
             // A runtime turn's prompt comes only as this notification, before its turn_start (inbox-contract §11.1, #9600 review).
-            if (Text(p, "type") == "user.message" && writing is null && current is null && runtime is null) { pendingPrompt = Text(data, "content"); }
+            if (Text(p, "type") == "user.message" && writing is null && current is null && runtime is null) { (pendingPrompt, pendingSource) = (Text(data, "content"), Text(data, "source")); }
         }
         if (notice is not null) { Scheduled?.Invoke(notice); return; }
         lock (gate)
@@ -1113,8 +1113,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 case "assistant.turn_start" when runtime is null:
                     runtime = new($"acp-run-{++runs}", Clock());
-                    Transcript?.Begin(TurnKind.Scheduled, pendingPrompt);
-                    pendingPrompt = null;
+                    var (kind, from) = RuntimeSender(pendingSource);
+                    Transcript?.Begin(kind, pendingPrompt, from);
+                    (pendingPrompt, pendingSource) = (null, null);
                     Emit("turn-start", null, null, turnId: runtime.Id);
                     ArmSteer();
                     return;
@@ -1132,6 +1133,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Transcript?.Flush();
         _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
     }
+    // A runtime turn keeps its prompt's sender, as history reads it (CopilotParser.Source): a schedule's is Scheduled, a system notice (a shell's
+    // completion) a Notification, and an agent's or another's a User turn from them, never all Scheduled (#9828).
+    internal static (TurnKind Kind, UserMessageFrom? From) RuntimeSender(string? source) => source switch
+    {
+        "system" => (TurnKind.Notification, UserMessageFrom.Notification),
+        null or "" => (TurnKind.Scheduled, null),
+        _ when source.StartsWith("schedule-", StringComparison.Ordinal) => (TurnKind.Scheduled, null),
+        _ when source.StartsWith("agent-", StringComparison.Ordinal) => (TurnKind.User, UserMessageFrom.Agent),
+        "user" => (TurnKind.User, null),
+        _ => (TurnKind.User, UserMessageFrom.Other),
+    };
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
     // incarnation and the agent's request id, so a duplicate keeps its mapping, a replay after it was answered or closed never reopens it,
     // and the same native id in another session or incarnation never collides (§6). The request's toolCall may carry only its id
@@ -1144,10 +1156,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var options = p.TryGetProperty("options", out var o) && o.ValueKind == JsonValueKind.Array
             ? o.EnumerateArray().Select(x => (Id: Text(x, "optionId"), Name: Text(x, "name"), Kind: Text(x, "kind"))).ToArray() : [];
         var call = p.TryGetProperty("toolCall", out var tc) ? tc : default;
+        try { Request(id, method, p, session, options, call); }
+        finally { Transcript?.Flush(); }
+    }
+    void Request(JsonElement id, string method, JsonElement p, string session, (string? Id, string? Name, string? Kind)[] options, JsonElement call)
+    {
         lock (gate)
         {
             if (Held(session, Requested(id, method, p), Closed(id, form: false))) { return; }
             if (session != sessionId || lost) { return; }
+            // The turn waits on this request: chunks the throttle held back are served now, never stale for the whole wait (#9828).
+            Transcript?.Serve(session);
             // prompt-turn#cancellation: a request for a turn being cancelled is answered "cancelled", never opened to anyone. So is one past
             // the open-question cap: failing closed (the tool does not run) rather than evicting a question someone may be answering.
             // The question's identity includes its turn: a native id reused in a later turn is a different question, which no answer meant

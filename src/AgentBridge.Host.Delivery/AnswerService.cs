@@ -292,7 +292,8 @@ public sealed class AnswerService : ISessionAnswerer
         {
             if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
             if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
-            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (Whole(session, listed, request) is not { } question) { return Refused(WholeChanged); }
             if (question.Kind == QuestionKind.Approval && InboxApprovalRefusal(question, request, sender, confirmed) is { } unapproved) { return Refused(unapproved); }
             if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
@@ -632,7 +633,8 @@ public sealed class AnswerService : ISessionAnswerer
             var session = source.GetForDelivery(request.Id);
             trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
-            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (Whole(session, listed, request) is not { } question) { return Refused(WholeChanged); }
             var permission = session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Approval;
             if (permission && !options.CopilotRemoteApproval)
             {
@@ -671,6 +673,20 @@ public sealed class AnswerService : ISessionAnswerer
             return Failed(AnswerOutcome.Refused, $"answer {key.ToString()[..8]} to {Short(request.Id)} failed before typing", e);
         }
     }
+
+    // A question the listing's budget cut (SessionBudget.Fit) is answered as the whole one the person
+    // fetched (session.question, #1010) when the answer names that whole question's digest; whether
+    // it is answered at the machine stays as listed. One the machine itself cut stays truncated.
+    // A digest is checked against the whole question as asked now whether or not the listing is
+    // still cut, so one that names another question is refused (null), never ignored.
+    Question? Whole(Session session, Question listed, AnswerRequest request)
+    {
+        if (request.Whole is not { } digest) { return listed; }
+        if (source.GetUnbudgeted(session.Id)?.Question is not { Truncated: not true } whole || whole.Id != listed.Id || QuestionProtocol.Digest(whole) != digest) { return null; }
+        return listed.Truncated == true ? whole with { AnswerAtMachine = listed.AnswerAtMachine } : listed;
+    }
+
+    const string WholeChanged = "the question no longer reads as the whole one fetched; fetch it again";
 
     // Why a Copilot form held to be answered at the machine is held there, from its own schema:
     // the field, and what about it the keys cannot drive (CopilotFieldSchema), as typing it would
@@ -1791,11 +1807,12 @@ public sealed class AnswerService : ISessionAnswerer
         try
         {
             if (probe.Active() is { } active) { return Refused(active); }
-            if (source.Get(session.Id)?.Question is not { } listed || listed.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
+            if (source.Get(session.Id) is not { Question: { } listed } now || listed.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
             // The confirmation again, as things are now: a device approved no longer, or a policy
-            // changed, stops it here, before any key.
-            if (EscapedRefusal(listed, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
-            if (InputRefusal(listed, request) is { } unshown) { return Refused(unshown); }
+            // changed, stops it here, before any key. Of the whole question when it was answered as one.
+            if (Whole(now, listed, request) is not { } asked) { return Refused(WholeChanged); }
+            if (EscapedRefusal(asked, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            if (InputRefusal(asked, request) is { } unshown) { return Refused(unshown); }
             var state = CopilotPermissionTranscript.Before(transcript, requestId);
             if (!state.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (state.Request is not { } pending) { return Stale("Copilot is no longer asking for that permission"); }
@@ -1826,8 +1843,9 @@ public sealed class AnswerService : ISessionAnswerer
             (choice, problem) = CopilotPermissionScreen.Locate(rows, approve, pending.Probes, Crowd(pending, after));
             if (choice is null) { return Refused($"{problem}; answer at the machine"); }
             // The Input too, as it stands once the screen was read: the same question can carry a different one by now.
-            if (source.Get(session.Id)?.Question is not { } relisted || relisted.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
-            if (InputRefusal(relisted, request) is { } changed) { return Refused(changed); }
+            if (source.Get(session.Id) is not { Question: { } relisted } again || relisted.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
+            if (Whole(again, relisted, request) is not { } reasked) { return Refused(WholeChanged); }
+            if (InputRefusal(reasked, request) is { } changed) { return Refused(changed); }
             // The screen showing this request is what lets a key go; the order asked is only
             // how the card chose it. One asked after another still waiting is never typed into,
             // whatever the screen shows, since nothing says how Copilot orders them.

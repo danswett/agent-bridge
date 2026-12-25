@@ -137,6 +137,7 @@ if (command == "bundles")
 // Headless launch (L3c): the keeper the host spawns for a headless session; never run by a person.
 if (command == "keeper") { return await KeeperCommand.RunAsync(arguments, Identity.DefaultRoot, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "read") { return await InboxReadCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
+if (command == "inbox" && args.ElementAtOrDefault(1) == "wait") { return await InboxWaitCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
 if (command == "inbox" && arguments.ElementAtOrDefault(1) == "clear-ended")
 { return await InboxCommands.ClearEndedAsync(arguments, Identity.DefaultRoot, () => Refused("clear ended sessions' inbox rows"), Console.IsInputRedirected ? null : Console.In, Console.Out, Console.Error); }
 if (command == "inbox" && arguments.ElementAtOrDefault(1) is "show" or "spill" or "purge" or "ring")
@@ -505,6 +506,7 @@ switch (command)
         Console.Error.WriteLine("       " + StopCommands.Usage);
         Console.Error.WriteLine("       " + HeadlessCommands.Usage);
         Console.Error.WriteLine("       " + InboxCommands.Usage);
+        Console.Error.WriteLine("       " + InboxWaitCommand.Usage);
         Console.Error.WriteLine("       " + InboxCommands.ClearEndedUsage);
         Console.Error.WriteLine("       " + AgentBridge.Host.Shadow.ShadowCommand.Usage);
         Console.Error.WriteLine("       agent-bridge-host hooks status | hooks install|remove <copilot|claude|codex> [...] [--dry-run]");
@@ -649,7 +651,9 @@ async Task<int> ServeAsync(HostHandover handover)
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
     // Five-second samples for sessions or feeds; otherwise only the minute host-log cadence.
-    await using var load = HostLoadSampling.Create(settings, source, new AgentBridge.Host.Core.Load.SystemProcessTable(), relay: !localOnly);
+    // The R5 host health watch runs whenever the session watch does (push on), and reads the samples (#6579).
+    var hostWatch = settings.SessionWatch && settings.Push;
+    await using var load = HostLoadSampling.Create(settings, source, new AgentBridge.Host.Core.Load.SystemProcessTable(), relay: !localOnly, watch: hostWatch);
     var lastLoadLog = DateTimeOffset.MinValue;
     load.Sampled += report =>
     {
@@ -749,10 +753,16 @@ async Task<int> ServeAsync(HostHandover handover)
         SessionEnds.For(options), ownerRecords.Ended, () => DateTimeOffset.UtcNow);
     // A queued R3 is withdrawn once a delayed stop or clean exit explains the vanish.
     if (push is not null && watchOwners is not null) { push.MissingExplained = watchOwners.Ended; }
+    // R5 (#6579): host CPU, an update left pending and unconfirmed replies, in the same pass and the same digest. The update comes from the
+    // watch's own checks of the updater (set below, no Home Assistant); the replies are counted from ReplyService.Measured.
+    AgentBridge.Host.Core.Updates.UpdateChecks? updateChecks = null;
+    var receiveHealth = new ReceiveHealthCounters();
+    var hostHealth = new HostHealthNotices(() => load.Current, at => updateChecks?.Read(at), receiveHealth);
+    if (push is not null) { push.HostStillTrue = hostHealth.StillTrue; }
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = watchOwners is null ? new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished }
             : new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished, WatchRule.Idle, WatchRule.Missing } },
-        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners);
+        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners, host: hostHealth.Evaluate);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
     {
@@ -903,8 +913,16 @@ async Task<int> ServeAsync(HostHandover handover)
     if (OperatingSystem.IsWindows() && replies is ReplyService deafReplies)
     {
         var deaf = new DeafSessionWatch(source, Fenced(new WorkerInjector(log: Log)), stops, launcher, log: Log);
-        deafReplies.Measured = deaf.NoteReplyAsync;
+        deafReplies.Measured = (id, agent, working, typedAt, outcome) =>
+        {
+            receiveHealth.Note(DateTimeOffset.UtcNow, outcome);
+            return deaf.NoteReplyAsync(id, agent, working, typedAt, outcome);
+        };
         source.Changed += (_, change) => { if (change.Session is { } changed) { _ = deaf.NoteSessionAsync(changed); } };
+    }
+    else if (replies is ReplyService measured)
+    {
+        measured.Measured = (_, _, _, _, outcome) => { receiveHealth.Note(DateTimeOffset.UtcNow, outcome); return Task.CompletedTask; };
     }
     // Folder-trust questions answered by a person from their devices, where config.json allows it.
     var trustAnswers = new FolderTrustAnswers(identity.Key, launcher, Log) { Trust = trustedPeers };
@@ -932,12 +950,13 @@ async Task<int> ServeAsync(HostHandover handover)
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
             prepareStop: () => PrepareUpdateStop(null, default)));
+    if (hostUpdates is not null) { updateChecks = new(hostUpdates, Log); stop.Token.Register(updateChecks.Dispose); }
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
     await using var homeAssistant = HaRunning.Start(settings, identity.Folder, source, usageMonitor, haActive, IsDevBuild(), HostVersion(), Log,
         hostUpdates, drivers, haAuth, () => load.Current);
-    load.SetConsumerDemand((!localOnly && settings.LoadEnabled) || homeAssistant is not null);
+    load.SetConsumerDemand(HostLoadSampling.Demand(settings, !localOnly, homeAssistant is not null, hostWatch));
     // What takes answering, replying, ending and launching away while it runs (design G5).
     // Asked afresh by what acts on it (updates, the readiness checks, the app's status).
     string? ServeReadOnly() => ReadOnlyReason() ?? g5.Active();
