@@ -2,17 +2,16 @@ import { test, expect } from '@playwright/test';
 import { go } from '../nav.mjs';
 import { eachLook, openDemo, shoot } from './shoot.mjs';
 
-// The Launch page's states (#7717, part of #7716): what the PWA draws today, from the demo's fake
-// hosts, so a reviewer sees each state without a signed-in desktop or a real machine. These are
-// the baseline, named launch-current-*; each approved Launch slice (docs/design/ui.md, Launch)
-// adds its launch-target-* captures here as it lands, never before. Not drawn yet, because the
-// page has no such UX: the short form with More options, remembered per-machine choices, a
-// suggested Fleet name, offline machines in the picker with their reason, Allow all by default,
-// Account with credits, Role and May start agents. The cold-waiting capture is today's page
-// hiding the whole form until the machine answers, which the approved target changes. Captures,
-// not a pixel gate: nothing compares them. Nothing here reaches a real host, account or folder;
-// the demo's approved folders are strings in the page. The Windows app's states are not drawn: its
-// self-test pictures stay on the runner (CI publishes only their counts).
+// The Launch page's states (#7717, part of #7716), from the demo's fake hosts, so a reviewer sees
+// each state without a signed-in desktop or a real machine. launch-current-* are the baseline;
+// launch-approved-* are the approved Launch slices (docs/design/ui.md, Launch) that have landed:
+// the short form with More options closed and open (L11), an offline machine listed but not
+// pickable, with why (L7), and a launch that starts opening its session. Each later slice adds its
+// own here as it lands, never before. Not drawn yet: remembered per-machine choices, a suggested
+// Fleet name, Account with credits, Role and May start agents. Captures, not a pixel gate: nothing
+// compares them. Nothing here reaches a real host, account or folder; the demo's approved folders
+// are strings in the page. The Windows app draws its own in its self-test (docs/app-windows.md,
+// Launch gallery); those pictures stay on the runner (CI publishes only their counts).
 const RESUMABLE = '7d3c1a2e-5b6f-4c8d-9e0a-1b2c3d4e5f60';
 const STUDIO = '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d';
 const AWAY = '2b4e6f80-1a3c-4d5e-8f70-9a0b1c2d3e4f';
@@ -45,10 +44,10 @@ async function openLaunch(page, query = '') {
 
 // The whole panel, however tall: a phone's form runs past the window, so its fixed tab bar, which
 // would be drawn over the panel's foot, is hidden for the capture alone.
-async function take(page, state, theme, width) {
+async function take(page, state, theme, width, kind = 'current') {
   const nav = page.locator('#nav');
   await nav.evaluate((el) => { el.style.visibility = 'hidden'; });
-  await shoot(page, `launch-current-${state}`, theme, width, panel(page));
+  await shoot(page, `launch-${kind}-${state}`, theme, width, panel(page));
   await nav.evaluate((el) => { el.style.visibility = ''; });
 }
 
@@ -107,7 +106,7 @@ eachLook(test, 'Launch, no approved workspace', async ({ page, theme, width }) =
   await openDemo(page);
   await offer(page, { workspaces: [], resumable: [] });
   await go(page, 'launch');
-  await expect(panel(page).locator('.launch-note')).toContainText('No folder on Demo machine is approved');
+  await expect(panel(page).locator('.launch-note')).toContainText('No approved folders on Demo machine.');
   await take(page, 'no-workspace', theme, width);
 });
 
@@ -181,4 +180,39 @@ eachLook(test, 'Launch, not confirmed, then confirmed late', async ({ page, them
   await expect(page.locator(`.session-view[data-id="${LATE}"]`)).toBeVisible();
   expect(await launches(page)).toBe(1);
   await shoot(page, 'launch-current-confirmed-late', theme, width);
+});
+
+// The short form (L11, ui.md 6.15 rule 1) on a machine list with one offline (L7, rule 2): More
+// options closed, what in it differs from the defaults named beside it; then open, that line gone.
+// The offline machine is in the picker, not pickable, saying why (a closed select draws only the
+// one picked, so this is checked, not drawn).
+eachLook(test, 'Launch, approved: More options and an offline machine', async ({ page, theme, width }) => {
+  await openLaunch(page, '&machines=3&offline=1');
+  await settled(page);
+  const offline = field(page, 'machine').locator('option[disabled]');
+  await expect(offline).toHaveCount(1);
+  await expect(offline).toHaveText(/ — \S/);
+  const more = panel(page).locator('details.launch-more');
+  await more.evaluate((el) => { el.open = true; });
+  await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+  await more.evaluate((el) => { el.open = false; });
+  await expect(panel(page).locator('.launch-more-summary')).toContainText('Ask permission');
+  await take(page, 'more-closed', theme, width, 'approved');
+  await more.evaluate((el) => { el.open = true; });
+  await expect(panel(page).locator('.launch-more-summary')).toBeHidden();
+  await expect(field(page, 'permissions')).toBeVisible();
+  await take(page, 'more-open', theme, width, 'approved');
+});
+
+// A launch that starts opens its session (L11): the page drawn is the new session's.
+eachLook(test, 'Launch, approved: started opens the session', async ({ page, theme, width }) => {
+  await openLaunch(page);
+  await settled(page);
+  const before = await launches(page);
+  await field(page, 'prompt').fill('Add pagination.');
+  await press(page);
+  await expect(page.locator('.session-view:visible')).toHaveCount(1);
+  await expect(panel(page)).toBeHidden();
+  expect(await launches(page)).toBe(before + 1);
+  await shoot(page, 'launch-approved-started', theme, width);
 });

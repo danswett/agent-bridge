@@ -76,4 +76,29 @@ public sealed class SessionReaperSettingsTests
         var error = Assert.Throws<JsonException>(() => SessionReaperSettings.Read(document.RootElement));
         Assert.Equal("reaper.stalePolicy must be true or false", error.Message);
     }
+
+    [Theory]
+    [InlineData("{}", false, 10)]
+    [InlineData("""{"reaper":{"unresponsiveEvidence":true}}""", true, 10)]
+    [InlineData("""{"reaper":{"unresponsiveEvidence":false,"unresponsiveQuietMinutes":1}}""", false, 1)]
+    [InlineData("""{"reaper":{"unresponsiveQuietMinutes":1440}}""", false, 1440)]
+    public void Unresponsive_evidence_is_off_unless_enabled_with_a_ten_minute_default(string json, bool enabled, int quiet)
+    {
+        using var document = JsonDocument.Parse(json);
+        var settings = SessionReaperSettings.Read(document.RootElement);
+        Assert.Equal((enabled, quiet), (settings.UnresponsiveEvidence, settings.UnresponsiveQuietMinutes));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("1441")]
+    [InlineData("1.5")]
+    [InlineData("\"10\"")]
+    [InlineData("null")]
+    public void A_quiet_period_outside_whole_minutes_one_to_a_day_is_refused(string value)
+    {
+        using var document = JsonDocument.Parse("""{"reaper":{"unresponsiveQuietMinutes":""" + value + "}}");
+        var error = Assert.Throws<JsonException>(() => SessionReaperSettings.Read(document.RootElement));
+        Assert.Equal("reaper.unresponsiveQuietMinutes must be a whole number of minutes from 1 to 1440", error.Message);
+    }
 }

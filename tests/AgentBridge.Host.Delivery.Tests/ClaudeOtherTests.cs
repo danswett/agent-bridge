@@ -146,10 +146,11 @@ public class ClaudeOtherTests
     [Fact]
     public void Only_one_question_of_one_choice_takes_words_and_only_words_that_can_be_read_back()
     {
-        var (screen, _) = ClaudeOther.Read(Opened(), Colour);
-        Assert.Contains("several choices", ClaudeOther.Read(Opened(), Colour with { Multi = true }).Problem);
+        var screen = ClaudeOther.Read(Opened(), Colour).Screen! with { CodePage = new(437, 1) };
+        // A list of several choices is drawn with boxes ([ ] Red), so this screen is not it.
+        Assert.Contains("answer at the machine", ClaudeOther.Read(Opened(), Colour with { Multi = true }).Problem);
         Assert.Contains("by itself", ClaudeOther.Plan(new([Colour, new("Which size?", false, ["Small", "Large"])]), Own("violet"), screen!).Problem);
-        Assert.Contains("by itself", ClaudeOther.Plan(new([Colour with { Multi = true }]), Own("violet"), screen!).Problem);
+        Assert.Contains("no answer of your own", ClaudeOther.Plan(new([Colour with { Multi = true }]), Own("violet"), screen!).Problem);
         Assert.Contains("empty", ClaudeOther.Plan(new([Colour]), Own(" \t\r\n "), screen!).Problem);
         Assert.Contains("no answer of your own", ClaudeOther.Plan(new([Colour]), Own("violet", "Another question?"), screen!).Problem);
         Assert.Contains("longer than 64", ClaudeOther.Plan(new([Colour]), Own(new string('x', ClaudeOther.MaxWords + 1)), screen!).Problem);
@@ -196,4 +197,161 @@ public class ClaudeOtherTests
         // An option's own text given as words is still typed as words: the record is the same either way.
         Assert.Equal("Red", ClaudeOther.Plan(new([Colour]), Own("Red"), screen!).Plan!.Fields[0].Answer);
     }
+
+    // #42: a list of several choices, as walk C read it from a live Claude Code 2.1.351 (issue #42, 120x45).
+    const string Pets = "Pick pets";
+    static readonly ClaudeField PetsField = new(Pets, true, ["Cat", "Dog"]);
+
+    static List<string> Listed() =>
+    [
+        Rule,
+        "  Ask · Pets",
+        "",
+        "  " + Pets,
+        "  > 1. [ ] Cat",
+        "         Independent, low-maintenance",
+        "    2. [ ] Dog",
+        "         Social, needs walks",
+        "    3. [ ] Type something else",
+        "       Submit",
+        "",
+        "  ↑/↓ to navigate · space to toggle · esc to cancel",
+        "",
+    ];
+
+    static List<string> Listed(Action<List<string>> change) { var rows = Listed(); change(rows); return rows; }
+
+    static AnswerRequest Picked(params object[] items) => new()
+    {
+        Id = "s1", Request = Guid.NewGuid().ToString("D"), Question = "toolu_1",
+        Fields = new Dictionary<string, JsonElement> { [Pets] = JsonSerializer.SerializeToElement(items) },
+    };
+
+    const string OnOther = "  ↑/↓ to navigate · enter to confirm · ctrl+g to edit in Notepad · esc to cancel";
+
+    [Fact]
+    public void A_list_of_several_choices_ticks_its_options_then_takes_the_words_then_submits_each_step_held_to_its_row()
+    {
+        Assert.True(ClaudeOther.Asked(new([PetsField]), Picked("Dog", new { other = "a goldfish" })));
+        Assert.False(ClaudeOther.Asked(new([PetsField]), Picked("Dog")));
+        var (screen, problem) = ClaudeOther.Read(Listed(), PetsField);
+        Assert.Null(problem);
+        Assert.Equal([4, 6], screen!.OptionRows);
+        Assert.Equal((8, 9, 11), (screen.OtherRow, screen.SubmitRow, screen.FooterRow));
+
+        var (plan, refused) = ClaudeOther.Plan(new([PetsField]), Picked(new { other = "a goldfish" }, "Dog"), screen);
+        Assert.Null(refused);
+        Assert.True(plan!.SubmitsDirectly);
+        // Claude's record: ticked labels in list order, then the words.
+        Assert.Equal([(Pets, "Dog, a goldfish")], plan.Fields);
+        Assert.Equal([KeyPlan.Down, " ", KeyPlan.Down, "a goldfish", "", ""], plan.Keys.Sends.Select(s => s.Text));
+        static bool Holds(KeySend send, List<string> rows) =>
+            (send.Expect ?? []).All(e => e.Row < rows.Count && rows[e.Row].TrimEnd(' ') == e.Text) && (send.Checks ?? []).All(c => c.Passes(rows));
+        var s = plan.Keys.Sends;
+        var onDog = Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "  > 2. [ ] Dog"; });
+        var dogTicked = Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "  > 2. [√] Dog"; });
+        var onOther = Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "  > 3. [ ] Type something else"; r[11] = OnOther; });
+        var typed = Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "  > 3. [√] a goldfish"; r[11] = OnOther; });
+        var onSubmit = Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; });
+        Assert.True(Holds(s[0], Listed()));
+        Assert.True(Holds(s[1], onDog));
+        Assert.False(Holds(s[1], dogTicked));
+        Assert.True(Holds(s[2], dogTicked));
+        Assert.False(Holds(s[2], onDog));
+        Assert.True(Holds(s[3], onOther));
+        Assert.False(Holds(s[3], Listed(r => { r[8] = "  > 3. [ ] Type something else"; })));
+        Assert.True(Holds(s[4], typed));
+        Assert.False(Holds(s[4], Listed(r => { r[8] = "  > 3. [√] a goldfis"; r[11] = OnOther; })));
+        Assert.True(Holds(s[5], onSubmit));
+        Assert.False(Holds(s[5], typed));
+        // #9102 review, Q16: Enter on Submit sends whatever is ticked then, so a tick or the words changed at the machine in
+        // the gap since they were typed hold it back.
+        Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [√] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [ ] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfis"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.DoesNotContain("goldfish", plan.Keys.Describe());
+    }
+
+    [Fact]
+    public void A_list_of_several_choices_takes_words_alone_and_refuses_words_its_record_could_not_tell_apart()
+    {
+        var (screen, _) = ClaudeOther.Read(Listed(), PetsField);
+        var (plan, _) = ClaudeOther.Plan(new([PetsField]), Picked(new { other = "a goldfish" }), screen!);
+        Assert.Equal([(Pets, "a goldfish")], plan!.Fields);
+        Assert.Equal([KeyPlan.Down, KeyPlan.Down, "a goldfish", "", ""], plan.Keys.Sends.Select(s => s.Text));
+        Assert.Equal((Pets, "Cat, Dog, fish"), ClaudeOther.Expected(new([PetsField]), Picked("Dog", "Cat", new { other = "fish" }))!.Fields[0]);
+        Assert.Contains("comma", ClaudeOther.Plan(new([PetsField]), Picked(new { other = "fish, birds" }), screen!).Problem);
+        Assert.Contains("reads as one of the options", ClaudeOther.Plan(new([PetsField]), Picked("Cat", new { other = "Dog" }), screen!).Problem);
+        Assert.Contains("only one", ClaudeOther.Plan(new([PetsField]), Picked(new { other = "fish" }, new { other = "bird" }), screen!).Problem);
+        Assert.Contains("not one of the choices", ClaudeOther.Plan(new([PetsField]), Picked("Hamster", new { other = "fish" }), screen!).Problem);
+        // #8063 holds for a list of several choices too: its words are typed on the same kind of row.
+        Assert.Contains("East Asian", ClaudeOther.Plan(new([PetsField]), Picked(new { other = "café" }), screen! with { CodePage = new(932, 2) }).Problem);
+        Assert.Null(ClaudeOther.Plan(new([PetsField]), Picked(new { other = "a goldfish" }), screen! with { CodePage = new(932, 2) }).Problem);
+        // A label holding a comma makes the record ambiguous, as it does for ticks alone.
+        var commas = new ClaudeField(Pets, true, ["Cat, small", "Dog"]);
+        Assert.Contains(Pets, ClaudeOther.Expected(new([commas]), Picked("Dog", new { other = "fish" }))!.Ambiguous!);
+    }
+
+    public static TheoryData<string, Action<List<string>>> UnrecognisedList => new()
+    {
+        { "an option is already ticked", r => r[6] = "    2. [√] Dog" },
+        { "there is no Submit row", r => r.RemoveAt(9) },
+        { "Submit is selected", r => r[9] = "  >    Submit" },
+        { "the footer does not toggle", r => r[11] = "  ↑/↓ to navigate · enter to select · esc to cancel" },
+        { "the options have no boxes", r => { r[4] = "  > 1. Cat"; r[6] = "    2. Dog"; } },
+    };
+
+    [Theory, MemberData(nameof(UnrecognisedList))]
+    public void A_list_of_several_choices_not_as_captured_is_never_typed_into(string what, Action<List<string>> change)
+    {
+        var (screen, problem) = ClaudeOther.Read(Listed(change), PetsField);
+        Assert.True(screen is null && problem is not null, what);
+    }
+
+    // #8063: a console in an East Asian code page may draw an East Asian Ambiguous character (much of the Latin, Greek and
+    // Cyrillic admitted above, and the dashes and quotes) two cells wide. There only printable ASCII is admitted, the rest
+    // refused before any key; in a Western or UTF-8 console, or one whose code page is not known, the words are admitted as
+    // before (an unknown page is not refused: the read-back still stops a wrong submit there, Eng R7b on the design).
+    [Theory]
+    [InlineData(932, 2)]
+    [InlineData(936, 2)]
+    [InlineData(949, 2)]
+    [InlineData(950, 2)]
+    [InlineData(1361, 2)]
+    [InlineData(932, 1)]
+    public void In_an_East_Asian_code_page_only_printable_ASCII_is_typed_and_the_rest_is_refused_before_any_key(int page, int maxCharSize)
+    {
+        var read = ClaudeOther.Read(Opened(), Colour).Screen!;
+        var screen = read with { CodePage = new(page, maxCharSize) };
+        {
+            foreach (var ambiguous in new[] { "café", "Ω", "синий", "it’s", "a – b", "5 €", "°", "×" })
+            {
+                var (plan, problem) = ClaudeOther.Plan(new([Colour]), Own(ambiguous), screen!);
+                Assert.Null(plan);
+                Assert.Contains("East Asian", problem);
+                Assert.Contains("answer at the machine", problem);
+            }
+            Assert.Equal("navy blue, #2 (dark)", ClaudeOther.Plan(new([Colour]), Own("navy blue, #2 (dark)"), screen!).Plan!.Fields[0].Answer);
+        }
+        foreach (var western in new ConsoleCodePage?[] { new(437, 1), new(1252, 1), new(65001, 4), null })
+        {
+            Assert.Null(ClaudeOther.Plan(new([Colour]), Own("café Ω синий it’s – 5 €"), read with { CodePage = western }).Problem);
+        }
+    }
+
+    // The worker's line, after the rows: taken only when it is exactly "codepage <page> <max char size>"; anything else is no
+    // code page, and so not known.
+    [Theory]
+    [InlineData("codepage 437 1", 437, 1)]
+    [InlineData("codepage 65001 4", 65001, 4)]
+    [InlineData("codepage 932 2", 932, 2)]
+    [InlineData("codepage 437", null, null)]
+    [InlineData("codepage 437 1 x", null, null)]
+    [InlineData("codepage -437 1", null, null)]
+    [InlineData("codepage 0 1", null, null)]
+    [InlineData("codepage 437 0", null, null)]
+    [InlineData("codepage x 1", null, null)]
+    [InlineData("codepage  437 1", null, null)]
+    public void The_workers_code_page_line_is_taken_only_when_it_is_well_formed(string line, int? page, int? maxCharSize) =>
+        Assert.Equal(page is null ? null : new ConsoleCodePage(page.Value, maxCharSize!.Value), ConsoleCodePage.Parse(line));
 }

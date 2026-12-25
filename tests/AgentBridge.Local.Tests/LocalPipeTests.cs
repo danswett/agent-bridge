@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Principal;
 using System.Text.Json;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -291,15 +292,38 @@ public sealed class LocalPipeTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task The_client_lets_the_host_identify_it_but_not_impersonate_it()
+    {
+        // An elevated client reaches a same-user medium host (#9085), so its token must not be usable there.
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var server = new System.IO.Pipes.NamedPipeServerStream(Endpoint.Address, System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+        var accepted = server.WaitForConnectionAsync();
+        await using var stream = await LocalClient.ConnectStreamAsync(Endpoint, Patience);
+        await accepted.WaitAsync(Patience);
+
+        // Reading anything first lets ImpersonateNamedPipeClient succeed on Windows.
+        // The pipe is unbuffered, so the read must be pending before the write completes.
+        var read = server.ReadAsync(new byte[1]).AsTask();
+        await stream.WriteAsync(new byte[] { 1 }).AsTask().WaitAsync(Patience);
+        Assert.Equal(1, await read.WaitAsync(Patience));
+        var level = TokenImpersonationLevel.None;
+        await Task.Run(() => server.RunAsClient(() => { if (OperatingSystem.IsWindows()) { level = WindowsIdentity.GetCurrent(TokenAccessLevels.Query).ImpersonationLevel; } })).WaitAsync(Patience);
+
+        Assert.Equal(TokenImpersonationLevel.Identification, level);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task A_refused_process_is_told_why_when_it_says_hello()
     {
         var server = Serve(Echo);
-        server.Check = _ => "the host serves only the user it runs as";
+        server.Check = _ => new PeerRefusal(PeerRefusal.ElevationMismatch, "this process runs as administrator and the host does not");
         var ch = await ConnectAsync();
 
         var refused = await Assert.ThrowsAsync<LocalRefusedException>(() => ch.HelloAsync());
 
-        Assert.Equal("the host serves only the user it runs as", refused.Message);
+        Assert.Equal("this process runs as administrator and the host does not", refused.Message);
+        Assert.Equal(PeerRefusal.ElevationMismatch, refused.Code);
         await ch.Closed.WaitAsync(Patience);
     }
 
@@ -309,7 +333,7 @@ public sealed class LocalPipeTests : IAsyncDisposable
     {
         var called = false;
         var server = Serve((_, _, _) => { called = true; return Task.FromResult<object?>(new { runQueueAvg = 0 }); });
-        server.Check = _ => PeerPolicy.Refusal(new PipePeer(0, null, null, null), "fixture-user", false);
+        server.Check = _ => PeerPolicy.Refuse(new PipePeer(0, null, null, null), "fixture-user", false);
         var ch = await ConnectAsync();
         var response = await ch.RequestAsync("load.get", new { });
         Assert.False(response.GetProperty("ok").GetBoolean());
@@ -448,25 +472,54 @@ public sealed class PeerPolicyTests
 
     [Fact]
     public void The_same_user_at_the_same_elevation_is_let_in() =>
-        Assert.Null(PeerPolicy.Refusal(new PipePeer(10, Me, false, "AgentBridge"), Me, selfElevated: false));
+        Assert.Null(PeerPolicy.Refuse(new PipePeer(10, Me, false, "AgentBridge"), Me, selfElevated: false));
 
     [Fact]
     public void Another_user_is_refused() =>
-        Assert.Equal("the host serves only the user it runs as", PeerPolicy.Refusal(new PipePeer(10, "S-1-5-21-1-2-3-1002", false, "x"), Me, false));
+        Assert.Equal(new PeerRefusal(PeerRefusal.OtherUser, "the host serves only the user it runs as"), PeerPolicy.Refuse(new PipePeer(10, "S-1-5-21-1-2-3-1002", false, "x"), Me, false));
+
+    // #9085: an elevated CLI (agent-bridge-host send from an admin shell) is the same user, so an
+    // unelevated host serves it.
+    [Fact]
+    public void The_same_user_elevated_is_let_in_by_an_unelevated_host() =>
+        Assert.Null(PeerPolicy.Refuse(new PipePeer(10, Me, true, "x"), Me, selfElevated: false));
 
     [Fact]
-    public void An_elevated_app_is_refused_by_an_unelevated_host_and_told_to_run_normally() =>
-        Assert.Contains("app is running as administrator", PeerPolicy.Refusal(new PipePeer(10, Me, true, "x"), Me, selfElevated: false));
-
-    [Fact]
-    public void An_unelevated_app_is_refused_by_an_elevated_host() =>
-        Assert.Contains("host is running as administrator", PeerPolicy.Refusal(new PipePeer(10, Me, false, "x"), Me, selfElevated: true));
+    public void An_unelevated_process_is_refused_by_an_elevated_host_with_a_typed_code()
+    {
+        var refusal = PeerPolicy.Refuse(new PipePeer(10, Me, false, "x"), Me, selfElevated: true)!;
+        Assert.Equal(PeerRefusal.ElevationMismatch, refusal.Code);
+        Assert.Contains("the host runs as administrator and this process does not", refusal.Reason);
+    }
 
     [Fact]
     public void A_process_the_host_cannot_identify_is_refused() =>
-        Assert.Equal("the host could not verify the connecting process", PeerPolicy.Refusal(new PipePeer(10, null, null, null), Me, false));
+        Assert.Equal(new PeerRefusal(PeerRefusal.Unverified, "the host could not verify the connecting process"), PeerPolicy.Refuse(new PipePeer(10, null, null, null), Me, false));
 
-}
+    // The client's check: the pipe's server must run as this user, at any elevation.
+    [Fact]
+    public void A_pipe_served_by_this_user_is_talked_to() =>
+        Assert.Null(PeerPolicy.RefuseServer(Me, Me));
+
+    [Fact]
+    public void A_pipe_served_by_another_user_is_a_pipe_owner_refusal() =>
+        Assert.Equal(PeerRefusal.PipeOwner, PeerPolicy.RefuseServer("S-1-5-21-1-2-3-1002", Me)!.Code);
+
+    [Fact]
+    public void A_pipe_whose_server_cannot_be_read_is_a_pipe_owner_refusal() =>
+        Assert.Equal(PeerRefusal.PipeOwner, PeerPolicy.RefuseServer(null, Me)!.Code);
+
+    // An access-list refusal at the connect: another user's pipe, or an unelevated process
+    // reaching an elevated host.
+    [Fact]
+    public void A_pipe_owned_by_another_token_owner_is_a_typed_refusal_naming_elevation()
+    {
+        var refused = LocalClient.PipeOwnerRefusal(new UnauthorizedAccessException("Access to the path is denied."));
+        Assert.Equal(PeerRefusal.PipeOwner, refused.Code);
+        Assert.Contains("administrator", refused.Message);
+        Assert.Contains("another user", refused.Message);
+        Assert.DoesNotContain("app", refused.Message);
+    }}
 
 // Ancestry from a whole-process table, as macOS's ps gives it (and Windows' snapshot feeds the
 // same walk), without depending on what really runs the tests.
@@ -546,6 +599,39 @@ public sealed class ProcessAncestryTests
         var chain = ProcessChain.Walk(58968, table);
         Assert.True(chain.Complete);
         Assert.Equal([58968, 64128, 69052, 3112, 1624, 1480, 1396], chain.Processes.Select(p => p.Id));
+    }
+
+    [Fact]
+    public void A_process_whose_agent_parent_has_gone_or_whose_parent_id_was_reused_reads_as_complete_and_agent_free_unless_the_session_variable_says_otherwise()
+    {
+        // The accepted residual of #8488: a lost parent ends the walk at its natural end, so a
+        // detached child of an agent looks like one started from nothing. Only the session
+        // variable, which survives detaching, still finds it.
+        var t = new DateTimeOffset(2026, 12, 16, 10, 0, 0, TimeSpan.Zero);
+        var table = new Dictionary<int, ProcessChain.Listed>
+        {
+            [10] = new(1, t, "copilot.exe"),
+            [11] = new(10, t.AddMinutes(1), "pwsh.exe"),
+            [12] = new(11, t.AddMinutes(2), "AgentBridge.exe"),
+            [20] = new(19, t.AddMinutes(3), "AgentBridge.exe"),
+            [30] = new(31, t.AddMinutes(4), "AgentBridge.exe"),
+            [31] = new(10, t.AddMinutes(5), "explorer.exe"),
+        };
+        var agents = () => (IReadOnlyList<KnownProcess>)[new KnownProcess(10, t, "the copilot session 1a2b3c4d")];
+
+        Assert.Equal("inside the copilot session 1a2b3c4d (pid 10)", AgentAncestry.Inside(null, ProcessChain.Walk(12, table), agents));
+
+        var orphan = ProcessChain.Walk(20, table);
+        Assert.True(orphan.Complete);
+        Assert.Equal([20], orphan.Processes.Select(p => p.Id));
+        Assert.Null(AgentAncestry.Inside(null, orphan, agents));
+        Assert.StartsWith("inside a session", AgentAncestry.Inside("5b0e", orphan, agents));
+
+        // 31 now holds the id the agent's child had, but started after 30, so the walk stops at 30.
+        var reused = ProcessChain.Walk(30, table);
+        Assert.True(reused.Complete);
+        Assert.Equal([30], reused.Processes.Select(p => p.Id));
+        Assert.Null(AgentAncestry.Inside(null, reused, agents));
     }
 }
 

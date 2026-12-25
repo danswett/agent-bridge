@@ -125,7 +125,7 @@ internal sealed partial class MailboxStore
         lock (sessions.GetOrAdd(item.Target, _ => new()))
         lock (store)
         {
-            var same = journal.SameOffer(item, senderClass);
+            var same = journal.SameOffer(item, senderClass, live: true);
             if (same == true) { return MailboxAdmission.Known; }
             // Damaged history names its own reason (#5895): a held UUID, or an agent or system offer to an
             // unrepaired session. Owner words are admitted; the disk floor and caps still bound them.

@@ -76,8 +76,9 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
     // also lost `effect`'s paste anchor, so its Enter takes the paste's fresh final-effect proof, which anchors any later key.
     public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
     {
-        if (AgentBound(session) is not null || Bound(session) is not (_, { } p)) { return false; }
-        if (recovered is { } ring ? ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks
+        if (AgentBound(session) is not null) { return AgentReenterOwn(session, text, enter); }
+        if (Bound(session) is not (_, { } p)) { return false; }
+        if (recovered is { } ring ? !p.Is(ring.Pid, ring.StartedAt)
             : !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
         var sent = Submit(session, p, text, enter, recovery: true, anchor: recovered is not null);
         if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }

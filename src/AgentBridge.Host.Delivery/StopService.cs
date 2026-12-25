@@ -158,13 +158,16 @@ public sealed partial class StopService : ISessionStopper
     // Whether this host's launch record shows an agent started the session (LaunchService.IsAgentLaunched). Set once the launcher exists.
     public Func<string, bool>? AgentLaunched { get; set; }
 
+    // Told the exact process (pid, start) of every session this host ended, whoever asked, so the watch can tell a host end from a vanish (#6584).
+    public Action<string, int, DateTimeOffset>? SessionEnded { get; set; }
+
     public Task<StopResult> StopAsync(StopRequest request, CancellationToken cancellationToken = default)
         => StopAuditedAsync(request, null, cancellationToken);
 
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
         Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null, bool force = false, bool agentEnd = false)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null, bool force = false, bool agentEnd = false, bool byRecord = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
@@ -172,7 +175,7 @@ public sealed partial class StopService : ISessionStopper
         // force (an agent's fleet end that its rule allowed, owner Dec 15): a session that is not idle is ended without confirmation and
         // without typing into it, as one asking is. Never with a person's confirmation or a recovery.
         if (force && (personConfirmation || fleetRecovery)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd), result =>
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd, byRecord), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -182,7 +185,7 @@ public sealed partial class StopService : ISessionStopper
     }
 
     async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false, bool byRecord = false)
     {
         Session session;
         int processId;
@@ -246,7 +249,7 @@ public sealed partial class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd, byRecord); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -258,6 +261,8 @@ public sealed partial class StopService : ISessionStopper
         // really is again if it is still there.
         if (result.Outcome == StopOutcome.Ended)
         {
+            try { SessionEnded?.Invoke(session.Id, processId, startedAt); }
+            catch (Exception e) { log($"end of {Short(session.Id)}: telling the watch failed ({e.GetType().Name})"); }
             try { await source.RefreshAsync(); }
             catch (Exception) { }
         }
@@ -284,7 +289,7 @@ public sealed partial class StopService : ISessionStopper
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false, bool byRecord = false)
     {
         StopResult? CheckAgent(bool rootExited = false, bool authorizeDispatch = true)
         {
@@ -293,9 +298,12 @@ public sealed partial class StopService : ISessionStopper
             if (probe.Active() is { } changed) { return Refused(changed); }
             var row = source.GetForStop(session.Id);
             var current = row ?? (rootExited ? session : null);
+            // An end by the record (#9129), a recovery of a hung or errored session included, is not held back by a discovery hold:
+            // its process is checked below, and a recovery still has to be Recoverable. Only byRecord (the provenance) exempts it;
+            // agentEnd alone, a direct end not by the record, stays held (#9141 review).
             // A saved session's lane error is a cached copy: once the row has left discovery,
             // only Error or NotResponding attention can still back recovery of its tree.
-            if (source.Held is not null || current is null
+            if (source.Held is not null && !byRecord || current is null
                 || !force && !agentEnd && (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
             if (Hold(current, force, agentEnd, () => ConfirmationHint(current, unaged: true, recovery: fleetRecovery)) is not null) { return new(StopOutcome.Confirm, "person-required"); }

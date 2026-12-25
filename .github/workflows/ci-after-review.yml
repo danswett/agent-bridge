@@ -1,0 +1,113 @@
+name: CI after review
+
+# Test after review (owner order; quality/README.md §4.1). With the repository variable AB_CI_TEST_AFTER_REVIEW
+# true, CI on a ready same-repo pull request runs only the fast ring until both review receipts
+# (independent-review and independent-review-2, success) are on its head (ci.yml, receipts step). When the second
+# lands, this re-runs that head's latest CI run whole: attempt 2 plans again, sees both receipts and runs the full
+# ring, whose quality-gate is the required check. A run still going is cancelled first (bounded wait).
+# Two wakeups, one decision: the second receipt's status event, and the finish of the head's CI run (workflow_run).
+# The finish is the durable one: a plan or cancel still going when the status wakeup's bounded wait runs out is
+# promoted when that run finishes, because a run that finishes always fires workflow_run, while no further
+# status event is owed once both receipts are in.
+# Idempotent: it acts only on the run's current attempt, and only when that attempt's plan chose the fast ring for
+# want of the receipts; a run already re-run, or already planning the full ring, is left alone.
+# Stale heads: just before it cancels and again just before it re-runs, it checks that the pull request is still
+# open and ready, its head is still this commit and the run is still on the same attempt; a push in between (A to B)
+# leaves A's run alone, so its re-run can't take CI's per-pull-request concurrency group from B's run.
+#
+# A status or workflow_run event runs main's copy of this workflow, never the pull request's; it reads the pull request
+# only through the API, never checks out or runs its code, and its token can only re-run or cancel workflow runs.
+
+on:
+  status:
+  # Runs main's copy only; reads the pull request through the API and never checks out its code (header above).
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: >-
+      vars.AB_CI_TEST_AFTER_REVIEW == 'true' && (
+      (github.event_name == 'status' && github.event.state == 'success' && (github.event.context == 'independent-review' || github.event.context == 'independent-review-2'))
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # cancel and re-run the CI run
+      statuses: read # the head's review receipts
+      pull-requests: read # the open pull request whose head this is
+      contents: read
+    concurrency:
+      group: ci-after-review-${{ github.event.sha || github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Re-run the head's fast-ring CI whole once both receipts are on it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.sha || github.event.workflow_run.head_sha }}
+          # Set only on a CI run's finish: that run, and the attempt that finished.
+          FINISHED_RUN: ${{ github.event.workflow_run.id }}
+          FINISHED_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a commit sha: $SHA"; exit 1; }
+          receipts() {
+            gh api "repos/$REPO/commits/$SHA/status?per_page=100" --jq '[.statuses[] | select((.context == "independent-review" or .context == "independent-review-2") and .state == "success") | .context] | unique | length'
+          }
+          head_pr() {
+            gh api "repos/$REPO/commits/$SHA/pulls" --jq "[.[] | select(.state == \"open\" and .draft == false and .base.ref == \"main\" and .head.sha == \"$SHA\" and .head.repo.full_name == \"$REPO\") | .number] | first // empty"
+          }
+          n=$(receipts)
+          if [ "$n" != "2" ]; then echo "$n of the two review receipts are on $SHA; nothing to do."; exit 0; fi
+          pr=$(head_pr)
+          if [ -z "$pr" ]; then echo "No open ready same-repo pull request into main has $SHA as its head; nothing to do."; exit 0; fi
+          if [ -n "$FINISHED_RUN" ]; then
+            run=$FINISHED_RUN
+          else
+            run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
+          fi
+          if ! [[ "$run" =~ ^[0-9]+$ ]]; then echo "No CI run of #$pr's head yet; its plan will see both receipts."; exit 0; fi
+          read -r attempt run_sha < <(gh api "repos/$REPO/actions/runs/$run" --jq '"\(.run_attempt) \(.head_sha)"')
+          if [ "$run_sha" != "$SHA" ]; then echo "Run $run is of $run_sha, not $SHA; nothing to do."; exit 0; fi
+          if [ -n "$FINISHED_ATTEMPT" ] && [ "$FINISHED_ATTEMPT" != "$attempt" ]; then
+            echo "Run $run is on attempt $attempt, past the attempt $FINISHED_ATTEMPT that finished; the newer attempt's finish decides."; exit 0
+          fi
+          # This attempt's own jobs (a re-run of failed jobs lists the plan it carried over), so a later attempt's
+          # fresh plan is never mistaken for this one's.
+          plan() {
+            gh api --paginate "repos/$REPO/actions/runs/$run/attempts/$attempt/jobs?per_page=100" \
+              --jq '.jobs[] | select(.name == "plan") | "\(.status) \([.steps[]? | select(.name == "Fast ring until both review receipts land") | .conclusion] | first // "none")"'
+          }
+          # Still the head's pull request, still this commit, still this attempt: otherwise leave the run alone.
+          current() {
+            [ "$(head_pr)" = "$pr" ] && [ "$(gh api "repos/$REPO/actions/runs/$run" --jq .run_attempt)" = "$attempt" ]
+          }
+          state=$(plan)
+          for _ in $(seq 18); do
+            [[ "$state" == completed* ]] && break
+            sleep 10
+            state=$(plan)
+          done
+          if [[ "$state" != completed* ]]; then
+            echo "::notice::Run $run's plan hasn't finished within 3 minutes; the run's own finish will promote it."; exit 0
+          fi
+          if [ "$state" != "completed success" ]; then echo "Run $run of #$pr already plans the full ring ($state); nothing to do."; exit 0; fi
+          current || { echo "#$pr's head or run $run's attempt moved on; leaving run $run alone."; exit 0; }
+          if [ "$(gh run view "$run" -R "$REPO" --json status --jq .status)" != "completed" ]; then
+            gh run cancel "$run" -R "$REPO" || true
+            for _ in $(seq 18); do
+              [ "$(gh run view "$run" -R "$REPO" --json status --jq .status)" = "completed" ] && break
+              sleep 10
+            done
+            if [ "$(gh run view "$run" -R "$REPO" --json status --jq .status)" != "completed" ]; then
+              echo "::notice::Run $run is still cancelling after 3 minutes; its finish will promote it."; exit 0
+            fi
+          fi
+          current || { echo "#$pr's head or run $run's attempt moved on; leaving run $run alone."; exit 0; }
+          gh run rerun "$run" -R "$REPO"
+          echo "Re-ran CI run $run of #$pr in full: both review receipts are on $SHA."

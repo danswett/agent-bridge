@@ -14,29 +14,46 @@ internal static class GateLaunchAudit
     internal static async Task<LaunchResult> LaunchAsync(ISessionLauncher launcher, LaunchRequest request, string peer,
         AgentAuditLog audit, GateLaunchIngress ingress, CancellationToken ct = default, bool fleet = false, Func<string?>? refusal = null,
         Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null,
-        string[]? chain = null)
+        string[]? chain = null, bool recoverOnly = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return Refused("request must be a UUID"); }
+        // #9431: recovery only reads an existing audited launch back; without one it says unknown and never launches.
+        LaunchResult Unknown() => new(LaunchOutcome.Unconfirmed, "whether this request started is not known");
         Task<LaunchResult> Unaudited() => dispatch is null ? launcher.LaunchAsync(request, peer, ct) : launcher.LaunchAsync(request, peer, dispatch, ct);
+        // Owner (Dec 14): an ungranted (Phase 1) agent launch is never refused for the host's own bookkeeping. Its own launch request record
+        // already fences a repeat of the id, so an audit that cannot be read or written is logged and the launch goes ahead through the same
+        // audited launcher call (start-turn recheck and worker record kept). A grant's launch still needs its evidence.
+        var phase1 = ingress.Grant == Ungranted && !fleet;
+        void Unrecorded(string stage) => audit.Say($"agent launch unaudited: stage={stage} request={id:D}; launched without its audit row");
+        AuditCommands.Row[] matching = [];
+        AuditCommands.Row? first = null;
         // Owner decision (b): an HA launch is still started when its audit cannot be written or read; the failure is recorded and counted.
         if (!audit.Bootstrap())
         {
-            if (ingress.Path != "legacy-ha") { return Refused("the launch audit could not establish its existing evidence"); }
-            audit.RecordUnauditedHa("launch", id.ToString());
-            return await Unaudited();
+            if (recoverOnly) { return Unknown(); }
+            if (phase1) { Unrecorded("bootstrap"); }
+            else if (ingress.Path != "legacy-ha") { return Refused("the launch audit could not establish its existing evidence"); }
+            else { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
         }
-        long retained = 0;
-        var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (floor, _) => retained = floor);
-        var matching = rows.Where(r => r.Action == "session.launch" && r.Request == id.ToString()).ToArray();
-        var first = matching.FirstOrDefault();
-        var report = GateAuditProjection.Project(rows, complete, first?.Gate?.Run ?? ingress.Run?.Run ?? Guid.Empty, first?.Gate?.Operation,
-            retainedThrough: retained);
-        if (!complete || (first is not null && report.Invalidated) || report.IncompleteReasons.Contains("sequence-break")
-            || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
+        else
         {
-            if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
-            return Refused("the launch audit is incomplete; check for an existing launch at the machine");
+            long retained = 0;
+            var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (floor, _) => retained = floor);
+            matching = rows.Where(r => r.Action == "session.launch" && r.Request == id.ToString()).ToArray();
+            first = matching.FirstOrDefault();
+            var report = GateAuditProjection.Project(rows, complete, first?.Gate?.Run ?? ingress.Run?.Run ?? Guid.Empty, first?.Gate?.Operation,
+                retainedThrough: retained);
+            if (!complete || (first is not null && report.Invalidated) || report.IncompleteReasons.Contains("sequence-break")
+                || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
+            {
+                if (recoverOnly) { return Unknown(); }
+                if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
+                // A row already naming this id can't be told from a launch that started, so that one still refuses.
+                if (!phase1 || first is not null) { return Refused("the launch audit is incomplete; check for an existing launch at the machine"); }
+                Unrecorded("incomplete");
+            }
         }
+        if (recoverOnly && first is null) { return Unknown(); }
         var binding = LaunchService.RequestBinding(request);
         if (first is not null)
         {
@@ -72,13 +89,16 @@ internal static class GateLaunchAudit
                 ingress.Principal, chain ?? [], "session.launch", id.ToString(), "reserved", Gate: gate) { Grant = ingress.Grant ?? (fleet ? "fleet" : null) };
             if (!audit.Append(intent))
             {
+                if (phase1) { Unrecorded("intent"); return _ => { }; }
                 if (ingress.Path != "legacy-ha") { return null; }
                 audit.RecordUnauditedHa("launch", id.ToString());
                 return _ => { };
             }
             return session =>
             {
-                var process = registeredTarget?.Invoke(session) is { } target && target.Session == session ? target.ProcessInstance : null;
+                var process = registeredTarget?.Invoke(session) is { } target && target.Session == session
+                    && launcher.FirstRegisteredLaunch(id, session, new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt))
+                    ? target.ProcessInstance : null;
                 terminalWritten = audit.Append(intent with { Target = session, Outcome = "started",
                     Gate = gate with { Phase = "terminal", LaunchProcess = process } });
                 if (terminalWritten == true) { confirmed?.Invoke(session); }
