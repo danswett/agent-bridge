@@ -1429,7 +1429,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
             // #8484 review: before the resume list, so a slow folder check elsewhere does not hold the refusal.
             // #10076: one whose keeper an update, a crash or a reboot ended is reopened headless instead (ReopenAsync).
-            if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal)
+            var owner = request.Resume is { } resumed ? Owned(resumed) : null;
+            // #10076 S2: discovery can still list a session for a moment after an update ended its keeper. Once that keeper is proven
+            // gone, sessions are read again before it is said to run; one still listed then is held by a process, and stays refused.
+            if (owner?.Code == IInputOwnership.ConsoleRetired && owner.Session is { } retired && options.Headless is { Composed: true } stale
+                && options.HeadlessOn?.Invoke() == true && stale.Reopenable(retired).Kept is not null)
+            {
+                await source.RefreshAsync(ct);
+                owner = Owned(retired);
+            }
+            if (request.Resume is { } ownedId && owner is { } heldRefusal)
             {
                 return heldRefusal.Reason == HeadlessUnavailableReason
                     ? await ReopenAsync(Guid.TryParseExact(ownedId, "D", out var owned) ? owned.ToString("D") : ownedId, key, heldRefusal, fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal), ct)
