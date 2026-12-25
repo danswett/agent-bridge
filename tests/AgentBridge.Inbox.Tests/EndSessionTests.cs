@@ -80,6 +80,18 @@ public sealed class EndSessionTests : IDisposable
         Assert.Equal((null, InboxStore.NotOwned), Open().Admit(Mail()));
     }
 
+    // An adoption at the cap prunes the ended row like a launch does, and the fence outlives it too.
+    [Fact]
+    public void A_late_append_is_refused_after_an_adoption_prunes_the_ended_launch_row()
+    {
+        var s = Named();
+        Assert.Equal(0, s.EndSession(request, "keeper-1"));
+        for (var i = 1; i < InboxStore.MaxLaunches; i++) { Assert.Null(s.BeginLaunch(Guid.NewGuid(), Guid.NewGuid())); }
+        Assert.Null(s.Adopt(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D")));
+        Assert.Null(s.Launch(request));
+        Assert.Equal((null, InboxStore.NotOwned), s.Admit(Mail()));
+    }
+
     // A reply's append (InboxReplies) needs the session inbox-owned when it commits, so a late one is refused even once the bounded
     // ended memory has dropped the session: MaxLaunches later ends evict it.
     [Fact]

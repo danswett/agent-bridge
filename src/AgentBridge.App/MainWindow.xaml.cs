@@ -252,6 +252,7 @@ public sealed partial class MainWindow : Window
         recoveryOffer = new(previous, availability);
         createRecoveryDialog = create;
         TryShowRecovery();
+        RecoveryWaits?.Invoke();
     }
 
     // #2756: the other architecture's build, said once on an interactive start when the window is in front; the recovery
@@ -285,7 +286,7 @@ public sealed partial class MainWindow : Window
             architectureAnswered?.Invoke();
         }
         catch (Exception e) when (e is COMException or InvalidOperationException) { AppLog.Write($"architecture notice: cannot open dialog: {e.GetType().Name}"); }
-        finally { architectureNotices.Closed(notice, answered)?.Invoke(); }
+        finally { architectureNotices.Closed(notice, answered)?.Invoke(); RecoveryWaits?.Invoke(); }
     }
 
     internal void TryShowRecovery()
@@ -308,8 +309,13 @@ public sealed partial class MainWindow : Window
 
     async Task ShowRecoveryAsync(PreviousRun run, Func<PreviousRun, FeedbackDialog> create)
     {
-        if (!await ShowFeedbackAsync(() => create(run))) { recoveryOffer.Retry(run); }
+        if (!await ShowFeedbackAsync(() => create(run))) { recoveryOffer.Retry(run); RecoveryWaits?.Invoke(); }
     }
+
+    // A start-up notice or the recovery offer waits for the screen to be free (#7700): while one does, the
+    // app's tick tries again each second, and RecoveryWaits says when one starts waiting.
+    internal bool RecoveryWaiting => architectureNotices.Pending || recoveryOffer.Pending;
+    internal event Action? RecoveryWaits;
 
     internal async Task<bool> ShowFeedbackAsync(Func<FeedbackDialog>? create = null)
     {
