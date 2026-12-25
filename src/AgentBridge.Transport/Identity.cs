@@ -101,8 +101,53 @@ public sealed class Identity
     // The account token is a bearer credential for the relay, so it is as private as the key.
     public void Save(SignInResult account)
     {
+        using (LockAccount(Folder)) { WritePrivate(Path.Combine(Folder, "account.json"), JsonSerializer.Serialize(account)); }
         Account = account;
-        WritePrivate(Path.Combine(Folder, "account.json"), JsonSerializer.Serialize(account));
+    }
+
+    // #7627 review: a sign-in (the CLI's, another process) and a host's renewal both write account.json; each holds this across
+    // its comparison and write, so a renewal never overwrites a sign-in that landed after it compared the file. FileShare.None
+    // locks across processes on every platform (flock off Windows); the file is left in place, its contents unused.
+    static FileStream LockAccount(string folder)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
+        var until = Environment.TickCount64 + 10_000;
+        while (true)
+        {
+            try { return new FileStream(Path.Combine(folder, "account.lock"), options); }
+            catch (IOException) when (Environment.TickCount64 < until) { Thread.Sleep(20); }
+        }
+    }
+
+    // A renewed token for the sign-in a connection was made with (renewing: its token), from the relay's TokenRenewal: kept only while
+    // that sign-in is still this profile's, held here and on disk (another process, the CLI's sign-in, may have replaced it since),
+    // then written whole to a new file and moved over the old, so a failed or interrupted save leaves the token before it in place and
+    // in use. False, and nothing changed, otherwise.
+    // Tests: runs between the disk comparison and the write.
+    internal Action? AfterRenewalCheck { get; set; }
+
+    public bool SaveRenewal(string renewing, string token)
+    {
+        if (Account is not { } current || current.Token != renewing || string.IsNullOrEmpty(token)) { return false; }
+        var renewed = current with { Token = token };
+        var path = Path.Combine(Folder, "account.json");
+        var temp = path + ".renew";
+        try
+        {
+            using var held = LockAccount(Folder);
+            if (JsonSerializer.Deserialize<SignInResult>(File.ReadAllText(path)) != current) { return false; }
+            AfterRenewalCheck?.Invoke();
+            WritePrivate(temp, JsonSerializer.Serialize(renewed));
+            File.Move(temp, path, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            try { File.Delete(temp); } catch (Exception d) when (d is IOException or UnauthorizedAccessException) { }
+            return false;
+        }
+        Account = renewed;
+        return true;
     }
 
     // Reads account.json again, for a long-running host: another process (the CLI's sign-in)

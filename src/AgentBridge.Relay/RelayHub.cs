@@ -25,6 +25,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     internal SessionRegistry Registry => registry;
     readonly ConcurrentDictionary<string, TokenBucket> registryReads = new();
     readonly LogSampler socketLog = new(log, options.LogLinesPerMinute, options.LogTime);
+    readonly TokenRenewal tokenRenewal = new(options, tokens, options.LogTime, log);
     long presenceVersion;
 
     public int Online => accounts.Values.Sum(a => a.Count);
@@ -109,6 +110,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        // When the token it was admitted with ends (TokenRenewal).
+        public DateTimeOffset TokenExpires { get; init; }
         readonly SemaphoreSlim sendLock = new(1, 1);
         public WebSocket Socket => ws;
         public Account Account => account;
@@ -284,8 +287,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             return;
         }
         if (replaced != null) { await replaced.CloseAsync(CloseCodes.Replaced, "replaced"); }
-        // A host is recorded as itself: the id it proved and the name it gave, nothing a message says.
-        await roster.ConnectedAsync(conn.Account.Id, conn.DeviceId, conn.Name, conn.Kind, conn.Start);
+        // A host is recorded as itself: the id it proved and the name it gave, nothing a message says. And whether the account knew
+        // this device before this connection (TokenRenewal).
+        var knownBefore = await roster.ConnectedAsync(conn.Account.Id, conn.DeviceId, conn.Name, conn.Kind, conn.Start);
 
         metrics.Connected(conn.Kind, conn.Site);
         socketLog.Information("connect {Conn} {Kind}; {Count} online in account", conn.Tag, conn.Kind, devices.Count);
@@ -294,7 +298,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // blobs: present only with a blob store, so a device knows whether files over 256 KiB can go.
         // registry: the negotiated caps (docs/protocol/roster.md, "Negotiated registry caps").
         conn.RegistryOffered = RegistryFitsReader(conn);
-        await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
+        // A host past its token and key proof whose token ends within the window: its fresh token, in this frame only (TokenRenewal).
+        var renewal = tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, knownBefore, admission) is { } renewed
+            ? new { token = renewed.Token, expiresAt = renewed.ExpiresAt } : null;
+        await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised, renewal,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
                 RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability,
                 RegistryStreamProtocol.NameCapability, RegistryStreamProtocol.LifecycleCapability, RegistryStreamProtocol.LaunchCapability, RegistryStreamProtocol.AssignmentCapability,
@@ -352,7 +359,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         if (early) { await SendJsonAsync(ws, new { t = "challenge", eph = Wire.Hex(eph.Public), nonce = Wire.Hex(nonce), early = true }, ct); }
         var hello = await ReceiveControlAsync(ws, ct);
         if (hello.GetProperty("t").GetString() != "hello") { await RefuseAsync(ws, CloseCodes.Protocol, "expected-hello"); return null; }
-        var account = tokens.Validate(hello.GetProperty("token").GetString());
+        var account = tokens.Validate(hello.GetProperty("token").GetString(), out var tokenExpires);
         if (account is null) { await RefuseAsync(ws, CloseCodes.AuthFailed, "bad-token"); return null; }
         var pub = Wire.Unhex(hello.GetProperty("pub").GetString()!);
         try { P256KeyPair.AssertOnCurve(pub); }
@@ -377,6 +384,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             Caps = kind == "host" && hello.TryGetProperty("caps", out var cp) ? PeerCaps.Clean(cp) : null,
             ReadsCaps = kind == "host" && hello.TryGetProperty("caps", out var rc) && rc.ValueKind == JsonValueKind.Array,
+            TokenExpires = tokenExpires,
         };
     }
 

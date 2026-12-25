@@ -119,7 +119,8 @@ public sealed class IdentityTests : IDisposable
         id.Save(new SignInResult("token", "1", "octo"));
         id.Save(new SignInResult("token2", "1", "octo"));
 
-        Assert.Equal(["account.json", "key.json"], Directory.GetFiles(id.Folder).Select(Path.GetFileName).Order());
+        // account.lock is kept: the lock sign-in and renewal share (#7627), never a leftover.
+        Assert.Equal(["account.json", "account.lock", "key.json"], Directory.GetFiles(id.Folder).Select(Path.GetFileName).Order());
         Assert.Equal("token2", Identity.Load("p1", null, root).Account!.Token);
     }
 

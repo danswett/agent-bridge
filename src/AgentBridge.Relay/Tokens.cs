@@ -30,8 +30,12 @@ public sealed class Tokens
         return ($"{body}.{B64(HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(body)))}", expires);
     }
 
-    public Account? Validate(string? token)
+    public Account? Validate(string? token) => Validate(token, out _);
+
+    // expires: the valid token's end, for renewal (TokenRenewal); default when it is not valid.
+    public Account? Validate(string? token, out DateTimeOffset expires)
     {
+        expires = default;
         var parts = token?.Split('.');
         if (parts is not { Length: 2 }) { return null; }
         try
@@ -39,7 +43,9 @@ public sealed class Tokens
             var expected = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(parts[0]));
             if (!CryptographicOperations.FixedTimeEquals(expected, Unb64(parts[1]))) { return null; }
             var j = JsonDocument.Parse(Unb64(parts[0])).RootElement;
-            if (DateTimeOffset.FromUnixTimeSeconds(j.GetProperty("e").GetInt64()) < DateTimeOffset.UtcNow) { return null; }
+            var ends = DateTimeOffset.FromUnixTimeSeconds(j.GetProperty("e").GetInt64());
+            if (ends < DateTimeOffset.UtcNow) { return null; }
+            expires = ends;
             return new Account(j.GetProperty("a").GetString()!, j.GetProperty("l").GetString()!);
         }
         catch (Exception e) when (e is FormatException or JsonException or KeyNotFoundException) { return null; }
