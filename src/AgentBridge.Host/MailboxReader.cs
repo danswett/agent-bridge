@@ -80,6 +80,7 @@ internal sealed class MailboxReader
     // #9085 S3: the line a doorbell would type for this binding's unread mail (r=0: no ring is recorded), or "" when there is none.
     // Nothing is read, expired, acked or proven, so an elevated session can wait on its mailbox with no key typed into it.
     // Like the doorbell it counts only what a read would show: held mail, and overdue mail a read expires first, ring nothing.
+    // #9085 S3b-2: an omitted session binds the caller by its ancestry alone (only here), so `send` can ask for its caller's own mail.
     internal InboxReply Unread(string? session, ProcessAncestry caller) => Locked(session, caller, (bound, alive) =>
     {
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
@@ -89,14 +90,14 @@ internal sealed class MailboxReader
         if (unread.Length == 0) { return new(Text: ""); }
         var line = Doorbell.Format(new(0, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), bound.Id));
         return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line);
-    });
+    }, byAncestry: session is null);
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
     // session that ended or changed account or incarnation while this waited is never served nor acknowledged.
     // A refused bind still ages the grace (gate only, as InFlight takes it), so an omitted session's own calls prune its pages.
-    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run)
+    InboxReply Locked(string? session, ProcessAncestry caller, Func<InboxSession, IReadOnlyList<InboxSession>, InboxReply> run, bool byAncestry = false)
     {
-        if (Bind(session, caller, out var refused) is not { } bound) { Age(); return refused; }
+        if (Bind(session, caller, out var refused, byAncestry: byAncestry) is not { } bound) { Age(); return refused; }
         return store.Locked(bound.Id, () => { lock (gate) { var alive = live(); Prune(alive);
             return Bind(bound.Id, caller, out var again, alive) == bound ? run(bound, alive) : again.Refused is null ? Refuse("session-mismatch", $"session={bound.Id}") : again; } });
     }
@@ -292,7 +293,7 @@ internal sealed class MailboxReader
     // #7699: whether a registration would bind now, without logging a refusal (asked on every session change).
     internal bool Binds(string session, ProcessAncestry caller) => Bind(session, caller, out _, quiet: true) is not null;
 
-    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null, bool quiet = false)
+    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null, bool quiet = false, bool byAncestry = false)
     {
         sessions ??= live();
         var matches = sessions.Where(s => s.Process.StartedAt is { } x && caller.Processes.Any(p => p.Id == s.Process.Id &&
@@ -301,6 +302,8 @@ internal sealed class MailboxReader
         var reason = caller.Processes.Count == 0 || !caller.Complete || sessions.Any(s => caller.Processes.Any(p => p.Id == s.Process.Id &&
                 (p.StartedAt is null || s.Process.StartedAt is null))) ? "ancestry-unreadable"
             : matches.Length > 1 ? "ancestry-ambiguous"
+            // #9085 S3b-2 (Unread only): an omitted session binds by ancestry alone; every other id-less bind is #6669's, below.
+            : byAncestry && session is null ? matches.Length == 0 ? "session-mismatch" : null
             : matches.Length == 0 ? session is null ? "ancestry-unreadable" : "session-mismatch"
             : session is null ? Foreign(caller, matches[0])
             : !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;

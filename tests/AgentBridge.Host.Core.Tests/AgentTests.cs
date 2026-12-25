@@ -24,12 +24,12 @@ public class ClaudeTests
         public readonly string Transcript;
         public readonly AgentBridge.Host.Core.SessionSource Source;
 
-        public Session_(string? hookStatus = null, DateTimeOffset? hookAt = null)
+        public Session_(string? hookStatus = null, DateTimeOffset? hookAt = null, Func<string, AgentBridge.Host.Core.HeldApproval?>? claudeApprovals = null)
         {
             Transcript = F.ClaudeTranscript(Id);
             F.ClaudeRegistration(Id, 900, Transcript, hookStatus, hookAt);
             F.Processes.Run(AgentKind.Claude, 900);
-            Source = F.Source();
+            Source = F.Source(claudeApprovals: claudeApprovals);
         }
 
         public async Task<Session> After(params string[] lines)
@@ -205,6 +205,27 @@ public class ClaudeTests
         Assert.Contains("deploy.sh", s1.Question.Message);
         // agent-ha-bridge only mirrors Claude's permission prompts, so this one is answered there.
         Assert.True(s1.Question.AnswerAtMachine);
+    }
+
+    // #1003 C1: a prompt the host holds itself (permissions.claudeApproval) is listed answerable under the id made for it, with the exact text
+    // shown, in place of the Notification hook's mirror; once it is let go the mirror is back.
+    [Fact]
+    public async Task A_prompt_the_host_holds_is_listed_answerable_under_its_own_id_in_place_of_the_hooks_mirror()
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(hookStatus: "waiting", hookAt: Fixture.T0.AddSeconds(30), claudeApprovals: id => id == Id ? held : null);
+        var shown = "Bash: echo \\u202E safe";
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", shown, [(11, 6)], Fixture.T0.AddSeconds(31));
+
+        var s1 = await s.After(Claude.User("deploy", 1), Claude.Assistant(2, "tool_use", Claude.ToolUse("tu9", "Bash", new JsonObject { ["command"] = "echo \u202E safe" })));
+
+        Assert.Equal(SessionStatus.Waiting, s1.Status);
+        var q = s1.Question!;
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval, shown, (bool?)null), (q.Id, q.Kind, q.Message, q.AnswerAtMachine));
+        Assert.NotNull(q.Escaped);
+
+        held = null;
+        Assert.Equal(("tu9", (bool?)true), (await s.After()).Question is { } mirror ? (mirror.Id, mirror.AnswerAtMachine) : default);
     }
 
     [Fact]

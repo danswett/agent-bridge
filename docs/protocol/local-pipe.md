@@ -697,7 +697,7 @@ code in the message:
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
 | `text` | at most 4096 characters (UTF-16 code units, not bytes); CLI `send` and MCP `send_to_agent_session` send longer text whole as an attached `message.md` instead (below) | `textTooLong` |
-| `roleId`, `epoch` | optional, together (send `--role`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
+| `roleId`, `epoch` | optional, together (send `--role` or `--role-id`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
 `refused` with `noSuchMachine`, naming the ID, before signing or opening a channel. Invalid
@@ -915,6 +915,12 @@ or `""` when nothing is unread. Like the doorbell (docs/design/doorbell-mailbox-
 only the unread messages the next read would show: held ones, which that read only tallies, are left out, so held mail
 alone gives `""`. It reads, expires, commits and proves nothing, so it is not reader proof. Refusals are those of
 `inbox.read`; `page` or `through` is refused `request`.
+
+`session` may be omitted from `inbox.unread` only (#9085 S3b-2): the host then binds the caller by its ancestry alone, with
+the same fail-closed checks (`ancestry-unreadable`, `ancestry-ambiguous`, and `session-mismatch` when no live session is in
+it), and answers only for that session. After printing its result, `agent-bridge-host send` asks this way (2 seconds to
+connect and 2 for the reply) and prints any line on stderr, so a sender sees its own unread mail; a refusal or failure prints nothing, and the
+send's stdout and exit code are unchanged.
 
 `agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
 `inbox.unread` every 2 seconds. Once readable mail is unread it prints that line to stdout and exits 0; the agent then runs the

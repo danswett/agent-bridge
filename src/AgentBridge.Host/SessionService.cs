@@ -40,6 +40,9 @@ public sealed class SessionService
     // Why this machine is read-only for other devices now (agent-ha-bridge running for the user,
     // design G5), or null: said in hello, beside the capabilities it takes away.
     public Func<string?>? ReadOnly { get; init; }
+    // The same, looked at live rather than as last offered (ServeReadOnly): what an answer the host settles itself, a Claude permission prompt
+    // it holds, is refused by, as AnswerService refuses one it would type. Unset falls back to ReadOnly.
+    internal Func<string?>? ReadOnlyNow { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
     // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
@@ -265,6 +268,9 @@ public sealed class SessionService
     // Approve on an approval the host escaped anything in, confirmed from a person's device through
     // the relay only (EscapedApprovals, #803).
     public EscapedApprovals? EscapedApprovals { get; init; }
+
+    // permissions.claudeApproval (#1003 C1): the Claude permission prompts the host holds, answered here and never typed. Null: off.
+    internal ClaudeApprovalBroker? ClaudeApprovals { get; init; }
     // Clear and send (#804): offered in hello to a person's approved device while replies.clearAndSend is confirm. Nothing acts on a clear yet (3b).
     public ReplyClearConfirmations? ReplyClear { get; init; }
 
@@ -388,7 +394,7 @@ public sealed class SessionService
                     return hello;
                 }
             case Ops.SessionAnswer:
-                return await AnswerAsync(channel, data, actionAudit, untracedAnswer);
+                return await AnswerAsync(channel, data, actionAudit, untracedAnswer, Person);
             case Ops.SessionReply:
                 return await ReplyAsync(channel, data, replyIntent);
             case Ops.AttachmentStart or Ops.AttachmentChunk or Ops.AttachmentDiscard when attachments is not null:
@@ -710,7 +716,7 @@ public sealed class SessionService
 
     // untraced: whether the local caller is one the host could not trace to a person (CallerKind.Other). Its answer goes under a sender
     // that says so (AnswerService.Untraced), which an approval to a headless session refuses; anything else it may answer as before.
-    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null)
+    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null, Func<bool>? byPerson = null)
     {
         // A request without an id, question or request UUID fails as a request; anything
         // that can be read gets an outcome.
@@ -735,6 +741,30 @@ public sealed class SessionService
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
+        if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
+        {
+            // What every answer meets before anything is settled (AnswerService.DeliverCoreAsync): the machine read-only as it is now (G5),
+            // and, where answers are audited, a durable intent admitted first, refused when it cannot be written, with its terminal after.
+            if (channel is SecureChannel && byPerson?.Invoke() != true) { return new AnswerResult(AnswerOutcome.Refused, "a Claude permission prompt is answered only by a person"); }
+            if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnly) { return new AnswerResult(AnswerOutcome.Refused, readOnly); }
+            var asked = source.Get(request.Id);
+            Action<AnswerOutcome>? terminal = null;
+            if (audit is not null)
+            {
+                // Audited, an answer is admitted only for the prompt listed at this first read; one the session did not list yet is stale, never settled unrecorded.
+                if (asked?.Question is not { } listedQuestion || listedQuestion.Id != listed.Listing.Id) { return new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question"); }
+                if (!Guid.TryParseExact(request.Request, "D", out var operation)) { return new AnswerResult(AnswerOutcome.Refused, "request must be a UUID"); }
+                terminal = Prepare(operation, asked, listedQuestion);
+                if (terminal is null) { return new AnswerResult(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
+            }
+            var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
+            if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnlyNow) { terminal?.Invoke(AnswerOutcome.Refused); return new AnswerResult(AnswerOutcome.Refused, readOnlyNow); }
+            asked = source.Get(request.Id);
+            var held = HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed);
+            terminal?.Invoke(held.Outcome);
+            if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
+            return held;
+        }
         var sender = untraced?.Invoke() == true ? AnswerService.Untraced(channel.PeerId) : channel.PeerId;
         var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: sender)
             : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: sender);
@@ -745,6 +775,29 @@ public sealed class SessionService
             TakeBack(takeBack, answer: true);
         }
         return progress ? result with { Timings = watch.Timings } : result;
+    }
+
+    // An answer to a Claude permission prompt the host holds (#1003 C1): only to the one listed for that session now, checked as any
+    // approval is (Answers.Check, and #803's confirmation for Approve of an escaped one), then given to the broker, which takes it only
+    // from a person through the relay, for the text that person was shown, once. Nothing is typed.
+    internal static AnswerResult HeldAnswer(ClaudeApprovalBroker broker, (string Session, string Request, string Digest, HeldApproval Listing) listed,
+        Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed)
+    {
+        if (!string.Equals(listed.Session, request.Id, StringComparison.OrdinalIgnoreCase) || asked is not { Kind: QuestionKind.Approval } question || question.Id != listed.Listing.Id)
+        {
+            return new(AnswerOutcome.Stale, "the session is no longer asking that question");
+        }
+        if (Answers.Check(question, request) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
+        if (AnswerService.EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return new(AnswerOutcome.Refused, unconfirmed); }
+        var verdict = request.Fields is { } fields && fields.TryGetValue("decision", out var d) && d.ValueKind == JsonValueKind.String && d.GetString() == "approve" ? "allow" : "deny";
+        return broker.Resolve(principal, listed.Session, listed.Request, listed.Digest, verdict, listed.Listing.Id) switch
+        {
+            ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
+            ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, "a Claude permission prompt is answered only from a person's phone, browser or Windows app through the relay, or at the machine"),
+            ClaudeApprovalBroker.Result.Shown => new(AnswerOutcome.Stale, AnswerService.Changed),
+            ClaudeApprovalBroker.Result.Truncated => new(AnswerOutcome.Refused, "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"),
+            _ => new(AnswerOutcome.Stale, "the session is no longer asking that question"),
+        };
     }
 
     internal static GateAuditMetadata? AnswerGate(Session session, Question question, Guid operation, string actor)
