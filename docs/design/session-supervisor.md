@@ -112,6 +112,29 @@ and a one-local-reviewer reserve. Those remain unchanged in S3b. The umbrella's
 immediate verdict-idle/one-shot target requires a separately reviewed policy
 migration, explicitly covering thresholds and reserve semantics; this design
 does not silently reinterpret the current policy or enable new defaults.
+
+Completion status (G5, #4887): the one-shot row and an idle-end for reviewers
+are partly met by `EndWhenIdleService` (#5650), outside the reaper. It ends a
+`--end-when-idle` launch at its first quiet idle after observed work, held 30
+seconds, and only while that launch's own provenance binds the session's
+current process, so startup idle and resumed sessions never qualify. It
+observes work and quiet only: it does not verify that the main turn completed
+or hold for an expected reply, so completion 2a is partial (#5650 shipped flag
+persistence only; see [launcher parity §4.6](native-launcher.md#46-end-when-idle-but-not-while-awaiting-an-answer)).
+
+It ends a reviewer an agent launched (never a resume or a lead) once it has
+been quiet for 10 minutes after observed work. A reviewer launched with
+`endWhenIdle: false` gets no hold. An eligible explicit `--end-when-idle`
+takes the 30-second path, which wins over the 10-minute fallback; an eligible
+reviewer idle with agent-error attention still gets 10 minutes. Both run unless
+`agents.endWhenIdle.enabled` is stated false (Chief S53/S54).
+
+The reaper's 60-minute reviewer age and one-reviewer reserve are dry-run reaper
+policy only, not a backstop: `SessionReaperService` stops no session, and
+`EndWhenIdleService` does not apply the reserve. Ending a reviewer at its
+verdict, rather than after the quiet hold, needs a verdict source attributable
+to the session's current review episode. It remains gated with G6.
+
 Builder PR evidence is authenticated lifecycle input only, never effect authority.
 PR/CI interpretation, review, receipts, arming and merging remain repo-side,
 not an engine-owned automation loop.
@@ -212,6 +235,22 @@ process, never the host run or host entry time, so after a restart the lane jour
 keyed notice id answers Known instead of sending again. Without a native start no
 notice is sent. Other planners remain dry-run; authority checks and
 immediate-completion migration remain separately reviewed work.
+**Unresponsive evidence (G4a):** with stalePolicy and `reaper.unresponsiveEvidence`
+(default off) both on, the native producer marks a Working turn Unresponsive when
+neither its last progress nor its newest transcript record has moved for
+`reaper.unresponsiveQuietMinutes` (whole minutes 1-1440, default 10), it has no running
+tool, background work, question or error, and the next reaper pass, within 20 minutes,
+finds the same PID, process start and transcript times. That unchanged reconfirmation is
+the bounded probe: nothing is typed or sent. The state starts at the stalled transcript
+time, so a host restart reconfirms once and names the same episode. The mark only feeds
+the G2 notice; it never ends or kills a session.
+**Backlog notice (G3):** with stalePolicy and supervisorActions both on, each pass reads
+every observed session's lane backlog. When BacklogPolicy finds it Overloaded (15
+queued, or the oldest older than 30 minutes, on evidence under 90 seconds old), the
+same boundary files one host notice to that session. The notice id hashes the
+profile, session and oldest undelivered message id, so it repeats neither on later
+passes nor after a restart; once that message is delivered, a new overload is a new
+notice. Unavailable or stale backlog evidence, or backing-up below overload, sends nothing.
 
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of
