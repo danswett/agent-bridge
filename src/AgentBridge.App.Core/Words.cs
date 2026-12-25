@@ -69,6 +69,17 @@ public static class Words
         return h < 48 ? $"{h}h" : $"{h / 24}d";
     }
 
+    // When Age(at, now) next reads differently (#7700).
+    public static DateTimeOffset NextAgeChange(DateTimeOffset at, DateTimeOffset now)
+    {
+        var s = Math.Max(0, (long)Math.Floor((now - at).TotalSeconds));
+        if (s < 60) { return at.AddMinutes(1); }
+        var m = s / 60;
+        if (m < 60) { return at.AddMinutes(m + 1); }
+        var h = m / 60;
+        return h < 48 ? at.AddHours(h + 1) : at.AddDays(h / 24 + 1);
+    }
+
     // A path or command cut in the middle to at most `most` characters, keeping its start and its
     // end, the part people tell paths apart by (#214): never broken mid-word onto another line.
     public static string Middle(string? text, int most)

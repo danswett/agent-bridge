@@ -482,6 +482,20 @@ public sealed class DelegatesViewModel : Observable
         foreach (var p in new[] { nameof(HasActive), nameof(HasFinished), nameof(FinishedText), nameof(More), nameof(HasMore), nameof(MoreText), nameof(HasEvents) }) { Raise(p); }
     }
 
+    // When RefreshTimes next has something to draw or load (#7700): now while one runs or the detail is open
+    // (its time counts up, and it polls), else when a "finished 3m ago" next reads differently.
+    internal DateTimeOffset? NextChange(DateTimeOffset now)
+    {
+        if (selectedId is not null) { return now; }
+        DateTimeOffset? next = null;
+        foreach (var a in session.Subagents ?? [])
+        {
+            if (a.Status is SubagentStatus.Working or SubagentStatus.Waiting) { return now; }
+            if (a.EndedAt is { } e && Words.NextChange(e, now) is var at && (next is not { } n || at < n)) { next = at; }
+        }
+        return next;
+    }
+
     internal void RefreshTimes(DateTimeOffset now)
     {
         foreach (var a in session.Subagents ?? [])

@@ -747,6 +747,47 @@ public sealed class MainTests : IAsyncLifetime
         Assert.InRange(wakes, 11, 13);
     }
 
+    // Idle on screen with nothing working the sweep wakes when a card's words next change, not every five seconds
+    // (#7700), and no text is staler than the five-second sweep left it; a session that starts working brings it back.
+    [Fact]
+    public async Task Idle_on_screen_with_nothing_working_the_sweep_wakes_only_when_words_change()
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("asking", response: "Done.", updated: Make.T0.AddMinutes(1)));
+        await Wait.UntilAsync(() => TestUi.Read(() => main.NeedsYou.Count) == 0, "the question answered");
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var wakes = 0;
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(10);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+            wakes++;
+            Assert.Equal($"updated {Words.Ago(Make.T0, clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
+        }
+        Assert.InRange(wakes, 1, 40);
+
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", status: SessionStatus.Working, updated: clock.GetUtcNow()));
+        await Wait.UntilAsync(() => TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").Session.Status) == SessionStatus.Working, "working");
+        TestUi.Read(() => { main.Tick(); return 0; });
+        Assert.True(TestUi.Read(() => main.NextDue) <= TimeSpan.FromSeconds(5));
+    }
+
+    // An age reads differently first at the time NextAgeChange gives (#7700).
+    [Fact]
+    public void An_age_changes_next_when_NextAgeChange_says()
+    {
+        var at = Make.T0;
+        foreach (var gone in new[] { 0, 30, 59, 60, 61, 3599, 3600, 86399, 86400, 3 * 86400 + 7 })
+        {
+            var now = at.AddSeconds(gone);
+            var next = Words.NextAgeChange(at, now);
+            Assert.True(next > now, $"{gone}s");
+            Assert.Equal(Words.Age(at, now), Words.Age(at, next - TimeSpan.FromTicks(1)));
+            Assert.NotEqual(Words.Age(at, now), Words.Age(at, next));
+        }
+    }
     // A last-seen or card time is redrawn when its words next change, not on a guess (#7700).
     [Fact]
     public void A_times_words_change_next_when_NextChange_says()
