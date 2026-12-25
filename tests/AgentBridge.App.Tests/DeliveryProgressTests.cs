@@ -119,6 +119,26 @@ public sealed class DeliveryProgressTests : IAsyncLifetime
         Assert.Matches(new Regex($@"^reply {entry.Request[..8]} delivered: sent \d+ ms, queued \d+ ms, result \d+ ms$"), Logged(entry.Request)!);
     }
 
+    // #6850, Q20: an urgent reply typed into a working session is "up next" while it goes, but the
+    // host steered it: only a result saying stage "queued" with no steer may say it waits for the turn.
+    [Fact]
+    public async Task An_urgent_reply_steered_into_a_working_session_says_Sent_as_urgent_not_queued()
+    {
+        await StartAsync(progress: true);
+        host.OnAsync(Ops.SessionReply, _ =>
+        {
+            ServedRequest.Current!.Progress(new DeliveryProgress(DeliveryProgress.Typed, Working: true));
+            return Task.FromResult<object?>(new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Steer, Stage = ReplyStage.Typed });
+        });
+        var r = new ReplyViewModel(Make.Session("s1"), attach: false, deliveries, connection, machineName: "Test PC") { Text = "stop", Urgent = true };
+
+        r.Send();
+
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        lock (stages) { Assert.Contains(Deliveries.Queued, stages); }
+        Assert.Equal("Sent as urgent", r.StatusText);
+    }
+
     [Fact]
     public async Task A_host_without_progress_is_asked_for_none_and_a_reply_says_Sending_until_its_outcome()
     {
