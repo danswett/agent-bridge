@@ -16,7 +16,7 @@ public interface IPushSender
     string AccountId { get; }
     bool Connected { get; }
     Task<PushResult> PushAsync(string endpoint, byte[] body, int ttl, string urgency, string? topic);
-    Task<ApnsPushResult> ApnsPushAsync(string target, string token, string keyId, string record, string? collapseId, int priority, int ttl) =>
+    Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId, int priority, int ttl) =>
         Task.FromResult(new ApnsPushResult("unsupported", null));
 }
 
@@ -26,8 +26,8 @@ public sealed class RelayPushSender(RelayClient relay) : IPushSender
     public bool Connected => !relay.Completion.IsCompleted;
     public Task<PushResult> PushAsync(string endpoint, byte[] body, int ttl, string urgency, string? topic) =>
         relay.PushAsync(endpoint, body, ttl, urgency, topic);
-    public Task<ApnsPushResult> ApnsPushAsync(string target, string token, string keyId, string record, string? collapseId, int priority, int ttl) =>
-        relay.ApnsPushAsync(target, token, keyId, record, collapseId, priority, ttl);
+    public Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId, int priority, int ttl) =>
+        relay.ApnsPushAsync(account, target, token, keyId, record, collapseId, priority, ttl);
 }
 
 // How one question notice went to one device (#2649): who, which question, and the push service's answer as
@@ -997,7 +997,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         try
         {
             var record = B64Url.Encode(WebPushCrypto.Encrypt(o.Plain, new PushSubscription(reg.Target, reg.P256dh, reg.Auth)));
-            result = await via.ApnsPushAsync(reg.Target, reg.Token, reg.KeyId, record, o.Topic,
+            result = await via.ApnsPushAsync(apns?.Account ?? "", reg.Target, reg.Token, reg.KeyId, record, o.Topic,
                 o.Kind == NoticeKind.Question ? 10 : 5, o.Ttl);
         }
         catch (TimeoutException) { result = new ApnsPushResult("transient", "unreachable"); }

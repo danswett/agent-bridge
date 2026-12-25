@@ -2524,6 +2524,8 @@ public sealed class PushNotifierTests : IDisposable
         var a = Assert.Single(sender.Apns);
         Assert.Equal(("ios-prod", "c0ffee01", PushNotice.Topic(Machine, "s1"), 10, 86400), (a.Target, a.Token, a.CollapseId, a.Priority, a.Ttl));
         Assert.Equal(Assert.Single(apns.All).KeyId, a.KeyId);
+        // The registration's account rides the frame so the relay can refuse a cross-account send.
+        Assert.Equal(Account, Assert.Single(sender.ApnsAccounts));
         Assert.NotEmpty(B64Url.Decode(a.Record));
         Assert.DoesNotContain("Which database", a.Record);
     }
@@ -3384,8 +3386,10 @@ public sealed class PushNotifierTests : IDisposable
         public Queue<ApnsPushResult> ApnsRespond { get; } = new();
         public Action? BeforeApns { get; set; }
 
-        public Task<ApnsPushResult> ApnsPushAsync(string target, string token, string keyId, string record, string? collapseId, int priority, int ttl)
+        public List<string> ApnsAccounts { get; } = [];
+        public Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId, int priority, int ttl)
         {
+            ApnsAccounts.Add(account);
             Apns.Add((target, token, keyId, record, collapseId, priority, ttl));
             BeforeApns?.Invoke();
             BeforeApns = null;
