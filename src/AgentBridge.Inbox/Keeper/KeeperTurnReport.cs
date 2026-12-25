@@ -20,7 +20,8 @@ public static class KeeperTurnReport
     public static readonly TimeSpan Every = TimeSpan.FromSeconds(15), Refresh = TimeSpan.FromMinutes(2), Stale = TimeSpan.FromMinutes(5);
 
     // The op's data. oldest and fault are left out, never null, when there is none: a host from before #8660 refuses any field it does not know.
-    public static JsonObject Payload(Guid request, KeeperTurn? t)
+    // ends (#9148): KeeperEndIfBetween.Ends from a keeper that ends between turns on request, left out otherwise.
+    public static JsonObject Payload(Guid request, KeeperTurn? t, string? ends = null)
     {
         var data = new JsonObject
         {
@@ -28,6 +29,7 @@ public static class KeeperTurnReport
             ["held"] = t?.Held ?? 0, ["urgent"] = t?.Urgent ?? 0, ["epoch"] = t?.Epoch?.ToString("D"),
         };
         if (t?.Fault is { } fault) { data["fault"] = fault; }
+        if (ends is not null) { data["ends"] = ends; }
         if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
         return data;
     }

@@ -1095,7 +1095,8 @@ owner changes them too.
   words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
   while the machine's rows are not its host's word: offline, reconnecting, or back but with its
-  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
+  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`); on the phone that
+  includes Details' Status value (#9769). The app's
   Queue tab badge and note count in the same words ("3 waiting to be typed"). Freshness bound:
   while synced, the figure is live, because each change is pushed with the session. A host that
   goes silent leaves presence within about 50 s (the relay's 20 s keepalive plus its 30 s
@@ -2452,7 +2453,8 @@ machine, online ones first, then the account's offline machines (#213):
        legacy companion or a discovery hold, roster.md Dual view) says so: "64 idle · partial, 64 of
        100" and "Show 64 of 100", or "partial" and "Show 64 listed" with no `total`; with no rows,
        "100 sessions · none listed" or "Partial · none listed". **View sessions** and **Show sessions**
-       keep the existing machine callback. Can run stays absent when unreported.
+       keep the existing machine callback. Can run stays absent when unreported. A card drawn from an
+       unsigned record (every record until hostSign, #1776) reads "Unverified" above Running (#9465).
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
        session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a
        line says why in text, not only a tooltip.
@@ -3902,10 +3904,12 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
-   - **Today** the app remembers all of these but Account, which waits for #7720; the PWA, the
-     host default and Approve a folder follow under #7711.
+   - **Today** the Windows app remembers all of these but Account, which waits for #7720, and
+     offers rule 7's Approve a folder. The phone does not yet: it starts from the host's defaults
+     and shows the CLI approval hint until its #7711 slice lands.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
-     in both clients, and the host's `launch.permissions` default becomes `allowAll` with #7711
+     in the Windows app now and on the phone with its #7711 slice, and the host's
+     `launch.permissions` default becomes `allowAll` with #7711
      ([host-config.md](../host-config.md)). **Ask for permissions** stays offered, and a person's
      remembered Ask is kept. This changes only the prompt mode: approved folders, capability
      checks and person-only checks stay as they are, and no grant is added (#6381 is Phase 2).
@@ -3981,16 +3985,19 @@ only, the same fields and rules; the native form is that track's decision.
    | Outcome | Line | Next |
    |---|---|---|
    | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). Both clients do this today. |
-   | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
+   | `unconfirmed`, or an outcome the client doesn't know | "Not confirmed whether the session started: *reason*. Check *machine* before launching again." (it may not have) | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
-   | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |
-   | `refused`, a value not offered | "Not launched: *machine* doesn't offer *value*." | The control named, focused |
-   | `refused`, the account | "Not launched: *reason*." | "Pick another account" opens More options at Account |
-   | `refused`, launching off or an older host | "*machine* isn't taking launches: *reason*." | "Update *machine*" where an update is the cause |
-   | `refused`, any other reason | "Not launched: *reason*." (the host's words; "Nothing was started.") | None invented |
-   | `failed` | "Couldn't start *agent*: *reason*." (`executableNotFound`: "*agent* isn't installed where *machine* looks") | None invented |
+   | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7); the choices are read again |
+   | `refused`, a value not offered | "Not launched: *machine* doesn't offer *value*." | The choices are read again and the control named is focused, More options opened for it |
+   | `refused`, the account | "Not launched: *reason*." | "Pick another account" opens More options at Account (once Account is built, #7720; until then none) |
+   | `refused`, launching off or an older host | "*machine* isn't taking launches: *reason*." (code `kill-switch`, or the host's "launching is turned off"). The scoped refusal for agent launch being off (`agents.launch.enabled`) has the same code but reads as "Not launched: *reason*." (the host's words), not as "off" | "Update *machine*" where an update is the cause (not yet: no host says so) |
+   | `refused`, any other reason | "Not launched: *reason*." (the host's words); no reason: "Not launched: *machine* gave no reason. Nothing was started." | None invented |
+   | `failed` | "Couldn't start *agent*: *reason*." (`executableNotFound`, a launch executable such as the console host not found: "Couldn't start *agent*: *machine* couldn't find a program it needs to start it."; an agent that can't be created is `processStartFailed`, shown with the host's reason) | **Try again** (§7) |
 
    - **Unknown means unconfirmed:** something may have started, so nothing says it didn't.
+   - **Read from the host's words:** a refusal is sorted by its code where the host gives one,
+     else by the host's fixed phrasing ("no workspace is approved", "*what* not offered by",
+     "Unknown *what* '*value*'"); a reason not recognised is shown as written.
    - **A complaint about what is picked** stays until the setting it names changes (§7).
    - **Launch is never disabled** while its request is on its way (§9.2, #369): it says it is
      busy and a second press does nothing, so a launch goes once. An unavailable machine, a

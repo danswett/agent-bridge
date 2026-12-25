@@ -172,6 +172,17 @@ checkout line endings are adapted; LF block separators and the final newline sta
 
 ## 1. Where we are (2026-11-02)
 
+The `arm64-foreground` composite action calls the native quality CLI's
+`arm64-foreground` command through Bash using the hosted Arm64 image's installed
+.NET 10 SDK, even before callers' SDK setup. The
+[image inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows11-Arm64-Readme.md)
+lists both tools. The action performs no SDK installation and has no setup-action
+or PowerShell fallback; a missing suitable SDK fails the command. The command keeps
+the known account-popup match, dismissal sequence and delays, foreground logs,
+retained-popup failure and no-popup warning rule. `CiPlanTests` covers the five
+popup/probe outcomes with every desktop boundary replaced and enforces the single
+direct-command action chain; offline tests never send input or open a window.
+
 The base is strong. CI already tests what ships, not just the code:
 
 - **.NET:** 2,569 xUnit tests in 10 projects on Windows x64, Windows Arm64 and Linux. They
@@ -2299,6 +2310,21 @@ both receipts are clean. Clean is matched positively (fail closed): state succes
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
 any version and separator, then `CLEAN FULL`, with any sha it names (`@sha` or `at sha`) a prefix of the
 head, and no `NOT CLEAN`, Opus, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
+A DELTA read of the head in that same form, `CLEAN DELTA` or `DELTA CLEAN` (#9875, owner A: the review tiers' "a
+re-push after a CLEAN review is a Delta", applied here), is clean too, but only when it is backed by the pull
+request's own complete commit list (the snapshot's `history`) in the same context, from an allowed poster, on a CLEAN
+FULL pair: one earlier commit where both contexts have a clean `CLEAN FULL` receipt, any sha each names a prefix of
+that commit. A DELTA that names its range (one `OLD..HEAD` after the tier, standing alone: two 7-40 hex shas joined by exactly two dots, HEAD a prefix of the head; any other `..` anywhere in a DELTA receipt, the model token included, fails it, except one `...` directly after a sha at the receipt's end or just before its `(carried from ...)` note) needs OLD to match exactly one
+commit on that list, receipts or not, and that commit to be itself clean in that context: a `CLEAN FULL` read on a
+paired commit, or a DELTA read of it backed the same way, so the chain back to the pair is checked. A DELTA that
+names no range needs any earlier paired commit, and trusts the reader to have covered the commits since. A DELTA
+with no such pair (each family's FULL on a different commit included), a base clean in the other context only, an
+ambiguous base, a base or FULL on a commit outside the list (a force-pushed head), two ranges, or a history that is
+missing, cut short or not ending at the head never counts,
+and any qualifier beside DELTA still fails it. The list is every commit on the pull request, so a stacked pull
+request's list includes its parent's commits, and a FULL read of the parent's head backs a DELTA on the child. One helper (`AutoArmConfig.Clean`) decides
+this for arm-check and everything that judges through it (landing-plan, merge-step); merge-rule's own verdict
+reads receipts only by state and model family, so it has no clean match to keep in step.
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
@@ -2334,7 +2360,9 @@ workflow runs it yet (`LandingPlanTests`).
 it has GitHub merge the exact head into a scratch branch (`landing-scratch/NAME`), then writes one single-parent commit with
 the merge's tree on the candidate's tip, which is the parent and tree GitHub's squash of that member onto main will have. A
 member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
-branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
+branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`; main is read again once that
+branch exists, and a main that moved takes the branch away. A delete GitHub refuses (the scratch branch's, or that
+take-back) leaves the branch, named in a warning or the error, to be deleted by hand. It never merges a pull
 request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
 `agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
 as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
@@ -2385,8 +2413,20 @@ to `landing-plan` (`--except N@HEAD,...`), so they take no place in the batch it
 `landing/MAIN8-1`, `-2`, and so on, and each earlier one is asked for by that branch name until one has no pull request, so
 none is forgotten however many pull requests the repository closes; a main gets at most 100 and then waits to move. Before
 it builds, the train deletes a `landing/` or `landing-scratch/` branch of the next name: with no candidate open it can only
-be what a run that died before opening its pull request left. A landing that stops part way
-leaves the rest to the merge step's one merge a run. No workflow runs it yet (`LandingTrainTests`).
+be what a run that died before opening its pull request left. A candidate still pending 90 minutes after it was opened
+(`--deadline`, 10 to 1440) is closed, so one with no verdict cannot hold the only train; its CI run is not cancelled, and
+its title is marked `(no verdict)`. The mark, not what CI says of that tip later, is what counts: the same members are built
+once more, and members closed that way twice on one main count as red there (a batch is halved, one member is left out
+until main moves or its head changes), so the train goes on to others.
+A landing that stops part way
+leaves the rest to the merge step's one merge a run (`LandingTrainTests`). merge-rule.yml's merge job runs it as its step
+before the merge step, in that job's group (so one run acts at a time) and with that job's token, only while the repository
+variable `LANDING_TRAIN` is `shadow` or `on` and `AB_LANDING_TRAIN_LOGIN` names the train's bot. Its failure is an error on the
+run and never stops the merge step. With the train `on` the merge step merges
+nothing (`MERGE_STEP_HOLD`, set from the two variables and not from the train's step): the train lands pull requests,
+and one ordinary merge would move main under an open candidate or land a head a candidate run rejected. It still
+disarms and refreshes. A candidate's branch is no candidate of the merge step or of `landing-plan`: their
+list leaves out `landing/` heads (`MergeJobWorkflowTests`, `MergeStepTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
@@ -2768,7 +2808,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. On a release dispatch only, `product (windows-11-arm)`
   is also `continue-on-error`, so a release that shipped isn't a red run for the one leg both gates waive: the job stays red, a
   `waived leg failed` warning and summary line name it, and `product-shard-gate` (told by `PRODUCT_ARM_NONFATAL`) accepts that
-  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The daily ring's leg and both Arm64
+  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The release train (`release=train`)
+  does not run that leg: its whole ring is the two x64 systems, as a push's is (`CiPlanTests`). The daily ring's leg and both Arm64
   app legs still turn their run red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
   release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg

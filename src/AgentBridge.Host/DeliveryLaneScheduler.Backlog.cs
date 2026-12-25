@@ -8,9 +8,9 @@ internal enum DeliveryBacklogReason { JournalUncertain, RecoveryIncomplete, Payl
 // prepare/send, NOT queue residence, and this is not complete queue-residency telemetry.
 internal sealed record DeliveryBacklog(bool Available, DateTimeOffset ObservedAt, int Depth = 0, int Urgent = 0,
     int Normal = 0, int Fyi = 0, DateTimeOffset? OldestAt = null, TimeSpan? OldestAge = null,
-    DeliveryBacklogReason? Reason = null);
+    DeliveryBacklogReason? Reason = null, string? OldestId = null);
 
-// Read-only and staged: no production caller, no effect, no permission. The distinct sender count is deferred
+// Read-only: its one caller is the reaper's backlog notice (#4887 G3), which files a system notice and nothing else. The distinct sender count is deferred
 // because rendered Header.From is not an authenticated identity.
 internal sealed partial class DeliveryLaneScheduler
 {
@@ -36,10 +36,12 @@ internal sealed partial class DeliveryLaneScheduler
             // No skew tolerance and no clamping: a missing or future timestamp makes the whole aggregate unknown.
             if (pending.Any(r => r.Header.At == default || r.Header.At > now)) { return Unavailable(DeliveryBacklogReason.InvalidTime); }
             if (pending.Length == 0) { return new(true, now); }
-            var oldest = pending.Min(r => r.Header.At);
+            // The oldest message names a backlog episode: it is durable, and delivering it ends the episode.
+            var first = pending.OrderBy(r => r.Header.At).ThenBy(r => r.Header.Id, StringComparer.Ordinal).First().Header;
+            var oldest = first.At;
             return new(true, now, pending.Length, pending.Count(r => r.Header.Priority == "urgent"),
                 pending.Count(r => r.Header.Priority == "normal"), pending.Count(r => r.Header.Priority == "fyi"),
-                oldest, now - oldest);
+                oldest, now - oldest, OldestId: first.Id);
         }
     }
 }
