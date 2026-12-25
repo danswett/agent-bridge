@@ -66,6 +66,7 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             closed = true;
+            watch?.Dispose();
             uiSettings.ColorValuesChanged -= OnColorValuesChanged;
         };
 
@@ -82,6 +83,8 @@ public sealed partial class MainWindow : Window
         AppWindow.Changed += OnWindowChanged;
         // Shown for the first time by Activate, which AppWindow.Changed doesn't always report.
         VisibilityChanged += (_, _) => SyncSessionsOnScreen();
+        // Cloaked on another desktop, or wholly under other windows, it is not on screen either (#7700).
+        if (!selfTest) { watch = new OnScreenWatch(Handle); watch.Changed += SyncSessionsOnScreen; }
 
         AppWindow.Closing += (_, e) => CloseRequested?.Invoke(e);
         Activated += (_, e) =>
@@ -497,12 +500,15 @@ public sealed partial class MainWindow : Window
     internal void Reactivated() { if (SessionsView.Visibility == Visibility.Visible) { SessionsView.Reactivated(); } }
 
     // The Sessions page's tool history, and the Fleet page's roster, are asked for only while on screen: the page
-    // shown, in a window that is neither hidden in the tray nor minimised.
+    // shown, in a window that is neither hidden in the tray, minimised, cloaked nor wholly covered (#7700).
     void SyncSessionsOnScreen()
     {
-        var shown = AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
-        var was = open;
-        open = shown;
+        var minimised = AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        open = AppWindow.IsVisible && !minimised;
+        watch?.Refresh();
+        var shown = WindowCover.OnScreen(AppWindow.IsVisible, minimised, watch?.Watched == true, watch?.Cloaked == true, watch?.Covered == true);
+        var was = seen;
+        seen = shown;
         if (was != shown) { OnScreenChanged?.Invoke(shown); }
         ViewModel.FleetShown = MachinesPage.Visibility == Visibility.Visible && shown;
         feedbackDialog?.OnScreen(shown);
@@ -520,8 +526,10 @@ public sealed partial class MainWindow : Window
     // as it begins an install (#1167): the Updating screen, and the window again afterwards, are
     // only for a window someone could be looking at.
     volatile bool open;
+    bool seen;
+    OnScreenWatch? watch;
     public bool IsOpen => open;
-    // Shown, or hidden or minimised (#7700): the app ticks only while it is shown.
+    // Seen, or hidden, minimised, cloaked or covered (#7700): the app ticks only while it is seen.
     public event Action<bool>? OnScreenChanged;
     // A toast, the tray or the search box asked for a session: it is MainViewModel.Selected
     // already, so the Sessions page shows it, its row scrolled into view.
