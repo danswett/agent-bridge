@@ -58,7 +58,8 @@ public sealed class FleetAssign(AgentCredentials? credentials, FleetActivations?
     static (bool Claim, string? Session, FleetAssignment? Assignment) Parse(JsonElement data)
     {
         var bad = Refused($"{Op} needs action claim with an assignment, or action release, and optionally the session");
-        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("action" or "session" or "assignment"))) { throw bad; }
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("action" or "session" or "assignment"))
+            || data.EnumerateObject().Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != data.EnumerateObject().Count()) { throw bad; }
         var action = data.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null;
         string? session = null;
         if (data.TryGetProperty("session", out var s))
@@ -70,10 +71,14 @@ public sealed class FleetAssign(AgentCredentials? credentials, FleetActivations?
         if (!(action == "claim" && has || action == "release" && !has)) { throw bad; }
         if (!has) { return (false, session, null); }
         LaunchAssignment? parsed;
-        try { parsed = given.ValueKind == JsonValueKind.Object ? given.Deserialize<LaunchAssignment>(ProtocolJson.Options) : null; }
+        try { parsed = given.ValueKind == JsonValueKind.Object ? given.Deserialize<LaunchAssignment>(Strict) : null; }
         catch (JsonException) { parsed = null; }
         return (true, session, new FleetAssignment(parsed?.Project ?? "", parsed?.Repository ?? "", [.. parsed?.WorkItems ?? []], [.. parsed?.Prs ?? []]));
     }
+
+    // #9672 review: an unknown or repeated assignment member is refused, never dropped or last-wins.
+    static readonly JsonSerializerOptions Strict = new(ProtocolJson.Options)
+    { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false };
 
     static InvalidOperationException Refused(string why) => new("refused: " + why);
 }

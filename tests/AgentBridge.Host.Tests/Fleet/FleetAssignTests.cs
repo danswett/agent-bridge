@@ -152,6 +152,22 @@ public sealed class FleetAssignTests : IDisposable
         Assert.Null(into.Read(activations.Current("sess-2", running["sess-2"])!));
     }
 
+    // #9672 review: a duplicate member (last-wins) or an unknown assignment member (silently dropped) is refused; nothing changes.
+    [Theory]
+    [InlineData("""{"action":"claim","action":"release"}""")]
+    [InlineData("""{"action":"release","session":"sess-2","session":"sess-1"}""")]
+    [InlineData("""{"action":"claim","assignment":{"project":"p","repository":"o/r","workItem":[9062]}}""")]
+    [InlineData("""{"action":"claim","assignment":{"project":"p","project":"q","repository":"o/r"}}""")]
+    public void An_ambiguous_or_malformed_request_is_refused_and_leaves_the_assignment(string json)
+    {
+        var chan = Hello(AgentProtocol.ScopeReadReply);
+        Op().Handle(chan, Body(new { action = "claim", assignment = Work }));
+
+        var refused = Assert.Throws<InvalidOperationException>(() => Op().Handle(chan, JsonDocument.Parse(json).RootElement));
+        Assert.StartsWith("refused: fleet.assign", refused.Message);
+        Assert.Equal([9062], assignments.Read(own)!.Assignment!.WorkItems);
+    }
+
     [Fact]
     public async Task The_command_says_hello_with_the_session_token_or_as_the_person_naming_a_session()
     {
