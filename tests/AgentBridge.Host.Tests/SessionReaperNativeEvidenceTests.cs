@@ -185,6 +185,7 @@ public sealed class SessionReaperNativeEvidenceTests
         };
         var row = Assert.Single((await Read(source)).Snapshot.Sessions);
         Assert.NotEqual(false, row.AskingQuestion);
+        Assert.Equal(kind == "attention" ? "error" : null, row.Attention);
     }
 
     [Theory]
