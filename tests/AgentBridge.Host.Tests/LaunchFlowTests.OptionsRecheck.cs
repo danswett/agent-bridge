@@ -74,6 +74,12 @@ public sealed partial class LaunchFlowTests
             case "a new resumable session": Resumable("44444444-4444-4444-8444-444444444444", app, "Newer", DateTimeOffset.UtcNow); break;
         }
         await launcher.OptionsAsync();
+        // The resumable list is kept until its store's watcher reports the write, which inotify may deliver after that ask
+        // (ubuntu CI, #10045): the first ask after it finds the session.
+        for (var end = DateTime.UtcNow + Patience; input == "a new resumable session" && (await launcher.OptionsAsync()).Version < 2 && DateTime.UtcNow < end;)
+        {
+            await Task.Delay(20);
+        }
 
         Assert.Equal([2], await ToldAsync(told, time, NoticeDelay, TimeSpan.FromSeconds(30), launcher));
     }
