@@ -1563,6 +1563,34 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(first, """{"stopReason":"cancelled"}""");
     }
 
+    // Q25 #9644 P1 (2): a settle that runs while a model turn's start is between its gate holds never ends our turn under it.
+    [Fact]
+    public async Task A_settle_between_a_model_turns_start_holds_does_not_end_our_turn()
+    {
+        var runs = new List<Func<Task>>();
+        var (first, _) = await Idled("first", run => { lock (runs) { runs.Add(run); } });
+        await Task.Run(async () => { while (!adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the idle is read
+        var held = adapter.SendAsync(Env("second"), default);
+        Func<Task> settle;
+        lock (runs) { settle = Assert.Single(runs); }
+        var paused = new TaskCompletionSource();
+        adapter.Paused = type =>
+        {
+            if (type != "assistant.turn_start") { return; }
+            adapter.Paused = null;
+            var settled = Task.Run(settle);
+            clock.Pending(CopilotAcpAdapter.IdleSettleAfter).WaitAsync(HangGuard).GetAwaiter().GetResult().SetResult();
+            settled.WaitAsync(HangGuard).GetAwaiter().GetResult();
+            paused.SetResult();
+        };
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await paused.Task.WaitAsync(HangGuard);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
     [Fact]
     public async Task Our_prompts_response_within_the_grace_ends_its_turn_once()
     {

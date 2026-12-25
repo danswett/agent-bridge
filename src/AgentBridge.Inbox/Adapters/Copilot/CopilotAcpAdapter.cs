@@ -36,6 +36,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Where an idle's settle runs (a test holds it to start only after a later model turn's start).
     internal Action<Func<Task>> SettleRuns { get; set; } = run => _ = Task.Run(run);
     internal Func<Task>? Settled { get; set; } // tests: runs once an idle has settled its turn, before the next prompt is pumped
+    internal Action<string?>? Paused { get; set; } // tests: runs between a session event's first gate hold and its next
     readonly TimeProvider clock = time ?? TimeProvider.System;
     // At most one urgent steer a minute per session, as the typed path limits urgent steers: an injected message lands mid-work.
     public static readonly TimeSpan SteerEvery = TimeSpan.FromMinutes(1);
@@ -1121,6 +1122,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (Background != before) { Emit("background", null, null); }
         }
         if (malformed) { Log?.Invoke(UsageMalformed); }
+        Paused?.Invoke(Text(p, "type"));
         if (sub) { return; }
         Asked[] orphaned;
         ScheduleNotice? notice;
