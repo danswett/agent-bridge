@@ -80,6 +80,10 @@ public interface ISessionLauncher
     event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
     // #7698 S2: what launch.options answers changed, with its version now. Gathered over NoticeDelay, and raised outside any lock.
     event Action<int>? OptionsChanged { add { } remove { } }
+    // #7698 S2b: how many channels watch now; launch.options is rechecked only while that is above zero.
+    void Watched(int count) { }
+    // Whether this launcher tells every change to launch.options, so hello may announce LaunchProtocol.Notice.
+    bool Notices => false;
 
     // The agents launches started that still run, registered or not: whatever runs inside one
     // is an agent's, and may not manage the host (§6.3 invariant 13).
@@ -197,6 +201,11 @@ public sealed class LaunchServiceOptions
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
     // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
     public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
+    // #7698 S2b: while a channel watches, launch.options is read again this often to find what no event marks. Above zero.
+    public TimeSpan RecheckEvery { get; init; } = TimeSpan.FromSeconds(60);
+    // #7698 S2b: the folder holding the person's config.json; a write to it is rechecked after ConfigSettle, not at the next RecheckEvery.
+    public string? ConfigFolder { get; init; }
+    public TimeSpan ConfigSettle { get; init; } = TimeSpan.FromSeconds(1);
 
     // Test-only: runs before each folder is checked, where a test holds the pass as a stuck git would.
     internal Action<string?, CancellationToken>? BeforeFolderCheck { get; init; }
@@ -544,20 +553,100 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         int before;
         lock (versionGate) { before = optionsVersion; }
         var resolved = await ResolveAsync(cancellationToken, logged: true, budget.Token);
-        var content = System.Text.Json.JsonSerializer.Serialize(resolved.Options, ProtocolJson.Options);
-        int version;
+        return resolved with { Options = resolved.Options with { Version = Compared(before, resolved.Options) } };
+    }
+
+    int Compared(int before, LaunchOptions answer)
+    {
+        var content = System.Text.Json.JsonSerializer.Serialize(answer, ProtocolJson.Options);
         lock (versionGate)
         {
             // Moved while this was read: stamped as it was asked, so the notice of the move makes a client ask again.
-            if (optionsVersion == before)
-            {
-                if (answered is not null && answered != content) { OptionsStale(); }
-                answered = content;
-                version = optionsVersion;
-            }
-            else { version = before; }
+            if (optionsVersion != before) { return before; }
+            if (answered is not null && answered != content) { OptionsStale(); }
+            answered = content;
+            return optionsVersion;
         }
-        return resolved with { Options = resolved.Options with { Version = version } };
+    }
+
+    // #7698 S2b: what no event marks (an agent put on PATH, config.json's workspaces and switches, git approval, input ownership)
+    // is found by reading launch.options again while any channel watches: every RecheckEvery, and ConfigSettle after config.json
+    // is written. A read that fails or leaves sessions out changes nothing. Both stop with the last watcher.
+    ITimer? recheck;
+    ITimer? settle;
+    FileSystemWatcher? configWatch;
+    int rechecks;
+
+    public bool Notices => true;
+
+    public void Watched(int count)
+    {
+        lock (versionGate)
+        {
+            if (count > 0 && recheck is null)
+            {
+                recheck = options.Time.CreateTimer(_ => _ = RecheckAsync(), null, options.RecheckEvery, options.RecheckEvery);
+                configWatch = WatchConfig();
+            }
+            else if (count <= 0 && recheck is not null)
+            {
+                recheck.Dispose();
+                settle?.Dispose();
+                configWatch?.Dispose();
+                (recheck, settle, configWatch) = (null, null, null);
+            }
+        }
+    }
+
+    FileSystemWatcher? WatchConfig()
+    {
+        if (options.ConfigFolder is not { } folder) { return null; }
+        try
+        {
+            var watch = new FileSystemWatcher(folder, "config.json") { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName };
+            FileSystemEventHandler written = (_, _) => Settle();
+            watch.Changed += written;
+            watch.Created += written;
+            watch.Deleted += written;
+            watch.Renamed += (_, _) => Settle();
+            watch.EnableRaisingEvents = true;
+            return watch;
+        }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            log($"launch.options: config.json is not watched ({e.GetType().Name}); its changes are found within {options.RecheckEvery.TotalSeconds:0} s");
+            return null;
+        }
+    }
+
+    void Settle()
+    {
+        lock (versionGate)
+        {
+            if (recheck is null) { return; }
+            settle?.Dispose();
+            settle = options.Time.CreateTimer(_ => _ = RecheckAsync(), null, options.ConfigSettle, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    // One read at a time; a recheck asked for during one runs once more after it, so a write it may have missed is read.
+    internal async Task RecheckAsync()
+    {
+        if (Interlocked.Increment(ref rechecks) > 1) { return; }
+        while (true)
+        {
+            try
+            {
+                using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
+                int before;
+                lock (versionGate) { before = optionsVersion; }
+                var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
+                if (resolved.Omitted is null) { Compared(before, resolved.Options); }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
+            if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
+            Interlocked.Exchange(ref rechecks, 1);
+        }
     }
 
     // #7698 S2: launch.options' version (docs/protocol/v1-launch.md, Change notice). An evented input bumps it at once; each ask

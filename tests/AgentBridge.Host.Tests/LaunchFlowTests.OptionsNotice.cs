@@ -81,7 +81,7 @@ public sealed partial class LaunchFlowTests
     }
 
     [Fact]
-    public async Task A_channel_whose_hello_offered_launch_is_told_the_options_changed_and_hello_does_not_offer_the_notice_yet()
+    public async Task A_channel_whose_hello_offered_launch_is_told_the_options_changed_and_hello_offers_the_notice()
     {
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var launcher = Launcher(Config(), time: time);
@@ -90,7 +90,7 @@ public sealed partial class LaunchFlowTests
         var hello = await RequestAsync(ch, Ops.Hello, new { changes = true });
         var offered = hello.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToList();
         Assert.Contains(LaunchProtocol.Capability, offered);
-        Assert.DoesNotContain(LaunchProtocol.Notice, offered);
+        Assert.Contains(LaunchProtocol.Notice, offered);
 
         launcher.RemoteFolderTrust = !launcher.RemoteFolderTrust;
         time.Advance(NoticeDelay);

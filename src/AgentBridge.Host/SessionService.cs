@@ -840,9 +840,10 @@ public sealed class SessionService
     {
         var watch = helloWatches.GetOrAdd(channel, c =>
         {
-            _ = c.Closed.ContinueWith(closed => helloWatches.TryRemove(c, out _), TaskScheduler.Default);
+            _ = c.Closed.ContinueWith(closed => { helloWatches.TryRemove(c, out _); Watchers(); }, TaskScheduler.Default);
             return new HelloWatch();
         });
+        Watchers();
         lock (watch)
         {
             watch.Said = Said(hello.Machine.ReadOnly, hello.Machine.Restore, hello.Machine.DiagnosticsReason, hello.Capabilities, hello.Machine.FleetFlags);
@@ -851,6 +852,10 @@ public sealed class SessionService
         }
         lock (helloGate) { helloTimer ??= Time.CreateTimer(_ => CheckHellos(), null, HelloCheck, HelloCheck); }
     }
+
+    // #7698 S2b: the launcher rechecks launch.options only while a channel watches. Told under a lock after each change, so the last word is the count then.
+    readonly Lock watchersGate = new();
+    void Watchers() { lock (watchersGate) { launcher?.Watched(helloWatches.Count); } }
 
     void CheckHellos()
     {
@@ -867,6 +872,7 @@ public sealed class SessionService
                 if (channel.Closed.IsCompleted)
                 {
                     helloWatches.TryRemove(channel, out _);
+                    Watchers();
                     continue;
                 }
                 // Not open yet: a hello answered in an IK handshake (#603) watches the channel a
@@ -924,8 +930,8 @@ public sealed class SessionService
         catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
     }
 
-    // #7698 S2: launch.options changed, told to each open channel whose hello offered launch. Not announced in hello
-    // (LaunchProtocol.Notice) until every input is evented (#7698 S2b); a client that does not look for it ignores it.
+    // #7698 S2: launch.options changed, told to each open channel whose hello offered launch. Announced in hello (LaunchProtocol.Notice)
+    // since every input is followed (#7698 S2b); a client that does not look for it ignores it.
     void TellOptions(int version)
     {
         foreach (var (channel, watch) in helloWatches)
@@ -995,6 +1001,7 @@ public sealed class SessionService
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }
         if (usage?.Shares == true) { offered.Add(UsageProtocol.SharedCapability); }
         if (launcher?.Available == true) { offered.Add(LaunchProtocol.Capability); }
+        if (launcher is { Available: true, Notices: true }) { offered.Add(LaunchProtocol.Notice); }
         if (TrustAnswers?.Available == true && channel is SecureChannel) { offered.Add(TrustProtocol.Capability); }
         if (answers?.Available == true && channel is SecureChannel peer && EscapedApprovals?.Offers(peer.PeerId) == true) { offered.Add(EscapedApproval.Capability); }
         if (replies is not null && channel is SecureChannel clearer && ReplyClear?.Offers(clearer.PeerId) == true) { offered.Add(AgentBridge.Protocol.ReplyClear.Capability); }
