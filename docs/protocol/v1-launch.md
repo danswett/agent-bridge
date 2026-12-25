@@ -85,7 +85,8 @@ lists, until it does.
 A host with `launch.options.notice` ([#7698](https://github.com/danswett/agent-bridge/issues/7698)) adds `version` (an integer) to the result:
 it increases with each change within one host run, and a host restart may start it again, so a client reads any other value as a change.
 On each change it sends the event `launch.options.changed` `{ "version": <int> }` on the channel that serves `launch.options`, only to one
-whose hello asked for changes (as `hello.changed`); nothing travels on another connection.
+whose hello asked for changes (as `hello.changed`); nothing travels on another connection. A host may send both before it announces
+the capability, while some inputs are not yet followed; a client without the capability keeps asking as below.
 
 A client keeps the last answer per host and draws from it at once ([#7697](https://github.com/danswett/agent-bridge/issues/7697)). It asks
 again only when that may be out of date: a notice naming another version (at once while it shows the choices, otherwise when it next

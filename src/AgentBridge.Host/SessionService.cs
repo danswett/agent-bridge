@@ -338,6 +338,7 @@ public sealed class SessionService
         this.usage = usage;
         this.launcher = launcher;
         this.transfers = transfers;
+        if (launcher is not null) { launcher.OptionsChanged += TellOptions; }
         if (push is not null)
         {
             push.Watching = Watching;
@@ -821,6 +822,8 @@ public sealed class SessionService
     {
         public string Said = "";
         public Func<HelloResult, HelloResult>? Shape;
+        // Its hello, as last shaped for it, offered launch: only then is it told launch.options changed (#7698 S2).
+        public bool Launch;
     }
 
     // Only what a client acts on; machine.sessions changes all the time and is not a change here.
@@ -844,6 +847,7 @@ public sealed class SessionService
         {
             watch.Said = Said(hello.Machine.ReadOnly, hello.Machine.Restore, hello.Machine.DiagnosticsReason, hello.Capabilities, hello.Machine.FleetFlags);
             watch.Shape = shape;
+            watch.Launch = hello.Capabilities.Contains(LaunchProtocol.Capability);
         }
         lock (helloGate) { helloTimer ??= Time.CreateTimer(_ => CheckHellos(), null, HelloCheck, HelloCheck); }
     }
@@ -878,6 +882,7 @@ public sealed class SessionService
                 var offered = Offered(channel);
                 var diagnosticsReason = DiagnosticsReason(offered);
                 string said;
+                IReadOnlyList<string> capabilities = offered;
                 if (shape is null) { said = Said(readOnly, restore, diagnosticsReason, offered, flags); }
                 else
                 {
@@ -885,10 +890,12 @@ public sealed class SessionService
                     {
                         ReadOnly = readOnly, Restore = restore, DiagnosticsReason = diagnosticsReason, FleetFlags = flags,
                     }, offered));
+                    capabilities = shaped.Capabilities;
                     said = Said(shaped.Machine.ReadOnly, shaped.Machine.Restore, shaped.Machine.DiagnosticsReason, shaped.Capabilities, shaped.Machine.FleetFlags);
                 }
                 lock (watch)
                 {
+                    watch.Launch = capabilities.Contains(LaunchProtocol.Capability);
                     if (said == watch.Said) { continue; }
                     watch.Said = said;
                 }
@@ -914,6 +921,24 @@ public sealed class SessionService
     {
         try { await channel.SendEventAsync(Events.HelloChanged, new { }); }
         // The channel has gone: Closed removes its watch.
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
+    }
+
+    // #7698 S2: launch.options changed, told to each open channel whose hello offered launch. Not announced in hello
+    // (LaunchProtocol.Notice) until every input is evented (#7698 S2b); a client that does not look for it ignores it.
+    void TellOptions(int version)
+    {
+        foreach (var (channel, watch) in helloWatches)
+        {
+            bool launch;
+            lock (watch) { launch = watch.Launch; }
+            if (launch && channel.IsOpen && !channel.Closed.IsCompleted) { _ = TellOptionsAsync(channel, version); }
+        }
+    }
+
+    static async Task TellOptionsAsync(IProtocolChannel channel, int version)
+    {
+        try { await channel.SendEventAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = version }); }
         catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
     }
 
