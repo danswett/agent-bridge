@@ -372,6 +372,12 @@ public static class ProtocolVectors
             .Valid("draft-blocked", draftDeferral)
             .Valid("busy", new("busy", T0, T0, 0, false))
             .Valid("other", new("other", T0, T0, 0, false));
+        var stuck = new MailboxStuck("reader-unproven", 2, T0.AddMinutes(-12));
+        f.Record<MailboxStuck>(Host)
+            .Valid("reader-unproven", stuck)
+            .Valid("probe-unfit", new("probe-unfit", 1, T0))
+            .Valid("mailbox-unfiled", new("mailbox-unfiled", int.MaxValue, T0))
+            .Valid("unknown-reason-from-a-newer-host", new("future-reason", 1, T0));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -504,6 +510,7 @@ public static class ProtocolVectors
             .Valid("minimal", MinimalSession)
             .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
+            .Valid("mail-stuck", MinimalSession with { MailboxStuck = stuck })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })
@@ -677,6 +684,13 @@ public static class ProtocolVectors
             .Valid("recorded-differently", new AnswerResult(AnswerOutcome.Unconfirmed, "the session recorded a different answer for \"spike\"; check at the machine", AnswerStage.Recorded))
             .Reads("an-unknown-outcome-reads-as-unconfirmed", """{"outcome":"future","reason":"later"}""")
             .Reads("an-unknown-stage-reads-as-typed", """{"outcome":"unconfirmed","reason":"later","stage":"acknowledged"}""");
+        f.Record<QuestionRequest>(Client)
+            .Valid("the-whole-of-a-cut-question", new QuestionRequest { Id = SessionId, Question = Form.Id });
+        f.Record<QuestionResult>(Host)
+            .Valid("not-asking", new QuestionResult { Outcome = QuestionProtocol.NotAsking })
+            .Valid("cut-at-the-machine", new QuestionResult { Outcome = QuestionProtocol.Cut })
+            .Valid("too-large", new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = QuestionProtocol.MaxBytes + 1, MaxBytes = QuestionProtocol.MaxBytes })
+            .Valid("the-whole-question", new QuestionResult { Question = Form, Digest = QuestionProtocol.Digest(Form) });
 
         ReplyRequest Reply(string? text, params string[] attachments) => new()
         {
@@ -1141,6 +1155,10 @@ public static class ProtocolVectors
         f.Record<UpdateLeaving>(Host).Valid("leaving", leaving);
         f.Record<UpdateBack>(Host).Valid("back", back);
         f.Record<UpdatePolicy>(Host).Valid("checked", policy);
+        f.Record<UpdateStatusLine>(Host)
+            .Valid("downloading", UpdateStatus.From(state, T0, TimeZoneInfo.Utc)!)
+            .Valid("could-not-switch", new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+                "Could not switch to 0.1.201: Code.exe (pid 42) holds files in the installation. Still on 0.1.200, which works. It tries again at the next update check."));
         f.Record<UpdateState>(Host)
             .Valid("downloading", state)
             .Valid("fleet-facts", new UpdateState
@@ -1150,6 +1168,7 @@ public static class ProtocolVectors
             })
             .Valid("waiting", state with { Phase = UpdatePhase.Waiting, Progress = null, Waiting = "a session is busy" })
             .Valid("no-app", new UpdateState { Unavailable = "the Windows app is not running" })
+            .Valid("stamped-by-the-host", state with { Status = UpdateStatus.From(state, T0, TimeZoneInfo.Utc) })
             .Valid("update-now-offered", offered)
             .Valid("update-now-held-by-the-restart-cap", offered with { CanUpdateNow = false, Busy = null, UpdateNowWhy = UpdateNowWhy.RestartCap, UpdateNowAt = T0.AddHours(6) })
             .Valid("an-update-now-waiting-for-a-turn", state with { Phase = UpdatePhase.Waiting, Progress = null, RequestNow = true, WaitingCode = UpdateWaitingCode.TurnRunning })
@@ -1223,6 +1242,16 @@ public static class ProtocolVectors
         Answer = "spike: s6\nconfirm: true", AnsweredAt = T0.AddSeconds(40),
     };
     static readonly HistoryPart Approved = new() { Id = "Eh7Ti1Zp4Ua8Bx2L.0", Kind = HistoryPartKind.Question, At = T0, Question = Approval, Outcome = QuestionOutcome.Approved, AnsweredAt = T0.AddSeconds(5) };
+    static readonly HistoryPart Planned = new()
+    {
+        Id = "Fi8Uj2Aq5Vb9Cy3M.0", Kind = HistoryPartKind.Plan, At = T0,
+        Plan =
+        [
+            new PlanEntry { Content = "Read the failing test", Priority = PlanEntryPriority.High, Status = PlanEntryStatus.Completed },
+            new PlanEntry { Content = "Fix the parser", Priority = PlanEntryPriority.Medium, Status = PlanEntryStatus.InProgress },
+            new PlanEntry { Content = "Run the suite", Priority = PlanEntryPriority.Low, Status = PlanEntryStatus.Pending },
+        ],
+    };
     static readonly HistoryTurn Whole = new() { Id = TurnA, At = T0, Prompt = new HistoryPrompt { Text = "Run the tests" }, Parts = [Thought, Ran, Started, Approved, Reported, Said] };
     static readonly HistoryTurn Scheduled = new()
     {
@@ -1256,6 +1285,10 @@ public static class ProtocolVectors
             .Valid("reported-back-unnamed", new DelegateEvent { Agent = "agent-2", Event = DelegateEventKind.Reported, Outcome = SubagentOutcome.Done })
             .Reads("an-unknown-event-reads-as-unknown", """{"agent":"agent-1","event":"paused"}""")
             .Refused("an-agent-that-is-not-text", """{"agent":1,"event":"started"}""");
+        f.Record<PlanEntry>(Host)
+            .Valid("in-progress", Planned.Plan![1])
+            .Valid("only-its-content", new PlanEntry { Content = "Tidy up" })
+            .Reads("an-unknown-status-or-priority-reads-as-unknown", """{"content":"Ship it","priority":"urgent","status":"blocked"}""");
         f.Record<HistoryPart>(Host)
             .Valid("a-response", Said)
             .Valid("reasoning", Thought)
@@ -1269,6 +1302,7 @@ public static class ProtocolVectors
             .Valid("a-delegates-approval", Approved with { Question = Approval with { Agent = "agent-1" } })
             .Valid("a-question-left-unanswered", Answered with { Outcome = QuestionOutcome.Cancelled, Answer = null })
             .Valid("a-question-still-waiting", Answered with { Outcome = QuestionOutcome.Unknown, Answer = null, AnsweredAt = null })
+            .Valid("a-plan", Planned)
             .Reads("an-unknown-kind-reads-as-unknown", """{"id":"x.0","kind":"poll","at":"2026-10-28T04:22:43.182Z"}""")
             .Reads("an-unknown-outcome-reads-as-unknown-never-approved", Broken(Approved, j => j["outcome"] = "maybe"))
             // A question nobody can read is dropped, and a client skips the part.

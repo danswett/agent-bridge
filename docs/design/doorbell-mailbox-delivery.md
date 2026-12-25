@@ -12,7 +12,7 @@ activating slice updates it in the same PR.
 ## Why
 
 Today the host types every queued message into the session's input box, one batch per safe
-point. On Dec 5 the Chief session on VM4 held about 305 queued messages and was still receiving
+point. On Dec 5 the Chief session held about 305 queued messages and was still receiving
 01:19 PT messages one at a time at 16:40 PT, each costing a model turn and each obsolete on arrival
 ([evidence](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7448545362)).
 Long typed text is also what gets interrupted and left half-typed, parking the lane (#4791).
@@ -662,7 +662,7 @@ of the typed route, not a fallback, so it releases the hold. A hold still standi
 `mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
 beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
 running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
-reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. A restarted process gets its own probe at once. Owner
+reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing. A restarted process gets its own probe at once. Owner
 words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.

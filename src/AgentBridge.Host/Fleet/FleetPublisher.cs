@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.Host.Core;
@@ -15,7 +15,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
     Func<string, SessionProcess?, string?>? replaces = null,
     Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null, Func<string, SessionProcess?, string?>? doorbell = null,
-    Func<string, SessionProcess, string, bool>? activated = null)
+    Func<string, SessionProcess, string, bool>? activated = null, Func<string, ContextWindowUse?>? contextUse = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -114,7 +114,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         model = (relaySupportsModelContext || relaySupportsSessionHealth) && RosterModelContext.ValidModel(s.Model) ? s.Model : null,
                         compactions = counters?.Compactions, transcriptBytes = counters?.TranscriptBytes,
                         transcriptBytesUnavailable = counters?.TranscriptBytesUnavailable, effort = counters?.Effort, contextTier = counters?.ContextTier,
-                        contextUse = relaySupportsModelContext && s.ContextUse is { Valid: true } usage ? usage : null,
+                        // N10b (#9758): a headless session measures nothing itself; its keeper's fresh usage report stands in.
+                        contextUse = relaySupportsModelContext && (s.ContextUse ?? contextUse?.Invoke(s.Id)) is { Valid: true } usage ? usage : null,
                         fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
