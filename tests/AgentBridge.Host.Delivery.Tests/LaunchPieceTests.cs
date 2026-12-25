@@ -739,6 +739,47 @@ public sealed class LaunchPieceTests : IDisposable
         }
     }
 
+    // #6134: a package changed under unchanged stamps leaves a stale file list, whose copy fails.
+    [Fact]
+    public void A_copy_that_fails_on_a_stale_description_is_described_again_once_and_succeeds()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var stamp = runtime.ManifestStamp;
+        runtime.Image.Get();
+        File.Delete(Path.Combine(runtime.Source, "obsolete.dll"));
+        runtime.WriteManifest(includeObsolete: false);
+        runtime.ManifestStamp = stamp;
+
+        using var prepared = runtime.Image.Prepare();
+
+        Assert.True(File.Exists(prepared.Executable));
+        Assert.Equal(2, runtime.Descriptions);
+    }
+
+    [Fact]
+    public void A_copy_that_still_fails_is_described_again_only_once_and_names_the_file_without_its_folder()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        runtime.Image.Get();
+        File.Delete(Path.Combine(runtime.Source, "obsolete.dll"));
+
+        var e = Assert.Throws<SessionConsoleUnavailableException>(() => ConsoleStartup.Runtime(runtime.Image.Prepare));
+
+        Assert.Equal(2, runtime.Descriptions);
+        Assert.Contains("FileNotFoundException", e.Message);
+        Assert.Contains("'obsolete.dll'", e.Message);
+        Assert.DoesNotContain(root, e.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(Path.DirectorySeparatorChar.ToString(), e.Message);
+    }
+
+    // #9780's review: a folder with an apostrophe in it (a user's name) is still cut to the file's leaf.
+    [Theory]
+    [InlineData(@"Could not find file 'C:\Users\O'Brien\current\obsolete.dll'.", "FileNotFoundException: Could not find file 'obsolete.dll'.")]
+    [InlineData(@"Access to the path 'C:\Users\O'Brien\cache\it's.dll' is denied.", "FileNotFoundException: Access to the path 'it's.dll' is denied.")]
+    [InlineData(@"Could not find a part of the path C:\Users\O'Brien\current.", "FileNotFoundException: Could not find a part of the path current.")]
+    public void A_runtime_failure_names_no_folder_with_an_apostrophe(string message, string expected) =>
+        Assert.Equal(expected, SessionConsoleUnavailableException.Detail(new FileNotFoundException(message)));
+
     [Fact]
     public void A_keeper_starts_from_the_copy_while_its_lease_is_held()
     {
@@ -768,7 +809,7 @@ public sealed class LaunchPieceTests : IDisposable
             () => throw new UnauthorizedAccessException("denied"));
 
         Assert.Equal(@"C:\installed\agent-bridge-host.exe", started);
-        Assert.Equal("keeper runtime copy unavailable (denied); started from the installation, which blocks app updates while it runs", Assert.Single(log));
+        Assert.Equal("keeper runtime copy unavailable (UnauthorizedAccessException: denied); started from the installation, which blocks app updates while it runs", Assert.Single(log));
     }
 
     [Fact]

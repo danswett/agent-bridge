@@ -25,6 +25,26 @@ public sealed class CiClusterPrsTests
     }
 
     [Fact]
+    public void A_pr_the_merge_step_disarmed_counts_as_armed_and_no_other_disarm_does()
+    {
+        var f = new CiClusterFixture();
+        object Unarmed(int pr, object? last, bool draft = false) => Pr(pr, [f.Shard(pr, ["A.Shared"])], draft: draft, armed: false, lastAutoMerge: last);
+        f.Prs(f.Failed(1, ["A.Shared"]),
+            Unarmed(2, AutoMerge(CiClusterPrs.MergeStepActor)),
+            Unarmed(3, AutoMerge("danswett", actor: "User")),
+            Unarmed(4, AutoMerge(CiClusterPrs.MergeStepActor, actor: "User")),
+            Unarmed(5, AutoMerge(CiClusterPrs.MergeStepActor, armed: true)),
+            Unarmed(6, AutoMerge(CiClusterPrs.MergeStepActor), draft: true),
+            Unarmed(7, null));
+        var (clusters, s) = f.Clusters();
+        Assert.Equal([1, 2], Assert.Single(clusters).Failures.Select(x => x.Pr));
+        Assert.Empty(s.Incomplete);
+        // The latest auto-merge event comes on the same page: no call more for it.
+        Assert.Single(f.Calls, c => c[1] == "graphql");
+        Assert.Contains("timelineItems(last:1,itemTypes:[AUTO_MERGE_ENABLED_EVENT,AUTO_MERGE_DISABLED_EVENT])", f.Calls[0][3], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Prs_newest_first_and_their_checks_are_read_page_by_page()
     {
         var f = new CiClusterFixture();
