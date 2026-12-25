@@ -36,7 +36,7 @@ public sealed class MainTests : IAsyncLifetime
         connection.Sessions.Synced += () => Interlocked.Increment(ref syncs);
         var deliveries = new Deliveries(connection, ui);
         var planner = new ToastPlanner(new Sink(shown), clock) { Capabilities = () => connection.Capabilities };
-        main = new MainViewModel(connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection, Time = clock }, new UsageViewModel(), toasts: planner) { Time = clock };
+        main = new MainViewModel(connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection, Time = clock }, new UsageViewModel(), toasts: planner, order: new SessionOrder(null, clock)) { Time = clock };
         connection.Start();
         return Task.CompletedTask;
     }
@@ -814,6 +814,48 @@ public sealed class MainTests : IAsyncLifetime
 
         Assert.True(TestUi.Read(() => told) > 0);
         Assert.True(TestUi.Read(() => main.NextDue) <= TimeSpan.FromSeconds(5));
+    }
+
+    // Needs you hides the ended rows, so their clocks arm nothing; cleared, they are shown again and the timer is armed for them at once
+    // (#10047 CCR), never left at a deadline set while they were hidden.
+    [Fact]
+    public async Task Clearing_the_needs_you_filter_rearms_the_due_timer_for_the_ended_rows()
+    {
+        await IdleAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("gone", updated: Make.T0));
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "gone"), "the session");
+        // Off the cards' minutes too.
+        clock.Advance(TimeSpan.FromSeconds(23));
+        var endedAt = clock.GetUtcNow();
+        await host.SendAsync(Events.SessionRemove, new SessionRemoved("gone"));
+        await Wait.UntilAsync(() => main.Sessions.All(c => c.Id != "gone"), "the removal");
+        TestUi.Read(() => { main.NeedsYouFilter = true; return 0; });
+        // Past every card's seconds and the ended row's first minutes: nothing shown moves for a while. Off the row's
+        // minute, so the deadlines armed from here fall between its turns.
+        clock.Advance(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(17));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        for (var i = 0; i < 5 && TestUi.Read(() => main.NextDue) is { } wait && wait <= TimeSpan.FromSeconds(5); i++)
+        {
+            clock.Advance(wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+        // Until the hidden row's "ended 4m ago" is due before the timer armed while it was hidden.
+        TimeSpan ShownChange() => Words.NextChange(endedAt, clock.GetUtcNow()) - clock.GetUtcNow();
+        for (var i = 0; i < 10 && TestUi.Read(() => main.NextDue) is { } wait && ShownChange() >= wait - TimeSpan.FromSeconds(2); i++)
+        {
+            clock.Advance(wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+        var before = TestUi.Read(() => main.NextDue);
+        var shown = ShownChange();
+        Assert.True(before > TimeSpan.FromSeconds(5) && shown < before - TimeSpan.FromSeconds(1), $"armed {before}, ended row {shown}");
+        var told = 0;
+        TestUi.Read(() => { main.DueChanged += () => told++; return 0; });
+
+        TestUi.Read(() => { main.NeedsYouFilter = false; return 0; });
+
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.Equal(shown, TestUi.Read(() => main.NextDue));
     }
 
     // A delegate's "· 2s" since it reported back, or since it started while not yet reported, counts in seconds: the
