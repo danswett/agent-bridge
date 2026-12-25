@@ -170,7 +170,7 @@ L1b (`LaunchIndexIngress.cs`, `Relay:RoleSeats:LaunchIndex`): `launch-index-open
 the caller host for another machine; `launch-index-put {machine, callerDevice, principal?, requestId, revision, outcome,
 changedAt?, sessionId?, activationId?, permissions?, registered?, sourceRequestId?}` from the target for its own
 machine; `launch-index-get {machine, requestId | sourceRequestId, principal?}` for the sender's own scope, answering
-`answer`, `view {generation, revision, complete}` and per-`Q.` path observations (60-second life).
+`answer`, `view {generation, revision, complete, at}` and per-`Q.` path observations (60-second life).
 
 L2 (`LaunchIndexPublisher`): the caller opens the row before the envelope goes (best effort, 2 seconds, kill switch
 rechecked). The target puts each remote launch from its journal for its own machine with the journal's outcome time, on

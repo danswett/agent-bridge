@@ -57,6 +57,29 @@ public sealed class FleetViewModelTests
         Assert.Null(FleetRoster.Read(Page(1), Page(0)));                   // out of order
         Assert.Null(FleetRoster.Read(Page(0), Page(1, snapshot: "s2")));   // two snapshots
         Assert.Null(FleetRoster.Read(Page(0, rows: 3), Page(1, rows: 3))); // rows not all there
+        // Machines come from the last page: the host re-checks them per page and drops health that expired meanwhile.
+        JsonElement Pending(int index) => JsonDocument.Parse($$"""
+            { "machines": [ { "machine": "{{A}}", "state": "online", "complete": true,
+                "health": { "updateState": { "value": "pending", "observedAt": "2026-12-15T20:59:50Z" } } } ],
+              "sessions": [ { "machine": "{{A}}", "node": "n{{index}}", "state": "idle" } ],
+              "page": { "snapshot": "s1", "index": {{index}}, "count": 2, "rows": 2, "next": null } }
+            """).RootElement;
+        Assert.Null(FleetRoster.Read(Pending(0), Page(1))!.Machines[0].UpdateState);
+        Assert.Equal("pending", FleetRoster.Read(Page(0), Pending(1))!.Machines[0].UpdateState);
+    }
+
+    // The machine list is not optional: a reply without one is a failed read, never an empty fleet; an explicit [] is one.
+    [Fact]
+    public void A_reply_without_a_machine_list_is_a_failed_read()
+    {
+        JsonElement Reply(string machines, int index = -1) => JsonDocument.Parse("{ " + machines + " \"sessions\": []"
+            + (index < 0 ? "" : ", \"page\": { \"snapshot\": \"s1\", \"index\": " + index + ", \"count\": 2, \"rows\": 0, \"next\": null }") + " }").RootElement;
+        Assert.Null(FleetRoster.Read(Reply("")));
+        Assert.Null(FleetRoster.Read(Reply("\"machines\": {},")));
+        Assert.Empty(FleetRoster.Read(Reply("\"machines\": [],"))!.Machines);
+        Assert.Null(FleetRoster.Read(Reply("\"machines\": [],", 0), Reply("", 1)));
+        Assert.Null(FleetRoster.Read(Reply("", 0), Reply("\"machines\": [],", 1)));                // every page has one
+        Assert.Null(FleetRoster.Read(Reply("\"machines\": {},", 0), Reply("\"machines\": [],", 1)));
     }
 
     [Fact]
@@ -127,6 +150,29 @@ public sealed class FleetViewModelTests
         var vm = page.Cards.Single(c => c.Name == "VM");
         Assert.Equal(((string?)null, "Offline"), (vm.Line2, vm.OfflineLine));
         Assert.Equal("2 machines · 0 online", page.Summary);
+    }
+
+    // F4 (#7653, ui.md §6.6): the update line is the roster's word, the version only when confirmed; "pending" and "failed" offer Update now (a retry).
+    // Offline, Launch here's absence is said in words, and no update line is shown (rule 12).
+    [Fact]
+    public void The_update_line_and_Update_now_come_from_the_roster_update_state()
+    {
+        using var doc = JsonDocument.Parse($$"""
+            { "machines": [ { "machine": "{{A}}", "state": "online", "health": {
+                "updateState": { "value": "failed", "observedAt": "2026-12-15T20:59:50Z" } } } ], "sessions": [] }
+            """);
+        Assert.Equal("failed", FleetRoster.Read(doc.RootElement)!.Machines[0].UpdateState);
+
+        FleetCard Card(string? update, bool complete = true, bool online = true) =>
+            FleetViewModel.Build(new([new(A, online, "Studio", Now, complete, "0.1.14156", UpdateState: update)], []), Now).Cards[0];
+        Assert.Equal(("Up to date · 0.1.14156", false), (Card("current").Updates, Card("current").UpdateOffered));
+        Assert.Equal(("Update available · running 0.1.14156", true), (Card("pending").Updates, Card("pending").UpdateOffered));
+        Assert.Equal("Update available", Card("pending", complete: false).Updates);
+        Assert.Equal(("The last update failed", true), (Card("failed").Updates, Card("failed").UpdateOffered)); // the release is still there to retry
+        Assert.Equal(FleetViewModel.UpdatesNotReported, Card(null).Updates);
+        Assert.Null(Card("current").LaunchWhy);
+        var offline = Card("pending", online: false);
+        Assert.Equal(((string?)null, false, "Offline: it can't start sessions now."), (offline.Updates, offline.UpdateOffered, offline.LaunchWhy));
     }
 
     // #8544: a session whose mail rings no doorbell says why, from the roster row only; a junk code is not a code.

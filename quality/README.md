@@ -1136,9 +1136,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      requirement, are resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>`.
    - A pull request can't loosen its own gate (#487, Finding 1): every trigger
      (`pull_request_target`, `status`, completed `workflow_run` of the verdict's inputs, `check_suite`, a
-     30-minute `schedule`, `workflow_dispatch`) runs main's copy of the workflow, which checks out
+     30-minute `schedule`, `workflow_dispatch`, a `push` to main) runs main's copy of the workflow, which checks out
      and builds main and reads the pull request only through the API. Events normally judge their
-     current head; main sweeps and recovery judge every open pull request. Writers serialize,
+     current head; main sweeps (a push to main sweeps at once, rather than waiting ~45 min for
+     main's CI to finish) and recovery judge every open pull request. Writers serialize,
      so an older writer cannot overwrite a newer writer's verdict.
      Changing the rule means changing `quality/`, `.github/` or the tool,
      all sensitive, so it takes an independent review and only applies once merged. Reviews reach
@@ -2307,9 +2308,9 @@ commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the
 (520 for a sensitive change), never more; on a hold label; and, for a sensitive change (a
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
-starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
+starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-`; `claude-` admits only `claude-sonnet-*` and `claude-opus-*`, so Haiku or any other Claude model never counts),
 any version and separator, then `CLEAN FULL`, with any sha it names (`@sha` or `at sha`) a prefix of the
-head, and no `NOT CLEAN`, Opus, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
+head, and no `NOT CLEAN`, Haiku, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
 A DELTA read of the head in that same form, `CLEAN DELTA` or `DELTA CLEAN` (#9875, owner A: the review tiers' "a
 re-push after a CLEAN review is a Delta", applied here), is clean too, but only when it is backed by the pull
 request's own complete commit list (the snapshot's `history`) in the same context, from an allowed poster, on a CLEAN
