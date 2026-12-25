@@ -230,7 +230,6 @@ public sealed class MergeStepTests : IDisposable
     [InlineData("""1|{"status":"failed","details":{"message":"Head sha mismatch"}}""", "", "main merge async", "failed: Head sha mismatch")]
     [InlineData("""0|{"status":"pending","details":{"uuid":"u1"}}""", """{"status":"failed","details":{"message":"conflict"}}""", "main merge async asyncpoll", "failed: conflict")]
     [InlineData("""0|{"status":"pending","details":{"uuid":"u1"}}""", """{"status":"enqueued","details":{}}""", "main merge async asyncpoll", "enqueued")]
-    [InlineData("1|", "", "main merge async", "exit 1")]
     public void A_merge_async_that_does_not_merge_is_named_and_never_fails_the_run(string async, string polls, string calls, string why)
     {
         var run = Run(failing: "merge", error: StackRefused, async: async, polls: polls);
@@ -240,20 +239,36 @@ public sealed class MergeStepTests : IDisposable
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
     }
 
-    // A request GitHub hands back (a 409 names the one already pending) is adopted only if it is this merge: the judged head, a
-    // squash, a direct merge. Another's, or an "already merged" that doesn't prove the head, is refused, never polled or handed on.
+    // An "already merged" that doesn't prove the head is refused, never polled or handed on; the run goes on.
+    [Fact]
+    public void A_merged_answer_that_names_no_head_is_refused_unpolled()
+    {
+        var run = Run(failing: "merge", error: StackRefused, async: """0|{"status":"merged","details":{"sha":"CCC"}}""".Replace("CCC", Commit));
+
+        Assert.Equal(0, run.Exit);
+        Assert.DoesNotContain(made, m => m.StartsWith("asyncpoll ", StringComparison.Ordinal));
+        Assert.Contains("merge-async after a stack refusal: a request that names no head", run.Summary, StringComparison.Ordinal);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // A 409's pending request is adopted only if it is this merge: the judged head, a squash, a direct merge. One that is not,
+    // or a PUT answer that can't be read, may yet merge: never polled, it stops the run with the fence kept and admits no other.
     [Theory]
-    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"HHH","merge_method":"squash","merge_action":"direct_merge"}}""", "for another head")]
-    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"JJJ","merge_method":"merge","merge_action":"direct_merge"}}""", "for another method")]
-    [InlineData("""1|{"status":"pending","details":{"uuid":"u2"}}""", "that names no head")]
-    [InlineData("""0|{"status":"merged","details":{"sha":"CCC"}}""", "that names no head")]
-    public void A_merge_async_request_that_is_not_this_merge_is_refused_unpolled(string async, string why)
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"HHH","merge_method":"squash","merge_action":"direct_merge"}}""", "u2 (a request for another head")]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"JJJ","merge_method":"merge","merge_action":"direct_merge"}}""", "u2 (a request for another method")]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2"}}""", "u2 (a request that names no head")]
+    [InlineData("1|", "unknown (its PUT answer could not be read: exit 1)")]
+    [InlineData("0|not-json", "unknown (its PUT answer could not be read: not-json)")]
+    public void A_409_not_adopted_or_an_unread_put_stops_the_run_and_admits_no_other(string async, string request)
     {
         var run = Run(failing: "merge", error: StackRefused, list: "7\n8\n",
-            async: async.Replace("HHH", new string('9', 40)).Replace("JJJ", Head).Replace("CCC", Commit));
+            async: async.Replace("HHH", new string('9', 40)).Replace("JJJ", Head));
 
+        Assert.Equal(1, run.Exit);
         Assert.DoesNotContain(made, m => m.StartsWith("asyncpoll ", StringComparison.Ordinal));
-        Assert.Contains("merge-async after a stack refusal: a request " + why, run.Summary, StringComparison.Ordinal);
+        Assert.Equal(1, made.Count(m => m.StartsWith("merge ", StringComparison.Ordinal)));
+        Assert.Contains("::error::#7 not merged at " + Head + ": merge in flight, request " + request, run.Log, StringComparison.Ordinal);
+        Assert.Contains("merge in flight, request " + request, run.Summary, StringComparison.Ordinal);
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
     }
 

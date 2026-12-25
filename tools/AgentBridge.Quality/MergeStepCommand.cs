@@ -445,19 +445,23 @@ static class MergeStepCommand
         var path = $"repos/{repository}/pulls/{pr}/merge-async";
         var put = gh(["api", "-X", "PUT", path, "-f", "sha=" + head, "-f", "merge_method=squash", "-f", "merge_action=direct_merge"]);
         var answer = Answer(put.Out);
-        // gh exits non-zero on 409 (a request already pending) and on a refusal, and hands over the body that says which.
+        // gh exits non-zero on 409 (a request already pending) and on a refusal, and hands over the body that says which. An
+        // answer that can't be read may be a request made: it is left in flight, never taken for a refusal.
         if (answer is null)
-            return (null, ((put.Out + put.Err).ReplaceLineEndings("\n").Trim('\n') is { Length: > 0 } e ? e.Split('\n')[0] : $"exit {put.Exit}"), null);
+            return (null, "", "unknown (its PUT answer could not be read: " + ((put.Out + put.Err).ReplaceLineEndings("\n").Trim('\n') is { Length: > 0 } e ? e.Split('\n')[0] : $"exit {put.Exit}") + ")");
         // A request handed back (a 409 names one already made, perhaps by someone else) is adopted only if it is this merge:
-        // a merged answer, or a 409's pending one, must prove it; a fresh 202 is the request just made.
+        // a merged answer, or a 409's pending one, must prove it; a fresh 202 is the request just made. A 409's request not
+        // adopted may still merge, so it is left in flight; a merged answer that proves nothing is a refusal.
         var a = answer.Value;
-        if (a.Status == "merged" || (a.Status == "pending" && put.Exit != 0))
+        var live = a.Status == "pending" && put.Exit != 0;
+        if (a.Status == "merged" || live)
         {
             var name = a.Uuid.Length > 0 ? "request " + a.Uuid : "the request";
-            if (a.Head.Length == 0) return (null, $"a request that names no head ({name})", null);
-            if (a.Head != head) return (null, $"a request for another head ({name} is for {a.Head})", null);
-            if (a.Method != "squash" || a.Action is not ("" or "direct_merge"))
-                return (null, $"a request for another method ({name}: {a.Method}{(a.Action.Length > 0 ? ", " + a.Action : "")})", null);
+            string? why = a.Head.Length == 0 ? $"a request that names no head ({name})"
+                : a.Head != head ? $"a request for another head ({name} is for {a.Head})"
+                : a.Method != "squash" || a.Action is not ("" or "direct_merge") ? $"a request for another method ({name}: {a.Method}{(a.Action.Length > 0 ? ", " + a.Action : "")})"
+                : null;
+            if (why is not null) return (null, why, live ? (a.Uuid.Length > 0 ? a.Uuid : "unnamed") + " (" + why + ")" : null);
         }
         var uuid = answer.Value.Uuid.Length > 0 ? answer.Value.Uuid : "unnamed";
         for (var poll = 0; answer.Value.Status == "pending" && uuid != "unnamed" && poll < AsyncPolls; poll++)
