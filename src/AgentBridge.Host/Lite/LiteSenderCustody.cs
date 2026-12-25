@@ -282,7 +282,7 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // Fresh: this flight took the custody (an inherited item stays held). Left: some attempt may have reached the receiver's lane.
     // Settled: an answer released it. Other: some attempt ended other than proven offline. Clean: when this flight began, no earlier
     // attempt may have left (fresh, or marked idle); only a clean flight whose every attempt was proven offline marks the item idle.
-    sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean; }
+    sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean, Gone; }
     public const string Stale = "resendStale";
     readonly Dictionary<Guid, Flight> flights = [];
 
@@ -358,17 +358,19 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             // Under the lock, so no new attempt can join between the check and the release.
             lock (flights)
             {
+                var before = ack is { Status: "refused" } && ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off });
                 if (ack is { Status: "delivered" } or { Status: "queued", Durable: true } && ack.Request == id) { flight.Settled = true; }
-                else if (left && !(ack is { Status: "refused" } &&
-                    ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off })))
-                { flight.Left = true; }
-                flight.Other |= !offline;
+                else if (left && !before) { flight.Left = true; }
+                // #6854: a resend refused before delivery is never kept silently. Rate or off may pass, so it stays idle for a later round;
+                // any other such refusal (the session ended, the sender not allowed) will not, so its custody is released.
+                flight.Other |= !offline && !(resend && before);
+                flight.Gone |= resend && before && ack!.Code is not (LiteReceiver.Rate or LiteReceiver.Off);
                 if (--flight.Out == 0)
                 {
                     flights.Remove(item.Request);
                     // A clean item whose every attempt here found its host offline stays held and is resent once the host returns (#6952).
-                    if (!flight.Settled && !flight.Left && !flight.Other && flight.Clean) { custody.Idle(item.Request); }
-                    var released = flight.Settled || (flight.Fresh && !flight.Left && !custody.IsIdle(item.Request));
+                    if (!flight.Settled && !flight.Left && !flight.Other && !flight.Gone && flight.Clean) { custody.Idle(item.Request); }
+                    var released = flight.Settled || ((flight.Fresh || flight.Gone) && !flight.Left && !custody.IsIdle(item.Request));
                     if (released) { custody.Release(item.Request); }
                     // Decided here, under the lock: held for resend, released with nothing delivered, or kept (an attempt may have left,
                     // or one was settled by a delivery: never undeliverable then, which would invite a duplicate fallback).

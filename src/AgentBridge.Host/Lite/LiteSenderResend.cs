@@ -4,17 +4,28 @@ namespace AgentBridge.Host.Lite;
 // have left this host (LiteSenderOutbox.Resendable), under the same request id, once their host is present again; the receiver dedups
 // by request id and CustodialLiteLink settles or keeps the item exactly as for a first send. One item at a time; an item whose attempt
 // may have left is never resent here (it keeps today's unconfirmed rule).
-public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null)
+public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null, TimeProvider? time = null)
 {
+    // #6854: longer than a receiver's rate window and its replay memory, so the next round is a fresh offer.
+    public static readonly TimeSpan RefusedBackOff = TimeSpan.FromMinutes(3);
+    readonly TimeProvider clock = time ?? TimeProvider.System;
+    // Items whose last resend was refused for a reason that may pass, and when they may go again. Touched only by the one loop.
+    readonly Dictionary<Guid, DateTimeOffset> waiting = [];
+
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
         sender.Observe();
         var sent = 0;
-        foreach (var item in resendable())
+        var now = clock.GetUtcNow();
+        var items = resendable().ToList();
+        foreach (var gone in waiting.Keys.Where(k => !items.Any(i => i.Request == k)).ToList()) { waiting.Remove(gone); }
+        foreach (var item in items)
         {
             ct.ThrowIfCancellationRequested();
+            if (waiting.TryGetValue(item.Request, out var until)) { if (until > now) { continue; } waiting.Remove(item.Request); }
             if (await sender.ResendAsync(item, ct).ConfigureAwait(false) is not { } outcome || outcome.Code == CustodialLiteLink.Stale) { continue; }
             sent++;
+            if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = now + RefusedBackOff; }
             log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + code + ")" : "")}");
         }
         return sent;

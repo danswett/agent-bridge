@@ -235,6 +235,33 @@ public partial class AgentLiteSenderTests
         Assert.Equal(0, await resend.RunOnceAsync(default));
     }
 
+    // #6854: a resend the receiver refuses before delivery is never stranded silently. A refusal that may pass (rate, off) leaves the item
+    // idle for a later round, after a back-off; a lasting one (the session ended, the sender not allowed) releases it, answered undeliverable.
+    [Theory]
+    [InlineData(LiteReceiver.Rate, true)]
+    [InlineData(LiteReceiver.Off, true)]
+    [InlineData(LiteReceiver.Target, false)]
+    [InlineData(LiteReceiver.Sender, false)]
+    public async Task A_resend_refused_before_delivery_is_resent_later_or_released_never_kept_silently(string code, bool again)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var sender = Custodial(rig, custody);
+        var resend = new LiteSenderResend(sender, () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(), time: clock);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("refused", code, request.ToString("D"), 0));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+        Assert.Equal((again, again), (custody.Held.ContainsKey(request), custody.Idled.Contains(request)));
+        if (!again) { return; }
+        var opened = rig.Link.Opened;
+        Assert.Equal((0, opened), (await resend.RunOnceAsync(default), rig.Link.Opened)); // backing off: not sent again at once
+        clock.Advance(LiteSenderResend.RefusedBackOff);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+        Assert.Empty(custody.Held);
+    }
+
     // A snapshot that went stale (an agent attempt in flight, or the item since released) is refused under the attempt lock, not sent.
     [Fact]
     public async Task A_stale_resend_neither_joins_an_attempt_in_flight_nor_recreates_released_custody()

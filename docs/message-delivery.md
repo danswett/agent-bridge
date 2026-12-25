@@ -444,7 +444,10 @@ a time, once its host is present for the same account: same request id, re-seale
 first sealed with (this host, the sender session, its credential tag), same text and options, and `sentAt` from
 when custody took it. The custodial link re-checks, under the lock every attempt takes, that the item is still
 held and idle, so a stale resend is refused (`resendStale`) and never recreates released custody. The answer
-settles or keeps the item as for a first send. A script's item, or one held before items carried their principal
+settles or keeps the item as for a first send, except a resend refused before delivery (#6854): `rate` or
+`off` leaves it idle, and that loop tries it again after 3 minutes (past the receiver's rate window and replay
+memory). Any other refusal made before delivery (`lite-target`, `lite-sender`, `lite-add`, `malformed`) releases
+it, and the host log records the refusal and its code, so the item is never stranded. A script's item, or one held before items carried their principal
 (which still accepts its unchanged retry), is never resent.
 
 Hold (#6952 slice 2): an agent's cross-machine send whose host is offline is held, not dropped. If the host was
