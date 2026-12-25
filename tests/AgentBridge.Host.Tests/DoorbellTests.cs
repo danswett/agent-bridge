@@ -29,12 +29,14 @@ public sealed class DoorbellTests : IDisposable
         public bool Proof, Unknown, Reown;
         public bool? WidthFits;
         public Action? Before, Pressed;
-        public bool CanType(string session, string text) => WidthFits != false;
-        public bool? Fits(string session, string text) => WidthFits;
+        public int? Columns;
+        public bool CanType(string session, string text) => Columns is { } c ? text.Length <= c : WidthFits != false;
+        public bool? Fits(string session, string text) => Columns is { } c ? text.Length <= c : WidthFits;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
         public readonly List<(int Pid, long StartedAt)?> Recovered = [];
+        public readonly List<string> Reentered = [];
         public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
-        { Reasked++; Recovered.Add(recovered); if (Reown && enter()) { Entered++; return true; } return false; }
+        { Reasked++; Reentered.Add(text); Recovered.Add(recovered); if (Reown && enter()) { Entered++; return true; } return false; }
         public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
         public bool? Clears = false;
         public readonly List<(string Text, (int Pid, long StartedAt)? For)> Wiped = [];
@@ -51,11 +53,12 @@ public sealed class DoorbellTests : IDisposable
 
     sealed class Owned(Func<int, bool> owns) : IInputOwnership { int asked; public bool InboxOwns(string sessionId) => owns(++asked); }
 
-    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null, IInputOwnership? ownership = null)
+    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null, IInputOwnership? ownership = null,
+        Func<DoorbellTarget, bool>? compactable = null)
     {
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
-        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time), ownership: ownership));
+        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time), ownership: ownership, compactable: compactable));
     }
 
     string RingAndSettle(DoorbellRinger ringer)
@@ -247,6 +250,54 @@ public sealed class DoorbellTests : IDisposable
         Assert.True(lane.HasPending("s2"));
         Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s2"));
         Assert.Equal([b.Request.ToString("D")], typed);
+    }
+
+    // #6669 slice 2: a console too narrow for the full pointer gets the compact one, which names no id, only when the session's own chain
+    // holds no other bound session. Its re-entry and clear use its own words, its sighting settles it, and a wide console keeps the full form.
+    [Fact]
+    public void A_narrow_console_rings_the_compact_pointer_only_to_a_lone_session_and_its_own_words_settle_it()
+    {
+        var lone = false;
+        using var journal = Journal(); var (store, ringer) = Open(journal, compactable: t => t == target && lone);
+        store.Accept(Item(), "agent", "normal");
+        composer.Columns = 100;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 1));
+        Assert.Empty(composer.Typed);
+        lone = true;
+        Assert.Equal("rung", ringer.Ring(target, 2));
+        var typed = Assert.Single(composer.Typed);
+        Assert.Matches(@"\A\[ab:inbox r=\d+ n=1 seq=m1-m1 run: agent-bridge-host inbox read --through m1\]\z", typed);
+        Assert.Equal(new DoorbellPointer(journal.Rings(S)[0].Tag, 1, 1, 1, ""), Doorbell.Parse(typed));
+        time.Advance(DoorbellRinger.ParkBound + TimeSpan.FromSeconds(1));
+        Assert.Equal("doorbell-parked", ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
+        Assert.Equal(typed, Assert.Single(composer.Reentered));
+        Assert.Contains(composer.Wiped, w => w.Text == typed);
+        Assert.True(ringer.Sighted(target, typed, 3));
+        Assert.True(SessionInputClear.Rung(S, typed));
+        store.Accept(Item(), "agent", "normal");
+        composer.Columns = 120;
+        Assert.Equal("rung", ringer.Ring(target, 4, reconcile: true));
+        Assert.Contains("--session-id", composer.Typed[^1]);
+    }
+
+    // A compact read binds the one live session in the reader's chain, so a nested session (another bound session's process above
+    // it), an incomplete walk, an unreadable start or a stranger's process never gets the compact ring.
+    [Fact]
+    public void Only_a_lone_session_in_a_whole_readable_chain_of_the_hosts_own_user_is_compactable()
+    {
+        var at = time.GetUtcNow();
+        var me = new AgentBridge.Local.PeerProcess(1234, at, "copilot") { User = "S-1-5-21-1", Level = 8192 };
+        var outer = new AgentBridge.Local.PeerProcess(77, at.AddMinutes(-5), "copilot") { User = "S-1-5-21-1", Level = 8192 };
+        var t = new DoorbellTarget(S, 1234, at.UtcTicks);
+        AgentBridge.Local.ProcessAncestry Chain(bool complete, params AgentBridge.Local.PeerProcess[] p) => new(p, complete);
+        Assert.True(Doorbell.Alone(t, Chain(true, me, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me, outer), [new(77, outer.StartedAt)], me));
+        Assert.True(Doorbell.Alone(t, Chain(true, me, outer), [new(77, at)], me));
+        Assert.False(Doorbell.Alone(t, Chain(false, me, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me with { StartedAt = null }, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me with { StartedAt = at.AddMinutes(1) }, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me with { User = "S-1-5-21-2" }, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me, outer), [], null));
     }
 
     [Fact]
@@ -576,14 +627,14 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("rung", ringer.Ring(target, ++position));
         DoorbellLane Held() => new(false, true, false, true, time.GetUtcNow());
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 1, 2), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, then full form
+        Assert.Equal(("doorbell-parked", 1, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, full, then compact form
         composer.Clears = null;
-        Assert.Equal(("doorbell-parked", 2, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
-        Assert.Equal(("doorbell-parked", 3), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
+        Assert.Equal(("doorbell-parked", 2, 4), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         time.Advance(TimeSpan.FromHours(1));
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         Assert.True(Assert.Single(journal.Rings(S)).Pending);
         Assert.Equal("park-timeout", ringer.Check(target, Held() with { ComposerEmpty = true })); // read empty later: the bound retires it
     }
