@@ -18,14 +18,15 @@ public sealed partial class LaunchFlowTests
         public bool InboxOwns(string sessionId) => All;
     }
 
-    // Steps the clock until a notice is told, never past cap, so a later recheck is not what told it.
-    static async Task<List<int>> ToldAsync(List<int> told, FakeTimeProvider time, TimeSpan step, TimeSpan cap)
+    // Steps the clock until a notice is told, never past cap, so a later recheck is not what told it. It steps only when ready and
+    // never while a recheck reads, which takes real time: a step then would pass before its NoticeDelay timer exists.
+    static async Task<List<int>> ToldAsync(List<int> told, FakeTimeProvider time, TimeSpan step, TimeSpan cap, LaunchService launcher, Func<bool>? ready = null)
     {
         var moved = TimeSpan.Zero;
         for (var end = DateTime.UtcNow + Patience; DateTime.UtcNow < end; await Task.Delay(20))
         {
             lock (told) { if (told.Count > 0) { return [.. told]; } }
-            if (moved < cap) { time.Advance(step); moved += step; }
+            if (moved < cap && !launcher.Rechecking && (ready?.Invoke() ?? true)) { time.Advance(step); moved += step; }
         }
         lock (told) { return [.. told]; }
     }
@@ -59,7 +60,7 @@ public sealed partial class LaunchFlowTests
         }
         time.Advance(RecheckEvery);
 
-        Assert.Equal([2], await ToldAsync(told, time, NoticeDelay, TimeSpan.FromSeconds(30)));
+        Assert.Equal([2], await ToldAsync(told, time, NoticeDelay, TimeSpan.FromSeconds(30), launcher));
     }
 
     [Theory]
@@ -105,7 +106,7 @@ public sealed partial class LaunchFlowTests
         removed = true;
         File.WriteAllText(Path.Combine(folder, "config.json"), "{}");
 
-        Assert.Equal([2], await ToldAsync(told, time, TimeSpan.FromMilliseconds(500), RecheckEvery / 2));
+        Assert.Equal([2], await ToldAsync(told, time, TimeSpan.FromMilliseconds(500), RecheckEvery / 2, launcher, () => launcher.ConfigSettling));
     }
 
     [Fact]
@@ -121,7 +122,11 @@ public sealed partial class LaunchFlowTests
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         time.Advance(RecheckEvery);
         var ready = ch.Events.WaitToReadAsync().AsTask();
-        for (var i = 0; i < 40 && !ready.IsCompleted; i++) { await Task.WhenAny(ready, Task.Delay(50)); time.Advance(NoticeDelay); }
+        for (var end = DateTime.UtcNow + Patience; !ready.IsCompleted && DateTime.UtcNow < end;)
+        {
+            await Task.WhenAny(ready, Task.Delay(50));
+            if (!launcher.Rechecking) { time.Advance(NoticeDelay); }
+        }
 
         var told = await ch.Events.ReadAsync().AsTask().WaitAsync(Patience);
         Assert.Equal(LaunchProtocol.OptionsChanged, told.Name);

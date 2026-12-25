@@ -580,6 +580,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     FileSystemWatcher? configWatch;
     int rechecks;
 
+    internal bool Rechecking => Volatile.Read(ref rechecks) > 0;
+
+    internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
+
     public bool Notices => true;
 
     public void Watched(int count)
