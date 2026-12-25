@@ -39,7 +39,11 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     // After an app update: a suspended row takes a fresh nonce and its keeper is spawned at it (InboxStore.Resume). False when the row is not
     // suspended or the spawn failed.
     public async Task<bool> ResumeAsync(Guid requestId, Guid nonce, CancellationToken ct = default) =>
-        store.Resume(requestId, nonce) && await Spawn(requestId, nonce, ct);
+        Resume(requestId, nonce) && await SpawnResumedAsync(requestId, nonce, ct);
+
+    // The two halves of ResumeAsync, for a caller that must take the row under its own lock (#8976) and spawn outside it.
+    public bool Resume(Guid requestId, Guid nonce) => store.Resume(requestId, nonce);
+    public Task<bool> SpawnResumedAsync(Guid requestId, Guid nonce, CancellationToken ct = default) => Spawn(requestId, nonce, ct);
 
     // The caller acks the keeper only on null: the identity is committed first, and a same nonce and identity retry is acked again.
     public string? Register(Guid requestId, Guid nonce, string keeper) => store.Register(requestId, nonce, keeper);

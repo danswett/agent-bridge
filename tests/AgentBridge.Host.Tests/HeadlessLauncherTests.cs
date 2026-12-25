@@ -837,6 +837,155 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
     }
 
+    // #8974 (2): an earlier update's recovery does not resume a later update's sessions while their keepers still run: neither those the
+    // update suspended and asked to end, nor a held one whose link ended. Each is resumed once its keeper has exited.
+    [Fact]
+    public async Task Recovery_leaves_an_updates_sessions_until_their_keepers_have_exited()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var (lost, moved) = (await Named(headless), await Named(headless));
+        using (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))) { lost.Channel.Closing.SetResult(); }
+        Assert.True(Store()!.Launch(lost.Key)!.Suspended);
+        Assert.Empty(headless.Suspended());
+
+        var suspension = (await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))))!;
+        Assert.True(suspension.Complete);
+        Assert.Equal(["keeper.end"], moved.Channel.Sent);
+        Assert.Empty(headless.Suspended());
+
+        Volatile.Write(ref running, false);
+        Assert.Equal(new[] { lost.Key, moved.Key }.Order(), headless.Suspended().Select(s => s.Key).Order());
+    }
+
+    // #8976: a hold taken again between a give-back's unsuspend and its letting go is the newer hold's; the give-back leaves it, so recovery
+    // never resumes a session the newer hold still owns.
+    [Fact]
+    public async Task Giving_a_hold_back_leaves_a_newer_hold_on_the_same_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var named = await Named(headless);
+        Task<HeadlessLauncher.TurnHold>? newer = null;
+        headless.BeforeHoldsReleased = () => { headless.BeforeHoldsReleased = null; newer = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10)); };
+        (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))).Dispose();
+        using var held = await newer!.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(Store()!.Launch(named.Key)!.Suspended);
+        Assert.Empty(headless.Suspended());
+    }
+
+    // #8976 (7Hak1Z): a newer hold that committed its suspend under a give-back's marker, but has not yet published its own, is not let go
+    // by that give-back: recovery never sees the session unheld.
+    [Fact]
+    public async Task A_give_back_does_not_let_go_a_newer_hold_that_has_not_published_yet()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var named = await Named(headless);
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        var (committed, go) = (new TaskCompletionSource(), new TaskCompletionSource());
+        Task<HeadlessLauncher.TurnHold>? newer = null;
+        headless.BeforeHoldsReleased = () =>
+        {
+            headless.BeforeHoldsReleased = null;
+            headless.BeforeHoldsPublished = () => { headless.BeforeHoldsPublished = null; committed.SetResult(); go.Task.Wait(TimeSpan.FromSeconds(10)); };
+            newer = Task.Run(() => headless.HoldTurnsAsync(TimeSpan.FromMinutes(10)));
+            committed.Task.Wait(TimeSpan.FromSeconds(10));
+        };
+        var giving = Task.Run(held.Dispose);
+        await committed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAny(giving, Task.Delay(TimeSpan.FromSeconds(1)));
+        var recovering = Task.Run(headless.Suspended);
+        await Task.WhenAny(recovering, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        go.SetResult();
+        await giving.WaitAsync(TimeSpan.FromSeconds(10));
+        using var kept = await newer!.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Empty(await recovering.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(Store()!.Launch(named.Key)!.Suspended);
+        Assert.Empty(headless.Suspended());
+    }
+
+    // #8976 (7Hak04): a recovery candidate gone stale (its session resumed and held again since it was read) is not resumed beside the held
+    // keeper, and is not given up either: the hold still owns it.
+    [Fact]
+    public async Task A_stale_recovery_candidate_is_not_resumed_under_a_newer_hold()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, session) = (Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(headless.Adopt(new HeadlessSuspended(key, session, @"C:\typed", null, true, 0)));
+        var stale = Assert.Single(headless.Suspended());
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan());
+        using var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+
+        var spawns = spawned.Count;
+        Assert.NotNull(await headless.ResumeAsync(Start(stale.Key), stale.Session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(spawns, spawned.Count);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+    }
+
+    // #8976 (7Hak04 follow-up): a second resume of a launch whose resumed keeper has registered and been held again before naming its session is refused
+    // without giving the row up: the launch already starting owns it, and its spawn settings are kept.
+    [Fact]
+    public async Task A_resume_of_a_launch_already_starting_is_refused_without_giving_it_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, session) = (Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(headless.Adopt(new HeadlessSuspended(key, session, @"C:\typed", null, true, 0)));
+        var candidate = Assert.Single(headless.Suspended());
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan());
+        using var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        var spawns = spawned.Count;
+        Assert.NotNull(await headless.ResumeAsync(Start(candidate.Key), candidate.Session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(spawns, spawned.Count);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
+    // #8976 (CCR 5029483721): a stale candidate whose claim fails (its row registered again, not suspended) is refused without giving up:
+    // a newer hold that suspends the row before the refusal returns keeps it suspended, not resume-failed, with its spawn settings.
+    [Fact]
+    public async Task A_stale_candidate_whose_claim_fails_leaves_a_row_held_again_meanwhile()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var named = await Named(headless);
+        Assert.False(Store()!.Launch(named.Key)!.Suspended);
+        var spawnFile = Path.Combine(root, "launches", named.Key.ToString("N") + ".json");
+        Assert.True(File.Exists(spawnFile));
+        HeadlessLauncher.TurnHold? held = null;
+        headless.AfterResumeRefused = () =>
+        {
+            headless.AfterResumeRefused = null;
+            held = Task.Run(() => headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))).Result;
+        };
+        var spawns = spawned.Count;
+
+        Assert.NotNull(await headless.ResumeAsync(Start(named.Key), named.Session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        using (held)
+        {
+            Assert.NotNull(held);
+            Assert.Equal(spawns, spawned.Count);
+            Assert.Equal((true, false), (Store()!.Launch(named.Key)!.Suspended, Store()!.Launch(named.Key)!.ResumeFailed));
+            Assert.True(File.Exists(spawnFile));
+        }
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
     {
         var (key, _, launching) = await Begin(headless);
