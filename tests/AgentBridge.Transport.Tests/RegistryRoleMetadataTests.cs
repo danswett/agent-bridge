@@ -94,6 +94,9 @@ public sealed class RegistryRoleMetadataTests
     [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"danswett/agent-bridge","refs":[]}]}""")]
     [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"my-org/x.github.io","refs":[]}]}""")]
     [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"o/{{Seg100}}","refs":[]}]}""")]
+    // #9727: a session's own assignment claim reads under session-claim, and stays dark at the relay until assignment is advertised.
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"assignment":[0,{{Work}}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","unknown"]],"assignment":[0,null]}""")]
     public void Launch_and_assignment_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
@@ -304,5 +307,21 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal("bad-record", RosterFields.Check(Record(Metadata.Insert(1, new string(' ', 1024))), "machine", out _, out _, out _));
         var registry = new SessionRegistry(TimeProvider.System);
         Assert.Equal("too-large", registry.Put("account-a", "machine", Record(Metadata.Insert(1, new string(' ', RosterFields.MaxRecordBytes)))));
+    }
+    // #9727: session-claim is the session's own word: assignment only, never verified, and never past a relay that does not advertise assignment.
+    const string SelfClaimed = $$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"assignment":[0,{{Work}}]}""";
+
+    [Theory]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"displayRole":[0,{"role":"builder"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"name":[0,{"source":"person"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"lifecycle":[0,{{Life}}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"launch":[0,{{Launch}}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"queue":[0,{"depth":0,"oldestAt":null}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","verified","known"]],"assignment":[0,{{Work}}]}""")]
+    public void A_session_claim_outside_assignment_or_marked_verified_refuses_the_whole_record(string metadata)
+    {
+        Assert.Null(Direct(SelfClaimed));
+        Assert.Equal("bad-record", Direct(metadata));
+        Assert.Equal("bad-record", RosterFields.Check(Record(SelfClaimed), "machine", out _, out _, out _));
     }
 }
