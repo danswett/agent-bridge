@@ -64,7 +64,7 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             return Head(session) is not null && (Probing(session) is not { Owed: false } || RecoveryDue(session)) && !Refiling(session) || parked.ContainsKey(session) || Watching(session) ||
-                Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null ||
+                Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null && TargetRefusal?.Invoke(session) is null || RingParked(session) is not null ||
                 Mailbox?.Endable(session) == true && TargetFailure?.Invoke(session) is not null;
         }
     }
@@ -98,6 +98,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     // #5865: the doorbell's safe point, under the same fences as a typed handoff: typed items first, then only an idle,
     // positively empty composer of the same live target. Claims the session's dispatch slot for the ring.
+    // #9085 S3c: a target that refuses input (elevated) is never rung; its mail waits for a read and the receipt says why.
     DoorbellTarget? RingReady(string session, MailboxDelivery mail, bool admitted)
     {
         lock (sync)
@@ -109,7 +110,7 @@ internal sealed partial class DeliveryLaneScheduler
                 // Owner HOLD: mail the mailbox could not file does not keep the doorbell from announcing what it did file, so a read makes room.
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null && !HeldUnfiled(session) ||
                     parked.ContainsKey(session) ||
-                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session)) ||
+                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || TargetRefusal?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session)) ||
                     screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
                 dispatching.Add(session);
                 return target;

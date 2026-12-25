@@ -896,7 +896,8 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 
 ### `inbox.unread` and the `inbox wait` command (#9085)
 
-No doorbell is typed into an elevated session: the host refuses to type into it. Such a session waits on its own mailbox
+No doorbell is typed into an elevated session: the host refuses to type into it, so it never tries one, and the sender's
+status reads `Mailbox: queued; no doorbell: <the refusal>.` Such a session waits on its own mailbox
 instead. `inbox.unread` takes only `session` and binds it to the caller's ancestry as `inbox.read` does:
 
 ```json

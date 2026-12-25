@@ -228,8 +228,9 @@ internal sealed partial class DeliveryLaneScheduler
             DeliveryOfferStatus Mailed(MailboxSenderOutcome mail)
             {
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
-                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated.
-                var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : "";
+                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated; #9085 S3c: so does one never rung.
+                var why = mailed != DeliveryOfferState.Queued ? "" : RingParked(target) is not null ? "; doorbell parked"
+                    : TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
             var found = journal.Find(request, target);
