@@ -12,7 +12,7 @@ internal sealed record InboxSession(string Id, SessionProcess Process, string Ac
 
 // One host-pipe reply: a page, or only a closed refusal reason.
 internal sealed record InboxReply(string? Text = null, string? Page = null, string? Through = null, bool? More = null,
-    string? Refused = null);
+    string? Refused = null, string? Session = null);
 
 // docs/design/doorbell-mailbox-delivery.md section 3, host core: bindings, fences, sections, page budget, parts, replay
 // and the commit ack; committed whole-message pages replay after a restart from their journal evidence. Part pages
@@ -60,14 +60,21 @@ internal sealed class MailboxReader
     // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
     internal bool Authorized(DeliveryQueueItem item) => authorized(item);
 
+    // The host's own process, for an id-less read's user and level check; the composition wires it.
+    internal Func<PeerProcess?> Self { get; init; } = () => null;
+
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
+    // Without a session (#6669) it only resolves the caller's own: it serves and pins nothing, so the page is served by the
+    // read by id the CLI makes under that session's ingest lock (#8847).
     internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>
     {
+        if (session is null) { return new InboxReply(Session: bound.Id); }
         var limit = long.MaxValue;
         if (through is not null && !(through.StartsWith('m') &&
             long.TryParse(through.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out limit) && limit > 0))
         { return Refuse("through", $"session={bound.Id}"); }
-        var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } return reply; // #6191: under the read's locks
+        var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } // #6191: under the read's locks
+        return reply;
     });
 
     // #9085 S3: the line a doorbell would type for this binding's unread mail (r=0: no ring is recorded), or "" when there is none.
@@ -193,7 +200,9 @@ internal sealed class MailboxReader
 
     // Exactly the stored page text (`last`: the newest page with messages) while the journal is certain and every message is
     // still mailboxed or read and passes Frame (SameOffer stays true after a drop, whose blob is kept); commits nothing.
-    internal InboxReply Replay(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) => Find(bound, token) is { } p &&
+    // Replay and commit need the session's id (#6669 resolves only): an id-less one would skip the CLI's ingest lock.
+    internal InboxReply Replay(string? session, ProcessAncestry caller, string token) => session is null ? Refuse("request", "session=none")
+        : Locked(session, caller, (bound, _) => Find(bound, token) is { } p &&
         !journal.Uncertain && journal.Mailbox(bound.Id).Count(e => p.Ids.Contains(e.Id) && e.State is "mailboxed" or "read" && Fenced(e, bound) is not null) == p.Ids.Length
             ? p.Reply : Refuse("page", $"session={bound.Id}"));
 
@@ -202,7 +211,8 @@ internal sealed class MailboxReader
     // only the part after the last one acked, so a reused or older token for it changes nothing; a whole-message page
     // served before the message's split was fixed acks nothing for it, and its parts are served next. A part page's
     // evidence never rebuilds (Durable frames whole messages), so after a restart it is refused, never changed.
-    internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
+    internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => session is null ? Refuse("request", "session=none")
+        : Locked(session, caller, (bound, _) =>
     {
         if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
         var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {journal.PageHash(page.Plain ?? page.Reply.Text!)}";
@@ -292,7 +302,11 @@ internal sealed class MailboxReader
         var reason = caller.Processes.Count == 0 || !caller.Complete || sessions.Any(s => caller.Processes.Any(p => p.Id == s.Process.Id &&
                 (p.StartedAt is null || s.Process.StartedAt is null))) ? "ancestry-unreadable"
             : matches.Length > 1 ? "ancestry-ambiguous"
-            : matches.Length == 0 || !(byAncestry && session is null) && !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
+            // #9085 S3b-2 (Unread only): an omitted session binds by ancestry alone; every other id-less bind is #6669's, below.
+            : byAncestry && session is null ? matches.Length == 0 ? "session-mismatch" : null
+            : matches.Length == 0 ? session is null ? "ancestry-unreadable" : "session-mismatch"
+            : session is null ? Foreign(caller, matches[0])
+            : !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
         if (quiet) { refused = new(Refused: reason); return null; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
@@ -300,6 +314,21 @@ internal sealed class MailboxReader
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
         return null;
     }
+    // #6669: an id-less read names no session, so every process from the peer up to the one it resolves to must run as the
+    // host's own user at the host's integrity level; above that session is its launcher's, not the caller's to vouch for.
+    string? Foreign(ProcessAncestry caller, InboxSession bound)
+    {
+        if (Self() is not { User: { } user, Level: { } level }) { return "ancestry-unreadable"; }
+        foreach (var p in caller.Processes)
+        {
+            // A step with no start time cannot be ordered against its parent, so a reused pid could stand in it.
+            if (p.User is null || p.Level is null || p.StartedAt is null) { return "ancestry-unreadable"; }
+            if (p.User != user || p.Level != level) { return "ancestry-foreign"; }
+            if (p.Id == bound.Process.Id) { return null; }
+        }
+        return "ancestry-unreadable";
+    }
+
     // Why a read would hold this message (a HeldReasons index), or -1 when it would show it; reads and writes nothing.
     int Hold(MailboxEntry e, InboxSession bound, out DeliveryQueueItem? item)
     {
