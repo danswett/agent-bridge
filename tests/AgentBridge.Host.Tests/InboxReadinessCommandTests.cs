@@ -21,10 +21,13 @@ public sealed class InboxReadinessCommandTests
 
     Func<string, object?, Task<JsonElement>> Refusing(string reason) => Host(() => Json(new { refused = reason }));
 
-    async Task<(int Code, string Output, string Error)> Run(Func<string, object?, Task<JsonElement>> host, string? mailbox, params string[] options)
+    Task<(int Code, string Output, string Error)> Run(Func<string, object?, Task<JsonElement>> host, string? mailbox, params string[] options) =>
+        RunLane(host, mailbox, true, options);
+
+    async Task<(int Code, string Output, string Error)> RunLane(Func<string, object?, Task<JsonElement>> host, string? mailbox, bool laneDelivery, params string[] options)
     {
         using var output = new StringWriter(); using var error = new StringWriter();
-        var code = await InboxReadinessCommand.ExecuteAsync(["inbox", "readiness", .. options], output, error, host, mailbox);
+        var code = await InboxReadinessCommand.ExecuteAsync(["inbox", "readiness", .. options], output, error, host, mailbox, laneDelivery);
         return (code, output.ToString(), error.ToString());
     }
 
@@ -55,7 +58,6 @@ public sealed class InboxReadinessCommandTests
         Assert.Equal(InboxReadinessCommand.Exit.Ready, code);
         Assert.Contains("mailbox route: wired", output);
         Assert.Contains("reader ops: answering", output);
-        Assert.Contains("proven readers: none reported", output);
         Assert.Contains("readiness: ready", output);
     }
 
@@ -118,13 +120,61 @@ public sealed class InboxReadinessCommandTests
     }
 
     [Fact]
-    public async Task A_host_status_it_cannot_give_leaves_the_build_unknown_but_still_checks_the_route()
+    public async Task A_host_status_it_cannot_give_leaves_the_build_and_read_only_unknown_so_the_host_is_not_ready()
     {
         var host = Refusing("request");
         Func<string, object?, Task<JsonElement>> noStatus = (op, data) => op == "host.status" ? throw new HostErrorException("refused") : host(op, data);
         var (code, output, _) = await Run(noStatus, "fleet");
-        Assert.Equal(InboxReadinessCommand.Exit.Ready, code);
+        Assert.Equal(InboxReadinessCommand.Exit.Unreadable, code);
         Assert.Contains("build: unknown", output);
+        Assert.Contains("mailbox route: wired", output);
+        Assert.Contains("read-only: unknown", output);
+    }
+
+    // #9944: a read-only host (delivery.readOnly or G5) or one with lane delivery off mailboxes nothing, though its reader ops answer.
+    [Fact]
+    public async Task A_read_only_host_with_a_route_wired_is_inert_and_its_reason_is_not_echoed()
+    {
+        var host = Refusing("request");
+        Func<string, object?, Task<JsonElement>> readOnly = (op, data) => op == "host.status" ? Task.FromResult(Json(new { version = "1.2.3", readOnly = "SECRET-BODY" })) : host(op, data);
+        var (code, output, error) = await Run(readOnly, "fleet");
+        Assert.Equal(InboxReadinessCommand.Exit.Inert, code);
+        Assert.Contains("read-only: yes", output);
+        Assert.Contains("readiness: inert", output);
+        Assert.DoesNotContain("SECRET-BODY", output + error);
+        var off = await Run(readOnly, "off");
+        Assert.Equal(InboxReadinessCommand.Exit.Off, off.Code);
+        Assert.DoesNotContain("would deliver", off.Output);
+        Assert.Contains("read-only: no", (await Run(host, "fleet")).Output);
+    }
+
+    [Fact]
+    public async Task Lane_delivery_off_with_a_route_wired_is_inert()
+    {
+        var (code, output, _) = await RunLane(Refusing("request"), "fleet", false);
+        Assert.Equal(InboxReadinessCommand.Exit.Inert, code);
+        Assert.Contains("agentMessaging.laneDelivery: off", output);
+        Assert.Contains("readiness: inert", output);
+        Assert.DoesNotContain("would deliver", (await RunLane(Refusing("request"), "off", false)).Output);
+        Assert.Contains("agentMessaging.laneDelivery: on", (await Run(Refusing("request"), "fleet")).Output);
+    }
+
+    [Fact]
+    public async Task A_named_profile_with_the_mailbox_off_is_not_told_that_turning_it_on_would_deliver()
+    {
+        var (code, output, _) = await Run(Refusing("request"), "off", "--profile", "named");
+        Assert.Equal(InboxReadinessCommand.Exit.Off, code);
+        Assert.DoesNotContain("would deliver", output);
+        Assert.Contains("only the default profile is mailboxed", output);
+        Assert.Contains("would deliver", (await Run(Refusing("request"), "off")).Output);
+    }
+
+    [Fact]
+    public async Task Proven_readers_are_not_claimed_to_have_no_source()
+    {
+        var (_, output, _) = await Run(Refusing("request"), "fleet");
+        Assert.DoesNotContain("no reader advert source", output);
+        Assert.Contains("proven readers: not checked", output);
     }
 
     [Theory]
