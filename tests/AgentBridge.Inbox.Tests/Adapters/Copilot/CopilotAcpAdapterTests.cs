@@ -2278,6 +2278,21 @@ public sealed class CopilotAcpAdapterTests
         Assert.Null(adapter.Running); // a commands update is not turn content
     }
 
+    // #8425: the runtime may list a new session's commands before session/new answers, so before its id is known. They are that session's.
+    [Fact]
+    public async Task Slash_commands_listed_before_session_new_answers_are_the_new_sessions()
+    {
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        var session = await agent.Next();
+        Commands("""{"name":"compact"}""");
+        Commands("""{"name":"other"}""", session: "sess_2"); // another session's list is not this one's
+        agent.Reply(session, """{"sessionId":"sess_1"}""");
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal<string>(["compact"], adapter.Commands);
+        Assert.True(adapter.IsCommand("/compact"));
+    }
+
     [Fact]
     public async Task A_listed_slash_command_goes_as_a_session_prompt_when_the_session_is_idle()
     {
