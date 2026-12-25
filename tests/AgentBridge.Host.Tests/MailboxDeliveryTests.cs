@@ -1214,6 +1214,39 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Single(composer.Typed);
     }
 
+    // #9085 S3d: an unproven incarnation that refuses input (it runs as administrator) is held, but never probed or recovered, and
+    // its hold is not logged or flagged stuck as reader-unproven: no probe could reach it. Once input is accepted it is probed.
+    [Fact]
+    public async Task An_unproven_target_refusing_input_is_never_probed_or_flagged_reader_unproven()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        refusal = "the session runs as administrator";
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig).State);
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Null(rig.Lane.WakeAt(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(DeliveryLaneScheduler.StuckAfter + DeliveryLaneScheduler.Reprobe);
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed); Assert.Empty(typed);
+        Assert.DoesNotContain(logged, l => l.Contains("reader-unproven", StringComparison.Ordinal));
+        Assert.Empty(flags); Assert.Null(rig.Lane.ReadStuck(S));
+
+        refusal = null; box = (true, true);
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the probe
+        Assert.Single(composer.Typed);
+        var keyed = (composer.Prefixed, composer.Reentered, composer.Wiped);
+        // A probe left in the box past its window is not recovered once input is refused.
+        (box, refusal) = ((true, false), "the session runs as administrator");
+        time.Advance(DeliveryLaneScheduler.ProbeWindow);
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(keyed, (composer.Prefixed, composer.Reentered, composer.Wiped));
+        Assert.Single(composer.Typed); Assert.Empty(typed);
+    }
+
     // Audit item 6: typed work behind a ringing doorbell never gets a readiness verdict, so once the ring parks its overdue status
     // must name the park; before, it read "accepted" with no deferral for as long as the ring stayed parked.
     [Fact]
