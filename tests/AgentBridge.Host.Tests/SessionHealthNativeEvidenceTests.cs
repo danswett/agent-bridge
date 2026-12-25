@@ -32,7 +32,9 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     SessionHealthState Read(Session? session = null, SessionProcess? process = null, bool complete = true,
         DateTimeOffset? at = null)
     {
-        var fact = producer.Capture()(new(session ?? Idle, process ?? Process, true, complete), 1, at ?? clock.GetUtcNow());
+        var pass = producer.Capture();
+        var fact = pass.Read(new(session ?? Idle, process ?? Process, true, complete), at ?? clock.GetUtcNow());
+        pass.Commit();
         return SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
     }
 
@@ -41,7 +43,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     {
         var first = Read();
         clock.Advance(TimeSpan.FromSeconds(30));
-        var fact = producer.Capture()(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+        var fact = producer.Capture().Read(new(Idle, Process, true, true), clock.GetUtcNow());
         var second = SessionHealthState.Reduce(fact.Identity, first, fact.Observation, clock);
         Assert.Equal(first.Identity, second.Identity);
         Assert.Equal(launch, first.Identity.Launch);
@@ -69,7 +71,8 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         await using var source = fixture.Source();
         await source.RefreshAsync();
         var row = Assert.Single(source.CaptureStopSafety()!.Sessions);
-        var fact = producer.Capture()(row, source.Revision, clock.GetUtcNow());
+        Assert.Equal(Fixture.T0.AddSeconds(t - 1), row.LastEventAt);
+        var fact = producer.Capture().Read(row, clock.GetUtcNow());
         clock.Advance(TimeSpan.FromSeconds(30));
         var first = SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
         Assert.Equal(expected, first.Kind?.ToString());
@@ -81,7 +84,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         fixture.Time.SetUtcNow(clock.GetUtcNow());
         await source.RefreshAsync();
         row = Assert.Single(source.CaptureStopSafety()!.Sessions);
-        fact = producer.Capture()(row, source.Revision, clock.GetUtcNow());
+        fact = producer.Capture().Read(row, clock.GetUtcNow());
         var second = SessionHealthState.Reduce(fact.Identity, first, fact.Observation, clock);
         Assert.Equal(expected, second.Kind?.ToString());
         Assert.Equal(TimeSpan.Zero, second.Age);
@@ -168,7 +171,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         var unreadable = new AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
         Assert.NotNull(unreadable.Problem);
         var fact = new SessionHealthNativeEvidence("fixture", unreadable)
-            .Capture()(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+            .Capture().Read(new(Idle, Process, true, true), clock.GetUtcNow());
         Assert.Equal(Guid.Empty, fact.Identity.Launch);
         Assert.Null(fact.Observation);
     }
@@ -178,7 +181,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     {
         var read = producer.Capture();
         credentials.Revoke(Idle.Id, "fixture");
-        var fact = read(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+        var fact = read.Read(new(Idle, Process, true, true), clock.GetUtcNow());
         Assert.Null(fact.Observation);
         Assert.Equal(Guid.Empty, fact.Identity.Launch);
     }
@@ -190,8 +193,13 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         AnsweredAt = clock.GetUtcNow() - quiet, LastActivityAt = clock.GetUtcNow() - quiet,
     };
     SessionReaperHealthFact Probe(Session session, SessionProcess? process = null, SessionReaperSettings? config = null,
-        SessionHealthNativeEvidence? from = null)
-        => (from ?? producer).Capture(config ?? Watching)(new(session, process ?? Process, true, true), 1, clock.GetUtcNow());
+        SessionHealthNativeEvidence? from = null, DateTimeOffset? evented = null)
+    {
+        var pass = (from ?? producer).Capture(config ?? Watching);
+        var fact = pass.Read(new(session, process ?? Process, true, true, evented), clock.GetUtcNow());
+        pass.Commit();
+        return fact;
+    }
 
     [Fact]
     public void A_working_session_with_no_transcript_progress_reconfirmed_on_the_next_cycle_is_unresponsive()
@@ -254,6 +262,16 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
             _ => session,
         };
         Assert.False(Probe(session, config: config).Observation?.BoundedProbeExhausted ?? false);
+    }
+
+    [Fact]
+    public void Model_and_hook_records_after_the_last_activity_keep_a_working_turn_from_reading_as_unresponsive()
+    {
+        var session = Stalled(TimeSpan.FromMinutes(11));
+        var evented = clock.GetUtcNow() - TimeSpan.FromMinutes(2);
+        Assert.False(Probe(session, evented: evented).Observation!.BoundedProbeExhausted);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.False(Probe(session, evented: evented).Observation!.BoundedProbeExhausted);
     }
 
     [Theory]

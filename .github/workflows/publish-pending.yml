@@ -57,4 +57,7 @@ jobs:
           # Woken by CI: wait for the window. On the schedule or by hand: one check.
           WAIT_MINUTES: ${{ github.event_name == 'workflow_run' && '16' || '0' }}
           RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN == 'true' && 'true' || 'false' }}
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY" --wait-minutes "$WAIT_MINUTES" --release-train "$RELEASE_TRAIN"
+          # The train's plan, Windows product shards, product-complete and light jobs: the release pool, or hosted runners
+          # with AB_CI_TRAIN_POOL=hosted (read on each run; anything else is the release pool).
+          TRAIN_POOL: ${{ vars.AB_CI_TRAIN_POOL == 'hosted' && 'hosted' || 'release' }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY" --wait-minutes "$WAIT_MINUTES" --release-train "$RELEASE_TRAIN" --train-pool "$TRAIN_POOL"
