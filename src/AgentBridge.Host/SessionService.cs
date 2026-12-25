@@ -786,8 +786,10 @@ public sealed class SessionService
         if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }
         Action<AnswerOutcome>? terminal = null;
         if (prepare is not null && (terminal = prepare(question)) is null) { return new(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
-        // The session's question re-read too, now the intent is written: one that took the prompt's place leaves it stale.
+        // G5, the confirmation and the session's question again just before the verdict (#9517 review): any can lapse during the durable
+        // audit write; a question that took the prompt's place leaves it stale.
         var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff)
+            : AnswerService.EscapedRefusal(question, request, confirmed) is { } lapsed ? new AnswerResult(AnswerOutcome.Refused, lapsed)
             : now is not null && now()?.Id != question.Id ? new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question") : Settle();
         terminal?.Invoke(result.Outcome);
         return result;
