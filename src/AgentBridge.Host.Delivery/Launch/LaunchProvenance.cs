@@ -248,7 +248,7 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             Check();
-            return origins.TryGetValue(request, out var origin) && origin.Session == session && origin.Process == process;
+            return origins.TryGetValue(request, out var origin) && origin.Session == session && Same(origin.Process, process);
         }
     }
 
@@ -257,7 +257,7 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             Check();
-            var bound = process is not null && origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process);
+            var bound = process is not null && origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && Same(o.Process, process));
             // An unfinished headless launch binds only a session whose process runs under its own keeper (IHeadlessLauncher.Owns), so it
             // can never be, or re-bind, a process another launch's record already holds: it refuses only the rest. While a keeper is yet to
             // name its session (followed indefinitely while it runs, #7579), every fleet worker's end and idle end is still told.
@@ -273,6 +273,11 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // A persisted record names the live process across a restart that re-estimates its start within SessionProcess.StartSlack (#8939);
+    // Bound's own idempotence stays exact.
+    static bool Same(SessionProcess? stored, SessionProcess? live) =>
+        stored is not null && live is not null && live.Is(stored.Id, stored.StartedAt?.UtcTicks);
+
     // An unbound launch this host run prepared, within the longest follow window: only its follow binds it, and only while it runs.
     bool Following(Guid request, long now) => prepared.TryGetValue(request, out var at) && time.GetElapsedTime(at, now) < FleetReservationLifetime;
 
@@ -282,7 +287,7 @@ internal sealed class LaunchProvenance
         bool own;
         lock (gate)
         {
-            own = !unavailable && process is not null && origins.TryGetValue(request, out var o) && o.Grant == "fleet" && o.Process == process
+            own = !unavailable && process is not null && origins.TryGetValue(request, out var o) && o.Grant == "fleet" && Same(o.Process, process)
                 && string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase);
         }
         return own && IsFleetWorker(session, process);
@@ -294,14 +299,14 @@ internal sealed class LaunchProvenance
         {
             return Contains(session, process) && origins.Values
                 .Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))
-                .All(o => o.Grant == "fleet" && o.Process == process);
+                .All(o => o.Grant == "fleet" && Same(o.Process, process));
         }
     }
 
     public bool IsAgentLaunched(string session, SessionProcess? process)
     {
         lock (gate) { return Contains(session, process) && origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))
-            .All(o => (o.Grant == "fleet" || o.AgentOrigin) && o.Process == process); }
+            .All(o => (o.Grant == "fleet" || o.AgentOrigin) && Same(o.Process, process)); }
     }
 
     // Unknown resume depth is deliberately nonzero, but cannot establish who started the session.
@@ -319,7 +324,7 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             if (!IsAgentLaunched(session, process)) { return false; }
-            foreach (var id in origins.Where(e => string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase) && e.Value.Process == process).Select(e => e.Key).ToArray())
+            foreach (var id in origins.Where(e => string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase) && Same(e.Value.Process, process)).Select(e => e.Key).ToArray())
             { origins[id] = origins[id] with { RecoveryPending = pending }; }
             Save();
             return true;
@@ -331,7 +336,7 @@ internal sealed class LaunchProvenance
     {
         lock (gate)
         {
-            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process && o.RecoveryPending);
+            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && Same(o.Process, process) && o.RecoveryPending);
         }
     }
 
@@ -413,7 +418,7 @@ internal sealed class LaunchProvenance
             if (unavailable || process is not { Id: > 0, StartedAt: not null }) { return null; }
             var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (mine.Any(o => o.Process is null)) { return null; }
-            var roles = mine.Where(o => o.Process == process).Select(word).Distinct().ToArray();
+            var roles = mine.Where(o => Same(o.Process, process)).Select(word).Distinct().ToArray();
             return roles is [var role] ? role : null;
         }
     }

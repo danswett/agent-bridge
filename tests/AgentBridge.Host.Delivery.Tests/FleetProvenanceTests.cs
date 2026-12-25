@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Protocol;
 using Xunit;
 
 public sealed class FleetProvenanceTests : IDisposable
@@ -25,8 +26,34 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.Equal(fleet, reopened.IsAgentLaunched(Session, Process));
         Assert.False(reopened.IsFleetWorker(Guid.NewGuid().ToString(), Process));
         Assert.False(reopened.IsFleetWorker(Session, Process with { Id = 701 }));
-        Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddSeconds(2) }));
         Assert.False(reopened.IsFleetWorker(Session, null));
+    }
+
+    // #8939: a restarted host re-estimates the same process's start up to about a second off. Every persisted origin lookup still
+    // finds that process within SessionProcess.StartSlack; outside it the same pid is a reused process and inherits nothing.
+    [Theory]
+    [InlineData(400, true)]
+    [InlineData(-400, true)]
+    [InlineData(1500, false)]
+    public void A_restart_that_re_estimates_the_process_start_keeps_its_launch_origin_only_within_the_slack(int offsetMs, bool same)
+    {
+        var store = Open();
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, "fleet", sessionRole: SessionRoles.Lead, agentOrigin: true);
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var live = Process with { StartedAt = Process.StartedAt!.Value.AddMilliseconds(offsetMs) };
+        var reopened = Open();
+        Assert.Equal(same, reopened.Matches(request, Session, live));
+        Assert.Equal(same, reopened.Contains(Session, live));
+        Assert.Equal(same, reopened.LaunchedBy(request, Session, live));
+        Assert.Equal(same, reopened.IsFleetWorker(Session, live));
+        Assert.Equal(same, reopened.IsAgentLaunched(Session, live));
+        Assert.Equal(same, reopened.RecoveryHeld(Session, live));
+        Assert.Equal(same ? SessionRoles.Lead : null, reopened.SessionRoleOf(Session, live));
+        Assert.Equal(same, reopened.HoldRecoveryTree(Session, live, false));
+        Assert.Equal(same, !Open().RecoveryHeld(Session, Process));
     }
 
     [Theory]
@@ -337,7 +364,7 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Bound(request, Session, Process);
         Assert.Equal(agentOrigin, Open().IsAgentLaunched(Session, Process));
         Assert.Equal(agentOrigin, Open().AgentOriginKept(Session));
-        Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddSeconds(2) }));
         store.Preparing(Guid.NewGuid(), Session, depth: 1);
         Assert.False(Open().AgentOriginKept(Session));
     }

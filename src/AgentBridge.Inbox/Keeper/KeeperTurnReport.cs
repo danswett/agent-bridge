@@ -17,14 +17,16 @@ public static class KeeperTurnReport
     public const string Op = "keeper.turn";
     public static readonly TimeSpan Every = TimeSpan.FromSeconds(15), Refresh = TimeSpan.FromMinutes(2), Stale = TimeSpan.FromMinutes(5);
 
-    // The op's data. oldest is left out, never null, when there is none: a host from before #8660 refuses any field it does not know.
-    public static JsonObject Payload(Guid request, KeeperTurn? t)
+    // The op's data. oldest is left out, never null, when there is none: a host from before #8660 refuses any field it does not know. ends
+    // (#9148): KeeperEndIfBetween.Ends from a keeper that ends between turns on request, left out otherwise.
+    public static JsonObject Payload(Guid request, KeeperTurn? t, string? ends = null)
     {
         var data = new JsonObject
         {
             ["request"] = request.ToString("D"), ["turn"] = t?.Turn, ["since"] = t?.Since.ToString("O", CultureInfo.InvariantCulture),
             ["held"] = t?.Held ?? 0, ["urgent"] = t?.Urgent ?? 0, ["epoch"] = t?.Epoch?.ToString("D"),
         };
+        if (ends is not null) { data["ends"] = ends; }
         if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
         return data;
     }

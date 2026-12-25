@@ -131,6 +131,25 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         else { Assert.Empty(kept); }
     }
 
+    // Session watch S3 (#6584): an end tells the watch which incarnation the host ended, so its vanish is not R3; a refused end tells it nothing.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Only_an_end_reports_the_ended_incarnation_to_the_watch(bool agentLaunched)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var ended = new List<(string, int, DateTimeOffset)>();
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), new StalledInjector { Keys = true, Screen = StalledInjector.Draft }, new Control(f),
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound })
+        { AgentLaunched = _ => agentLaunched, SessionEnded = (id, pid, started) => ended.Add((id, pid, started)) };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal(agentLaunched ? StopOutcome.Ended : StopOutcome.Refused, result.Outcome);
+        Assert.Equal(agentLaunched ? [(Id, Pid, Started)] : [], ended);
+    }
+
     // Self-review (Dec 15): only the main box over its footer is a draft; a box-shaped block with anything drawn below it may be the agent's output.
     [Fact]
     public void Only_the_main_input_box_is_kept_as_a_draft()

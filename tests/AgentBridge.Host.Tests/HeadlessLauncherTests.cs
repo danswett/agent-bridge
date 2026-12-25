@@ -446,6 +446,56 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Single(spawned);
     }
 
+    // #9855 P1(b): a host restart while a resumed keeper loads its session. A Loading row whose keeper has exited is given up (resume-failed,
+    // the session's error raised); one whose keeper still runs is left loading for it to name its session.
+    [Fact]
+    public async Task After_a_restart_a_loading_resume_whose_keeper_exited_is_given_up_and_a_live_one_is_kept()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (gone, goneSession) = await Suspended(headless);
+        var (live, _) = await Suspended(headless);
+        var dead = new KeeperProcess(4343, DateTimeOffset.UtcNow.AddSeconds(-1));
+        foreach (var (key, keeper) in new[] { (gone, dead), (live, Keeper) })
+        {
+            var n = Guid.NewGuid();
+            Assert.True(Store()!.Resume(key, n));
+            Assert.Null(Store()!.Register(key, n, keeper.Identity));
+            Assert.True(Store()!.Launch(key)!.Loading);
+        }
+        store!.Dispose();
+        store = null;
+
+        var failed = new List<(string, string)>();
+        var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: k => k != dead)
+        { SweepDelay = () => Task.CompletedTask };
+        restarted.ResumeFailed = (s, why) => { lock (failed) { failed.Add((s, why)); } };
+        restarted.Recover();
+
+        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(gone) is { ResumeFailed: true }, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => { lock (failed) { return failed.Count == 1; } }, TimeSpan.FromSeconds(5)));
+        Assert.Equal(goneSession, failed[0].Item1);
+        Assert.True(Store()!.Launch(live)!.Loading);
+    }
+
+    // #9855 P1(a): an update never stops over a keeper still loading a resumed session (it is not connected as registered, so it would
+    // otherwise be skipped and the stop reported complete).
+    [Fact]
+    public async Task An_update_waits_for_a_keeper_still_loading_a_resumed_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => true);
+        var (key, _) = await Suspended(headless);
+        var n = Guid.NewGuid();
+        Assert.True(Store()!.Resume(key, n));
+        Assert.Null(Store()!.Register(key, n, Keeper.Identity));
+
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(key)!.Loading);
+    }
+
     // An app update suspended a committed launch's keeper between turns: after it, the launch is resumed from its kept spawn settings by a
     // keeper given --resume and a fresh nonce, which registers and names the same session again.
     async Task<(Guid Key, string Session)> Suspended(HeadlessLauncher headless)
