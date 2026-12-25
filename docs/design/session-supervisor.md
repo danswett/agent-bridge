@@ -241,7 +241,10 @@ neither its last progress nor its newest transcript record has moved for
 `reaper.unresponsiveQuietMinutes` (whole minutes 1-1440, default 10), it has no running
 tool, background work, question or error, and the next reaper pass, within 20 minutes,
 finds the same PID, process start and transcript times. That unchanged reconfirmation is
-the bounded probe: nothing is typed or sent. The state starts at the stalled transcript
+the bounded probe: nothing is typed or sent. Model and hook records count as transcript
+records (#9766). Only a pass whose discovery checks all held can be the first sighting, and
+each pass carries its own revision, so the mark lands on the reconfirming pass even when
+the session list has not changed. The state starts at the stalled transcript
 time, so a host restart reconfirms once and names the same episode. The mark only feeds
 the G2 notice; it never ends or kills a session.
 **Backlog notice (G3):** with stalePolicy and supervisorActions both on, each pass reads

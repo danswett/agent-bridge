@@ -344,6 +344,8 @@ export class SessionsPage {
       if (c?.type === 'upsert') { this.launchPanel.sessionSeen(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
       this.launchPanel.rosterChanged?.();
       if (c?.type === 'upsert') { this.replies.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      // An answer a headless session's inbox queued is asked after as the session moves (#8467).
+      if (c?.type === 'upsert') { this.answers.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
       // A question that came or went in the session shown is said again (sessions.focus).
       if (c?.type === 'upsert') { this.#reportOpen(); }
     });

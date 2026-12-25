@@ -2,6 +2,7 @@ using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -135,6 +136,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             Mailbox = mail,
             Flag = (session, text) => flags.Add((session, text)),
             QueueStore = queue,
+            Log = logged.Add,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 if (fit is { } fits && request.LimitHandoff?.Invoke(fits) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
                 var text = request.HandoffText!();
@@ -301,6 +303,47 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Empty(composer.Typed);
     }
 
+    // Owner (Dec 14): typed words waiting behind a box that has held other text at an idle prompt for StuckAfter are flagged once, in the
+    // log and to the Chief, however far apart the lane's readings are; a busy turn is not stuck, and an empty box ends the stretch.
+    [Fact]
+    public async Task Typed_words_behind_a_box_holding_text_for_ten_minutes_flag_a_stuck_box_once()
+    {
+        var rig = Open(withMailbox: false); // the typed route
+        Offer(rig);
+        box = (false, false); // a busy turn: not stuck however long
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(30));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(DeliveryLaneScheduler.StuckAfter - TimeSpan.FromSeconds(1)); // one late reading, well past ObservationLifetime
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.DoesNotContain(logged, l => l.StartsWith("typed stuck:", StringComparison.Ordinal));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S)); // hands the flag over outside the lock
+        Assert.Single(logged, l => l.StartsWith($"typed stuck: session={S} reason=composerNotEmpty pending=1 ", StringComparison.Ordinal));
+        var (flaggedSession, flagText) = Assert.Single(flags);
+        Assert.Equal(S, flaggedSession);
+        Assert.Contains("input box stuck", flagText);
+        Assert.Empty(typed);
+        box = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("private words", Assert.Single(typed), StringComparison.Ordinal);
+        // A later episode is its own: logged and flagged again (past the hourly limit), never carrying the first one's state.
+        time.Advance(TimeSpan.FromHours(2));
+        Offer(rig); box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(flags);
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, logged.Count(l => l.StartsWith("typed stuck:", StringComparison.Ordinal)));
+        Assert.Equal(2, flags.Count);
+    }
+
     // Owner HOLD (Dec 13 12:50 PT): an unproven covered incarnation's agent mail stays in custody, never typed as a fallback; its probe is
     // repeated every Reprobe, which leaves no ring record, and a hold still standing after StuckAfter is flagged once in the host log.
     [Fact]
@@ -319,6 +362,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Empty(rig.Journal.Rings(S));
         Assert.False(rig.Lane.HasPending(S));
         Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.ProbeWindow, rig.Lane.WakeAt(S)); // the recovery window's look first
+        var since = time.GetUtcNow();
+        Assert.Null(rig.Lane.ReadStuck(S)); // held, not stuck yet: the session card shows nothing
         time.Advance(DeliveryLaneScheduler.Reprobe - TimeSpan.FromSeconds(1));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(typed);
@@ -332,6 +377,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(typed); Assert.Empty(rig.Journal.Rings(S));
         Assert.Single(logged, l => l.StartsWith("mailbox stuck:", StringComparison.Ordinal)); // flagged once per hold
+        Assert.Equal(new MailboxStuck("reader-unproven", 2, since - TimeSpan.FromMinutes(5)), rig.Lane.ReadStuck(S)); // the card's mailboxStuck, its count now
         // ...and handed once to the Chief flag, outside the lane's lock, at the next pass; not again within the hour.
         var (flaggedSession, flagText) = Assert.Single(flags);
         Assert.Equal(S, flaggedSession);
@@ -340,6 +386,28 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Offer(rig, "words for the new process", pid: 43);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
+        Assert.Null(rig.Lane.ReadStuck(S)); // a new hold, not stuck
+    }
+
+    // #7329 review: a granted urgent item bypasses the hold and stays on the typed route, so the card's count leaves it out.
+    [Fact]
+    public async Task A_granted_urgent_item_is_not_counted_as_mail_the_mailbox_holds()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the probe
+        var since = time.GetUtcNow();
+        time.Advance(DeliveryLaneScheduler.StuckAfter);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // probed again, and the hold is now stuck
+        Assert.Equal(new MailboxStuck("reader-unproven", 1, since), rig.Lane.ReadStuck(S));
+        var person = new DeliverySender("person", Owner: true); var audience = new GrantAudience(new string('a', 32), "profile");
+        rig.Journal.ReceivingAccount = () => person.Id;
+        rig.Journal.IssuePriority(new PriorityCapability(Guid.NewGuid(), "agent", new("person", audience.Device, "verified-person-proof",
+            time.GetUtcNow(), new string('b', 64)), audience, time.GetUtcNow(), time.GetUtcNow().AddHours(2), 3), person, audience, () => true, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Pending, rig.Lane.Offer(Guid.NewGuid(), S, new("agent"), "urgent words", () => true,
+            priority: new("urgent", "stop wrong work"), receiver: audience).State);
+        Assert.Equal(new MailboxStuck("reader-unproven", 1, since), rig.Lane.ReadStuck(S));
     }
 
     // #8536: the sender's receipt names why a covered session gets no doorbell: its live incarnation has no proven reader.

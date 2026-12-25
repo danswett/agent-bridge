@@ -172,8 +172,9 @@ public static class LiteComposition
                     // #8824: the rebuilt fence's revocations latch, except a later relaunch, which Current judges anew. Q19 P1: behind the lane's live switch, as the offer was.
                     ? (() => on() && r.Current(), () => r.Revoked() && (source.ProcessOf(item.Target) is not { Id: > 0, StartedAt: not null } now || now == live)) : null,
             };
+            var self = new Lazy<AgentBridge.Local.PeerProcess?>(() => AgentBridge.Local.ProcessChain.Read(Environment.ProcessId).Processes.FirstOrDefault());
             opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item, () => recovery(item).Current()), () => source.Snapshot()
-                .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
+                .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log) { Self = () => self.Value });
             delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
             return delivery;
         }
