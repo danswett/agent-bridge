@@ -435,4 +435,37 @@ public sealed class AccountKeyringTests
         Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
             new(Account, AccountKeyring.Generation, after.Key.Epoch))));
     }
+
+    // A listed device whose wrap the relay refused to read reports why, not that it is waiting.
+    [Fact]
+    public async Task A_refused_keywrap_read_is_unavailable_with_its_reason()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        await a.Ring.PullAsync();
+        await b.Ring.PullAsync();
+        await a.Ring.PullAsync();
+        Assert.Contains(b.Id, ManifestOf(records).Holders);
+        records.Intercept = (kind, id) => kind == AccountKeyring.KeywrapKind && id == b.Id ? new("transport", 0, null) : null;
+
+        var pull = await b.Ring.PullAsync();
+        Assert.Equal((AccountKeyringState.Unavailable, "transport"), (pull.State, pull.Reason));
+        records.Intercept = null;
+        Assert.Equal(AccountKeyringState.Ready, (await b.Ring.PullAsync()).State);
+    }
+
+    // A pending entry with an escaped lone surrogate is dropped, as the web app drops it, rather than
+    // making the whole manifest unreadable.
+    [Fact]
+    public void A_pending_entry_with_a_lone_surrogate_is_dropped_not_the_manifest()
+    {
+        var m = AccountKeyring.ReadManifest(FromPwa("served", 2).Item1.Rows["manifest/p1"].Body, Account)!;
+        var bad = AccountKeyring.EncodeManifest(m with { Pending = [new(new string('a', 32), "\ud800")] });
+        Assert.Contains("\\ud800", Encoding.UTF8.GetString(bad));
+
+        var read = AccountKeyring.ReadManifest(bad, Account);
+        Assert.NotNull(read);
+        Assert.Empty(read!.Pending);
+        Assert.Equal(1, read.Dropped);
+    }
 }
