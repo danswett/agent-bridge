@@ -1192,6 +1192,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             notice = sub || sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
             // #8303 HIAAC: a schedule made shows the prompt ran, so an error answering it never sends it again (that would make it twice).
             if (notice is { Fired: false } && (current ?? writing) is { } at) { at.Acted = true; }
+            // A schedule event is top-level runtime activity for our session: it clears the running turn's silence (#8442 review).
+            if (notice is not null && !lost && current is { } running) { Heard(running); }
             // A runtime turn's prompt comes only as this notification, before its turn_start (inbox-contract §11.1, #9600 review).
             if (Text(p, "type") == "user.message" && writing is null && current is null && runtime is null) { (pendingPrompt, pendingSource) = (Text(data, "content"), Text(data, "source")); }
         }
