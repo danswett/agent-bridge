@@ -3,7 +3,23 @@ import Foundation
 public struct BridgeSession: Identifiable, Sendable, Equatable {
     public let id: String
     public let agent: String
+    public enum Attention: String, Sendable {
+        case signInNeeded, error, notResponding
+
+        public var label: String {
+            switch self {
+            case .signInNeeded: "Needs sign-in"
+            case .error: "Turn failed"
+            case .notResponding: "Not responding"
+            }
+        }
+    }
+
+    public enum NotificationClass: String, Sendable { case needsYou, done, fyi }
+
     public let status: String
+    public let attention: Attention?
+    public let notificationClass: NotificationClass?
     public let title: String
     public let cwd: String?
     public let repository: String?
@@ -23,7 +39,13 @@ public struct BridgeSession: Identifiable, Sendable, Equatable {
         let agent = json["agent"]?.string ?? "unknown"
         self.agent = ["copilot", "claude", "codex"].contains(agent) ? agent : "unknown"
         let status = json["status"]?.string ?? "idle"
-        self.status = ["working", "waiting", "idle", "ending"].contains(status) ? status : "idle"
+        self.status = ["working", "waiting", "idle", "ending", "errored"].contains(status) ? status : "idle"
+        if let value = json["attention"], value != .null {
+            attention = Attention(rawValue: value["kind"]?.string ?? "") ?? .error
+        } else {
+            attention = nil
+        }
+        notificationClass = json["class"]?.string.flatMap(NotificationClass.init(rawValue:))
         cwd = json["cwd"]?.string
         title = [json["title"]?.string, cwd, id].compactMap(\.self).first { !$0.isEmpty } ?? id
         repository = json["repository"]?.string
@@ -87,6 +109,9 @@ public struct BridgeSession: Identifiable, Sendable, Equatable {
                 return "\(name) asks"
             }
             return "Waiting on you"
+        }
+        if status == "errored" {
+            return "Turn failed"
         }
         if status == "working" {
             return "Working"

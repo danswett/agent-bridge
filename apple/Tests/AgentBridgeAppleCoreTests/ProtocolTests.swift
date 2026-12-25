@@ -37,3 +37,24 @@ import Testing
     #expect(session.status == "idle")
     #expect(session.statusText == "Delegating to 2 agents")
 }
+
+@Test func attentionUsesFixedLabelsAlongsideTheActualSessionStatus() throws {
+    for (kind, label) in [("signInNeeded", "Needs sign-in"), ("error", "Turn failed"),
+                          ("notResponding", "Not responding"), ("unknown", "Turn failed")]
+    {
+        let session = try #require(BridgeSession(json: .object([
+            "id": .string("s"), "status": .string("working"), "class": .string("needsYou"),
+            "attention": .object(["kind": .string(kind), "message": .string("private detail")]),
+        ])))
+        #expect(session.status == "working")
+        #expect(session.notificationClass == .needsYou)
+        #expect(session.attention?.label == label)
+        let details = SessionPresentation.details(session: session)
+        #expect(details.contains { $0.label == "Status" && $0.value == "Working" })
+        #expect(details.contains { $0.label == "Attention" && $0.value == label })
+        #expect(!details.contains { $0.value.contains("private detail") })
+    }
+    let failed = try #require(BridgeSession(json: .object(["id": .string("s"), "status": .string("errored")])))
+    #expect(failed.status == "errored")
+    #expect(failed.statusText == "Turn failed")
+}

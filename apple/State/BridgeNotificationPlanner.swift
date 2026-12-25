@@ -24,6 +24,13 @@ public struct BridgeNotificationPlan: Sendable, Equatable {
 }
 
 public enum BridgeNotificationPlanner {
+    #if SWIFT_PACKAGE
+        /// The package is built without the apps' generated brand source.
+        static let displayName = "Slipgates"
+    #else
+        static let displayName = Brand.shortName
+    #endif
+
     struct History: Sendable {
         private struct DelegateWait: Sendable {
             let fromTurn: Bool
@@ -146,13 +153,13 @@ public enum BridgeNotificationPlanner {
                 {
                     kind = .question
                     version = question
-                } else if !initialSnapshot, endings.contains(session.id), isFinished(session), session.response?.isEmpty == false {
+                } else if !initialSnapshot, endings.contains(session.id), isFinished(session) {
                     kind = .finished
                     version = session.response ?? session.updatedAt ?? "finished"
                 } else {
                     continue
                 }
-                let title = showPreviews ? clean(session.title, limit: 80) : "Agent Bridge"
+                let title = showPreviews ? clean(session.title, limit: 80) : displayName
                 let body: String
                 if showPreviews {
                     let detail = kind == .question ? session.question?["message"]?.string ?? "Waiting for your answer." : session.response ?? "Finished its current turn."
@@ -183,7 +190,9 @@ public enum BridgeNotificationPlanner {
     }
 
     private static func isFinished(_ session: BridgeSession) -> Bool {
-        session.status == "idle" && session.question == nil && session.backgroundAgents == 0 && session.backgroundShells == 0
+        session.status == "idle" && session.question == nil && session.attention == nil &&
+            (session.notificationClass == nil || session.notificationClass == .done) &&
+            session.response?.isEmpty == false && session.backgroundAgents == 0 && session.backgroundShells == 0
     }
 
     private static func identifier(machineID: String, sessionID: String, version: String, kind: BridgeSessionNotice.Kind) -> String {

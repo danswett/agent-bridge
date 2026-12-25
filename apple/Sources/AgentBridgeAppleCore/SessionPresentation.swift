@@ -143,6 +143,9 @@ public enum SessionPresentation {
             result.append(Detail(label: label, value: value, monospaced: mono))
         }
         add("Status", session.statusText)
+        if let attention = session.attention, attention.label != session.statusText {
+            add("Attention", attention.label)
+        }
         add("Agent", session.agent.capitalized)
         add("Machine", machineName)
         add("Model", session.model)
@@ -164,7 +167,7 @@ public enum SessionPresentation {
         if let started = date(full?["startedAt"]?.string) {
             add("Started", timestamp(started))
         }
-        if let changed = date(currentFull?["statusSince"]?.string) {
+        if session.attention == nil, let changed = date(currentFull?["statusSince"]?.string) {
             add("Status since", timestamp(changed))
         }
         if let updated = date(session.updatedAt) {
