@@ -51,6 +51,9 @@ internal sealed partial class DeliveryLaneScheduler
         if (mail.Unproven(session) is { } target)
         {
             refile.Remove(session); // an unfiled hold whose reader closed is now the probe's
+            // #9085 S3d: no probe can reach a session that refuses input (elevated), so its mail is held with no probe, wake or
+            // reader-unproven flag; its own inbox read proves it.
+            if (TargetRefusal?.Invoke(session) is not null) { holds.Remove(session); return (target, false, null); }
             Hold(session, target, unfit.Contains(target) ? "probe-unfit" : "reader-unproven", now);
             // #7243 review P1: the probe's recovery window wakes the lane before the next Reprobe, so a probe left in an idle box is
             // submitted or cleared after ProbeWindow and never shadowed by the owed fresh probe, which cannot paste into it.
@@ -137,7 +140,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     // Under sync: a held head whose probe's window has closed is pending work while a recovery may be owed: once, for a fresh look
     // at the box, and then while the box last read holds words.
-    bool RecoveryDue(string session) => Probing(session) is { Owed: false, Target: var target } && Recoverable(target) &&
+    bool RecoveryDue(string session) => Probing(session) is { Owed: false, Target: var target } && Recoverable(target) && TargetRefusal?.Invoke(session) is null &&
         time.GetUtcNow() - probed[target] >= ProbeWindow && (!looked.Contains(target) || screen(session) is not { Idle: true, Empty: true });
 
     bool Recoverable(DoorbellTarget target) => probed.ContainsKey(target) && !unfit.Contains(target) && swept.GetValueOrDefault(target) < MaxSweeps;
@@ -160,7 +163,8 @@ internal sealed partial class DeliveryLaneScheduler
             try
             {
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || parked.ContainsKey(session) ||
-                    journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session))) { return null; }
+                    journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || TargetRefusal?.Invoke(session) is not null ||
+                    !MailboxRouting.Rings(Adapter(session))) { return null; }
                 // A leftover is a recovery, owed or not: it pastes nothing new, and only its own words get a key. A recovery goes before an
                 // owed fresh probe (#7243 review P1): the fresh one pastes only into an empty box, so it would shadow the recovery forever.
                 var held = Probing(session);
