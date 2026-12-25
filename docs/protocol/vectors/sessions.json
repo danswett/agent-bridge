@@ -1549,6 +1549,57 @@
       ],
       "refused": []
     },
+    "MailboxStuck": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "reader-unproven",
+          "json": {
+            "reason": "reader-unproven",
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          }
+        },
+        {
+          "name": "probe-unfit",
+          "json": {
+            "reason": "probe-unfit",
+            "held": 1,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "mailbox-unfiled",
+          "json": {
+            "reason": "mailbox-unfiled",
+            "held": 2147483647,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "unknown-reason-from-a-newer-host",
+          "json": {
+            "reason": "future-reason",
+            "held": 1,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          },
+          "reads": {
+            "reason": "",
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          }
+        }
+      ],
+      "refused": []
+    },
     "MachineInfo": {
       "direction": "host",
       "valid": [
@@ -4295,6 +4346,22 @@
               "oldestPendingAt": "2026-10-28T04:22:13.182Z",
               "oldestAgeSeconds": 150,
               "draftBlocked": true
+            }
+          }
+        },
+        {
+          "name": "mail-stuck",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "mailboxStuck": {
+              "reason": "reader-unproven",
+              "held": 2,
+              "since": "2026-10-28T04:10:43.182Z"
             }
           }
         },
@@ -9688,6 +9755,137 @@
           "reads": {
             "outcome": "delivered"
           }
+        }
+      ],
+      "refused": []
+    },
+    "QuestionRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "the-whole-of-a-cut-question",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "question": "call_q1"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "missing-id",
+          "json": {
+            "question": "call_q1"
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "missing-question",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42,
+            "question": "call_q1"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "QuestionResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "not-asking",
+          "json": {
+            "outcome": "not-asking"
+          }
+        },
+        {
+          "name": "cut-at-the-machine",
+          "json": {
+            "outcome": "cut"
+          }
+        },
+        {
+          "name": "too-large",
+          "json": {
+            "outcome": "too-large",
+            "bytes": 48129,
+            "maxBytes": 48128
+          }
+        },
+        {
+          "name": "the-whole-question",
+          "json": {
+            "question": {
+              "id": "call_q1",
+              "kind": "form",
+              "message": "Which spike next, and **why**?",
+              "fields": [
+                {
+                  "name": "spike",
+                  "title": "Spike",
+                  "description": "Which spike to run next",
+                  "type": "choice",
+                  "options": [
+                    {
+                      "value": "s6",
+                      "label": "S6: TPM-backed device keys (Recommended)"
+                    },
+                    {
+                      "value": "s7"
+                    }
+                  ],
+                  "allowOther": true,
+                  "default": "s6",
+                  "required": true
+                },
+                {
+                  "name": "parts",
+                  "title": "Parts",
+                  "type": "multi",
+                  "options": [
+                    {
+                      "value": "host"
+                    },
+                    {
+                      "value": "relay"
+                    },
+                    {
+                      "value": "pwa"
+                    }
+                  ],
+                  "allowOther": true
+                },
+                {
+                  "name": "confirm",
+                  "type": "boolean"
+                },
+                {
+                  "name": "notes",
+                  "type": "text"
+                },
+                {
+                  "name": "count",
+                  "type": "number",
+                  "default": 3
+                }
+              ],
+              "askedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "digest": "9ad79e87ebc1431a843223022f16db202af80607309894457412ef9504f517b4"
+          }
+        },
+        {
+          "name": "wrong-type-outcome",
+          "json": {
+            "outcome": 42
+          },
+          "reads": {}
         }
       ],
       "refused": []

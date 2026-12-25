@@ -93,6 +93,36 @@ public class AppTimingsTests
         await pending;
     }
 
+    [Fact]
+    public async Task The_gate_says_when_it_opens_again()
+    {
+        var time = new FakeTimeProvider(Make.T0);
+        using var http = new HttpClient(new Handler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Accepted))));
+        var reporter = new AppTimings(http, time);
+        Assert.Equal(TimeSpan.Zero, reporter.DueIn);
+        await reporter.PostAsync(new("https://relay.example"), "token", () => [new(1, 1700000000)]);
+        Assert.Equal(TimeSpan.FromMinutes(1), reporter.DueIn);
+        time.Advance(TimeSpan.FromMilliseconds(59999));
+        Assert.Equal(TimeSpan.FromMilliseconds(1), reporter.DueIn);
+        time.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.Equal(TimeSpan.Zero, reporter.DueIn);
+    }
+
+    [Fact]
+    public async Task A_request_still_running_past_the_gate_keeps_it_shut_for_another_minute()
+    {
+        var time = new FakeTimeProvider(Make.T0);
+        var finished = new TaskCompletionSource<HttpResponseMessage>();
+        using var http = new HttpClient(new Handler(_ => finished.Task));
+        var reporter = new AppTimings(http, time);
+        var pending = reporter.PostAsync(new("https://relay.example"), "token", () => [new(1, 1700000000)]);
+        time.Advance(TimeSpan.FromMinutes(2));
+        Assert.Equal(TimeSpan.FromMinutes(1), reporter.DueIn);
+        finished.SetResult(new(HttpStatusCode.Accepted));
+        await pending;
+        Assert.Equal(TimeSpan.Zero, reporter.DueIn);
+    }
+
     sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request);

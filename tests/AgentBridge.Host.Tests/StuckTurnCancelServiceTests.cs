@@ -117,4 +117,21 @@ public sealed class StuckTurnCancelServiceTests
         rig.After(TimeSpan.FromSeconds(1));
         Assert.Equal("t2", rig.Cancels[^1].Turn);
     }
+
+    // #7705 (B9): a pass says when it next has a cancel to make, so the loop wakes for it rather than every Poll.
+    [Fact]
+    public void A_pass_returns_its_nearest_cancel_deadline()
+    {
+        var rig = new Rig();
+        Assert.Equal(StuckTurnCancelService.Hold, rig.Service.Pass());
+        rig.Time.Advance(TimeSpan.FromMinutes(4));
+        Assert.Equal(TimeSpan.FromMinutes(6), rig.Service.Pass());
+        rig.Answer = AnswerOutcome.Busy;
+        rig.Time.Advance(TimeSpan.FromMinutes(6));
+        Assert.Equal(TimeSpan.Zero, rig.Service.Pass());
+        rig.Answer = AnswerOutcome.Queued;
+        Assert.Null(rig.Service.Pass());
+        rig.Turn = null;
+        Assert.Null(rig.Service.Pass());
+    }
 }
