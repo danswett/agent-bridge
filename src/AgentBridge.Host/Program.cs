@@ -699,6 +699,14 @@ async Task<int> ServeAsync(HostHandover handover)
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
+    // N8 (#8288 row 8): a headless form its keeper reports not open leaves the list (and so the phones' notice is resolved); with no fresh
+    // report it is unknown, and the event log's question stands. A change in the report makes the list again.
+    source.KeeperFormOpen = (id, toolCall) => Owned(id)
+        ? headless.Channels.FormOpenOf(id, AgentBridge.Inbox.Adapters.Copilot.CopilotAcpAdapter.FormQuestionId(id, toolCall), DateTimeOffset.UtcNow) : null;
+    headless.Channels.OpenQuestionChanged = request =>
+    {
+        if (headless.SessionOf(request) is { } id) { _ = source.KeeperQuestionChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
+    };
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
         { OpenQuestion = headless.Questions.Find };

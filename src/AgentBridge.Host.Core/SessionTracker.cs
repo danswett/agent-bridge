@@ -439,6 +439,7 @@ internal sealed class SessionTracker
 
         var effective = question is not null ? SessionStatus.Waiting : status;
         TurnStatus = status;
+        BesideForm = question is { Kind: QuestionKind.Form } form ? Beside(pending, form.Id) : null;
         DateTimeOffset since;
         if (_lastStatus == effective)
         {
@@ -648,6 +649,20 @@ internal sealed class SessionTracker
     // The turn's own status, before a pending question makes it Waiting: what a restored session
     // shows once a question the interrupted run left is set aside (SessionSource.Commit, #780).
     public SessionStatus TurnStatus { get; private set; }
+    // N8 (#10017 CCR): what the session would list with its shown form set aside (a keeper reports it closed): another pending question,
+    // a delegate's approval often, which still needs a person. Chosen as the shown one is; answered at the machine whenever it is not alone.
+    public Question? BesideForm { get; private set; }
+
+    static Question? Beside(IReadOnlyCollection<Question> asking, string form)
+    {
+        var rest = asking.Where(q => q.Id != form).ToList();
+        var question = rest.LastOrDefault(q => q.Agent is null) ?? rest.LastOrDefault();
+        if (question is { Kind: QuestionKind.Approval } && rest.Where(q => q.Kind == QuestionKind.Approval).ToList() is { Count: > 1 } approvals)
+        {
+            return approvals[0] with { Waiting = approvals.Count, AnswerAtMachine = true };
+        }
+        return question is { Kind: QuestionKind.Form } && (question.Agent is not null || rest.Count > 1) ? question with { AnswerAtMachine = true } : question;
+    }
     public DateTimeOffset? LastPromptAt => _state.LastPromptAt;
 
     // The sub-agents with a question pending.

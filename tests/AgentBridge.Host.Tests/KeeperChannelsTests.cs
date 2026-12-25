@@ -347,7 +347,17 @@ public sealed class KeeperChannelsTests
         }
 
         channels.Report(keeper, With(null, $"\"{q:D}\""), now);
-        Assert.Equal(q, channels.OpenQuestionOf(Session, now));
+        Assert.Equal((q, now), channels.OpenQuestionReportOf(Session, now));
+
+        // N8 (#8288 row 8): a change in it is said, so the list is made again; the same again is not.
+        var changed = new List<Guid>();
+        channels.OpenQuestionChanged = changed.Add;
+        channels.Report(keeper, With(null, $"\"{q:D}\""), now);
+        Assert.Empty(changed);
+        channels.Report(keeper, With(null, "null"), now);
+        channels.Report(keeper, With(null, null), now);
+        channels.Report(keeper, With(null, null), now);
+        Assert.Equal([request, request], changed);
         keeper.Closing.SetResult();
         Assert.Null(channels.OpenQuestionOf(Session, now));
     }
@@ -371,6 +381,33 @@ public sealed class KeeperChannelsTests
         Assert.NotNull(channels.ContextOf(Session, now));
         fail = true;
         Assert.Null(channels.ContextOf(Session, now));
+    }
+
+    // #10017 CCR: whether a form is open is asked inside SessionSource.Commit, so like context use it never depends on the inbox (none cached:
+    // no lookup; a failed lookup: unknown). And a keeper reporting another form proves nothing of this one (it names only one of those open,
+    // the lowest): only its own id is open and only none is closed.
+    [Fact]
+    public void A_forms_openness_is_only_its_own_id_or_none_and_never_costs_a_lookup_that_can_fail()
+    {
+        var lookups = 0;
+        var fail = false;
+        var channels = new KeeperChannels(s => { lookups++; if (fail) { throw new IOException("inbox locked"); } return s == Session ? request : null; });
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        Guid form = Guid.Parse("5f0c8f1e-2b7a-4c3d-9e1f-0a1b2c3d4e5f"), other = Guid.Parse("0a0c8f1e-2b7a-4c3d-9e1f-0a1b2c3d4e5f");
+        void Open(Guid? q) => channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, openQuestion: q)), now);
+
+        Assert.Null(channels.FormOpenOf(Session, form, now));
+        Assert.Equal(0, lookups);
+        Open(form);
+        Assert.Equal((true, now), channels.FormOpenOf(Session, form, now));
+        Open(other);
+        Assert.Null(channels.FormOpenOf(Session, form, now));
+        Open(Guid.Empty);
+        Assert.Equal((false, now), channels.FormOpenOf(Session, form, now));
+        fail = true;
+        Assert.Null(channels.FormOpenOf(Session, form, now));
     }
 
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
