@@ -63,19 +63,19 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     // digest then binds the words and the files; without them it is not known to be the same reply. Null for a request this store has not admitted.
     public ReplyResult? Replied(ReplyRequest request, string? peer, IReadOnlyList<InboxPromptFile>? files = null)
     {
-        if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.Sent(key) is not { } first) { return null; }
+        if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.SentOutcome(key) is not ({ } fields, var firstOrigin, var receipt)) { return null; }
         var origin = request.Sender is { Owner: false } agent
             ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
         var attached = request.Attachments?.Count ?? 0;
         var bytes = attached == 0 ? Encoding.UTF8.GetBytes(request.Text ?? "")
             : files?.Count == attached ? InboxPrompt.Encode(request.Text ?? "", files) : null;
-        if (bytes is null || first.Origin != origin || first.Fields.Verb != Verb.Append || first.Fields.Destination.LogicalSessionId != request.Id
-            || first.Fields.ContentType != (attached == 0 ? "text/plain" : InboxPrompt.ContentType)
-            || !first.Fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
+        if (bytes is null || firstOrigin != origin || fields.Verb != Verb.Append || fields.Destination.LogicalSessionId != request.Id
+            || fields.ContentType != (attached == 0 ? "text/plain" : InboxPrompt.ContentType)
+            || !fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
         {
             return Refused("identity-conflict");
         }
-        return inbox.Outcome(key) is { } outcome ? Map(outcome.Receipt) : null;
+        return Map(receipt);
     }
 
     // Headless ask_user Q3: a person's answer to a form the session's keeper reported open (keeper.question), as an inbox Answer, never typed.
@@ -108,16 +108,15 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     // disclosing it. Null for a request this store has not admitted.
     public AnswerResult? Answered(AnswerRequest request, string? peer, Guid question)
     {
-        if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.Sent(key) is not { } first) { return null; }
+        if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.SentOutcome(key) is not ({ } fields, var firstOrigin, var receipt)) { return null; }
         var bytes = FormContent(request);
-        if (first.Origin != new Origin(OriginKind.Person, peer ?? "local", null) || first.Fields.Verb != Verb.Answer
-            || first.Fields.Destination.LogicalSessionId != request.Id || first.Fields.QuestionId != question || bytes is null
-            || !first.Fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
+        if (firstOrigin != new Origin(OriginKind.Person, peer ?? "local", null) || fields.Verb != Verb.Answer
+            || fields.Destination.LogicalSessionId != request.Id || fields.QuestionId != question || bytes is null
+            || !fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
         {
             return new(AnswerOutcome.Refused, "identity-conflict");
         }
-        if (inbox.Outcome(key) is not { } outcome) { return null; }
-        var mapped = Map(outcome.Receipt);
+        var mapped = Map(receipt);
         return new(mapped.Outcome, mapped.Reason);
     }
 
