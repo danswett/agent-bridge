@@ -1479,8 +1479,11 @@ async Task<int> ServeAsync(HostHandover handover)
             var reviewHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
             reviewActions = new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
                 identity.Folder) { Seats = roleSeats, Roster = liteFleetRoster, Log = Log };
+            // #9810: no session is gone until a discovery pass has accounted for every one (CaptureStopSafety is null before that or
+            // mid-pass, and Held names agents it could not account for).
             _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
-                () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
+                () => source.CaptureStopSafety() is { Held: null } discovered ? discovered.Sessions.Select(s => s.Session.Id).ToList() : null,
+                () => HostSettings.Load(identity.Folder) is ({ } current, null)
                     ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
                 hostMeter.Time.For("ReviewClaimSweeper"), Log,
                 new ReviewRelaunchLedger(Path.Combine(identity.Folder, ReviewRelaunchLedger.FileName), hostMeter.Time.For("ReviewRelaunchLedger")),

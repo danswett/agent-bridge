@@ -149,8 +149,11 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             FleetGrantLaunch.Subject(credentials, link.Account, link.Self, caller, FleetGrantLaunch.Ungranted(input));
             if (!FleetGrantLaunch.Ungranted(input) && !attempts.CheckRead(credentials.PrincipalOf(caller)).Allowed) { return Refuse("policy"); }
             if (requests is null) { return Refuse("audit-unavailable"); }
+            // #9810: the placement keeps the request's review claim, so the claim's own host never judges it as its own.
+            var claimed = input.Claim is null ? null : new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole };
+            if (claimed is not null && LaunchProtocol.Check(claimed) is not null) { return Refuse("claim"); }
             // Fence the original auto request before observing targets; a repeat never chooses another host.
-            var held = requests.Enqueue(key, JsonSerializer.Serialize(input, ProtocolJson.Options));
+            var held = requests.Enqueue(key, JsonSerializer.Serialize(input, ProtocolJson.Options), claimed);
             if (held.Status != EnqueueStatus.Added) { return Refuse("duplicate-id"); }
             reserved = true;
             var account = link.Account;

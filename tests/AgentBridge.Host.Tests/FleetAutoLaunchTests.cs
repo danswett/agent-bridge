@@ -289,7 +289,8 @@ public sealed class FleetAutoLaunchTests
         var link = new Link { Placement = (_, candidate) => PlacementEvidence(candidate, evidence, now) };
         var requests = LaunchRequestStore.Open(f.Root, f.Time).Store!;
         var targets = new List<string>();
-        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto")
+            { Claim = "review:danswett/agent-bridge#9810@0123456789abcdef0123456789abcdef01234567/gpt", DisplayRole = "reviewer" };
         await using var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
             (_, _) => Task.FromResult(PlacementEvidence(Candidate(Self, 2), "known", now)),
             (_, sent) =>
@@ -315,7 +316,10 @@ public sealed class FleetAutoLaunchTests
             Assert.Equal(expected, Assert.Single(targets));
             Assert.Contains("Recommendation", receipt.PlacementReason);
         }
-        Assert.True(Assert.Single(requests.All()).Finished);
+        var record = Assert.Single(requests.All());
+        Assert.True(record.Finished);
+        // #9810: the placement is recorded under its review claim, so the claim's own host does not judge it.
+        Assert.Equal(input.Claim, record.Claim);
     }
 
     [Theory]
