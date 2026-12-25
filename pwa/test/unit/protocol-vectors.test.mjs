@@ -273,9 +273,9 @@ const READS = {
   TrustQuestion: { read: readTrustQuestion },
   TrustAnswerResult: { read: readTrustResult },
   // Update now's fields (#1159) are read from its client slice (3) on.
-  UpdateState: { read: readUpdateState, unread: ['bytes', 'total', 'downloaded', 'installing', 'leaving', 'back', 'mode', 'checksHeldUntil', 'policy', 'last.step'] },
+  UpdateState: { read: readUpdateState, unread: ['bytes', 'total', 'downloaded', 'installing', 'leaving', 'back', 'mode', 'checksHeldUntil', 'policy', 'status', 'last.step'] },
   UpdateResult: { read: (j) => readUpdateState({ last: j }).last, unread: ['step'] },
-  UpdateCommandResult: { read: readUpdateCommandResult, unread: ['state.bytes', 'state.total', 'state.downloaded', 'state.installing', 'state.leaving', 'state.back', 'state.mode', 'state.checksHeldUntil', 'state.policy', 'state.last.step'] },
+  UpdateCommandResult: { read: readUpdateCommandResult, unread: ['state.bytes', 'state.total', 'state.downloaded', 'state.installing', 'state.leaving', 'state.back', 'state.mode', 'state.checksHeldUntil', 'state.policy', 'state.status', 'state.last.step'] },
   // What Update now would go over, and one session of it (#1159), as a confirmation shows them.
   UpdateBusy: { read: readBusy },
   UpdateBusySession: { read: (j) => readBusy({ working: 1, waiting: 0, sessions: [j] }).sessions[0] ?? null },
@@ -501,6 +501,7 @@ const NOT_REPLAYED = {
   UpdateLeaving: 'optional update fact; the PWA progress slice of #2225 will read it',
   UpdateBack: 'optional update fact; the PWA progress slice of #2225 will read it',
   UpdatePolicy: 'optional update fact; the PWA batch slice of #2225 will read it',
+  UpdateStatusLine: 'the shared update status (#8408); the host sends it in slice 1 and the PWA shows it in slice 3',
   // #801 slice A is the host's half; the PWA's controls wait for ui.md's spec.
   ManageCommand: 'the PWA does not manage machines yet (#801)',
   ManageRepairArgs: 'the PWA does not manage machines yet (#801)',

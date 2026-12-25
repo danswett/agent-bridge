@@ -1148,6 +1148,10 @@ public static class ProtocolVectors
         f.Record<UpdateLeaving>(Host).Valid("leaving", leaving);
         f.Record<UpdateBack>(Host).Valid("back", back);
         f.Record<UpdatePolicy>(Host).Valid("checked", policy);
+        f.Record<UpdateStatusLine>(Host)
+            .Valid("downloading", UpdateStatus.From(state, T0, TimeZoneInfo.Utc)!)
+            .Valid("could-not-switch", new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+                "Could not switch to 0.1.201: Code.exe (pid 42) holds files in the installation. Still on 0.1.200, which works. It tries again at the next update check."));
         f.Record<UpdateState>(Host)
             .Valid("downloading", state)
             .Valid("fleet-facts", new UpdateState
@@ -1157,6 +1161,7 @@ public static class ProtocolVectors
             })
             .Valid("waiting", state with { Phase = UpdatePhase.Waiting, Progress = null, Waiting = "a session is busy" })
             .Valid("no-app", new UpdateState { Unavailable = "the Windows app is not running" })
+            .Valid("stamped-by-the-host", state with { Status = UpdateStatus.From(state, T0, TimeZoneInfo.Utc) })
             .Valid("update-now-offered", offered)
             .Valid("update-now-held-by-the-restart-cap", offered with { CanUpdateNow = false, Busy = null, UpdateNowWhy = UpdateNowWhy.RestartCap, UpdateNowAt = T0.AddHours(6) })
             .Valid("an-update-now-waiting-for-a-turn", state with { Phase = UpdatePhase.Waiting, Progress = null, RequestNow = true, WaitingCode = UpdateWaitingCode.TurnRunning })
