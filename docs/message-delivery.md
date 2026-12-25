@@ -650,6 +650,8 @@ A queued item's acknowledgement says `accepted; typing at next safe point`, or `
 has held the lane for 2 min; past 30 s a same-ID reoffer's also names the lane's
 deferral and since when, with `lane-stopped` outranking `busy`, `composerNotEmpty`, `screenUnreadable`
 and `lane-parked`, including a parked doorbell ahead of it (audit item 6, [agent-lite.md](protocol/agent-lite.md)).
+That acknowledgement is not delivery: once the lane types the item, host.log gets one line per request,
+`lane deliver: to <session> request <id>: delivered` or `unconfirmed (<reason>)` (#6258).
 Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
 pending items. Their authenticated status and same-UUID sender result retain the cause;
 no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
@@ -723,6 +725,7 @@ Codex native enqueue stays refused pending approved Azure qualification; host-he
 delivery uses the fenced idle handoff. Claude's opt-in legacy `claudeBusyQueue`
 retains tool-boundary semantics only with laneDelivery off.
 Claude/Codex lane handoffs fence each chunk and recheck reserved text and authority after the paste delay.
+A stopped Claude/Codex handoff whose words could not be taken back out marks its session, and every later reply to that process is refused as occupied until its box reads empty (#8504). The mark is kept on disk (`<host>\handoff-marks`, one file per session holding only its id, process id and start time, never removed by age), so after a host restart it is obeyed again for the same process (id and start time), held while that start cannot be read, and dropped only for a confirmed other process (#8623). A marks folder that cannot be opened keeps marks in memory only; it never stops the host.
 Submit is separate, screen-guarded and immediate. Lost proof stops keys as unconfirmed, without retries or replay.
 No live qualification, flag-default change, or native capability advertisement is included.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix

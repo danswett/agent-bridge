@@ -1,6 +1,7 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
@@ -642,6 +643,126 @@ public sealed class LifecycleCoordinatorTests
         ineligible = true;
         Assert.Equal(DepartureBlocker.Ineligible, coordinator.CheckQuiet(lease, skip: DepartureBlocker.OtherHostRunning));
     }
+
+    // #970 1a-i: the app's Stop (host.stop, its marker written by the app as before) tells the relay `stop` before the host
+    // leaves, and so before its relay socket closes; a stop with no plan reads as a crash.
+    [Fact]
+    public async Task The_apps_Stop_announces_stop_before_the_host_leaves()
+    {
+        var time = new FakeTimeProvider();
+        var order = new List<string>();
+        var transport = new Transport { Send = m => { lock (order) { order.Add($"{m.Phase} {m.Reason}"); } return Task.FromResult(true); } };
+        var control = StopControl(new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time), () => { lock (order) { order.Add("left"); } });
+
+        var reply = Assert.IsType<ChannelReply>(await control.HandleAsync(null!, HostOps.Stop, default));
+        await reply.Then(null!).WaitAsync(Bound);
+
+        Assert.Equal(["planned stop", "left"], order);
+        Assert.Null(Assert.Single(transport.Messages).ExpectedReturnSeconds);
+    }
+
+    // An announce that is never acknowledged, refused or fails still stops the host, within AnnounceTimeout and with no retry.
+    [Theory]
+    [InlineData("unacked")]
+    [InlineData("refused")]
+    [InlineData("faulted")]
+    public async Task The_apps_Stop_still_stops_when_its_announce_is_not_accepted(string how)
+    {
+        var time = new FakeTimeProvider();
+        var left = 0;
+        var transport = new Transport
+        {
+            Send = _ => how switch
+            {
+                "unacked" => new TaskCompletionSource<bool>().Task,
+                "refused" => Task.FromResult(false),
+                _ => Task.FromException<bool>(new IOException("relay socket gone")),
+            },
+        };
+        var control = StopControl(new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time), () => Interlocked.Increment(ref left));
+
+        var reply = Assert.IsType<ChannelReply>(await control.HandleAsync(null!, HostOps.Stop, default));
+        var leaving = reply.Then(null!);
+        await transport.PlannedCalled.Task.WaitAsync(Bound);
+        if (how == "unacked")
+        {
+            Assert.Equal(0, Volatile.Read(ref left));
+            time.Advance(LifecycleCoordinator.AnnounceTimeout);
+        }
+        await leaving.WaitAsync(Bound);
+
+        Assert.Equal(1, Volatile.Read(ref left));
+        Assert.Equal("stop", Assert.Single(transport.Messages).Reason);
+    }
+
+    // A fault reading whether the relay is negotiated is an announce not sent: the host still stops, so the stop's fence is not left held.
+    [Fact]
+    public async Task The_apps_Stop_still_stops_when_reading_negotiation_faults()
+    {
+        var time = new FakeTimeProvider();
+        var left = 0;
+        var transport = new Transport { ThrowNegotiated = true };
+        var lifecycle = new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time);
+        var control = StopControl(lifecycle, () => Interlocked.Increment(ref left));
+
+        Assert.False(await lifecycle.AnnounceStopAsync().WaitAsync(Bound));
+        var reply = Assert.IsType<ChannelReply>(await control.HandleAsync(null!, HostOps.Stop, default));
+        await reply.Then(null!).WaitAsync(Bound);
+
+        Assert.Equal(1, Volatile.Read(ref left));
+        Assert.Empty(transport.Messages);
+    }
+
+    // #970 1a-i path 2: Ctrl+C and Ctrl+Break at the host's console announce `stop` before the host stops.
+    [Theory]
+    [InlineData(ConsoleSignal.ControlC)]
+    [InlineData(ConsoleSignal.ControlBreak)]
+    public async Task Ctrl_C_or_Break_announces_stop_before_the_host_stops(ConsoleSignal signal)
+    {
+        var time = new FakeTimeProvider();
+        var order = new List<string>();
+        var transport = new Transport { Send = m => { lock (order) { order.Add($"{m.Phase} {m.Reason}"); } return Task.FromResult(true); } };
+        var lifecycle = new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time);
+
+        await ConsoleStop.StopAsync(signal, lifecycle, () => Task.FromResult<IDisposable?>(new Lease()), () => { lock (order) { order.Add("stopped"); } }, _ => { })
+            .WaitAsync(Bound);
+
+        Assert.Equal(["planned stop", "stopped"], order);
+    }
+
+    // Closing the console, logging off and shutting down are not a person's Stop: they keep their own purposes or none.
+    [Theory]
+    [InlineData(ConsoleSignal.Close)]
+    [InlineData(ConsoleSignal.Logoff)]
+    [InlineData(ConsoleSignal.Shutdown)]
+    public async Task Console_close_logoff_or_shutdown_does_not_announce_stop(ConsoleSignal signal)
+    {
+        var time = new FakeTimeProvider();
+        var transport = new Transport();
+        var stopped = 0;
+        var lifecycle = new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time);
+
+        await ConsoleStop.StopAsync(signal, lifecycle, () => Task.FromResult<IDisposable?>(new Lease()), () => stopped++, _ => { }).WaitAsync(Bound);
+
+        Assert.Equal(1, stopped);
+        Assert.Empty(transport.Messages);
+    }
+
+    sealed class Lease : IDisposable { public void Dispose() { } }
+
+    static HostControl StopControl(LifecycleCoordinator lifecycle, Action stop) => new(new HostControlOptions
+    {
+        Profile = "test",
+        Folder = Path.GetTempPath(),
+        Version = "0.1.0",
+        Machine = new MachineInfo("host-id", "Test host", "windows", "0.1.0"),
+        Running = new HostSettingsView(RemoteApproval: false),
+        SignIn = (_, _, _) => throw new NotSupportedException(),
+        SignedIn = (_, _) => { },
+        Stop = stop,
+        Restart = () => { },
+        Lifecycle = lifecycle,
+    });
 
     sealed class Condition(DepartureBlocker kind, Func<bool> blocking) : IDepartureCondition
     {

@@ -279,6 +279,42 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    // #7698 S2b: nothing happens when a trust question stops making the machine busy, so that moment is timed.
+    [Fact]
+    public async Task A_trust_question_that_stops_making_the_machine_busy_moves_the_options_version_when_it_does()
+    {
+        screens.Rows = CopilotAsks();
+        ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        Assert.True((await LaunchTrustAsync(ch, new { workspace = "App", prompt = "go" })).TryGetProperty("trust", out _));
+        var told = new List<int>();
+        trustLauncher.OptionsChanged += v => { lock (told) { told.Add(v); } };
+        var asked = await NoticeAsync(told, () => clock.Advance(TimeSpan.FromSeconds(2)));
+        var busy = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.True(busy.TryGetProperty("busy", out _));
+        Assert.Equal(asked, busy.GetProperty("version").GetInt32());
+
+        clock.Advance(TimeSpan.FromSeconds(121));
+
+        // The notice is armed when the busy expiry fires, on the clock's own thread: time is moved on until it has gone.
+        Assert.Equal(asked + 1, await NoticeAsync(told, () => clock.Advance(TimeSpan.FromSeconds(2))));
+        var free = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.False(free.TryGetProperty("busy", out _));
+        Assert.Equal(asked + 1, free.GetProperty("version").GetInt32());
+    }
+
+    static async Task<int> NoticeAsync(List<int> told, Action nudge)
+    {
+        var until = DateTime.UtcNow + Patience;
+        while (DateTime.UtcNow < until)
+        {
+            lock (told) { if (told.Count > 0) { var v = told[^1]; told.Clear(); return v; } }
+            nudge();
+            await Task.Delay(100);
+        }
+        throw new TimeoutException("no launch.options change notice");
+    }
+
     [Fact]
     public async Task Trusting_Claude_from_a_phone_says_its_Bypass_Permissions_warning_is_waiting_next_and_types_nothing_into_it()
     {

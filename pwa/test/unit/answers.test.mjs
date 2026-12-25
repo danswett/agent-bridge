@@ -117,7 +117,9 @@ test('an optional at-machine reason is display-only, including unknown and malfo
 });
 
 test('an outcome from a newer host reads as unconfirmed, never as delivered', () => {
-  assert.deepEqual(readAnswerResult({ outcome: 'queued', reason: 'later' }), { outcome: 'unconfirmed', reason: 'later', stage: null });
+  assert.deepEqual(readAnswerResult({ outcome: 'postponed', reason: 'later' }), { outcome: 'unconfirmed', reason: 'later', stage: null });
+  // A headless session's inbox queued it (v1-sessions.md): kept, so the answer is asked after as its session moves (#8489).
+  assert.deepEqual(readAnswerResult({ outcome: 'queued', reason: 'inbox:queued', stage: 'typed' }), { outcome: 'queued', reason: 'inbox:queued', stage: null });
   assert.deepEqual(readAnswerResult({ outcome: 'delivered' }), { outcome: 'delivered', reason: null, stage: null });
   assert.deepEqual(readAnswerResult(null), { outcome: 'unconfirmed', reason: null, stage: null });
   for (const o of ['delivered', 'unconfirmed', 'stale', 'busy', 'refused']) { assert.equal(readAnswerResult({ outcome: o }).outcome, o); }
