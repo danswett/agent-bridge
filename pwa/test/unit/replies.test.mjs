@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
+import { readReplyResult } from '../../js/protocol.js';
 
 const REQUEST = '6f1c2a9e-4b7d-4f0a-9b8e-2d1c3e4f5a6b';
 const reply = (text, extra = {}) => ({ id: 's1', request: REQUEST, text, ...extra });
@@ -269,4 +270,19 @@ test('a long reply is refused where it cannot go as a file', async () => {
   const over = 'x'.repeat(ReplyLimits.text + 1);
   await assert.rejects(longReply(over, { files: 10 }), { message: 'This reply is over 16 KiB, so it goes as a file, and a reply carries at most 10 attachments. Remove one first.' });
   await assert.rejects(longReply('x'.repeat(300_000)), { message: 'This reply is 293 KiB, over the 256 KiB limit for an attachment.' });
+});
+// ---- mode (#6850): normal queues, urgent steers; anything else is refused, never defaulted ----
+
+test('a reply carries its mode, and a result keeps only queue or steer', () => {
+  assert.equal(checkReply(reply('x', { mode: 'queue' })), null);
+  assert.equal(checkReply(reply('x', { mode: 'steer' })), null);
+  assert.equal(checkReply(reply('x', { mode: 'now' })), 'mode must be queue or steer');
+  assert.equal(replyRequest({ sessionId: 's1', request: REQUEST, text: 'x', mode: 'queue' }).mode, 'queue');
+  assert.equal('mode' in replyRequest({ sessionId: 's1', request: REQUEST, text: 'x' }), false);
+  assert.equal(readReplyResult({ outcome: 'delivered', mode: 'queue' }).mode, 'queue');
+  assert.equal(readReplyResult({ outcome: 'delivered', mode: 'later' }).mode, undefined);
+  assert.equal(readReplyResult({ outcome: 'delivered' }).mode, undefined);
+  // An agent's own queue (stage "queued") survives on a delivered reply.
+  assert.equal(readReplyResult({ outcome: 'delivered', stage: 'queued' }).stage, 'queued');
+  assert.equal(readReplyResult({ outcome: 'delivered', stage: 'typed' }).stage, null);
 });

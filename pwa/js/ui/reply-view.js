@@ -355,6 +355,9 @@ export class ReplyBox {
     e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again');
     e.cancel = h('button', { type: 'button', class: 'button secondary cancel', hidden: true, onclick: () => this.#cancel() }, 'Cancel');
     // The receipt's words, and apart from them the line a screen reader hears it on (receipt.js).
+    // Normal waits for the running turn; Urgent steers into it. Off again after each send (#6850).
+    e.urgent = h('input', { type: 'checkbox', name: 'urgent' });
+    e.urgentNote = h('p', { class: 'note reply-urgent-note', role: 'status', hidden: true });
     e.status = h('p', { class: 'answer-status reply-status' });
     e.live = receiptLive();
     e.form = h('form', { class: 'reply', novalidate: true, 'aria-labelledby': `${id}-label` },
@@ -363,15 +366,15 @@ export class ReplyBox {
       e.box = h('div', { class: 'reply-box' },
         h('div', { class: 'text-wrap' }, e.input, e.bytes),
         e.files,
-        e.tools = h('div', { class: 'reply-tools' }, e.attach, e.send)),
+        e.tools = h('div', { class: 'reply-tools' }, h('label', { class: 'check reply-urgent' }, e.urgent, ' Urgent'), e.attach, e.send)),
       e.hint, e.updating = h('p', { class: 'note reply-updating', hidden: true }), e.error,
       h('div', { class: 'answer-actions' }, e.resend, e.cancel),
       e.picker,
-      e.status, e.live);
+      e.urgentNote, e.status, e.live);
     if (installedPhone(e.form.ownerDocument.documentElement)) {
       // Move existing nodes before connection, never while a live region is announcing.
       const notices = e.form.ownerDocument.createDocumentFragment();
-      for (const node of [e.hint, e.updating, e.error, e.form.querySelector('.answer-actions'), e.status, e.live]) { notices.append(node); }
+      for (const node of [e.hint, e.updating, e.error, e.form.querySelector('.answer-actions'), e.urgentNote, e.status, e.live]) { notices.append(node); }
       e.form.insertBefore(notices, e.box);
     }
     e.form.addEventListener('submit', (ev) => { ev.preventDefault(); this.#send(); });
@@ -598,14 +601,17 @@ export class ReplyBox {
     for (const f of files) { f.offered = true; }
     let entry;
     const sentText = replyRequest({ sessionId, request: '', text: body }).text;
+    const urgent = this.els.urgent.checked;
     this.#claiming = true;
     this.#sync();
-    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files }); }
+    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files, mode: urgent ? 'steer' : 'queue' }); }
     catch (error) { this.#error(error.message); return; }
     finally { this.#claiming = false; this.#sync(); }
     // Refused unsent: its machine takes nothing now.
     if (!entry) { for (const f of files) { f.offered = false; } return; }
-    this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments };
+    this.els.urgent.checked = false;
+    this.els.urgentNote.hidden = true;
+    this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments, urgent };
     this.#show(this.entry);
     if (!this.#lifecycle.signal.aborted) { this.#onSend?.(); }
   }
@@ -621,7 +627,7 @@ export class ReplyBox {
     const { service, hostId, sessionId } = this.replying;
     try {
       const entry = await service.resend(hostId, sessionId);
-      if (entry && this.#sent) { this.#sent = { request: entry.request, text: entry.answer.text === previous.answer.text ? this.#sent.text : entry.answer.text, files: entry.answer.attachments }; }
+      if (entry && this.#sent) { this.#sent = { request: entry.request, text: entry.answer.text === previous.answer.text ? this.#sent.text : entry.answer.text, files: entry.answer.attachments, urgent: this.#sent.urgent }; }
       this.#show(this.entry);
     } catch (error) { this.#error(error.message); }
   }
@@ -632,6 +638,12 @@ export class ReplyBox {
     if (entry?.state === 'done' && this.#sent?.request === entry.request) {
       const accepted = ['delivered', 'queued'].includes(entry.outcome);
       if (accepted) {
+        // The agent's own stage comes first: queued by the agent is queued, whatever the mode says.
+        // Otherwise queued unless it says otherwise: a host that can't queue steers, never silently.
+        const agentQueued = entry.detail?.stage === 'queued';
+        const steered = !agentQueued && (entry.detail?.mode ?? 'steer') === 'steer';
+        e.urgentNote.textContent = agentQueued ? 'Queued for after the current turn' : !steered ? '' : this.#sent.urgent ? 'Sent as urgent' : "Sent as urgent: this machine can't queue it";
+        e.urgentNote.hidden = !agentQueued && !steered;
         // Accepted: what went comes out of the box, and only that. Anything typed while it was
         // on its way stays; a box no longer beginning with it has been rewritten, and is kept.
         const value = e.input.value;

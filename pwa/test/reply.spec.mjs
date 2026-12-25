@@ -63,7 +63,7 @@ test.describe('on a phone', () => {
     await expect(reply.locator('.receipt-live')).toHaveText('Reply delivered');
     await expect(reply).toHaveAttribute('data-reply', 'delivered');
     await expect(input).toHaveValue('');
-    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'Looks good.\nNow open the PR – please 🚀', progress: true }]);
+    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'Looks good.\nNow open the PR – please 🚀', mode: 'queue', progress: true }]);
     expect((await typed(page)).map((t) => t.said)).toEqual(['Looks good. Now open the PR – please 🚀']);
     // The host's upsert: the session is working on it, and it is your latest message.
     await expect(card(page, IDLE)).toHaveAttribute('data-status', 'working');
@@ -585,7 +585,7 @@ test.describe('progress', () => {
     await releaseBefore(page, 'typing');
     await expect(live).toHaveText('Reply delivered');
     await expect(reply.getByRole('button', { name: 'Send' })).toHaveClass(/\bchecked\b/);
-    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'carry on' }]);
+    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'carry on', mode: 'queue' }]);
     const [timing] = await page.evaluate(() => window.agentBridgeDemo.timings());
     expect(timing).toMatchObject({ kind: 'reply', outcome: 'delivered', host: null });
     expect(timing.client.map(([mark]) => mark)).toEqual(['sent', 'result']);
@@ -662,4 +662,52 @@ test('a machine that does not take replies shows no reply box', async ({ page })
   const capabilities = await page.evaluate(() => window.agentBridgeDemo.host.capabilities);
   expect(capabilities).toEqual(expect.arrayContaining(['sessions.answer', 'sessions.stop']));
   expect(capabilities).not.toContain('sessions.reply');
+});
+
+// Normal or urgent (#6850): a reply waits for the running turn unless marked urgent, and the
+// choice is off again after every send. A machine that can't queue says so, never silently.
+test.describe('normal or urgent', () => {
+  const urgent = (page) => box(page, IDLE).getByRole('checkbox', { name: 'Urgent' });
+  const note = (page) => box(page, IDLE).locator('.reply-urgent-note');
+  const queues = (page) => page.evaluate(() => window.agentBridgeDemo.host.capabilities.push('sessions.reply.queue'));
+  async function send(page, text) {
+    const reply = box(page, IDLE);
+    await reply.getByRole('textbox', { name: 'Reply' }).fill(text);
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply).toHaveAttribute('data-reply', 'delivered');
+  }
+
+  test('a reply queues by default; urgent steers, and the choice is off after each send', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    await expect(urgent(page)).not.toBeChecked();
+    await send(page, 'normal');
+    await expect(note(page)).toBeHidden();
+    await urgent(page).check();
+    await send(page, 'urgent');
+    await expect(urgent(page)).not.toBeChecked();
+    await expect(note(page)).toHaveText('Sent as urgent');
+    await send(page, 'normal again');
+    await expect(note(page)).toBeHidden();
+    expect((await log(page)).map((r) => [r.text, r.mode])).toEqual([['normal', 'queue'], ['urgent', 'steer'], ['normal again', 'queue']]);
+  });
+
+  test('a machine that cannot queue says the reply went as urgent', async ({ page }) => {
+    await openDemo(page);
+    await send(page, 'normal');
+    await expect(note(page)).toHaveText("Sent as urgent: this machine can't queue it");
+    expect((await log(page)).map((r) => r.mode)).toEqual(['queue']);
+  });
+
+  // An agent that queued the reply itself (stage queued, no mode) says it is queued, never urgent.
+  for (const marked of [false, true]) {
+    test(`a reply the agent queued says so, not urgent (urgent ${marked})`, async ({ page }) => {
+      await openDemo(page);
+      await queues(page);
+      await script(page, { outcome: 'delivered', stage: 'queued' });
+      if (marked) { await urgent(page).check(); }
+      await send(page, 'later');
+      await expect(note(page)).toHaveText('Queued for after the current turn');
+    });
+  }
 });

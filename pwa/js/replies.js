@@ -20,6 +20,7 @@ export const ReplyLimits = Object.freeze({
 // Null when the reply can be sent; otherwise why not, worded as the host words it. `data`
 // is the session.reply request data ({ id, request, text, attachments? }).
 export function checkReply(data) {
+  if (data.mode != null && data.mode !== 'queue' && data.mode !== 'steer') { return 'mode must be queue or steer'; }
   const attachments = Array.isArray(data.attachments) ? data.attachments : [];
   if (attachments.length > AttachmentLimits.perReply) { return `a reply carries at most ${AttachmentLimits.perReply} attachments`; }
   if (attachments.some((a) => !UUID.test(a?.id ?? ''))) { return 'each attachment must be the UUID of one sent with attachment.start'; }
@@ -59,9 +60,10 @@ export async function longReply(text, { files = 0, uuid, largeMax = 0 } = {}) {
 
 // The session.reply request data. Text is sent well-formed: a lone surrogate, which the C#
 // host cannot read, becomes U+FFFD. Attachments are named by id only; their bytes went first.
-export const replyRequest = ({ sessionId, request, text, attachments = [] }) => ({
+export const replyRequest = ({ sessionId, request, text, attachments = [], mode }) => ({
   id: sessionId, request, text: wellFormed(text),
   ...(attachments.length ? { attachments: attachments.map((a) => ({ id: a.id })) } : {}),
+  ...(mode ? { mode } : {}),
 });
 
 // What the host will type: every control character and line or paragraph separator is a
