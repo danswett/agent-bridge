@@ -114,10 +114,10 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch", "cancel_turn"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -206,7 +206,7 @@ public sealed class McpServerTests
 
     // Owner (Dec 14): launch_agent_session can start a headless Copilot session, as fleet launch --headless: the native launch carries
     // headless, and the host applies its own rules (copilot, a plain workspace, agents.headless.copilot). A non-boolean is refused before any
-    // call, and effort or context with headless is refused as the CLI refuses it (the ACP runtime applies only the model).
+    // call, and an effort or context goes with headless (#8288 headless parity: the keeper's runtime applies them).
     [Fact]
     public async Task A_headless_launch_carries_headless_and_bad_headless_arguments_are_refused_before_any_call()
     {
@@ -216,17 +216,18 @@ public sealed class McpServerTests
         var replies = await RunAsync(With(conn),
             Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Say PILOT UP."}"""),
             Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":"yes"}"""),
-            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high"}"""),
+            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high","context":"long_context"}"""),
             Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false,"effort":"high"}"""),
             Call(5, "launch_agent_session", """{"agent":"copilot","workspace":"repos"}"""));
-        Assert.Equal(["session.launch", "session.launch", "session.launch"], conn.Ops);
+        Assert.Equal(["session.launch", "session.launch", "session.launch", "session.launch"], conn.Ops);
         Assert.True((bool?)conn.Data[0]!["headless"]);
+        Assert.Equal((true, "high", "long_context"), ((bool?)conn.Data[1]!["headless"], (string?)conn.Data[1]!["effort"], (string?)conn.Data[1]!["context"]));
         // Owner (Dec 15): false is typed (as --typed, effort kept); left out, the host decides (headless by default where it can take it).
-        Assert.False((bool?)conn.Data[1]!["headless"]);
-        Assert.Null(conn.Data[2]!["headless"]);
+        Assert.False((bool?)conn.Data[2]!["headless"]);
+        Assert.Null(conn.Data[3]!["headless"]);
         Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
         Assert.Contains("headless must be a boolean", replies[1].ToJsonString());
-        Assert.Contains("takes no effort or context", replies[2].ToJsonString());
+        Assert.Equal("started", (string?)replies[2]["result"]!["structuredContent"]!["outcome"]);
     }
 
     // #8971: end_when_idle and display_role map to the native launch's endWhenIdle and displayRole, as fleet launch --end-when-idle and
@@ -597,6 +598,49 @@ public sealed class McpServerTests
         Assert.Empty(conn.Ops);
     }
 
+    // #8972: cancel_turn is turn.cancel {request, session} unchanged; the host's lead gate is the only gate (LocalApi), so a non-lead's
+    // call is the host's refusal, word for word. A caller's request UUID is kept for a retry; with none the tool makes one.
+    [Fact]
+    public async Task Cancel_turn_sends_turn_cancel_and_a_non_lead_gets_the_host_refusal()
+    {
+        const string Target = "11111111-1111-4111-8111-111111111111", Key = "22222222-2222-4222-8222-222222222222";
+        var lead = new Conn("agent:m/s", "sessions.read") { Answer = _ => new JsonObject { ["outcome"] = "queued", ["code"] = "inbox:cancel-requested" } };
+        var replies = await RunAsync(With(lead), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"request_id\":\"" + Key + "\"}"),
+            Call(2, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"), Call(3, "cancel_turn", "{\"session_id\":\"0123456789abcdef\"}"),
+            Call(4, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"request_id\":\"k1\"}"), Call(5, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"turn\":\"t\"}"));
+        Assert.Equal("queued", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
+        Assert.Equal(["turn.cancel", "turn.cancel"], lead.Ops);
+        Assert.Equal(Key, (string?)lead.Data[0]!["request"]);
+        Assert.Equal([Target, Target], lead.Data.Select(d => (string?)d!["session"]));
+        Assert.True(Guid.TryParseExact((string?)lead.Data[1]!["request"], "D", out var made) && made != Guid.Empty);
+        Assert.Equal(Key, (string?)replies[0]["result"]!["structuredContent"]!["request"]);
+        Assert.Equal((string?)lead.Data[1]!["request"], (string?)replies[1]["result"]!["structuredContent"]!["request"]);
+        Assert.All(replies.Skip(2), r => Assert.True((bool?)r["result"]!["isError"]));
+
+        // A lost answer with no request_id: unconfirmed, and it names the key the tool made, which a retry resends.
+        var lost = new Conn("agent:m/s", "sessions.read") { Answer = _ => throw new McpToolException("pipe gone", McpFailure.Unavailable) };
+        var unconfirmed = (await RunAsync(With(lost), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}")))[0]["result"]!;
+        Assert.NotEqual(true, (bool?)unconfirmed["isError"]);
+        Assert.Equal("unconfirmed", (string?)unconfirmed["structuredContent"]!["outcome"]);
+        Assert.Equal((string?)lost.Data[0]!["request"], (string?)unconfirmed["structuredContent"]!["request"]);
+
+        // A missing or non-object answer is no proof either way: unconfirmed, still naming the key the tool made.
+        foreach (var bad in new JsonNode?[] { null, JsonValue.Create("ok"), new JsonArray() })
+        {
+            var odd = new Conn("agent:m/s", "sessions.read") { Answer = _ => bad?.DeepClone() };
+            var answer = (await RunAsync(With(odd), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}")))[0]["result"]!;
+            Assert.NotEqual(true, (bool?)answer["isError"]);
+            Assert.Equal("unconfirmed", (string?)answer["structuredContent"]!["outcome"]);
+            Assert.Equal("invalid-answer", (string?)answer["structuredContent"]!["reason"]);
+            Assert.Equal((string?)odd.Data[0]!["request"], (string?)answer["structuredContent"]!["request"]);
+        }
+
+        var worker = new Conn("agent:m/w", "sessions.read") { Answer = _ => throw new McpToolException("refused: cancelling another session's turn is for the person or a lead", McpFailure.Refused) };
+        var refused = await RunAsync(With(worker), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"));
+        Assert.True((bool?)refused[0]["result"]!["isError"]);
+        Assert.Contains("for the person or a lead", (string?)refused[0]["result"]!["content"]![0]!["text"]);
+    }
+
     [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
@@ -689,7 +733,7 @@ public sealed class McpServerTests
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
         Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles"], await Listed()); }
+        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }
@@ -770,6 +814,27 @@ public sealed class McpServerTests
         var printed = JsonNode.Parse(output.ToString())!;
         Assert.Equal((3, "error", "hostUnavailable"), (cli, (string?)printed["outcome"], (string?)printed["code"]));
         Assert.Equal((cli, (string?)printed["outcome"], (string?)printed["code"]), ((int?)answer["exit_code"], (string?)answer["outcome"], (string?)answer["code"]));
+    }
+
+    // A stopped host is a lost cancel_turn answer too: unconfirmed, naming the caller's key or the one the tool made, to resend.
+    [Fact]
+    public async Task Cancel_turn_to_a_stopped_host_is_unconfirmed_and_names_its_key()
+    {
+        const string Target = "11111111-1111-4111-8111-111111111111", Key = "22222222-2222-4222-8222-222222222222";
+        var conn = new Conn("agent:m/s", "sessions.read");
+        var calls = 0;
+        var replies = await RunAsync(() => Task.FromResult<IMcpConnection?>(calls++ == 0 ? conn : null),
+            """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""",
+            Call(2, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"request_id\":\"" + Key + "\"}"), Call(3, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"));
+        foreach (var (reply, key) in new[] { (replies[1], (string?)Key), (replies[2], null) })
+        {
+            var result = reply["result"]!;
+            Assert.NotEqual(true, (bool?)result["isError"]);
+            var answer = result["structuredContent"]!;
+            Assert.Equal(("unconfirmed", "unavailable"), ((string?)answer["outcome"], (string?)answer["reason"]));
+            if (key is null) { Assert.True(Guid.TryParse((string?)answer["request"], out _)); } else { Assert.Equal(key, (string?)answer["request"]); }
+        }
+        Assert.Empty(conn.Ops);
     }
 
     // The host stopping after tool discovery leaves no connection to ask: the same hostUnavailable, not an isError text.

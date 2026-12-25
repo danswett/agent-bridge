@@ -1,5 +1,6 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Reaping;
 using AgentBridge.Host.Supervision;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -31,7 +32,9 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     SessionHealthState Read(Session? session = null, SessionProcess? process = null, bool complete = true,
         DateTimeOffset? at = null)
     {
-        var fact = producer.Capture()(new(session ?? Idle, process ?? Process, true, complete), 1, at ?? clock.GetUtcNow());
+        var pass = producer.Capture();
+        var fact = pass.Read(new(session ?? Idle, process ?? Process, true, complete), at ?? clock.GetUtcNow());
+        pass.Commit();
         return SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
     }
 
@@ -40,7 +43,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     {
         var first = Read();
         clock.Advance(TimeSpan.FromSeconds(30));
-        var fact = producer.Capture()(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+        var fact = producer.Capture().Read(new(Idle, Process, true, true), clock.GetUtcNow());
         var second = SessionHealthState.Reduce(fact.Identity, first, fact.Observation, clock);
         Assert.Equal(first.Identity, second.Identity);
         Assert.Equal(launch, first.Identity.Launch);
@@ -68,7 +71,8 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         await using var source = fixture.Source();
         await source.RefreshAsync();
         var row = Assert.Single(source.CaptureStopSafety()!.Sessions);
-        var fact = producer.Capture()(row, source.Revision, clock.GetUtcNow());
+        Assert.Equal(Fixture.T0.AddSeconds(t - 1), row.LastEventAt);
+        var fact = producer.Capture().Read(row, clock.GetUtcNow());
         clock.Advance(TimeSpan.FromSeconds(30));
         var first = SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
         Assert.Equal(expected, first.Kind?.ToString());
@@ -80,7 +84,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         fixture.Time.SetUtcNow(clock.GetUtcNow());
         await source.RefreshAsync();
         row = Assert.Single(source.CaptureStopSafety()!.Sessions);
-        fact = producer.Capture()(row, source.Revision, clock.GetUtcNow());
+        fact = producer.Capture().Read(row, clock.GetUtcNow());
         var second = SessionHealthState.Reduce(fact.Identity, first, fact.Observation, clock);
         Assert.Equal(expected, second.Kind?.ToString());
         Assert.Equal(TimeSpan.Zero, second.Age);
@@ -167,7 +171,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         var unreadable = new AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
         Assert.NotNull(unreadable.Problem);
         var fact = new SessionHealthNativeEvidence("fixture", unreadable)
-            .Capture()(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+            .Capture().Read(new(Idle, Process, true, true), clock.GetUtcNow());
         Assert.Equal(Guid.Empty, fact.Identity.Launch);
         Assert.Null(fact.Observation);
     }
@@ -177,9 +181,130 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     {
         var read = producer.Capture();
         credentials.Revoke(Idle.Id, "fixture");
-        var fact = read(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+        var fact = read.Read(new(Idle, Process, true, true), clock.GetUtcNow());
         Assert.Null(fact.Observation);
         Assert.Equal(Guid.Empty, fact.Identity.Launch);
+    }
+
+    static readonly SessionReaperSettings Watching = new() { StalePolicy = true, UnresponsiveEvidence = true };
+    Session Stalled(TimeSpan quiet) => Idle with
+    {
+        Status = SessionStatus.Working, StatusSince = clock.GetUtcNow() - quiet,
+        AnsweredAt = clock.GetUtcNow() - quiet, LastActivityAt = clock.GetUtcNow() - quiet,
+    };
+    SessionReaperHealthFact Probe(Session session, SessionProcess? process = null, SessionReaperSettings? config = null,
+        SessionHealthNativeEvidence? from = null, DateTimeOffset? evented = null)
+    {
+        var pass = (from ?? producer).Capture(config ?? Watching);
+        var fact = pass.Read(new(session, process ?? Process, true, true, evented), clock.GetUtcNow());
+        pass.Commit();
+        return fact;
+    }
+
+    [Fact]
+    public void A_working_session_with_no_transcript_progress_reconfirmed_on_the_next_cycle_is_unresponsive()
+    {
+        var session = Stalled(TimeSpan.FromMinutes(11));
+        var first = Probe(session).Observation!;
+        Assert.False(first.BoundedProbeExhausted);
+        Assert.True(first.Working);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var second = Probe(session);
+        Assert.True(second.Observation!.BoundedProbeExhausted);
+        Assert.False(second.Observation.Working);
+        // The stall is named by the transcript's own time, so a restart or a later cycle names the same episode.
+        Assert.Equal(session.AnsweredAt, second.Observation.Since);
+        Assert.Equal(SessionHealthKind.Unresponsive, SessionHealthState.Reduce(second.Identity, null, second.Observation, clock).Kind);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.True(Probe(session).Observation!.BoundedProbeExhausted);
+    }
+
+    [Theory]
+    [InlineData("off")]
+    [InlineData("stale-off")]
+    [InlineData("fresh")]
+    [InlineData("longer-quiet")]
+    [InlineData("tool")]
+    [InlineData("question")]
+    [InlineData("error")]
+    [InlineData("no-answer")]
+    [InlineData("no-activity")]
+    [InlineData("answered")]
+    [InlineData("activity")]
+    [InlineData("late-reconfirm")]
+    [InlineData("single-read")]
+    [InlineData("idle")]
+    public void Unresponsive_needs_the_switch_a_quiet_working_turn_and_an_unchanged_reconfirmation(string missing)
+    {
+        var config = missing switch
+        {
+            "off" => Watching with { UnresponsiveEvidence = false },
+            "stale-off" => Watching with { StalePolicy = false },
+            "longer-quiet" => Watching with { UnresponsiveQuietMinutes = 30 },
+            _ => Watching,
+        };
+        var session = Stalled(missing == "fresh" ? TimeSpan.FromMinutes(9) : TimeSpan.FromMinutes(11)) switch
+        {
+            var s when missing == "tool" => s with { Activity = new() { CurrentTool = new() { Id = "t1", Name = "powershell", Status = ToolStatus.Running, StartedAt = clock.GetUtcNow() } } },
+            var s when missing == "question" => s with { Question = new() { Id = "ask", Kind = QuestionKind.Form, Message = "fixture", AskedAt = clock.GetUtcNow() } },
+            var s when missing == "error" => s with { Attention = new() { Kind = AttentionKind.Error, Since = clock.GetUtcNow(), Failure = new(AgentFailureCause.EmptyResponse) } },
+            var s when missing == "no-answer" => s with { AnsweredAt = null },
+            var s when missing == "no-activity" => s with { LastActivityAt = null },
+            var s when missing == "idle" => s with { Status = SessionStatus.Idle },
+            var s => s,
+        };
+        if (missing != "single-read") Probe(session, config: config);
+        clock.Advance(missing == "late-reconfirm" ? TimeSpan.FromMinutes(21) : TimeSpan.FromMinutes(1));
+        session = missing switch
+        {
+            "answered" => session with { AnsweredAt = session.AnsweredAt!.Value.AddSeconds(1) },
+            "activity" => session with { LastActivityAt = session.LastActivityAt!.Value.AddSeconds(1) },
+            _ => session,
+        };
+        Assert.False(Probe(session, config: config).Observation?.BoundedProbeExhausted ?? false);
+    }
+
+    [Fact]
+    public void Model_and_hook_records_after_the_last_activity_keep_a_working_turn_from_reading_as_unresponsive()
+    {
+        var session = Stalled(TimeSpan.FromMinutes(11));
+        var evented = clock.GetUtcNow() - TimeSpan.FromMinutes(2);
+        Assert.False(Probe(session, evented: evented).Observation!.BoundedProbeExhausted);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.False(Probe(session, evented: evented).Observation!.BoundedProbeExhausted);
+    }
+
+    [Theory]
+    [InlineData("reused-pid")]
+    [InlineData("new-pid")]
+    public void A_different_process_needs_its_own_reconfirmation(string change)
+    {
+        var session = Stalled(TimeSpan.FromMinutes(11));
+        Probe(session);
+        var reused = change == "new-pid" ? Process with { Id = 43 } : Process with { StartedAt = Process.StartedAt!.Value.AddMinutes(5) };
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), reused.Id, reused.StartedAt!.Value, AgentProtocol.ScopeRead);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var first = Probe(session, reused);
+        Assert.NotNull(first.Observation);
+        Assert.False(first.Observation.BoundedProbeExhausted);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.True(Probe(session, reused).Observation!.BoundedProbeExhausted);
+    }
+
+    [Fact]
+    public void A_restarted_host_reconfirms_before_marking_and_names_the_same_stall()
+    {
+        var session = Stalled(TimeSpan.FromMinutes(11));
+        Probe(session);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var before = Probe(session).Observation!;
+        var restarted = new SessionHealthNativeEvidence("fixture", credentials);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.False(Probe(session, from: restarted).Observation!.BoundedProbeExhausted);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var after = Probe(session, from: restarted).Observation!;
+        Assert.True(after.BoundedProbeExhausted);
+        Assert.Equal(before.Since, after.Since);
     }
 
     public void Dispose() => fixture.Dispose();

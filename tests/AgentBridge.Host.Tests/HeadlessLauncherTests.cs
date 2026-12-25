@@ -1,4 +1,4 @@
-using AgentBridge.Host;
+﻿using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
@@ -25,8 +25,10 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
         Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null, DeliveryGate? gate = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry)
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry, log: logged.Enqueue)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10), Gate = gate }, composed);
+
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> logged = new();
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat", ["AGENT_BRIDGE_TOKEN"] = "agent-token" }) { Committed = committed, Ended = ended };
@@ -67,12 +69,12 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     static string Value(IReadOnlyList<string> arguments, string flag) => arguments[arguments.ToList().IndexOf(flag) + 1];
 
-    async Task<(Guid Key, Guid Nonce, Task<LaunchResult> Launching)> Begin(HeadlessLauncher headless)
+    async Task<(Guid Key, Guid Nonce, Task<LaunchResult> Launching)> Begin(HeadlessLauncher headless, KeeperProcess? keeper = null)
     {
         var key = Guid.NewGuid();
         var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
         var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
-        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, keeper ?? Keeper));
         return (key, nonce, launching);
     }
 
@@ -108,10 +110,11 @@ public sealed class HeadlessLauncherTests : IDisposable
         var headless = Watch(Open());
 
         var key = Guid.NewGuid();
-        var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
+        var launching = headless.LaunchAsync(Start(key) with { Effort = "high", Context = "long_context" }, CancellationToken.None);
         var (start, arguments) = Assert.Single(spawned);
         Assert.Equal(("pat", key.ToString("D"), @"C:\work", "allowAll", "gpt-6.1-sol"),
             (start.Environment["COPILOT_GITHUB_TOKEN"], Value(arguments, "--request"), Value(arguments, "--cwd"), Value(arguments, "--permissions"), Value(arguments, "--model")));
+        Assert.Equal(("high", "long_context"), (Value(arguments, "--effort"), Value(arguments, "--context")));
         // Secrets go to the keeper by its environment only, never its command line (Eng's H2 ruling (5)).
         Assert.DoesNotContain(arguments, a => a.Contains("pat") || a.Contains("agent-token"));
         var nonce = Guid.Parse(Value(arguments, "--nonce"));
@@ -744,6 +747,183 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(busy.Channel.Sent);
     }
 
+    // #9148: a keeper that said it can be asked is asked to end only between turns, never sent keeper.end. One that finds a turn open (a
+    // turn that began after the rows were read) refuses the stop busy and keeps its session as it was; the rest, already ending, stay
+    // suspended and are resumed once their keepers exit. Once every keeper answers ending, the stop goes on.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_update_never_ends_a_keeper_that_finds_a_turn_open()
+    {
+        var headless = Open();
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        foreach (var k in new[] { idle, busy })
+        {
+            var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
+            Assert.NotNull(headless.Channels.Report(k.Channel, ends, DateTimeOffset.UtcNow));
+        }
+        void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool ending, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, ending, turn))));
+        IReadOnlyList<KeeperProcess>? resumed = null;
+        headless.LinkLost = ended => resumed = ended;
+        string[] asked = [AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Event];
+
+        var stop = headless.SuspendForUpdateAsync();
+        await Until(() => idle.Channel.Sent.Count == 1 && busy.Channel.Sent.Count == 1);
+        Answer(idle, true);
+        Answer(busy, false, "t9");
+        var refused = await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+        Assert.Contains($"headless session {busy.Session[..8]} found turn t9 open", refused.Message);
+        Assert.Equal(asked, idle.Channel.Sent);
+        Assert.Equal(asked, busy.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
+        Assert.Equal([Keeper], resumed);
+
+        busy.Channel.Sent.Clear();
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => busy.Channel.Sent.Count == 1);
+        Answer(busy, true);
+        var suspension = (await stop)!;
+        Assert.Equal([Keeper], suspension.Ended);
+        Assert.True(suspension.Complete);
+        Assert.Equal(asked, busy.Channel.Sent);
+        Assert.True(Store()!.Launch(busy.Key)!.Suspended);
+    }
+
+    // #9796 review: only an answered turn-open gives a session back. A keeper that never answers may be ending, so it stays suspended and
+    // the stop is incomplete (resumed once it exits). The keepers left suspended, ending or with their link lost, are resumed in one recovery.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_update_keeps_an_unanswered_keeper_suspended_and_resumes_the_rest_in_one_recovery()
+    {
+        var headless = Open();
+        var (ending, open, silent) = (await Named(headless), await Named(headless), await Named(headless));
+        foreach (var k in new[] { ending, open, silent })
+        {
+            Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        }
+        void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool yes, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn))));
+        List<IReadOnlyList<KeeperProcess>> recoveries = [];
+        headless.LinkLost = recoveries.Add;
+
+        using var cancel = new CancellationTokenSource();
+        var stop = headless.SuspendForUpdateAsync(ct: cancel.Token);
+        await Until(() => ending.Channel.Sent.Count == 1 && open.Channel.Sent.Count == 1 && silent.Channel.Sent.Count == 1);
+        Answer(ending, true);
+        open.Channel.Closing.SetResult(); // closed while asked: unanswered
+        cancel.Cancel(); // silent: the wait cancelled
+        var suspension = (await stop)!;
+        Assert.False(suspension.Complete);
+        Assert.Equal((true, true, true), (Store()!.Launch(ending.Key)!.Suspended, Store()!.Launch(open.Key)!.Suspended, Store()!.Launch(silent.Key)!.Suspended));
+        Assert.Empty(recoveries);
+        ending.Channel.Closing.SetResult(); // as their keepers exit
+        silent.Channel.Closing.SetResult();
+
+        var (later, gone) = (await Named(headless), await Named(headless));
+        foreach (var k in new[] { later, gone })
+        {
+            Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        }
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => later.Channel.Sent.Count == 1 && gone.Channel.Sent.Count == 1);
+        Answer(gone, false, "t3");
+        gone.Channel.Closing.SetResult();
+        Answer(later, true);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+        Assert.Equal(2, Assert.Single(recoveries).Count);
+        Assert.True(Store()!.Launch(gone.Key)!.Suspended);
+    }
+
+    // Q25 P1-1: a retry that finds only turns open raises no recovery of its own (an empty one resumed every suspended session), and a
+    // keeper an earlier attempt ended is not resumed by any recovery while it is still alive; once it has exited it is.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_retry_finding_only_open_turns_never_resumes_a_keeper_still_ending()
+    {
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var (ending, busy) = (await Named(headless), await Named(headless));
+        foreach (var k in new[] { ending, busy })
+        {
+            Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        }
+        void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool yes, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn))));
+        List<IReadOnlyList<KeeperProcess>> recoveries = [];
+        headless.LinkLost = recoveries.Add;
+
+        var stop = headless.SuspendForUpdateAsync();
+        await Until(() => ending.Channel.Sent.Count == 1 && busy.Channel.Sent.Count == 1);
+        Answer(ending, true);
+        Answer(busy, false, "t1");
+        await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+        busy.Channel.Sent.Clear();
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => busy.Channel.Sent.Count == 1);
+        Answer(busy, false, "t2");
+        await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+
+        Assert.Equal([1], recoveries.Select(r => r.Count));
+        Assert.True(Store()!.Launch(ending.Key)!.Suspended);
+        Assert.Empty(headless.Suspended());
+        Volatile.Write(ref running, false);
+        Assert.Equal([ending.Key], headless.Suspended().Select(s => s.Key));
+    }
+
+    // Q25 P1-2: a keeper an earlier attempt could not ask to end stays suspended and may still be in a turn, so a retry that finds no
+    // keeper connected is not complete while it is alive; once it has exited the stop goes on.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_retry_is_not_complete_while_a_keeper_an_earlier_attempt_could_not_end_is_alive()
+    {
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var silent = await Named(headless);
+        Assert.NotNull(headless.Channels.Report(silent.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
+            AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(silent.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+
+        using var cancel = new CancellationTokenSource();
+        var stop = headless.SuspendForUpdateAsync(ct: cancel.Token);
+        await Until(() => silent.Channel.Sent.Count == 1);
+        cancel.Cancel();
+        Assert.False((await stop)!.Complete);
+
+        var retry = (await headless.SuspendForUpdateAsync())!;
+        Assert.False(retry.Complete);
+        Assert.Equal([Keeper], retry.Ended);
+        Volatile.Write(ref running, false);
+        Assert.True((await headless.SuspendForUpdateAsync())!.Complete);
+    }
+
+    // Q25 thread 5052338544: a retry's rows are suspended before its keepers answer; an earlier keeper exiting while that answer is pending
+    // has its recovery resume only its own session, never the retry's, whose keepers still run.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_earlier_keeper_exiting_while_a_retrys_answer_is_pending_resumes_only_its_own_session()
+    {
+        var first = new KeeperProcess(4343, DateTimeOffset.UtcNow.AddSeconds(-2));
+        var exited = false;
+        var spawning = first;
+        var headless = Open(alive: k => k != first || !Volatile.Read(ref exited), starts: () => spawning);
+        void Ends((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k) => Assert.NotNull(headless.Channels.Report(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        var silent = await Named(headless, first);
+        Ends(silent);
+        using var cancel = new CancellationTokenSource();
+        var stop = headless.SuspendForUpdateAsync(ct: cancel.Token);
+        await Until(() => silent.Channel.Sent.Count == 1);
+        cancel.Cancel();
+        Assert.False((await stop)!.Complete);
+
+        spawning = Keeper;
+        var later = await Named(headless);
+        Ends(later);
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => later.Channel.Sent.Count == 1);
+        Volatile.Write(ref exited, true);
+        Assert.Equal([silent.Key], headless.Suspended().Select(s => s.Key));
+        Assert.NotNull(headless.Channels.EndResult(later.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(later.Key, true, null))));
+        Assert.True((await stop)!.Complete);
+    }
     // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
     // commits, and the update then fences and suspends every session.
     [Fact]
@@ -834,11 +1014,11 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
     }
 
-    async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
+    async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless, KeeperProcess? keeper = null)
     {
-        var (key, _, launching) = await Begin(headless);
+        var (key, _, launching) = await Begin(headless, keeper);
         var session = Guid.NewGuid().ToString("D");
-        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        Assert.Null(headless.Launch()!.CommitSession(key, (keeper ?? Keeper).Identity, session));
         headless.Committed(key, session);
         await launching;
         var channel = new KeeperChannelsTests.Chan();
@@ -1143,6 +1323,66 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(await resuming);
         Assert.Equal(key, Store()!.LaunchOf(session));
         Assert.Empty(Store()!.SuspendedLaunches());
+    }
+
+    // #8288 headless parity: an adopted session's effort and context are kept with its spawn settings and read back for its resume; a file
+    // from before them reads as none. A blank or non-string one also reads as none, logged, and the session still resumes (Fable: an
+    // optional field must not cost the session, since a given-up resume is never cleared).
+    [Theory]
+    [InlineData(null, null, null, null)]
+    [InlineData("\"high\"", "\"long_context\"", "high", "long_context")]
+    [InlineData("\" \"", null, null, null)]
+    [InlineData("5", "\"\"", null, null)]
+    public void A_suspended_launch_keeps_its_effort_and_context(string? effortJson, string? contextJson, string? effort, string? context)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1);
+        Assert.Null(headless.Adopt(settings));
+        var file = Path.Combine(root, "launches", settings.Key.ToString("N") + ".json");
+        Assert.DoesNotContain("effort", File.ReadAllText(file));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+        if (effortJson is not null) { json["effort"] = System.Text.Json.Nodes.JsonNode.Parse(effortJson); }
+        if (contextJson is not null) { json["context"] = System.Text.Json.Nodes.JsonNode.Parse(contextJson); }
+        File.WriteAllText(file, json.ToJsonString());
+        var failed = new List<string>();
+        var reopened = Open();
+        reopened.ResumeFailed = (s, _) => failed.Add(s);
+        Assert.Equal(settings with { Effort = effort, Context = context }, Assert.Single(reopened.Suspended()));
+        Assert.Empty(failed);
+        var unread = (effortJson is not null && effort is null ? 1 : 0) + (contextJson is not null && context is null ? 1 : 0);
+        Assert.Equal(unread, logged.Count(l => l.StartsWith($"launch {settings.Key.ToString("D")[..8]}: its kept") && l.EndsWith("resumes with the default")));
+    }
+
+    // #8447 review HnR09: an adopted session's tuning is written with its spawn settings, so it survives the host restart of an app update.
+    [Fact]
+    public void An_adopted_session_writes_its_effort_and_context()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1)
+        {
+            Effort = "high",
+            Context = "long_context",
+        };
+        Assert.Null(headless.Adopt(settings));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(root, "launches", settings.Key.ToString("N") + ".json")))!;
+        Assert.Equal(("high", "long_context"), ((string?)json["effort"], (string?)json["context"]));
+        Assert.Equal(settings, Assert.Single(Open().Suspended()));
+    }
+
+    [Fact]
+    public void A_headless_launch_hands_its_effort_and_context_to_the_keeper()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = Guid.NewGuid();
+        _ = headless.LaunchAsync(Start(key) with { Effort = "xhigh", Context = "long_context" }, CancellationToken.None);
+        var arguments = spawned[^1].Arguments;
+        Assert.Equal(("xhigh", "long_context"), (Value(arguments, "--effort"), Value(arguments, "--context")));
+        _ = headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+        Assert.DoesNotContain("--effort", spawned[^1].Arguments);
+        Assert.DoesNotContain("--context", spawned[^1].Arguments);
     }
 
     // A suspended launch whose spawn settings were not kept cannot be resumed as it was: it is given up at once.

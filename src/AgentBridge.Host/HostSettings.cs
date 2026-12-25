@@ -185,6 +185,8 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public bool Push { get; init; } = true;
     public bool SessionWatch { get; init; } = true;
+    // sessionWatch.ownerRules (#6584): R2 (idle with work) and R3 (missing) for sessions with a durable owner record. Off until the owner says.
+    public bool SessionWatchOwnerRules { get; init; }
     public bool FleetShare { get; init; } = true;
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
@@ -388,6 +390,14 @@ public sealed record HostSettings(bool RemoteApproval)
                     {
                         JsonValueKind.True => true, JsonValueKind.False => false,
                         _ => throw new JsonException("sessionWatch.enabled is not true or false"),
+                    } };
+                }
+                if (sessionWatch.TryGetProperty("ownerRules", out var ownerRules) && ownerRules.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with { SessionWatchOwnerRules = ownerRules.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("sessionWatch.ownerRules is not true or false"),
                     } };
                 }
             }
