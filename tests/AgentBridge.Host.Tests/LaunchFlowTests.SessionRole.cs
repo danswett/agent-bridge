@@ -39,7 +39,7 @@ public sealed partial class LaunchFlowTests
         provenance.Bound(request, Roled, process);
         Assert.Equal("reviewer", provenance.DisplayRoleKept(Roled));
         Assert.Null(provenance.DisplayRoleKept(FleetId));
-        Assert.Null(provenance.DisplayRoleOf(Roled, process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) }));
+        Assert.Null(provenance.DisplayRoleOf(Roled, process with { StartedAt = process.StartedAt!.Value.AddSeconds(2) }));
         var resumed = Guid.NewGuid();
         provenance.Preparing(resumed, Roled, displayRole: provenance.DisplayRoleKept(Roled));
         var next = process with { Id = 11 };

@@ -62,11 +62,6 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   new field. `sessions.answer` for such an id calls `Resolve("person:" + the relay channel's device id, session, request, digest, allow|deny)`:
   the local pipe and an agent never reach it (`Principal`), and a text that changed gets a new id, so an old answer is `Unknown`. A message with
   escapes reuses #803 (`Escaped`, signed `Confirm` for Approve). The broker's result maps to the existing `AnswerOutcome`s; nothing types a key.
-  Built (#9068): `ClaudeApprovalQuestions` (`ForHost`: on only with the setting, never read-only), `SessionSource.HeldApproval` (listed in place of
-  the hook's at-machine prompt, never over a question Claude asks), the `sessions.answer` intercept in `SessionService`, and `AnswerService`
-  refusing any Claude approval, so a caller that reaches it directly (Home Assistant) can never type one. The intercept's person is the one
-  `RemoteAuthorization` classed (a person pin, or with pins off a relay-listed person kind), never any relay peer, so a host of the account is
-  refused; and an answer settles only the registration it was given for, never an identical prompt registered after it (Q12).
 - **C2, hook.** The hook client: when the setting is on, the `PermissionRequest` hook sends `approval.wait` and prints the verdict
   (`allow` or `deny`), else nothing. Before it sends, it proves the pipe server is the host (the server process's image and owner, as
   `agent.hello` checks the client), so a same-user process squatting the pipe name cannot hand it an allow. The file-based

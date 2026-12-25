@@ -13,18 +13,15 @@ public sealed record ApprovalWaitReply(string Verdict, string? Reason = null);
 // #1003 PR B (docs/design/claude-approval-channel.md): the pipe op approval.wait. The hook sends the raw PermissionRequest event ({ "event": "<JSON text>" }, at most
 // 16384 characters); the HOST reads the session, tool and input from it, derives the request id (the hook's formula) and builds the text shown (after escaping, as the app shows
 // it), which the broker digests, so a person's answer is bound to what the host showed. The caller check is agent.hello's (a live session credential, classified an agent),
-// not a new process walk, and the event must name THAT session. Off: LocalApi is handed this only when permissions.claudeApproval is on (ClaudeApprovalQuestions.ForHost);
-// a prompt held is listed as an approval question while it waits (#1003 C1).
+// not a new process walk, and the event must name THAT session. Off: LocalApi is handed this only when the host is; nothing hands it today.
 public sealed class ClaudeApprovalWait
 {
     public const string Op = "approval.wait";
     public const int MaxEvent = 16 * 1024;
     const string Hook = "PermissionRequest";
-    readonly ClaudeApprovalQuestions questions;
+    readonly ClaudeApprovalBroker broker;
 
-    internal ClaudeApprovalWait(ClaudeApprovalBroker broker) : this(new ClaudeApprovalQuestions(broker)) { }
-
-    internal ClaudeApprovalWait(ClaudeApprovalQuestions questions) => this.questions = questions;
+    internal ClaudeApprovalWait(ClaudeApprovalBroker broker) => this.broker = broker;
 
     static ApprovalWaitReply None(string reason) => new("none", reason);
 
@@ -39,20 +36,29 @@ public sealed class ClaudeApprovalWait
             throw new InvalidOperationException("refused: approval.wait is for the agent session's own hook");
         }
         // Only the event is read: a session, a principal or an id in the body is ignored.
-        var parts = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("event", out var text) && text.ValueKind == JsonValueKind.String
-            && text.GetString() is { Length: > 0 and <= MaxEvent } json ? Read(json) : null;
+        // Text that is not well-formed (a lone surrogate) cannot be read as a string or hashed: it is a bad event, never a host fault.
+        string? json;
+        try
+        {
+            json = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("event", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+        }
+        catch (InvalidOperationException) { json = null; }
+        var parts = json is { Length: > 0 and <= MaxEvent } ? Read(json) : null;
         if (parts is not { } p) { return None("bad-event"); }
         var (session, tool, input, command) = p;
         if (!string.Equals(session, caller.Session, StringComparison.OrdinalIgnoreCase)) { return None("caller"); }
-        var (shown, marks) = ShownText.RevealMarked($"{tool}: {command ?? input}".Replace("\r\n", "\n"), rightToLeft: true);
+        var shown = ShownText.Reveal($"{tool}: {command ?? input}".Replace("\r\n", "\n"), rightToLeft: true);
         // Cut when shown, so it can never be answered: no wait for an answer that cannot come.
         if (shown.Length > ClaudeApprovalBroker.PreviewMax) { return None("truncated"); }
-        var verdict = questions.Register(caller.Session, RequestId(session, tool, input), shown, marks);
+        Task<string?>? verdict;
+        try { verdict = broker.Register(caller.Session, RequestId(session, tool, input), shown); }
+        catch (ArgumentException) { return None("bad-event"); }
+        // Null: a prompt for this request is already waiting, or too many are held.
         if (verdict is null) { return None("busy"); }
         // The hook going away ends its wait with no verdict, so nobody answers a prompt nobody is waiting for.
         if (await Task.WhenAny(verdict, channel.Closed) != verdict)
         {
-            questions.Withdraw(caller.Session);
+            broker.Withdraw(caller.Session);
             return None("timeout");
         }
         return await verdict is { } answer ? new ApprovalWaitReply(answer) : None("timeout");
@@ -72,7 +78,8 @@ public sealed class ClaudeApprovalWait
             var command = root.TryGetProperty("tool_input", out var t) ? ShellCommand(tool, t) : null;
             return (session, tool, input, command);
         }
-        catch (JsonException) { return null; }
+        // GetString throws InvalidOperationException on a lone surrogate escape.
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return null; }
     }
 
     // The command, only where it alone says what will run: a known shell tool whose other fields are a description and a time limit, each once.

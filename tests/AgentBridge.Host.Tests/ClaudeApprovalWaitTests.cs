@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -219,6 +220,48 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         Assert.Equal("allow", Verdict(await first));
     }
 
+    // The broker refuses text that is not well-formed (a lone surrogate) with an ArgumentException: that is an ask the hook cannot be answered for, not a host fault.
+    [Fact]
+    public async Task A_command_with_a_lone_surrogate_is_none_bad_event_and_nothing_is_left_waiting()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var bad = Event("echo hi").Replace("echo hi", "echo \\ud800");
+
+        var reply = await ch.CallAsync(Op, new { @event = bad });
+
+        Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
+        var ok = ch.CallAsync(Op, new { @event = Event("echo ok") });
+        await Waiting(Id("echo ok"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
+        Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // The event value itself (not the event's inner text) carries the lone surrogate escape, so the host's read of the "event" string throws, not Read's.
+    [Fact]
+    public async Task An_event_value_with_a_lone_surrogate_is_none_bad_event_and_the_connection_still_works()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var reply = await ch.CallAsync(Op, new { @event = new RawJson("\"\\ud800\"") });
+
+        Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
+        var ok = ch.CallAsync(Op, new { @event = Event("echo ok") });
+        await Waiting(Id("echo ok"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
+        Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // Written to the wire as given: the serializer would otherwise refuse, or unescape, a lone surrogate.
+    [JsonConverter(typeof(RawJsonConverter))]
+    sealed record RawJson(string Text);
+
+    sealed class RawJsonConverter : JsonConverter<RawJson>
+    {
+        public override RawJson Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => throw new NotSupportedException();
+        public override void Write(Utf8JsonWriter writer, RawJson value, JsonSerializerOptions options) => writer.WriteRawValue(value.Text, skipInputValidation: true);
+    }
+
     [Fact]
     public async Task No_answer_by_the_deadline_is_none_timeout_and_a_late_answer_is_unknown()
     {
@@ -297,7 +340,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     }
 
     [Fact]
-    public void The_host_constructs_the_op_only_when_the_setting_is_on()
+    public void The_host_does_not_construct_the_op_so_the_feature_stays_off()
     {
         var dir = AppContext.BaseDirectory;
         while (dir is not null && !Directory.Exists(Path.Combine(dir, "src", "AgentBridge.Host"))) { dir = Path.GetDirectoryName(dir); }
@@ -306,10 +349,8 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
             .Where(f => File.ReadAllText(f).Contains("ClaudeApprovalWait", StringComparison.Ordinal))
             .Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(["ClaudeApprovalWait.cs", "LocalApi.cs", "Program.cs"], users);
+        Assert.Equal(["ClaudeApprovalWait.cs", "LocalApi.cs"], users);
         Assert.DoesNotContain("new ClaudeApprovalWait", File.ReadAllText(Path.Combine(dir!, "src", "AgentBridge.Host", "LocalApi.cs")), StringComparison.Ordinal);
-        // #1003 C1: Program hands the op over only when ForHost (permissions.claudeApproval, Windows) gave the listing.
-        Assert.Contains("approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals)", File.ReadAllText(Path.Combine(dir!, "src", "AgentBridge.Host", "Program.cs")), StringComparison.Ordinal);
     }
 
     sealed class Callers : ICallerGuard

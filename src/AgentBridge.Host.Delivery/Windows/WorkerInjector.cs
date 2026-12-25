@@ -200,6 +200,7 @@ public sealed class WorkerInjector : IConsoleInjector
             var errors = process.StandardError.ReadToEndAsync();
             var rows = new List<string>();
             ScreenCell? cursor = null;
+            ConsoleCodePage? page = null;
             string? final = null;
             using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             try
@@ -217,6 +218,7 @@ public sealed class WorkerInjector : IConsoleInjector
                         cursor = line.Split(' ') is [_, var column, var row] && int.TryParse(column, NumberStyles.None, CultureInfo.InvariantCulture, out var x)
                             && int.TryParse(row, NumberStyles.None, CultureInfo.InvariantCulture, out var y) && y < rows.Count ? new ScreenCell(x, y) : null;
                     }
+                    else if (line.StartsWith("codepage ", StringComparison.Ordinal)) { page = ConsoleCodePage.Parse(line); }
                     else if (line == "ok" || line.StartsWith("fail ", StringComparison.Ordinal)) { final = line; }
                 }
                 await process.WaitForExitAsync(patience.Token);
@@ -227,7 +229,7 @@ public sealed class WorkerInjector : IConsoleInjector
                 return new ConsoleScreen(null, "the injector stopped responding while reading the screen");
             }
             Note(processId, await errors);
-            if (final == "ok") { return new ConsoleScreen(rows, null) { Cursor = cursor }; }
+            if (final == "ok") { return new ConsoleScreen(rows, null) { Cursor = cursor, CodePage = page }; }
             if (final is not null)
             {
                 var parts = final.Split(' ');
