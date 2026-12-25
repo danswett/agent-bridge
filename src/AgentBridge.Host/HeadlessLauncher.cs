@@ -550,6 +550,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 }
                 resumed = headless.Resume(start.Key, nonce);
             }
+            if (!resumed) { AfterResumeRefused?.Invoke(); }
             started = resumed && await headless.SpawnResumedAsync(start.Key, nonce, ct);
         }
         catch
@@ -890,6 +891,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Lock holdGate = new();
     // Test seam: runs once HoldIdle has suspended its holds, before it publishes them.
     internal Action? BeforeHoldsPublished { get; set; }
+    // Test seam: runs once a resume's claim on its row is refused, outside holdGate.
+    internal Action? AfterResumeRefused { get; set; }
 
     // Holds an update refused past its bound kept for its retry (the app retries within 5 min), so sessions held then start no turn
     // meanwhile; given back if no retry adopts them within CarryHolds.

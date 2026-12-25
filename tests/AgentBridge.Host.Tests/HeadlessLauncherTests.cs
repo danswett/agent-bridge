@@ -956,6 +956,36 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // #8976 (CCR 5029483721): a stale candidate whose claim fails (its row registered again, not suspended) is refused without giving up:
+    // a newer hold that suspends the row before the refusal returns keeps it suspended, not resume-failed, with its spawn settings.
+    [Fact]
+    public async Task A_stale_candidate_whose_claim_fails_leaves_a_row_held_again_meanwhile()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var named = await Named(headless);
+        Assert.False(Store()!.Launch(named.Key)!.Suspended);
+        var spawnFile = Path.Combine(root, "launches", named.Key.ToString("N") + ".json");
+        Assert.True(File.Exists(spawnFile));
+        HeadlessLauncher.TurnHold? held = null;
+        headless.AfterResumeRefused = () =>
+        {
+            headless.AfterResumeRefused = null;
+            held = Task.Run(() => headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))).Result;
+        };
+        var spawns = spawned.Count;
+
+        Assert.NotNull(await headless.ResumeAsync(Start(named.Key), named.Session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        using (held)
+        {
+            Assert.NotNull(held);
+            Assert.Equal(spawns, spawned.Count);
+            Assert.Equal((true, false), (Store()!.Launch(named.Key)!.Suspended, Store()!.Launch(named.Key)!.ResumeFailed));
+            Assert.True(File.Exists(spawnFile));
+        }
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
     {
         var (key, _, launching) = await Begin(headless);
