@@ -78,6 +78,8 @@ public sealed class MachineUpdateTests : IAsyncLifetime
         var row = await ListedAsync();
         Assert.Equal("0.5.0 is available (running 0.4.0).", TestUi.Read(() => row.StatusText));
         Assert.True(TestUi.Read(() => row.CanInstall));
+        // The accessible name starts with the visible label and names no release (#9480).
+        Assert.Equal($"Update now on {TestUi.Read(() => row.Name)}", TestUi.Read(() => row.UpdateNowName));
         // This machine's own updates are in Settings, not listed here.
         Assert.DoesNotContain(TestUi.Read(() => main.MachineUpdates.ToList()), u => u.Key == Machine.LocalKey);
 
@@ -93,6 +95,17 @@ public sealed class MachineUpdateTests : IAsyncLifetime
         });
         await Wait.UntilAsync(() => row.LastText == "Updated from 0.4.0 to 0.5.0 just now.", "the outcome");
         Assert.StartsWith("Up to date: 0.5.0", TestUi.Read(() => row.StatusText));
+    }
+
+    [Fact]
+    public async Task A_machine_that_skipped_a_newer_pre_release_does_not_call_itself_up_to_date()
+    {
+        var row = await ListedAsync();
+
+        await remoteHost.SendAsync(UpdateProtocol.Event, Found with { Available = null, Skipped = "0.6.0" });
+
+        await Wait.UntilAsync(() => TestUi.Read(() => row.StatusText).StartsWith("Running 0.4.0; 0.6.0 is a pre-release", StringComparison.Ordinal), "the skipped pre-release");
+        Assert.DoesNotContain("Up to date", TestUi.Read(() => row.StatusText));
     }
 
     [Fact]

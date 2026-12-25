@@ -11,7 +11,9 @@ sealed class AutoArmConfig
 
     /// <summary>
     /// Each receipt context's model prefix: a receipt is clean only when its description starts with
-    /// it, then the model's version, then " CLEAN FULL exact head". Opus and Copilot never count.
+    /// it, then the model's version, then CLEAN and FULL (any ':' or ',' between), and any sha it names
+    /// is the head; or CLEAN and DELTA after a CLEAN FULL on an earlier commit (see the three-argument Clean).
+    /// Carry, remerge, partial or qualified reads, Opus and Copilot never count.
     /// </summary>
     public Dictionary<string, string> ReceiptPrefixes { get; set; } = new(StringComparer.Ordinal)
     {
@@ -31,10 +33,88 @@ sealed class AutoArmConfig
                 + $"{contexts[0]}: {Families[0]} and {contexts[1]}: {Families[1]}.");
     }
 
-    public bool Clean(StatusFact? receipt) => receipt is { State: "success", Description: { } text }
-        && ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
-        && Regex.IsMatch(text, @"\A" + Regex.Escape(prefix) + @"\S+ CLEAN FULL exact head", RegexOptions.CultureInvariant)
-        && !text.Contains("NOT CLEAN", StringComparison.OrdinalIgnoreCase) && !text.Contains("opus", StringComparison.OrdinalIgnoreCase);
+    // Words that make a read less than a FULL read of the head, or not clean at all.
+    static readonly Regex Qualified = new(@"\b(NOT\s+CLEAN|opus|DELTA|REMERGE|CARRY|qualified|own|UNKNOWN|PARTIAL|excluded|permitted)\b",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    static readonly Regex Sha = new(@"\b[0-9a-f]{7,40}\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    // The receipt command's own carry across a plain merge of main (pipeline-rules row 147) names the old head.
+    static readonly Regex Carried = new(@"\s*\(carried from [0-9a-f]{7,40}\)\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    // A status sits on the head commit, so a receipt that names no sha is about the head; one that names a sha must name the head.
+    public bool Clean(StatusFact? receipt, string head) => Read(receipt, head, "FULL");
+
+    /// <summary>
+    /// The one clean match for arm-check and everything that judges through it (landing-plan, merge-step): a CLEAN FULL read
+    /// of the head, or a DELTA read of it ("CLEAN DELTA" or "DELTA CLEAN") backed by <paramref name="earlier"/> (this pull
+    /// request's own earlier commits, oldest first, each with its allowed posters' receipts) in the same context (#9875, owner
+    /// A: README's "a re-push after a CLEAN review is a Delta", applied to merge readiness). Its foundation is a CLEAN FULL
+    /// pair: one earlier commit where every receipt context has a CLEAN FULL read. A DELTA naming its range OLD..HEAD needs
+    /// OLD to be exactly one of <paramref name="commits"/> (the whole list, receipts or not; <paramref name="earlier"/>'s by
+    /// default) and itself clean in the context: a FULL read on a paired commit, or a DELTA by this same rule. One naming no
+    /// range needs any earlier paired commit, and trusts the reader to have covered the commits since.
+    /// </summary>
+    public bool Clean(StatusFact? receipt, string head, IReadOnlyList<(string Oid, StatusFact Receipt)> earlier, IReadOnlyList<string>? commits = null)
+    {
+        bool Paired(string oid) => ReceiptPrefixes.Keys.All(c => earlier.Any(e => e.Oid == oid && e.Receipt.Context == c && Clean(e.Receipt, oid)));
+        var oids = commits ?? [.. earlier.Select(e => e.Oid).Distinct()];
+        bool Delta(StatusFact? delta, string at, List<(string Oid, StatusFact Receipt)> before)
+        {
+            if (!Read(delta, at, "DELTA", out var from))
+                return false;
+            if (from is null)
+                return before.Any(e => Paired(e.Oid));
+            var bases = oids.Where(o => o.StartsWith(from, StringComparison.OrdinalIgnoreCase)).Distinct().ToList();
+            if (bases.Count != 1)
+                return false;
+            var prior = before.TakeWhile(e => e.Oid != bases[0]).ToList();
+            return before.Any(e => e.Oid == bases[0] && e.Receipt.Context == delta!.Context
+                && (Clean(e.Receipt, e.Oid) ? Paired(e.Oid) : Delta(e.Receipt, e.Oid, prior)));
+        }
+        return Clean(receipt, head) || Delta(receipt, head, [.. earlier]);
+    }
+
+    bool Read(StatusFact? receipt, string sha, string tier) => Read(receipt, sha, tier, out _);
+
+    // A DELTA receipt is scanned whole for "..", before any other parsing: it may hold one OLD..HEAD after the tier (two 7-40
+    // hex shas joined by exactly two dots, standing alone, its end the head) and one "..." closing a sha at its end, as on #9835
+    // ("exact head 1cde19f0fde1..."). Any other ".." anywhere (model token, tier, between tokens, trailing) fails it.
+    static readonly Regex Range = new(@"(?<![\w.])(?<from>[0-9a-f]{7,40})\.\.(?<to>[0-9a-f]{7,40})(?![\w.])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    static readonly Regex CutShort = new(@"(?<=\b[0-9a-f]{7,40})\.\.\.\s*\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    // The tier word itself is the read's kind; any other qualifier, DELTA beside FULL included, still fails it. A DELTA read
+    // may put its tier before CLEAN and may name one range; a FULL read keeps the one form.
+    bool Read(StatusFact? receipt, string sha, string tier, out string? from)
+    {
+        from = null;
+        Match? range = null;
+        if (tier == "DELTA" && receipt?.Description is { } described)
+        {
+            // Only suffixes come off, so an index into what's left is one into the receipt.
+            var whole = CutShort.Replace(Carried.Replace(described, ""), "");
+            var ranges = Range.Matches(whole);
+            if (ranges.Count > 1 || (ranges.Count == 1 ? whole.Remove(ranges[0].Index, ranges[0].Length) : whole).Contains("..", StringComparison.Ordinal))
+                return false;
+            range = ranges.Count == 1 ? ranges[0] : null;
+        }
+        var words = tier == "DELTA" ? @"(?:CLEAN[:,]?\s+(?<tier>DELTA)|(?<tier>DELTA)[:,]?\s+CLEAN)" : @"CLEAN[:,]?\s+(?<tier>" + tier + ")";
+        if (receipt is not { State: "success", Description: { } text } || !ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
+            || Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+" + words + @"\b(?<rest>.*)\z",
+                RegexOptions.CultureInvariant | RegexOptions.Singleline) is not { Success: true } match
+            || Qualified.IsMatch(text.Remove(match.Groups["tier"].Index, match.Groups["tier"].Length)))
+            return false;
+        var rest = Carried.Replace(match.Groups["rest"].Value, "");
+        if (range is not null)
+        {
+            var at = range.Index - match.Groups["rest"].Index;
+            if (at < 0 || !sha.StartsWith(range.Groups["to"].Value, StringComparison.OrdinalIgnoreCase))
+                return false;
+            from = range.Groups["from"].Value;
+            rest = rest.Remove(at, range.Length);
+        }
+        return Sha.Matches(rest).All(s => sha.StartsWith(s.Value, StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 static class ArmCheckCommand
@@ -260,11 +340,13 @@ static class ArmCheckCommand
         // AutoArmConfig.Clean), and no open thread is P1 (its first comment contains "P1").
         var receiptContexts = new[] { config.IndependentReview.Context, config.CopilotWaiver.SecondReview };
         var receipts = receiptContexts.Select(c => MergeRule.LatestReceipt(config, pr, c)).ToArray();
+        var at = head;
         // GraphQL shows only each context's newest status: one not from an allowed poster may hide
         // a failed receipt beneath it (merge-rule reads the REST history then), so it refuses here.
         if (MergeRuleCommand.ReceiptsHidden(config, pr))
             no.Add("incomplete a receipt context's newest status isn't an allowed poster's, so it may hide a failed receipt");
-        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r)))
+        var earlier = EarlierReceipts(config, json, head, receiptContexts, out var commitList);
+        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r, at, earlier, commitList)))
             no.Add($"receipt-not-clean {receipt.Context} is {receipt.State} on {head}: {receipt.Description}");
         if (threads.GetProperty("nodes").EnumerateArray().Any(t => !t.GetProperty("isResolved").GetBoolean()
             && t.GetProperty("comments").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } first
@@ -311,10 +393,34 @@ static class ArmCheckCommand
             warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
         // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
-        if (sensitive && !receipts.All(config.AutoArm.Clean))
+        if (sensitive && !receipts.All(r => config.AutoArm.Clean(r, at, earlier, commitList)))
             no.Add($"families a sensitive change needs both receipts clean on {head}: "
                 + string.Join(", ", config.AutoArm.ReceiptPrefixes.Select(p => $"{p.Key} {p.Value}*")));
         return no;
+    }
+
+    // The receipts on this pull request's own earlier commits (its complete `history`, oldest first, ending at the head),
+    // each context's newest from an allowed poster. A history that is missing, cut short or not ending at the head gives
+    // none, so a DELTA read never counts on it. commitList is every commit on it, receipts or not.
+    static List<(string Oid, StatusFact Receipt)> EarlierReceipts(MergeRuleConfig config, JsonElement json, string head, string[] contexts, out List<string> commitList)
+    {
+        commitList = [];
+        if (!json.TryGetProperty("history", out var history) || !Complete(history))
+            return [];
+        var commits = history.GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")).ToList();
+        if (commits.Count == 0 || commits[^1].GetProperty("oid").GetString() != head)
+            return [];
+        commitList = [.. commits.Select(c => c.GetProperty("oid").GetString() ?? "")];
+        return [.. commits.SkipLast(1)
+            .Where(c => c.GetProperty("status") is { ValueKind: JsonValueKind.Object })
+            .SelectMany(c => c.GetProperty("status").GetProperty("contexts").EnumerateArray().Select(x => (Oid: c.GetProperty("oid").GetString() ?? "", Status: x)))
+            .Where(x => contexts.Contains(x.Status.GetProperty("context").GetString())
+                && x.Status.TryGetProperty("creator", out var who) && who.ValueKind == JsonValueKind.Object
+                && config.IndependentReview.Posters.Contains(who.GetProperty("login").GetString() ?? "", StringComparer.OrdinalIgnoreCase))
+            .Select(x => (x.Oid, new StatusFact(x.Status.GetProperty("context").GetString()!,
+                (x.Status.TryGetProperty("state", out var s) ? s.GetString() ?? "" : "").ToLowerInvariant(),
+                x.Status.TryGetProperty("description", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null,
+                x.Status.GetProperty("creator").GetProperty("login").GetString(), DateTimeOffset.MinValue)))];
     }
 
     static bool Complete(JsonElement connection) => connection.TryGetProperty("totalCount", out var total)

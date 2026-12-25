@@ -457,6 +457,21 @@ suites:
     where: ci.yml product
     status: exists
 
+  # #2925: docs Markdown and HTML are no_test_paths, so neither selects quality-tool. This focused suite runs only the
+  # docs machine-name guard on those changes (#9630's review).
+  - id: docs-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['docs/**/*.md', 'docs/**/*.html', tests/AgentBridge.Quality.Tests/DocsMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~DocsMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
   - id: product-crash-diagnostics
     validation_plan: native
     kind: unit
@@ -760,6 +775,20 @@ suites:
     triggers: [tools/AgentBridge.Quality/StalePwaCommand.cs, tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs, tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs, .github/workflows/stale-pwa.yml]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~StalePwa"
     where: ci.yml product, stale-pwa.yml check
+    status: exists
+
+  - id: merge-rule-freeze
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The merge-rule freeze alarm (Dec 17, #8341/#8345): judge heartbeat, startup failure, zero jobs, stuck judge job; fake gh.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/MergeRuleFreezeCommand.cs, tests/AgentBridge.Quality.Tests/MergeRuleFreezeCommandTests.cs, .github/workflows/merge-rule-freeze.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~MergeRuleFreeze"
+    where: ci.yml product, merge-rule-freeze.yml check
     status: exists
 
   - id: host-shards
