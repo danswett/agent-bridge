@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,6 +9,8 @@ using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
 using Xunit;
 using S = AgentBridge.Inbox.Contract.ReceiptState;
+using TurnKind = AgentBridge.Protocol.TurnKind;
+using UserMessageFrom = AgentBridge.Protocol.UserMessageFrom;
 
 // Plays the ACP agent side in memory with the spec's JSON shapes (https://agentclientprotocol.com/protocol/v1/prompt-turn); never a live runtime.
 public sealed class CopilotAcpAdapterTests
@@ -1421,7 +1423,7 @@ public sealed class CopilotAcpAdapterTests
         adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
         var prompt = await Working("/every 1h report");
         Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
-        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
+        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","selfPaced":true}"""); // self-paced without the recurring flag is still recurring
         Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
         Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
         Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
@@ -1440,6 +1442,39 @@ public sealed class CopilotAcpAdapterTests
         }
     }
 
+    // #8288 row 1 (N1c): a loaded session's schedules are re-armed by keeper prompts, which go ahead of held mail and behind each other.
+    [Fact]
+    public async Task Keeper_prompts_go_ahead_of_held_mail_in_their_own_order()
+    {
+        Assert.Equal("acp:not-negotiated", adapter.Arm("/every 1h report"));
+        var prompt = await Working("mine");
+        var mail = adapter.SendAsync(Env("mail"), default);
+        Assert.Null(adapter.Arm("/every 1h report"));
+        Assert.Null(adapter.Arm("/after 5m tidy"));
+        Assert.True(await agent.Silent() && !mail.IsCompleted);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/after 5m tidy"), """{"stopReason":"end_turn"}""");
+        await Prompted("mail");
+        Assert.Equal(Outcome.Admitted, (await mail.WaitAsync(HangGuard)).Outcome);
+    }
+    // #9337 (r5013162729): nothing is steered while a keeper prompt is held (it would get ahead of the re-arm) or running (it would land in it).
+    [Fact]
+    public async Task Nothing_is_steered_while_a_keeper_prompt_is_held_or_running()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        Assert.Null(adapter.Arm("/every 1h report"));
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        var keeper = await Prompted("/every 1h report");
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        agent.Reply(keeper, """{"stopReason":"end_turn"}""");
+        await Prompted("now");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+    }
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {
@@ -1494,6 +1529,54 @@ public sealed class CopilotAcpAdapterTests
         Assert.All(await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Take(4).ToListAsync().AsTask().WaitAsync(HangGuard),
             e => Assert.True(e.TurnId is null && e.OperationId is null));
     }
+
+    // #9148: the keeper's end-if-between is decided under the gate that sends prompts. A turn that opened after the host last read the
+    // session idle (here a schedule firing) is never cut: the answer is turn-open and the turn runs to its end. Once the session is idle the
+    // gate closes, and no later prompt goes.
+    [Fact]
+    public async Task End_if_between_never_closes_on_an_open_or_starting_turn_and_once_closed_sends_no_prompt()
+    {
+        var fired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        adapter.Scheduled += n => { if (n.Fired) { fired.TrySetResult(); } };
+        var prompt = await Working("mine");
+        Assert.False(adapter.TryCloseBetweenTurns(out var open));
+        Assert.Equal("acp-turn-1", open);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Runtime("session.idle");
+        Runtime("user.message", """{"content":"report","source":"schedule-1"}""");
+        await fired.Task.WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open)); // the runtime said a turn is coming before it started it
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open));
+        Assert.Equal("acp-run-1", open);
+        Runtime("assistant.idle");
+        Assert.Equal("turn-end:idle", (await adapter.SubscribeAsync(0, default).FirstAsync(e => e.TurnId == "acp-run-1" && e.Kind.StartsWith("turn-end:"))
+            .AsTask().WaitAsync(HangGuard)).Kind);
+        Assert.False(adapter.TryCloseBetweenTurns(out open)); // background work until the session is idle
+        Runtime("session.idle");
+        await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard);
+        Assert.True(adapter.TryCloseBetweenTurns(out open));
+        Assert.Null(open);
+        var after = adapter.SendAsync(Env("after"), default);
+        Assert.True(await agent.Silent() && !after.IsCompleted);
+        Assert.True(adapter.TryCloseBetweenTurns(out _));
+    }
+
+    // #9796 review: with no session yet, or after the transport is lost, whether a turn runs is unknown, so the keeper never closes.
+    [Fact]
+    public async Task End_if_between_refuses_before_the_session_is_known_and_after_the_transport_is_lost()
+    {
+        Assert.False(adapter.TryCloseBetweenTurns(out var open));
+        Assert.Null(open);
+        await Ready();
+        agent.Close();
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "unknown").AsTask().WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open));
+        Assert.Null(open);
+    }
+
     async Task RuntimeTurn(int nth)
     {
         Runtime("assistant.turn_start", """{"turnId":"0"}""");
@@ -1574,6 +1657,20 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start", "turn-end:end_turn", "turn-start"], await Events(6));
         Assert.Equal((Outcome.Evidence, S.Processed, "acp-turn-1"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var r ? (r.Outcome, r.State, r.NativeId) : default);
         Assert.Null(adapter.Fault);
+    }
+    // #8305 (Arm): a keeper prompt goes ahead of held mail waiting to go again after an error answer, not behind it.
+    [Fact]
+    public async Task A_keeper_prompt_goes_ahead_of_a_prompt_backing_off()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        Fail(await Prompted("first"));
+        var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+        Assert.Null(adapter.Arm("/every 1h report"));
+        backoff.SetResult();
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("first"), """{"stopReason":"end_turn"}""");
     }
     [Fact]
     public async Task Error_answers_in_a_row_fault_the_session_under_fixed_log_codes_and_a_normal_turn_end_recovers_it()
@@ -1785,6 +1882,8 @@ public sealed class CopilotAcpAdapterTests
         (await clock.Pending(TimeSpan.FromSeconds(2))).SetResult();
         var again = await Prompted("first");
         Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-resending"), await during!.WaitAsync(HangGuard) is var d ? (d.Outcome, d.Reason) : default);
+        // The written line reaches the agent before the adapter marks it sent; its turn-start shows the write is over (#9477).
+        Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start"], await Events(4));
         var cancel = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
         Assert.Equal("session/cancel", (await agent.Next()).GetProperty("method").GetString());
         agent.Reply(again, """{"stopReason":"cancelled"}""");
@@ -2139,5 +2238,17 @@ public sealed class CopilotAcpAdapterTests
             }
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    [Theory]
+    [InlineData("system", TurnKind.Notification, UserMessageFrom.Notification)]
+    [InlineData("agent-1234", TurnKind.User, UserMessageFrom.Agent)]
+    [InlineData("user", TurnKind.User, null)]
+    [InlineData("schedule-daily", TurnKind.Scheduled, null)]
+    [InlineData(null, TurnKind.Scheduled, null)]
+    [InlineData("webhook", TurnKind.User, UserMessageFrom.Other)]
+    public void A_runtime_turn_is_attributed_by_its_source(string? source, TurnKind kind, UserMessageFrom? from)
+    {
+        Assert.Equal((kind, from), CopilotAcpAdapter.RuntimeSender(source));
     }
 }

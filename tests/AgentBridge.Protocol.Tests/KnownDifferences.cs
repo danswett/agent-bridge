@@ -57,5 +57,8 @@ public static class KnownDifferences
         new("HistoryPart/a-plan", 8288, "pwa", "read",
             "reads it as a plan part with its latest entries",
             "reads the kind as unknown, which a view skips, until APPUI renders plans"),
+        new("LaunchRequest/a-claimed-assignment", 9062, "pwa", "build",
+            "a fleet launcher sends a claim, display role and assignment",
+            "the launch view sends none of them: a person's launch claims no work"),
     ];
 }
