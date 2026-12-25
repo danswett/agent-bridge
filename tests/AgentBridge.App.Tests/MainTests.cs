@@ -675,6 +675,58 @@ public sealed class MainTests : IAsyncLifetime
         Assert.Equal(TimeSpan.FromSeconds(5), TestUi.Read(() => main.NextDue));
     }
 
+    // Minimised for ten minutes while a session works (#7700, the #2316 gate): the app's due timer is never armed,
+    // so the UI thread is not woken by any of its jobs; shown again, it is current at once and sweeps on its schedule.
+    [Fact]
+    public async Task Minimised_ten_minutes_with_a_session_working_the_due_timer_is_never_armed()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        var armed = false;
+        var arms = 0;
+        var due = new DueTimerPolicy(clock, () => TestUi.Read(() => main.NextDue), () => armed, _ => { armed = true; arms++; }, () => armed = false);
+        TestUi.Read(() => { main.DueChanged += () => due.Arm(force: false); return 0; });
+        due.Arm(force: true);
+
+        var end = clock.GetUtcNow() + TimeSpan.FromMinutes(10);
+        for (var n = 1; clock.GetUtcNow() < end; n++)
+        {
+            var at = clock.GetUtcNow();
+            await host.SendAsync(Events.SessionUpsert, Make.Session("old", status: SessionStatus.Working, response: $"Step {n}.", updated: at));
+            await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Session.UpdatedAt == at, $"update {n}");
+            clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        Assert.Equal(0, arms);
+        TestUi.Read(() => { main.OnScreen = true; return 0; });
+        Assert.Equal($"updated {Words.Ago(end - TimeSpan.FromSeconds(30), clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
+        Assert.Equal(TimeSpan.FromSeconds(5), TestUi.Read(() => main.NextDue));
+    }
+
+    // A view's bindings off screen (#7700): stopped, kept stopped through an update, and brought up to date once
+    // as it is shown, unless it is not loaded, when it updates them itself as it loads.
+    [Fact]
+    public void A_views_bindings_stop_off_screen_and_catch_up_once_when_shown()
+    {
+        var log = new List<string>();
+        var live = true;
+        var bindings = new ShownBindings(() => log.Add("update"), () => log.Add("stop"), () => live);
+
+        bindings.Shown = false;
+        bindings.Update();
+        bindings.Shown = false;
+        bindings.Shown = true;
+        Assert.Equal(["stop", "update", "stop", "update"], log);
+
+        log.Clear();
+        live = false;
+        bindings.Shown = false;
+        bindings.Shown = true;
+        bindings.Update();
+        Assert.Equal(["update"], log);
+    }
+
     // Idle on screen the app wakes for each job's due time, not every second (#7700): the 1 s tick woke it
     // 60 times a minute; the sweep is every five seconds.
     [Fact]

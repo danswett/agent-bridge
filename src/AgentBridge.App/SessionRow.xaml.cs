@@ -43,7 +43,7 @@ public sealed partial class SessionRow : UserControl
     {
         InitializeComponent();
         // A parked row's generated bindings start tracking again as it loads: they stop again.
-        Loaded += (_, _) => { if (parked) { Bindings.StopTracking(); } else { Attach(); } };
+        Loaded += (_, _) => { if (parked || hidden) { Bindings.StopTracking(); } else { Attach(); } };
         Unloaded += (_, _) => { if (!IsLoaded) { Detach(); } };
         ActualThemeChanged += (_, _) => { words = null; ShowWords(); };
     }
@@ -108,7 +108,22 @@ public sealed partial class SessionRow : UserControl
     internal void Unpark()
     {
         parked = false;
-        if (IsLoaded) { Attach(); }
+        if (IsLoaded && !hidden) { Attach(); }
+    }
+
+    // Off screen, the Sessions page or the window (#7700): the row lets go of its session as a
+    // parked one does, and draws it as it is now, settled, once it is on screen again.
+    bool hidden;
+    internal bool Hidden
+    {
+        get => hidden;
+        set
+        {
+            if (hidden == value) { return; }
+            hidden = value;
+            if (value) { Detach(); }
+            else if (!parked && IsLoaded) { Attach(); }
+        }
     }
 
     internal void Park()

@@ -366,11 +366,12 @@ public sealed partial class MainWindow : Window
         Program.Marker?.NotePage(tag);
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         MachinesPage.Visibility = Ui.Show(tag == "machines");
-        SyncSessionsOnScreen();
         UsagePane.Visibility = Ui.Show(tag == "usage");
         LaunchPane.Visibility = Ui.Show(tag == "launch");
-        if (tag == "launch") { Launch.Opened(); } else { Launch.Closed(); }
         SettingsPane.Visibility = Ui.Show(tag == "settings");
+        // Each page's bindings current again before it opens (#7700).
+        SyncSessionsOnScreen();
+        if (tag == "launch") { Launch.Opened(); } else { Launch.Closed(); }
         if (tag == "settings") { SettingsPane.Opened(); }
     }
 
@@ -505,6 +506,10 @@ public sealed partial class MainWindow : Window
         if (was != shown) { OnScreenChanged?.Invoke(shown); }
         ViewModel.FleetShown = MachinesPage.Visibility == Visibility.Visible && shown;
         feedbackDialog?.OnScreen(shown);
+        // The other pages listen to their models only while on screen (#7700).
+        UsagePane.Shown = UsagePane.Visibility == Visibility.Visible && shown;
+        LaunchPane.Shown = LaunchPane.Visibility == Visibility.Visible && shown;
+        SettingsPane.Shown = SettingsPane.Visibility == Visibility.Visible && shown;
         if (SessionsView.Layout is { } layout)
         {
             layout.OnScreen = SessionsView.Visibility == Visibility.Visible && shown;

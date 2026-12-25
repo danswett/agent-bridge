@@ -31,6 +31,9 @@ public sealed partial class SessionView : UserControl
     string? words;
     // Listening to the card only while on screen (SessionRow says why).
     bool attached;
+    // Off screen (#7700) the view's bindings stop listening to its session; its own handlers keep
+    // the question, the reply and the reading place as they are, and the bindings catch up once.
+    readonly ShownBindings bindings;
     PaneLayoutViewModel? layout;
     bool showingTab;
     bool replyComposing;
@@ -38,6 +41,7 @@ public sealed partial class SessionView : UserControl
     public SessionView()
     {
         InitializeComponent();
+        bindings = new(() => ReceiptMarkView.Hushed(Bindings.Update), () => Bindings.StopTracking(), () => attached);
         ConversationList.LayoutOwner = DuringConversationLayout;
         ReplyBox.TextCompositionStarted += (_, _) => replyComposing = true;
         ReplyBox.TextCompositionEnded += (_, _) => replyComposing = false;
@@ -257,7 +261,7 @@ public sealed partial class SessionView : UserControl
             if (layout is not null) { layout.PropertyChanged += OnLayout; layout.QuestionWanted += OnQuestionWanted; layout.ConversationShifted += OnConversationShifted; }
             TabDelegate.Layout = value;
             MoveStrip.Shown = layout?.OnScreen ?? true;
-            Bindings.Update();
+            bindings.Update();
             ShowTab();
         }
     }
@@ -291,7 +295,7 @@ public sealed partial class SessionView : UserControl
         // Another session's answers: measured from where they are drawn, held as they appear.
         answers.Forget();
         SyncQuestion();
-        ReceiptMarkView.Hushed(Bindings.Update);
+        bindings.Update();
         Settle();
         // Another session: nothing the last one was doing (a push, a tab's fade) carries over.
         Motion.Settle(ViewRoot);
@@ -312,7 +316,7 @@ public sealed partial class SessionView : UserControl
         WatchReply();
         answers.Start();
         SyncQuestion();
-        ReceiptMarkView.Hushed(Bindings.Update);
+        bindings.Update();
         ShowResponse(reset: false);
         WatchHistory();
         Settle();
@@ -486,7 +490,7 @@ public sealed partial class SessionView : UserControl
 
     void OnLayout(object? sender, PropertyChangedEventArgs e)
     {
-        if (layout is not null) { MoveStrip.Shown = layout.OnScreen; }
+        if (layout is not null) { MoveStrip.Shown = layout.OnScreen; bindings.Shown = layout.OnScreen; }
         if (e.PropertyName is nameof(PaneLayoutViewModel.ShownTab) or "" or null) { ShowTab(); }
         if (e.PropertyName is nameof(PaneLayoutViewModel.ViewingConversation) or "" or null) { SyncQuestionBar(); }
         // The conversation back (its tab picked again, the session pushed in, the window shown):

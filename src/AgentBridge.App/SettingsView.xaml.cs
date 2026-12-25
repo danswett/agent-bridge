@@ -13,7 +13,16 @@ public sealed partial class SettingsView : UserControl
 {
     SettingsViewModel? viewModel;
 
-    public SettingsView() => InitializeComponent();
+    readonly ShownBindings bindings;
+
+    public SettingsView()
+    {
+        InitializeComponent();
+        bindings = new(() => Bindings.Update(), () => Bindings.StopTracking());
+    }
+
+    // The Settings page chosen in a window on screen (MainWindow.SyncSessionsOnScreen).
+    internal bool Shown { set => bindings.Shown = value; }
 
     internal event Action? FeedbackRequested;
     // Typed here and kept only by this view (#7004): a script credential's or role class's name not yet added.
@@ -34,7 +43,7 @@ public sealed partial class SettingsView : UserControl
             AgentSwitchesSection.Attach(viewModel);
             SendHistorySection.Attach(viewModel);
             RoleCatalogSection.Attach(viewModel);
-            Bindings.Update();
+            bindings.Update();
         }
     }
 
