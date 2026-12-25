@@ -767,6 +767,7 @@ Answers a session's pending question. Request `data`:
 | `progress` | Optional, `true` from a client that saw `sessions.progress`: it hears the answer's progress before its result ([Progress](#progress)). Absent, nothing changes |
 | `confirm` | With `{ "decision": "approve" }` on a question with `escaped`, and nowhere else: the command the person's device signed when they pressed the confirmation ([Escaped approvals](#escaped-approvals)) |
 | `inputShown` | With `{ "decision": "approve" }` on a question with `input`: the lower-case hex SHA-256 of the UTF-8 bytes of `input` exactly as the host sent it (the JSON string decoded, with no Unicode normalisation, trimming or line-ending change). Approve on such a question without it (every client before this) is refused with `refused` and the reason "…which this app does not show: deny it, update the app, or answer at the machine", which the client shows on the question; with another digest, including upper-case hex, it is refused as changed, checked again before any key. Deny needs none, and so does a question without `input` (none was produced, or a restart lost it), whatever `inputShown` says. No client sends it yet: the App, PWA and CLI take it up in P9a. A client computes it as `QuestionInputs.Shown` does, which is tested against these vectors: `git push --force origin main` → `d20c97f7d0825f2f93cb4052cd7e62799a2f731d5cecc35b5e6e21910362d940`; `rm -rf ./café` with U+00E9 → `d965088457130f3543b16c2c4b5558399499ba6a1577ae4ca5d30afd0919d567`; the same with `e` + U+0301 → `cb8e8990ed5fd80898c0d79a0cf1c62d132dc1d61e1348cb8141f8711d0cc21d` |
+| `whole` | Optional: the `digest` from [`session.question`](#sessionquestion) for a question listed `truncated`. When it matches the question as the agent asked it, the host checks the answer against that whole question instead of refusing it as truncated |
 
 A field's value, by type:
 
@@ -816,6 +817,25 @@ An `unconfirmed` answer also carries `stage`, how far it is known to have got
 |---|---|
 | `typed` | The keys were typed into the prompt, or may have been before the host stopped, and the session has recorded nothing for that question since. It may not have been submitted: Copilot's form once took an answer's last Enter as a new line in its text field |
 | `recorded` | The session recorded an answer to that very question, but not the one typed (or the call ended in an error) |
+
+### `session.question`
+
+Fetches the whole of a pending question that a host listed `truncated` only because it cut the
+session to fit its budget ([#1010](https://github.com/danswett/agent-bridge/issues/1010)), so the
+person can answer it from their device instead of at the machine. Offered as the capability
+`sessions.question`, alongside `sessions.answer`; a client sends it only when the host advertises
+it (an older host answers an unknown op with `ok: false` and keeps the connection). It is a
+person's read, like `session.history`: a local agent caller and the HA connector are refused.
+
+Request `data`: `{ "id": "<session id>", "question": "<question id>" }` (ids at most 64 and 256
+bytes; anything else is malformed). Result, one of:
+
+| Result | Meaning |
+|---|---|
+| `{ "question": {...}, "digest": "<hex>" }` | The whole question, never `truncated`, and the SHA-256 of its JSON without `answerAtMachine`. Send `digest` as `whole` with the answer. A reader that isn't the person gets a question that has an `input` without it, and then no `digest`: the answer is checked against the question with its `input`, so no digest of the stripped one could match |
+| `{ "outcome": "not-asking" }` | The session is gone or no longer asking that question |
+| `{ "outcome": "cut" }` | The agent's own question is too large to send whole; it stays answerable only at the machine |
+| `{ "outcome": "too-large", "bytes": n, "maxBytes": m }` | The whole question is `n` bytes, over the `m` a response can carry. Never cut silently |
 
 ### Answer reasons
 
