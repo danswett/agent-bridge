@@ -116,7 +116,9 @@ reads the holder's full session ID from the relay's role seat store and finds it
 asks the seat again, so a seat that moves to another session, or is vacated, before delivery refuses `targetChanged`
 and sends nothing. A role with no holder, or a seat the host cannot read, refuses `noRoleHolder` before any send. A
 role never combines with `--session-id` or `--session`. MCP `send_to_agent_session` takes `role` in place of `session_id`
-the same way, and `sessions find --role <catalog role>` shows the holder. **The seat at the relay (R2b).** The send carries the seat it was
+the same way, and `sessions find --role <catalog role>` (or `--role-id`) shows the holder. `--role-id <seat ID>` (MCP `role_id`) names the
+seat itself by its canonical ID (lowercase UUID v4) and works the same way through `fleet.find { "roleId": "<seat ID>" }`,
+also refusing `noRoleHolder` if the answer holds any other seat; it never combines with `--role` or `--session-id`. **The seat at the relay (R2b).** The send carries the seat it was
 resolved through (`agent.send` `roleId` and `epoch`, from `fleet.find`'s `seat`, with the holder's full `sessionId`; the fresh re-check also needs the same
 epoch). On the relay route (`relayMessages.enabled`, a plain message to another host) the host keeps that seat beside the
 sealed capsule in its outbox (its own file, so an earlier host still reads the record and puts it without the seat), and puts it on `message-put` only to a relay that offers `roleSendV1`: the relay then queues
@@ -370,8 +372,9 @@ resend automatically". On one machine that was 190 of 1,384 sends in about twelv
 ended the open (an I/O error, a refused or failed handshake, a closed relay socket, no answer), is not a lost channel: nothing was
 sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
 are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built ([#8954](https://github.com/danswett/agent-bridge/issues/8954)) for
-direct sends: a probe goes only to this host or a peer the sender is told answers one (a strict older host can drop the link on an
-unknown frame), so any other peer answers `unknown` with `lookup:unsupported` and nothing is sent. A reply send (`replyTo`) answers the
+direct sends: a probe goes only to this host or a host present now whose `presence` entry lists `receipt` in `caps`
+([roster.md](roster.md#presence-caps), #9133; a strict older host can drop the link on an unknown frame and lists none), so any
+other peer answers `unknown` with `lookup:unsupported` and nothing is sent. A reply send (`replyTo`) answers the
 same without a probe, since a receipt carries no reply marker. Relay-route sends keep no record.
 Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
