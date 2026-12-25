@@ -75,7 +75,8 @@ public sealed partial class LaunchFlowTests
         var told = Notices(service);
 
         Live("55555555-5555-4555-8555-555555555555", 901);
-        time.Advance(NoticeDelay);
+        // The source tells its change on its own thread; nudge until it has.
+        for (var i = 0; i < 200 && told.Count == 0; i++) { time.Advance(NoticeDelay); await Task.Delay(10); }
 
         Assert.Equal([2], told);
     }
