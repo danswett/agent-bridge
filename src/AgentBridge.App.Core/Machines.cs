@@ -397,7 +397,11 @@ public sealed class Fleet : IAsyncDisposable
         {
             if (machines.TryGetValue(id, out var known))
             {
-                known.PresenceName = h.Name;
+                if (known.PresenceName != h.Name)
+                {
+                    known.PresenceName = h.Name;
+                    main.Renamed(known);
+                }
                 if (known.Offline)
                 {
                     known.BackOnline();
@@ -526,7 +530,7 @@ public sealed class LocalAccountWatch
 // machine's host signed in to: the host hands the app its account (host.relay.account, for the
 // app alone), and the app proves its own key, so it needs no second sign-in and never shares
 // the host's identity. It serves nothing; it only opens channels, as the PWA does.
-public sealed class RelayFleetLink : IFleetLink
+public sealed class RelayFleetLink : IFleetLink, ITimingsLink
 {
     readonly Func<CancellationToken, Task<RelayAccount?>> account;
     readonly P256KeyPair key;
@@ -582,9 +586,10 @@ public sealed class RelayFleetLink : IFleetLink
 
     public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain)
     {
-        var c = current;
-        return timings.PostAsync(c?.Relay.Relay, c?.Token, drain, stop.Token);
+        return current is { } c ? timings.PostAsync(c.Relay.Relay, c.Token, drain, stop.Token) : Task.CompletedTask;
     }
+
+    public TimeSpan? TimingsDueIn => current is null ? null : timings.DueIn;
 
     public IReadOnlyList<FleetHost> Hosts => current is { } c ? HostsOf(c, c.Relay.Presence) : [];
 

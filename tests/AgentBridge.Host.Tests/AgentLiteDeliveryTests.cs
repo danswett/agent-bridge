@@ -65,6 +65,7 @@ public sealed partial class AgentLiteDeliveryTests
         public DiscoveryHeld? Held { get; set; }
         public AnswerOutcome Outcome = AnswerOutcome.Delivered;
         public ReplyRefusal Refusal;
+        public bool AttachmentFailed;
         public ReplyStage? Stage;
         public readonly TaskCompletionSource ReplyScreenRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Action<KeyPlan>? OnInject;
@@ -77,6 +78,10 @@ public sealed partial class AgentLiteDeliveryTests
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
         public bool Watch, KeepArm;
+        // Holds the watcher's transcript reads, as a thread pool that has not run it yet would (#9714).
+        public ManualResetEventSlim? HoldReads;
+        // One per watcher pass waiting on the clock, and one as its watch ends (BusyQueueWatcher.Paused).
+        public readonly SemaphoreSlim Passes = new(0);
         public string? Transcript;
         public Exception? FilesThrows;
         public SessionFiles? Files(string id) => FilesThrows is { } e ? throw e : Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
@@ -100,7 +105,7 @@ public sealed partial class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = LiteComposition.StrictComposer(Launches), BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = LiteComposition.StrictComposer(Launches), BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) { Paused = () => Passes.Release(), Taken = (path, from, request) => { HoldReads?.Wait(); return AgentBridge.Host.Delivery.AgentReplies.ClaudeQueue.Taken(path, from, request); } } : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;
@@ -144,7 +149,7 @@ public sealed partial class AgentLiteDeliveryTests
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
-            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
+            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, AttachmentFailed = AttachmentFailed, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
         }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default)
         {
@@ -437,6 +442,22 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.DoesNotContain(f.Log, line => line.Contains(text, StringComparison.Ordinal));
     }
 
+    // #9135: with restrictions off, a target without a launch record is refused by the allowlist gate on every send; that refusal is
+    // logged once for the session (one VM logged 232 of them), while each delivery still logs the gate that allowed it.
+    [Fact]
+    public async Task An_overridden_refusal_is_logged_once_per_session_not_on_every_send()
+    {
+        const string text = "hi";
+        var f = new Fixture();
+        AgentMessagingSettings Settings() => new() { Remote = f.Remote, AllowAllLaunchedTargets = true };
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(f.Launches, Settings), new RestrictionsOffGate(() => true, Settings)],
+            f, f, f, f.Log.Add, f.Clock);
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(Envelope(text, Guid.NewGuid().ToString()), text, default));
+        Assert.Single(f.Log, l => l.Contains("AllowlistedAllTargetsGate: refused", StringComparison.Ordinal));
+        Assert.Equal(3, f.Log.Count(l => l.Contains("RestrictionsOffGate: allowed", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public void Recovery_cannot_authorize_an_ask_target_from_persisted_permission_text()
     {
@@ -711,6 +732,7 @@ public sealed partial class AgentLiteDeliveryTests
     [InlineData("payload", false)]
     [InlineData("account", true)]
     [InlineData("process", true)]
+    [InlineData("start", false)]
     public async Task Restart_rechecks_current_authority_and_only_positive_revocation_drops(string change, bool dropped)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -725,7 +747,9 @@ public sealed partial class AgentLiteDeliveryTests
             if (change == "question") { f.Asking = true; }
             if (change == "payload") { File.WriteAllBytes(Path.Combine(folder, "delivery-queue", Guid.Parse(Req).ToString("N") + ".bin"), [1, 2, 3]); }
             if (change == "account") { f.Account = "other"; }
-            if (change == "process") { f.ProcessAt = f.ProcessAt.AddSeconds(1); }
+            if (change == "process") { f.ProcessId = 43; }
+            // #8939 design note: the same pid with a start outside StartSlack is held, not dropped; it types once the start matches.
+            var start = f.ProcessAt; if (change == "start") { f.ProcessAt = f.ProcessAt.AddSeconds(2); }
             f.Status = SessionStatus.Idle;
             using var reopened = DurableComposition(f, folder);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
@@ -733,9 +757,34 @@ public sealed partial class AgentLiteDeliveryTests
             Assert.Empty(f.Typed);
             Assert.Equal(change == "payload" ? DeliveryOfferState.Unconfirmed : dropped ? DeliveryOfferState.Dropped : DeliveryOfferState.Queued,
                 reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
-            f.Remote = AgentMessagingSettings.OwnAccount; f.ProcessKnown = true; f.Asking = false;
+            f.Remote = AgentMessagingSettings.OwnAccount; f.ProcessKnown = true; f.Asking = false; f.ProcessAt = start;
             pump.Wake(Target); await pump.WhenIdleAsync();
             Assert.Equal(dropped || change == "payload" ? 0 : 1, f.Typed.Count);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #8939: on Linux a restarted host re-estimates the live target's start up to about a second off. The persisted launch
+    // grant and the durable offer both still name that process, so the restarted pump types it without a sender retry.
+    [Theory]
+    [InlineData(400)]
+    [InlineData(-400)]
+    public async Task A_restart_that_re_estimates_the_target_start_within_a_second_still_types_the_durable_offer(int offsetMs)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-reestimate-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { Assert.Equal(LiteKind.Queued, (await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default)).Outcome); }
+            f.ProcessAt = f.ProcessAt.AddMilliseconds(offsetMs);
+            f.Status = SessionStatus.Idle;
+            using var reopened = DurableComposition(f, folder);
+            await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
+            await pump.WhenIdleAsync();
+            Assert.Single(f.Typed);
+            Assert.NotEqual(DeliveryOfferState.Dropped, reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
@@ -2458,6 +2507,16 @@ public sealed partial class AgentLiteDeliveryTests
     {
         for (var spent = TimeSpan.Zero; spent <= limit && !done(); spent += BusyQueueWatcher.Poll) { f.Clock.Advance(BusyQueueWatcher.Poll); await Task.Delay(5); }
     }
+    // The watch's own steps wait for the watcher to be waiting on the clock (or done), never on real time (#9714); the guard only ends a hang.
+    static async Task Watched(Fixture f, Func<bool> done, TimeSpan limit)
+    {
+        for (var spent = TimeSpan.Zero; spent <= limit && !done(); spent += BusyQueueWatcher.Poll)
+        {
+            Assert.True(await f.Passes.WaitAsync(TimeSpan.FromSeconds(30)), "the watcher never came to wait on the clock");
+            if (done()) { return; }
+            f.Clock.Advance(BusyQueueWatcher.Poll);
+        }
+    }
     [Fact]
     public async Task With_the_watch_on_a_taken_prompt_is_noticed_without_another_send_and_a_silent_one_is_reported_watchEnded_and_stays_held()
     {
@@ -2467,7 +2526,7 @@ public sealed partial class AgentLiteDeliveryTests
             var taken = BusyClaude(ReplyStage.Queued); taken.Watch = true; taken.Transcript = path;
             Assert.Equal(LiteKind.Queued, (await SendNew(taken.Build())).Outcome);
             File.AppendAllText(path, TakenRow(Assert.Single(taken.Typed).Text!) + "\n");
-            await Tick(taken, () => taken.Store.Records().Single().State == BusyQueueStore.Delivered, TimeSpan.FromSeconds(30));
+            await Watched(taken, () => taken.Store.Records().Single().State == BusyQueueStore.Delivered, TimeSpan.FromSeconds(30));
             var done = taken.Store.Records().Single();
             Assert.Equal((BusyQueueStore.Delivered, false), (done.State, done.Held));
             Assert.False(taken.Store.SlotHeld(Target));
@@ -2475,12 +2534,30 @@ public sealed partial class AgentLiteDeliveryTests
             var silent = BusyClaude(ReplyStage.Queued); silent.Watch = true; silent.Transcript = path;
             Assert.Equal(LiteKind.Queued, (await SendNew(silent.Build())).Outcome);
             File.AppendAllText(path, System.Text.Json.JsonSerializer.Serialize(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Assert.Single(silent.Typed).Text! }, new { type = "tool_use", input = new { type = "user" } } } } }) + "\n");   // Claude quoting the frame has not taken it
-            await Tick(silent, () => silent.Store.Records().Single().Reason == "watchEnded", TimeSpan.FromSeconds(130));
+            await Watched(silent, () => silent.Store.Records().Single().Reason == "watchEnded", TimeSpan.FromSeconds(130));
             var ended = silent.Store.Records().Single();
             Assert.Equal((BusyQueueStore.Unconfirmed, "watchEnded", true), (ended.State, ended.Reason, ended.Held));
             Assert.True(silent.Store.SlotHeld(Target));
         }
         finally { File.Delete(path); }
+    }
+    // #9714: a watcher whose first read runs late is still waited for, never outrun by the clock.
+    [Fact]
+    public async Task With_the_watch_on_a_watcher_that_reads_late_still_notices_a_taken_prompt()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "lite-watch-" + Guid.NewGuid().ToString("N") + ".jsonl"); File.WriteAllText(path, "");
+        using var hold = new ManualResetEventSlim();
+        try
+        {
+            var f = BusyClaude(ReplyStage.Queued); f.Watch = true; f.Transcript = path; f.HoldReads = hold;
+            Assert.Equal(LiteKind.Queued, (await SendNew(f.Build())).Outcome);
+            File.AppendAllText(path, TakenRow(Assert.Single(f.Typed).Text!) + "\n");
+            var ticking = Watched(f, () => f.Store.Records().Single().State == BusyQueueStore.Delivered, TimeSpan.FromSeconds(30));
+            _ = Task.Delay(TimeSpan.FromSeconds(1)).ContinueWith(_ => hold.Set(), TaskScheduler.Default);
+            await ticking;
+            Assert.Equal(BusyQueueStore.Delivered, f.Store.Records().Single().State);
+        }
+        finally { hold.Set(); File.Delete(path); }
     }
     // D2b-2c (#3856): the slot survives a host restart (derived from the transcript), a Claude restart frees it, and a held send keeps its arm.
     static string EnqueueRowAt(string framed, string at) => System.Text.Json.JsonSerializer.Serialize(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = framed });
