@@ -189,6 +189,7 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool SessionWatchOwnerRules { get; init; }
     public bool FleetShare { get; init; } = true;
     public bool FleetRosterSnapshot { get; init; }
+    public string? FleetMachineRole { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
     // mcp.shim (#7455): true registers every agent's MCP server as the shim (McpShimStage); otherwise the host itself. Off unless exactly
@@ -437,6 +438,11 @@ public sealed record HostSettings(bool RemoteApproval)
                         JsonValueKind.True => true, JsonValueKind.False => false,
                         _ => throw new JsonException("fleet.share is not true or false"),
                     } };
+                }
+                // fleet.machineRole (#4974 R6a): read, not yet published. Unset or not a known role is unknown, never a config error.
+                if (fleet.TryGetProperty("machineRole", out var machineRole))
+                {
+                    settings = settings with { FleetMachineRole = AgentBridge.Host.Fleet.FleetMachineMetadata.Role(machineRole.ValueKind == JsonValueKind.String ? machineRole.GetString() : null) };
                 }
             }
             if (root.TryGetProperty("replies", out var replies) && replies.ValueKind == JsonValueKind.Object && replies.TryGetProperty("clearAndSend", out var clear))

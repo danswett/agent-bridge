@@ -210,6 +210,17 @@ The [native projection lifecycle](design/fleet-session-registry.md#native-local-
 writes `<profile-folder>\roster-snapshot.json`. This adds no live configuration,
 scheduled-task retirement, public publisher identity or rollout permission.
 
+### Machine role (`fleet.machineRole`)
+
+`fleet.machineRole` is the person's own claim of what this machine is for: one of
+`general`, `agents`, `coordinators`, `ci-only` or `control-plane`
+([#4974](https://github.com/danswett/agent-bridge/issues/4974)). A person edits it in
+the profile config; `config set` does not accept this key. It is read, not yet
+published: nothing sends the machine's `machineMetadata` until reader negotiation and
+relay-side omission land ([#8996](https://github.com/danswett/agent-bridge/issues/8996) N3).
+Unset, not a string, or not one of those words means unknown, never empty, and is not
+a config error. It is untrusted and grants no placement, launch or routing right.
+
 ### Role catalog (`fleet.roles`)
 
 `fleet.roles` holds the definition of each role class ([#6862](https://github.com/danswett/agent-bridge/issues/6862)):
