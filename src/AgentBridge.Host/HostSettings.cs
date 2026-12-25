@@ -185,6 +185,8 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public bool Push { get; init; } = true;
     public bool SessionWatch { get; init; } = true;
+    // sessionWatch.ownerRules (#6584): R2 (idle with work) and R3 (missing) for sessions with a durable owner record. Off until the owner says.
+    public bool SessionWatchOwnerRules { get; init; }
     public bool FleetShare { get; init; } = true;
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
@@ -207,6 +209,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool RestoreOnStart { get; init; } = true;
     // permissions.phoneSignIn: off unless set true.
     public bool PhoneSignIn { get; init; }
+    // permissions.claudeApproval (#1003 C1): a person's device answers a Claude permission prompt the host holds itself. Off unless set true.
+    public bool ClaudeApproval { get; init; }
     // replies.clearAndSend (#804): ReplyClear.Confirm or .Off. Off unless it is exactly confirm.
     public string ClearAndSend { get; init; } = AgentBridge.Protocol.ReplyClear.Off;
     // permissions.escapedApproval: EscapedApproval.Confirm or .Machine.
@@ -390,6 +394,14 @@ public sealed record HostSettings(bool RemoteApproval)
                         _ => throw new JsonException("sessionWatch.enabled is not true or false"),
                     } };
                 }
+                if (sessionWatch.TryGetProperty("ownerRules", out var ownerRules) && ownerRules.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with { SessionWatchOwnerRules = ownerRules.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("sessionWatch.ownerRules is not true or false"),
+                    } };
+                }
             }
             if (root.TryGetProperty("sessions", out var sessions) && sessions.ValueKind != JsonValueKind.Null)
             {
@@ -473,6 +485,18 @@ public sealed record HostSettings(bool RemoteApproval)
                         JsonValueKind.True => true,
                         JsonValueKind.False => false,
                         _ => throw new JsonException("permissions.phoneSignIn is not true or false"),
+                    },
+                };
+            }
+            if (permissions.TryGetProperty("claudeApproval", out var claude) && claude.ValueKind != JsonValueKind.Null)
+            {
+                settings = settings with
+                {
+                    ClaudeApproval = claude.ValueKind switch
+                    {
+                        JsonValueKind.True => true,
+                        JsonValueKind.False => false,
+                        _ => throw new JsonException("permissions.claudeApproval is not true or false"),
                     },
                 };
             }

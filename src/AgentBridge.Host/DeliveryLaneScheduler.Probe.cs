@@ -79,10 +79,14 @@ internal sealed partial class DeliveryLaneScheduler
     // Under sync: the head is held mail the mailbox could not file (owner words or a granted urgent item at the head are not).
     bool HeldUnfiled(string session) => refile.ContainsKey(session) && Head(session) is { Sender: not DeliveryClass.Owner, Receiver: null };
 
+    // Under sync: the mail a hold holds, its agent and system items; a granted urgent item bypasses the hold and is typed (#7329 review).
+    int Held(string session) => sessions.TryGetValue(session, out var lanes)
+        ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner && i.Receiver is null) : 0;
+
     // Under sync: logs a hold once when it starts (or its reason changes), and once more if it still stands after StuckAfter.
     void Hold(string session, DoorbellTarget target, string reason, DateTimeOffset now)
     {
-        var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner) : 0;
+        var count = Held(session);
         if (!holds.TryGetValue(session, out var hold) || hold.Target != target || hold.Reason != reason)
         {
             holds[session] = hold = (target, reason, now, false);
@@ -96,13 +100,29 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
-    // Under sync: queues one flag per stuck session per FlagEvery; the next dispatch pass hands it to Flag outside the lock.
-    void FlagChief(string session, string reason, int count, DateTimeOffset since, DateTimeOffset now)
+    // The session card's mailboxStuck (Chief S53, HOLD plan B2): a hold flagged stuck, with the mail it holds now; read on each commit.
+    internal MailboxStuck? ReadStuck(string session)
     {
-        if (Flag is null || flagged.TryGetValue(session, out var last) && now - last < FlagEvery) { return; }
+        lock (sync)
+        {
+            if (!holds.TryGetValue(session, out var hold) || !hold.Flagged) { return null; }
+            var count = Held(session);
+            return count > 0 ? new(hold.Reason, count, hold.Since) : null;
+        }
+    }
+
+    // Under sync: queues one flag per stuck session per FlagEvery; the next dispatch pass hands it to Flag outside the lock.
+    void FlagChief(string session, string reason, int count, DateTimeOffset since, DateTimeOffset now) =>
+        QueueFlag(session, now, $"agent-bridge-host: mailbox stuck: session {session} reason {reason}, {count} held since {since:O}. " +
+            $"Nothing is typed; it is probed again every {Reprobe.TotalMinutes:0} minutes.");
+
+    // Under sync: one flag per stuck session per FlagEvery, whatever stuck it (a mailbox hold or a typed lane's box).
+    bool QueueFlag(string session, DateTimeOffset now, string text)
+    {
+        if (Flag is null || flagged.TryGetValue(session, out var last) && now - last < FlagEvery) { return false; }
         flagged[session] = now;
-        flags.Add((session, $"agent-bridge-host: mailbox stuck: session {session} reason {reason}, {count} held since {since:O}. " +
-            $"Nothing is typed; it is probed again every {Reprobe.TotalMinutes:0} minutes."));
+        flags.Add((session, text));
+        return true;
     }
 
     // Outside the scheduler lock, at the start of a dispatch pass. A flag that cannot be offered is logged, never thrown into the pass.

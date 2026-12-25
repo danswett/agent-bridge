@@ -297,20 +297,17 @@ public sealed class Fleet : IAsyncDisposable
     async Task ReadSeatsAsync()
     {
         JsonElement? seats = null;
-        int account;
         try
         {
             await Task.Delay(SeatsDelay, time).ConfigureAwait(false);
             // Due again from here: a change while the seats are read reads them once more after.
             ui.Post(() => seatsDue = false);
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            account = link.Account;
             seats = await link.SeatsAsync(cts.Token).ConfigureAwait(false);
         }
         // A read that fails leaves the holders as they were; the next change reads again.
         catch (Exception) { ui.Post(() => seatsDue = false); return; }
-        // Seats read under an account a switch has since left are that account's, never the next one's.
-        if (seats is { } s) { ui.Post(() => { if (!disposed && link.Account == account) { main.SetRoleHolders(RoleSeats.HoldersFrom(s)); } }); }
+        if (seats is { } s) { ui.Post(() => { if (!disposed) { main.SetRoleHolders(RoleSeats.HoldersFrom(s)); } }); }
     }
 
     // This machine's own host reached through the relay, as a device reaches it, for what the pipe
@@ -533,7 +530,7 @@ public sealed class LocalAccountWatch
 // machine's host signed in to: the host hands the app its account (host.relay.account, for the
 // app alone), and the app proves its own key, so it needs no second sign-in and never shares
 // the host's identity. It serves nothing; it only opens channels, as the PWA does.
-public sealed class RelayFleetLink : IFleetLink
+public sealed class RelayFleetLink : IFleetLink, ITimingsLink
 {
     readonly Func<CancellationToken, Task<RelayAccount?>> account;
     readonly P256KeyPair key;
@@ -587,14 +584,12 @@ public sealed class RelayFleetLink : IFleetLink
     // The connected relay client, or null while there is none (Send feedback's sender).
     public RelayClient? Relay => current?.Relay;
 
-    // The relay and its account from one read, so neither is another connection's.
-    public (RelayClient Relay, string AccountId)? Connection => current is { } c ? (c.Relay, c.AccountId) : null;
-
     public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain)
     {
-        var c = current;
-        return timings.PostAsync(c?.Relay.Relay, c?.Token, drain, stop.Token);
+        return current is { } c ? timings.PostAsync(c.Relay.Relay, c.Token, drain, stop.Token) : Task.CompletedTask;
     }
+
+    public TimeSpan? TimingsDueIn => current is null ? null : timings.DueIn;
 
     public IReadOnlyList<FleetHost> Hosts => current is { } c ? HostsOf(c, c.Relay.Presence) : [];
 

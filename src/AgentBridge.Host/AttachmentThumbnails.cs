@@ -84,7 +84,7 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
         {
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stagingRoot));
             if (AttachmentStore.MentionableFolder(root) is { } alias && !string.Equals(alias, root, StringComparison.Ordinal)
-                && path.StartsWith(alias + Path.DirectorySeparatorChar, PathCase)) { path = Path.Join(root, path[(alias.Length + 1)..]); }
+                && path.StartsWith(alias + Path.DirectorySeparatorChar, PathCase)) { path = root + path[alias.Length..]; }
             if (!Path.IsPathFullyQualified(path) || !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
             if (!string.Equals(Path.GetDirectoryName(path), root, PathCase)) { return null; }
         }
