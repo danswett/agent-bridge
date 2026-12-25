@@ -157,7 +157,7 @@ hold_labels: [hold, do-not-merge]
 # Mechanical arming's decision (agent-bridge-quality arm-check, quality/README.md): a pull request
 # with a closing reference arms only with this label. A receipt is clean only when its description
 # starts with its context's prefix, the model's version, then "CLEAN FULL" at the head (any sha
-# named must match it; a PARTIAL or other qualified read, Opus and Copilot never count). A "CLEAN DELTA"
+# named must match it; a PARTIAL or other qualified read, Haiku and Copilot never count; claude- admits only claude-sonnet-* and claude-opus-*). A "CLEAN DELTA"
 # (or "DELTA CLEAN") at the head counts only after a CLEAN FULL pair (both contexts) on one earlier
 # commit of the pull request's own commit list; one naming OLD..HEAD needs OLD itself clean there,
 # chained back to that pair (#9875); a sensitive change needs both. The prefixes may only restate
@@ -166,7 +166,7 @@ auto_arm:
   last_slice_label: last-slice
   receipt_prefixes:
     independent-review: gpt-
-    independent-review-2: claude-sonnet-
+    independent-review-2: claude-
 
 # The independent review's receipt: a commit status with this context on the exact head, whose
 # latest from one of these accounts is success (AGENTS.md says how to post it). A status binds to
