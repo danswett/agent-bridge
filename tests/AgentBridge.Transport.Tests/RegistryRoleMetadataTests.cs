@@ -311,7 +311,7 @@ public sealed class RegistryRoleMetadataTests
         var registry = new SessionRegistry(TimeProvider.System);
         Assert.Equal("too-large", registry.Put("account-a", "machine", Record(Metadata.Insert(1, new string(' ', RosterFields.MaxRecordBytes)))));
     }
-    // #9727: session-claim is the session's own word: assignment only, never verified, and never past a relay that does not advertise assignment.
+    // #9727: session-claim is the session's own word: assignment only, never verified, and past ingress only where the relay advertises assignment (R2h).
     const string SelfClaimed = $$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"assignment":[0,{{Work}}]}""";
 
     [Theory]
@@ -325,6 +325,8 @@ public sealed class RegistryRoleMetadataTests
     {
         Assert.Null(Direct(SelfClaimed));
         Assert.Equal("bad-record", Direct(metadata));
-        Assert.Equal("bad-record", RosterFields.Check(Record(SelfClaimed), "machine", out _, out _, out _));
+        // R2h: the relay advertises assignment, so ingress admits the self-claim and still refuses every other use.
+        Assert.Null(RosterFields.Check(Record(SelfClaimed), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(metadata, name: "builder-7"), "machine", out _, out _, out _));
     }
 }
