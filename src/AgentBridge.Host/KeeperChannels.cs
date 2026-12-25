@@ -19,6 +19,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, (KeeperUsage Usage, DateTimeOffset At)> usages = new();
     // N2b (#8288 row 2): each connected keeper's last listed slash commands, with when they came; forgotten as usage is.
     readonly ConcurrentDictionary<Guid, (IReadOnlyList<string> Commands, DateTimeOffset At)> commands = new();
+    // N9 (#8288 row 9): and its last background work count (0 is none), forgotten likewise.
+    readonly ConcurrentDictionary<Guid, (int Count, DateTimeOffset At)> backgrounds = new();
     public Action<string> Log { get; init; } = _ => { };
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
@@ -48,7 +50,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
+                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
                 ending.TryRemove(new(request, channel));
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -92,6 +94,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
         // N2b: the slash commands likewise: absent or malformed is unknown, never a refused turn.
         if (Commands(data) is { } listed) { commands[request] = (listed, now); } else { commands.TryRemove(request, out _); }
+        // N9: the background work count likewise.
+        if (data.TryGetProperty("backgroundWork", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt32(out var count)
+            && count is >= 0 and <= KeeperTurnReport.MaxBackgroundWork) { backgrounds[request] = (count, now); }
+        else { backgrounds.TryRemove(request, out _); }
         turns.TryGetValue(request, out var was);
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
@@ -129,7 +135,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     }
 
     // N2b: a session's slash commands from its keeper's fresh report; null when unknown, with no keeper connected or once stale.
-    public int? BackgroundOf(string session, DateTimeOffset now) => -1;
+    // N9: a session's background work count from its keeper's fresh report; null when unknown, with no keeper connected or once stale.
+    public int? BackgroundOf(string session, DateTimeOffset now) =>
+        launchOf(session) is { } request && backgrounds.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Count : null;
 
     public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;
