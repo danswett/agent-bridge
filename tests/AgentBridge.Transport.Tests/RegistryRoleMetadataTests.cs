@@ -16,7 +16,7 @@ public sealed class RegistryRoleMetadataTests
     const string Life = """{"class":"builder-assignment","policyRef":"policy_1","protected":false,"keepAlive":true,"endWhenIdle":false}""";
     public const string Shared = $$"""{"o":[[2,"{{At}}","launcher-claim","untrusted","known"],[3,"{{At}}","person-claim","untrusted","known"]],"displayRole":[0,{"role":"builder"}],"lifecycle":[0,{{Life}}],"name":[1,{"source":"person"}]}""";
 
-    // R2 groups land dark (roster-r2-transport.md): fixtures run the validator with every group, as the relay will once it advertises them.
+    // Fixtures run the validator with every group, as the relay does since it advertises them (R2h).
     static string? Direct(string metadata, bool named = true)
     {
         using var doc = JsonDocument.Parse(metadata);
@@ -24,17 +24,19 @@ public sealed class RegistryRoleMetadataTests
         catch (InvalidDataException) { return "bad-record"; }
     }
 
+    // R2h: the relay advertises and admits every group it validates; a group no capability names still refuses the record.
+    public const string Future = ",\"future\":[0,{\"x\":1}]";
+
     [Fact]
-    public void Ingress_refuses_a_group_the_relay_does_not_advertise_and_still_admits_displayRole()
+    public void Ingress_admits_every_advertised_group_and_refuses_one_no_capability_names()
     {
+        Assert.Equal(RosterRoleMetadata.Groups, RosterRoleMetadata.Advertised);
         Assert.Null(RosterFields.Check(Record(), "machine", out _, out _, out _));
-        Assert.Null(Direct(Shared));
-        Assert.Equal("bad-record", RosterFields.Check(Record(Shared, name: "builder-7"), "machine", out _, out _, out _));
-        Assert.Equal("bad-record", RosterFields.Check(Record($$"""{"o":[[2,"{{At}}","launcher-claim","untrusted","known"]],"lifecycle":[0,{{Life}}]}"""), "machine", out _, out _, out _));
-        Assert.Null(Direct(Provenance));
-        Assert.Equal("bad-record", RosterFields.Check(Record(Provenance), "machine", out _, out _, out _));
-        Assert.Null(Direct(Meter));
-        Assert.Equal("bad-record", RosterFields.Check(Record(Meter), "machine", out _, out _, out _));
+        Assert.Null(RosterFields.Check(Record(Shared, name: "builder-7"), "machine", out _, out _, out _));
+        Assert.Null(RosterFields.Check(Record($$"""{"o":[[2,"{{At}}","launcher-claim","untrusted","known"]],"lifecycle":[0,{{Life}}]}"""), "machine", out _, out _, out _));
+        Assert.Null(RosterFields.Check(Record(Provenance), "machine", out _, out _, out _));
+        Assert.Null(RosterFields.Check(Record(Meter), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(Meter.Insert(Meter.Length - 1, Future)), "machine", out _, out _, out _));
     }
 
     // R2 (#4969): the name and lifecycle groups ride the same envelope as displayRole, observations shared or separate.
@@ -47,7 +49,7 @@ public sealed class RegistryRoleMetadataTests
     public void Name_and_lifecycle_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
-        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: true, RosterRoleMetadata.Groups).GetRawText());
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: true, RosterRoleMetadata.Groups)?.GetRawText());
     }
 
     [Theory]
@@ -100,7 +102,7 @@ public sealed class RegistryRoleMetadataTests
     public void Launch_and_assignment_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
-        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups).GetRawText());
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups)?.GetRawText());
     }
 
     [Theory]
@@ -163,7 +165,7 @@ public sealed class RegistryRoleMetadataTests
     public void Queue_and_usage_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
-        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups).GetRawText());
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups)?.GetRawText());
     }
 
     [Theory]
@@ -309,7 +311,7 @@ public sealed class RegistryRoleMetadataTests
         var registry = new SessionRegistry(TimeProvider.System);
         Assert.Equal("too-large", registry.Put("account-a", "machine", Record(Metadata.Insert(1, new string(' ', RosterFields.MaxRecordBytes)))));
     }
-    // #9727: session-claim is the session's own word: assignment only, never verified, and never past a relay that does not advertise assignment.
+    // #9727: session-claim is the session's own word: assignment only, never verified, and past ingress only where the relay advertises assignment (R2h).
     const string SelfClaimed = $$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"assignment":[0,{{Work}}]}""";
 
     [Theory]
@@ -323,6 +325,8 @@ public sealed class RegistryRoleMetadataTests
     {
         Assert.Null(Direct(SelfClaimed));
         Assert.Equal("bad-record", Direct(metadata));
-        Assert.Equal("bad-record", RosterFields.Check(Record(SelfClaimed), "machine", out _, out _, out _));
+        // R2h: the relay advertises assignment, so ingress admits the self-claim and still refuses every other use.
+        Assert.Null(RosterFields.Check(Record(SelfClaimed), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(metadata, name: "builder-7"), "machine", out _, out _, out _));
     }
 }
