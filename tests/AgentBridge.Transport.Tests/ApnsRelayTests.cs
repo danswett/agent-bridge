@@ -45,7 +45,7 @@ public class ApnsRelayTests
         await using var relay = await Start(apns);
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "native-host", "host");
 
-        var r = await host.Relay.ApnsPushAsync("ios-beta", Token, KeyId, Record, collapseId: "q7fe69a91e0b", priority: 5, ttl: 600);
+        var r = await host.Relay.ApnsPushAsync("1", "ios-beta", Token, KeyId, Record, collapseId: "q7fe69a91e0b", priority: 5, ttl: 600);
 
         Assert.Equal(("accepted", (DateTimeOffset?)null), (r.Status, r.Unregistered));
         var (sent, body) = Assert.Single(apns.Seen);
@@ -66,7 +66,7 @@ public class ApnsRelayTests
         await using var relay = await Start(apns);
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "native-host", "host");
 
-        var r = await host.Relay.ApnsPushAsync("ios-beta", Token, KeyId, Record);
+        var r = await host.Relay.ApnsPushAsync("1", "ios-beta", Token, KeyId, Record);
 
         Assert.Equal(("invalid-registration", "Unregistered"), (r.Status, r.Reason));
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1766232000000), r.Unregistered);
@@ -83,12 +83,12 @@ public class ApnsRelayTests
         await using var unsigned = await Start(apns2, signed: false);
         await using var host2 = await unsigned.ConnectAsync(unsigned.TokenFor(1, "octo"), "native-host", "host");
 
-        var unknown = await host.Relay.ApnsPushAsync("ios-other", Token, KeyId, Record);
-        var badToken = await host.Relay.ApnsPushAsync("ios-beta", "not-hex", KeyId, Record);
-        var badPriority = await host.Relay.ApnsPushAsync("ios-beta", Token, KeyId, Record, priority: 7);
-        var badCollapse = await host.Relay.ApnsPushAsync("ios-beta", Token, KeyId, Record, collapseId: new string('c', 65));
-        var badTtl = await host.Relay.ApnsPushAsync("ios-beta", Token, KeyId, Record, ttl: 0);
-        var noKey = await host2.Relay.ApnsPushAsync("ios-beta", Token, KeyId, Record);
+        var unknown = await host.Relay.ApnsPushAsync("1", "ios-other", Token, KeyId, Record);
+        var badToken = await host.Relay.ApnsPushAsync("1", "ios-beta", "not-hex", KeyId, Record);
+        var badPriority = await host.Relay.ApnsPushAsync("1", "ios-beta", Token, KeyId, Record, priority: 7);
+        var badCollapse = await host.Relay.ApnsPushAsync("1", "ios-beta", Token, KeyId, Record, collapseId: new string('c', 65));
+        var badTtl = await host.Relay.ApnsPushAsync("1", "ios-beta", Token, KeyId, Record, ttl: 0);
+        var noKey = await host2.Relay.ApnsPushAsync("1", "ios-beta", Token, KeyId, Record);
 
         Assert.All([unknown, badToken, badPriority, badCollapse, badTtl], r => Assert.Equal("invalid", r.Status));
         Assert.Equal("configuration", noKey.Status);
@@ -98,6 +98,27 @@ public class ApnsRelayTests
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_push_for_another_accounts_registration_is_refused_cross_account_without_asking_APNs()
+    {
+        var apns = new FakeApns(HttpStatusCode.OK);
+        await using var relay = await Start(apns);
+        await using var octo = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "native-host", "host");
+        await using var mona = await relay.ConnectAsync(relay.TokenFor(2, "mona"), "mona-host", "host");
+
+        // Account 1's host names account 2's registration: a host bug must not reach account 2's phone.
+        var cross = await octo.Relay.ApnsPushAsync("2", "ios-beta", Token, KeyId, Record);
+        var blank = await octo.Relay.ApnsPushAsync("", "ios-beta", Token, KeyId, Record);
+
+        Assert.Equal("cross-account", cross.Status);
+        Assert.Equal("cross-account", blank.Status);
+        Assert.Empty(apns.Seen);
+        // The owning account's own host still reaches the same token.
+        var own = await mona.Relay.ApnsPushAsync("2", "ios-beta", Token, KeyId, Record);
+        Assert.Equal("accepted", own.Status);
+        Assert.Single(apns.Seen);
+    }
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task A_relay_without_apnsPushV1_is_never_sent_the_frame_and_the_host_gets_unsupported_on_a_live_connection()
     {
         var apns = new FakeApns(HttpStatusCode.OK);
@@ -105,7 +126,7 @@ public class ApnsRelayTests
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "native-host", "host");
         Assert.DoesNotContain(ApnsRelay.Capability, host.Relay.Capabilities);
 
-        var r = await host.Relay.ApnsPushAsync("ios-beta", Token, KeyId, Record);
+        var r = await host.Relay.ApnsPushAsync("1", "ios-beta", Token, KeyId, Record);
 
         Assert.Equal(("unsupported", (string?)null), (r.Status, r.Reason));
         Assert.Empty(apns.Seen);

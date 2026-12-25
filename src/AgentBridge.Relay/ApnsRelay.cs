@@ -10,6 +10,8 @@ namespace AgentBridge.Relay;
 public sealed class ApnsRelay(RelayOptions options, IHttpClientFactory http)
 {
     public const string Capability = "apnsPushV1";
+    // A frame whose registration account (top-level "account") is not the sending host's authenticated account (A3).
+    public const string CrossAccount = "cross-account";
     static readonly TimeSpan MaxTtl = TimeSpan.FromDays(7);
 
     readonly ApnsGateway gateway = new(options);
@@ -35,6 +37,11 @@ public sealed class ApnsRelay(RelayOptions options, IHttpClientFactory http)
             || !m.TryGetProperty("apns", out var frame))
         {
             return (ApnsOutcome.Invalid, "malformed native push", null);
+        }
+        // The host names the registration's account; anything but its own (missing included) never reaches APNs.
+        if (!m.TryGetProperty("account", out var acct) || acct.ValueKind != JsonValueKind.String || acct.GetString() != accountId)
+        {
+            return (CrossAccount, "the registration belongs to another account", null);
         }
         var outcome = gateway.Prepare(accountId, hostId, frame);
         if (outcome.Request is not { } request) { return (outcome.Status, outcome.Error, null); }

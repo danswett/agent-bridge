@@ -153,11 +153,12 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
 
     // A native push (#2442 A5a, docs/design/ios-push-path.md): the record sealed for one installation, sent through this
     // account's relay to APNs. A relay without apnsPushV1 never sees the frame; the caller gets "unsupported" instead.
+    // account is the registration's relay account (ApnsStore.Account); the relay refuses "cross-account" unless it is this connection's.
     public const string ApnsPushCapability = "apnsPushV1";
-    public async Task<ApnsPushResult> ApnsPushAsync(string target, string token, string keyId, string record, string? collapseId = null, int priority = 10, int ttl = 3600, CancellationToken ct = default)
+    public async Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId = null, int priority = 10, int ttl = 3600, CancellationToken ct = default)
     {
         if (!Capabilities.Contains(ApnsPushCapability)) { return new ApnsPushResult("unsupported", null); }
-        var r = await BlobRequestAsync(id => new { t = "apns-push", id, apns = new { keyId, record, target, token }, collapseId, priority, ttl }, ct);
+        var r = await BlobRequestAsync(id => new { t = "apns-push", id, account, apns = new { keyId, record, target, token }, collapseId, priority, ttl }, ct);
         return new ApnsPushResult(r.GetProperty("status").GetString()!, r.TryGetProperty("reason", out var why) ? why.GetString() : null,
             r.TryGetProperty("unregistered", out var at) && at.ValueKind == JsonValueKind.Number && at.TryGetInt64(out var ms) ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null);
     }
