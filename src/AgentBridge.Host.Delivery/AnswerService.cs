@@ -33,6 +33,12 @@ public interface ISessionAnswerer
     // Its terminal callback stays with the flow for retries and late confirmation.
     Task<AnswerResult> AnswerAuditedAsync(AnswerRequest request, Func<Guid, Session, Question, Action<AnswerOutcome>?> prepare, CancellationToken cancellationToken = default, DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null) =>
         Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "this answerer cannot record a durable audit intent"));
+
+    // A Claude permission prompt the host holds (#1003 C1), settled under this answerer's request memory: settle runs once per
+    // canonical request UUID, and a resend, one after the prompt is no longer listed, or one after a restart is given the outcome
+    // its request had, a refusal included, as any session.answer is. Nothing is typed.
+    Task<AnswerResult> HeldAsync(AnswerRequest request, string? sender, Func<Guid, AnswerResult> settle, DeliveryWatch? watch = null) =>
+        Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "this answerer cannot remember a held answer's outcome"));
 }
 
 // A person's confirmation of an approval the host escaped anything in (#803), as the host that took
@@ -228,6 +234,40 @@ public sealed class AnswerService : ISessionAnswerer
     {
         ArgumentNullException.ThrowIfNull(prepare);
         return AnswerOnceAsync(request, cancellationToken, watch, confirmed, sender, prepare);
+    }
+
+    public Task<AnswerResult> HeldAsync(AnswerRequest request, string? sender, Func<Guid, AnswerResult> settle, DeliveryWatch? watch = null)
+    {
+        ArgumentNullException.ThrowIfNull(settle);
+        if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
+        var by = new AttemptLedger.Owner(sender, request.Id, request.Question);
+        Task<AnswerResult> AsAnother() => HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, sender, settle, watch);
+        // After a restart, as SameAnswerBefore does: the ledger's receipt or claim is its owner's alone, and an unowned one is nobody's.
+        if (!requests.Knows(key) && ledger.Known(key, out var kept) && kept != by) { return AsAnother(); }
+        // The same memory and owner a typed answer's request has, so one the prompt no longer lists goes to AnswerAsync and is given this outcome.
+        return requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "answer", key, log), _ => Task.FromResult(Held()),
+            result => log($"held answer {key.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
+            owner: by, foreign: AsAnother);
+
+        // Claimed before the broker is given the verdict, as a typed answer is before its first key: one released is then never
+        // reported refused for want of a write (the claim keeps it unconfirmed), and one the broker did not take leaves the prompt open.
+        // The session's delivery slot is held throughout, as a typed answer's is, so no verdict reaches the broker during its sessions.stop.
+        AnswerResult Held()
+        {
+            if (!gate.TryClaim(request.Id, key)) { return Busy(); }
+            try { return Admitted(); }
+            finally { gate.Release(request.Id, key); }
+        }
+
+        AnswerResult Admitted()
+        {
+            var at = source?.GetForDelivery(request.Id)?.Question is { } asked && asked.Id == request.Question ? asked.AskedAt : (DateTimeOffset?)null;
+            var attempt = AttemptLedger.Key("claude", request.Id, request.Question);
+            if (ledger.Claim(attempt, key, new AttemptLedger.Admission(by, AnswerDigest.Of(request), Asked: at)) is { } problem) { return Refused(problem); }
+            var result = settle(key);
+            if (result.Outcome != AnswerOutcome.Delivered) { ledger.Release(attempt); }
+            return result;
+        }
     }
 
     Task<AnswerResult> AnswerOnceAsync(AnswerRequest request, CancellationToken cancellationToken, DeliveryWatch? watch, IEscapedConfirmation? confirmed, string? sender, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare)
@@ -700,7 +740,7 @@ public sealed class AnswerService : ISessionAnswerer
         return listed.Truncated == true ? whole with { AnswerAtMachine = listed.AnswerAtMachine } : listed;
     }
 
-    const string WholeChanged = "the question no longer reads as the whole one fetched; fetch it again";
+    public const string WholeChanged = "the question no longer reads as the whole one fetched; fetch it again";
 
     // Why a Copilot form held to be answered at the machine is held there, from its own schema:
     // the field, and what about it the keys cannot drive (CopilotFieldSchema), as typing it would
