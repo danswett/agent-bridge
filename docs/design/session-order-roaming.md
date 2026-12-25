@@ -180,7 +180,8 @@ order across my devices" switch, which is off by default. While the switch is on
 connected, it pulls the keyring and shows Waiting until a holder wraps the key to this device. It
 then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after the last own edit.
 Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
-or signing out forgets the epoch key and the floors. W6 keeps the epoch key across restarts in
+or signing out forgets the floors, and the epoch key once a keyring pass has proved this device's own
+wrap opens to it; until then the kept key may be the only copy, so it stays. W6 keeps the epoch key across restarts in
 `FileKeyValueStore`, one DPAPI (CurrentUser) file per key under the app's data folder, and gives the
 keyring the device key as its public point and raw ECDH, so a TPM-held key unwraps without leaving
 the TPM. W7 scopes the roamed order to its account: pins, order, groups and memberships are
