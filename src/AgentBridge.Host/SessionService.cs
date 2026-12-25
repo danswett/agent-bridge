@@ -743,25 +743,15 @@ public sealed class SessionService
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
         if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
         {
-            // What every answer meets before anything is settled (AnswerService.DeliverCoreAsync): the machine read-only as it is now (G5),
-            // and, where answers are audited, a durable intent admitted first, refused when it cannot be written, with its terminal after.
             if (channel is SecureChannel && byPerson?.Invoke() != true) { return new AnswerResult(AnswerOutcome.Refused, "a Claude permission prompt is answered only by a person"); }
-            if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnly) { return new AnswerResult(AnswerOutcome.Refused, readOnly); }
-            var asked = source.Get(request.Id);
-            Action<AnswerOutcome>? terminal = null;
-            if (audit is not null)
-            {
-                // Audited, an answer is admitted only for the prompt listed at this first read; one the session did not list yet is stale, never settled unrecorded.
-                if (asked?.Question is not { } listedQuestion || listedQuestion.Id != listed.Listing.Id) { return new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question"); }
-                if (!Guid.TryParseExact(request.Request, "D", out var operation)) { return new AnswerResult(AnswerOutcome.Refused, "request must be a UUID"); }
-                terminal = Prepare(operation, asked, listedQuestion);
-                if (terminal is null) { return new AnswerResult(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
-            }
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
-            if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnlyNow) { terminal?.Invoke(AnswerOutcome.Refused); return new AnswerResult(AnswerOutcome.Refused, readOnlyNow); }
-            asked = source.Get(request.Id);
-            var held = HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed);
-            terminal?.Invoke(held.Outcome);
+            var asked = source.Get(request.Id);
+            // G5 as every typed answer takes it: the machine read-only as it is now (ServeReadOnly), again just before the verdict.
+            string? readOnlyNow() => ReadOnlyNow is { } now ? now() : ReadOnly?.Invoke() ?? G5?.Active();
+            // Under the answerer's request memory (#9077 review): a resend, listed still or not, or after a restart, is given its request's
+            // outcome, a refusal included; a request that is not a canonical UUID is refused, never given one made up here.
+            var held = await answers.HeldAsync(request, channel.PeerId, key => HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed, readOnlyNow,
+                audit is null || asked is null ? null : question => Prepare(key, asked, question), () => source.Get(request.Id)?.Question, source.GetUnbudgeted(request.Id)?.Question), watch);
             if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
             return held;
         }
@@ -781,23 +771,39 @@ public sealed class SessionService
     // approval is (Answers.Check, and #803's confirmation for Approve of an escaped one), then given to the broker, which takes it only
     // from a person through the relay, for the text that person was shown, once. Nothing is typed.
     internal static AnswerResult HeldAnswer(ClaudeApprovalBroker broker, (string Session, string Request, string Digest, HeldApproval Listing) listed,
-        Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed)
+        Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed,
+        Func<string?>? readOnly = null, Func<Question, Action<AnswerOutcome>?>? prepare = null, Func<Question?>? now = null, Question? whole = null)
     {
         if (!string.Equals(listed.Session, request.Id, StringComparison.OrdinalIgnoreCase) || asked is not { Kind: QuestionKind.Approval } question || question.Id != listed.Listing.Id)
         {
             return new(AnswerOutcome.Stale, "the session is no longer asking that question");
         }
         if (Answers.Check(question, request) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
+        // A whole digest is checked as AnswerService.Whole checks it: one naming any other question than the whole one held now settles nothing.
+        if (request.Whole is { } digest && (whole is not { Truncated: not true } all || all.Id != question.Id || QuestionProtocol.Digest(all) != digest)) { return new(AnswerOutcome.Refused, AnswerService.WholeChanged); }
         if (AnswerService.EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return new(AnswerOutcome.Refused, unconfirmed); }
-        var verdict = request.Fields is { } fields && fields.TryGetValue("decision", out var d) && d.ValueKind == JsonValueKind.String && d.GetString() == "approve" ? "allow" : "deny";
-        return broker.Resolve(principal, listed.Session, listed.Request, listed.Digest, verdict, listed.Listing.Id) switch
+        // Read-only or agent-ha-bridge active: refused, and the prompt stays held with no verdict, as a typed answer types nothing.
+        if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }
+        Action<AnswerOutcome>? terminal = null;
+        if (prepare is not null && (terminal = prepare(question)) is null) { return new(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
+        // The session's question re-read too, now the intent is written: one that took the prompt's place leaves it stale.
+        var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff)
+            : now is not null && now()?.Id != question.Id ? new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question") : Settle();
+        terminal?.Invoke(result.Outcome);
+        return result;
+
+        AnswerResult Settle()
         {
-            ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
-            ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, "a Claude permission prompt is answered only from a person's phone, browser or Windows app through the relay, or at the machine"),
-            ClaudeApprovalBroker.Result.Shown => new(AnswerOutcome.Stale, AnswerService.Changed),
-            ClaudeApprovalBroker.Result.Truncated => new(AnswerOutcome.Refused, "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"),
-            _ => new(AnswerOutcome.Stale, "the session is no longer asking that question"),
-        };
+            var verdict = request.Fields is { } fields && fields.TryGetValue("decision", out var d) && d.ValueKind == JsonValueKind.String && d.GetString() == "approve" ? "allow" : "deny";
+            return broker.Resolve(principal, listed.Session, listed.Request, listed.Digest, verdict, listed.Listing.Id) switch
+            {
+                ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
+                ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, "a Claude permission prompt is answered only from a person's phone, browser or Windows app through the relay, or at the machine"),
+                ClaudeApprovalBroker.Result.Shown => new(AnswerOutcome.Stale, AnswerService.Changed),
+                ClaudeApprovalBroker.Result.Truncated => new(AnswerOutcome.Refused, "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"),
+                _ => new(AnswerOutcome.Stale, "the session is no longer asking that question"),
+            };
+        }
     }
 
     internal static GateAuditMetadata? AnswerGate(Session session, Question question, Guid operation, string actor)

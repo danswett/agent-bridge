@@ -68,6 +68,8 @@ using AgentBridge.Transport;
 //                                               read known audit metadata, without changing the profile
 //   agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]
 //                                               print this session's unread mailbox page, then commit it
+//   agent-bridge-host inbox readiness [--profile <name>]
+//                                               say whether this host could turn messageDelivery.mailbox on
 //   agent-bridge-host sends list [--since <time>] [--json] [--profile <name>]
 //   agent-bridge-host doctor [--json]
 //                                               report agent.send audit records and per-outcome counts
@@ -137,6 +139,7 @@ if (command == "bundles")
 // Headless launch (L3c): the keeper the host spawns for a headless session; never run by a person.
 if (command == "keeper") { return await KeeperCommand.RunAsync(arguments, Identity.DefaultRoot, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "read") { return await InboxReadCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
+if (command == "inbox" && args.ElementAtOrDefault(1) == "readiness") { return await InboxReadinessCommand.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "wait") { return await InboxWaitCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
 if (command == "inbox" && arguments.ElementAtOrDefault(1) == "clear-ended")
 { return await InboxCommands.ClearEndedAsync(arguments, Identity.DefaultRoot, () => Refused("clear ended sessions' inbox rows"), Console.IsInputRedirected ? null : Console.In, Console.Out, Console.Error); }
@@ -700,7 +703,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 return keeper.Process;
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
-        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; })
+        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
+        gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
@@ -856,6 +860,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
     source.PendingCopilotLaunches = launcher.PendingCopilotLaunches;
+    source.PendingClaudeLaunches = launcher.PendingClaudeLaunches;
     // #8665: a headless keeper's `copilot --acp` runtime is its named session's process (a resume takes no lock to find it by).
     source.HeadlessSessions = headless.SessionsOf;
     // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
@@ -904,6 +909,8 @@ async Task<int> ServeAsync(HostHandover handover)
         typist.LaunchHeld = launcher.HeldForReply; typist.Stopping = stop.Token;
         // #6401: an interrupted paste's proof outlives a restart, so the lane can still take the host's own words back out.
         if (OperatingSystem.IsWindows()) { typist.Residues = new PasteResidueStore(folder, Log); }
+        // #8623: so does a stopped handoff's occupied mark, so a restarted host still refuses to type on the end of its words.
+        if (FragmentMarkStore.Open(folder, Log) is { } marks) { typist.UseMarks(marks); }
     }
     var ownerReplies = laneComposition is null ? null : new OwnerReplyQueue(laneComposition, source, replies,
         Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => identity.Account?.AccountId,
