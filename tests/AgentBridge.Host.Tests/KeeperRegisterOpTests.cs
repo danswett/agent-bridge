@@ -178,7 +178,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(("keeper:claude-request-unshown", "This session is waiting on a request that can't be shown here; answer it at the machine or cancel the turn."), (attentions.Get(Session)!.Code, attentions.Get(Session)!.Message));
         Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, null)), "result"));
         Assert.Null(attentions.Get(Session));
-        Assert.Equal([Session, Session, Session, Session], changed);
+        Assert.Equal([Session, Session, Session, Session, Session], changed);
 
         // A session no longer inbox-owned (ended, or back at the console) takes none, as keeper.session names none for it.
         Assert.Null(store!.SetOwner(Session, InputOwner.Inbox, InputOwner.Legacy));
