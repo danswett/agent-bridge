@@ -230,12 +230,15 @@ public static class McpTools
         void Apply(FleetLaunchReceipt receipt)
         {
             answer.Remove("reason");
+            answer.Remove("detail");
             answer["outcome"] = receipt.Result!.Outcome.ToString().ToLowerInvariant();
             answer["registered"] = receipt.Registered;
             answer["permissions"] = receipt.Permissions;
             // #7524: on a started, registered launch the audit reason is a note that its proof is pending, not a refusal.
             if (receipt.Registered && receipt.Reason == FleetGrantLaunch.AuditPending) { answer["audit"] = "pending"; }
             else if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
+            // #9088: a Copilot account refusal's validated cause, beside its code, as the CLI receipt shows it.
+            if (FleetLaunchCommands.Detail(receipt.Reason, receipt.Result.Reason) is { } detail) { answer["detail"] = detail; }
             if (receipt.Result.Session is { } session) { answer["session"] = session; }
         }
         try

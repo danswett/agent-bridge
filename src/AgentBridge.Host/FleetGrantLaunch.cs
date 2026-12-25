@@ -340,16 +340,18 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             if (!moved.Accepted) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }
         }
         var recorded = counters.Lookup(context.Input.Grant, context.Input.Request, context.Subject, context.Binding);
-        return recorded.Problem == GrantCounterProblem.Duplicate ? Recorded(context, recorded) : Receipt(context, result, null, Reason(result));
+        return recorded.Problem == GrantCounterProblem.Duplicate ? Recorded(context, recorded, result) : Receipt(context, result, null, Reason(result));
     }
-    FleetLaunchReceipt Recorded(FleetLaunchContext context, GrantCounterResult record)
+    // #9088: only the first answer carries the live result's validated cause; a replay (no live result) is told the kept code only.
+    FleetLaunchReceipt Recorded(FleetLaunchContext context, GrantCounterResult record, LaunchResult? live = null)
     {
         var row = record.Reservation!;
         var outcome = row.Outcome switch { GrantLaunchOutcome.Started => LaunchOutcome.Started, GrantLaunchOutcome.Refused => LaunchOutcome.Refused,
             GrantLaunchOutcome.Failed => LaunchOutcome.Failed, _ => LaunchOutcome.Unconfirmed };
-        return new(context.Input.Request, row.Grant, row.Generation, new(outcome) { Session = row.Target?.Session },
-            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps,
-            row.Caps is null ? "policy" : row.Reason);
+        var reason = row.Caps is null ? "policy" : row.Reason;
+        return new(context.Input.Request, row.Grant, row.Generation,
+            new(outcome, live is null ? null : FleetLaunchCommands.Detail(reason, live.Reason)) { Session = row.Target?.Session },
+            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps, reason);
     }
     // On a registered (started) receipt, this reason is a note: the start's audit proof could not be read; the launch is not refused.
     internal const string AuditPending = "audit-unavailable";

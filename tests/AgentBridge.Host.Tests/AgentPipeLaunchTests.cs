@@ -1715,6 +1715,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(0, launcher.Launches);
     }
 
+    // #9088: an admitted grant's first Copilot account refusal keeps its cause for the CLI; a repeat is told the kept code only.
+    [Fact]
+    public async Task A_granted_copilot_account_refusal_keeps_its_cause_on_the_first_answer_only()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key);
+        const string why = "COPILOT_GITHUB_TOKEN on Lab was rejected by GitHub (401): it is expired or revoked";
+        launcher.Answer = new(LaunchOutcome.Refused, why) { Code = "copilot-account" };
+        var first = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal((LaunchOutcome.Refused, "copilot-account", why), (first.Result.Outcome, first.Reason, first.Result.Reason));
+        Assert.Equal(why, FleetLaunchCommands.Detail(first.Reason, first.Result.Reason));
+        var repeat = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal(("copilot-account", (string?)null), (repeat.Reason, repeat.Result.Reason));
+    }
+
     [Fact]
     public async Task Policy_narrowing_after_admission_refuses_at_the_execution_slot()
     {
