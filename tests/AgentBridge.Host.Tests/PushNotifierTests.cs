@@ -2528,6 +2528,33 @@ public sealed class PushNotifierTests : IDisposable
         Assert.DoesNotContain("Which database", a.Record);
     }
 
+    // A burst's grouped notice is Web Push's alone; a native device gets each question as itself.
+    [Fact]
+    public async Task Every_question_of_a_burst_reaches_native_push_on_an_apns_only_host()
+    {
+        Start();
+        Native(ApnsPushRequest.Subscribe, token: "c0ffee01");
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        source.Upsert(S("s2", SessionStatus.Waiting, question: Q("q2")));
+        await After(TimeSpan.FromSeconds(5));
+        Assert.Equal([PushNotice.Topic(Machine, "s1"), PushNotice.Topic(Machine, "s2")], sender.Apns.Select(a => a.CollapseId));
+    }
+
+    [Fact]
+    public async Task A_burst_groups_on_web_push_while_native_push_gets_each_question()
+    {
+        Start();
+        Subscribe(Laptop);
+        Native(ApnsPushRequest.Subscribe, token: "c0ffee01");
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        source.Upsert(S("s2", SessionStatus.Waiting, question: Q("q2")));
+        await After(TimeSpan.FromSeconds(5));
+        Assert.Equal(["question", "group"], Received().Select(r => Kind(r.Notification)));
+        Assert.Equal([PushNotice.Topic(Machine, "s1"), PushNotice.Topic(Machine, "s2")], sender.Apns.Select(a => a.CollapseId));
+    }
+
     [Fact]
     public async Task A_finished_turn_goes_to_native_push_at_silent_priority()
     {
