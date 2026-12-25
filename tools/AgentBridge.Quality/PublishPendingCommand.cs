@@ -7,7 +7,7 @@ namespace AgentBridge.Quality;
 
 static class PublishPendingCommand
 {
-    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false]\n";
+    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false] [--train-pool release|hosted]\n";
     // The longest a run woken by CI may stay to see the 15-minute window open (the spacing itself, plus a minute).
     const int MaxWaitMinutes = 16;
     // The release train's cadence (validation-rings design §3.10): the release dispatch of main's newest green commit once the newest release is this old.
@@ -35,7 +35,7 @@ static class PublishPendingCommand
         {
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 0; i < args.Count; i++)
-                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes" or "--release-train") ||
+                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes" or "--release-train" or "--train-pool") ||
                     i + 1 == args.Count || !options.TryAdd(args[i], args[++i]))
                     throw new ArgumentException(Usage.Trim());
             if (!options.TryGetValue("--repository", out var repository) || string.IsNullOrWhiteSpace(repository))
@@ -51,10 +51,14 @@ static class PublishPendingCommand
             var prefix = options.GetValueOrDefault("--version-prefix", "0.1.");
             var train = options.GetValueOrDefault("--release-train", "");
             if (train is not ("" or "true" or "false")) throw new ArgumentException("--release-train takes true or false");
+            // Where the train's plan, Windows product shards, product-complete and light jobs run: the release pool (use_ab_ci,
+            // the default) or hosted runners. Dec 23: a Windows shard took 6.4 minutes hosted, and the pool's two runners take nine in turn.
+            var pool = options.GetValueOrDefault("--train-pool", "release");
+            if (pool is not ("release" or "hosted")) throw new ArgumentException("--train-pool takes release or hosted");
             if (train == "true")
             {
                 // On the train a push publishes nothing, so there is no deferred publish to re-run: only the train to dispatch.
-                output.WriteLine(Train(repository, workflow, execute, clock()));
+                output.WriteLine(Train(repository, workflow, pool == "release", execute, clock()));
                 return 0;
             }
             var start = clock();
@@ -155,7 +159,7 @@ static class PublishPendingCommand
         return $"re-ran run {number}'s publish job for v{version}";
     }
 
-    // With AB_CI_RELEASE_TRAIN on, the release dispatch (release=train, use_ab_ci: on the release pool) of the newest commit on main's
+    // With AB_CI_RELEASE_TRAIN on, the release dispatch (release=train; use_ab_ci, the release pool, unless --train-pool hosted) of the newest commit on main's
     // first-parent line whose R0 (the workflow's push run) and R1 (Full <sha>) passed, once the newest release is TrainInterval old
     // (validation-rings design §3.10, Fable plan 6.1; Eng R3's Dec 17 conditions). Main's head itself was green 12% of the time, so a
     // head-only train rarely left. The walk goes back from the head and stops at the latest release (nothing newer is green), past a
@@ -164,7 +168,7 @@ static class PublishPendingCommand
     // rings, its place on main and the release again, and publish checks it is still on main's first-parent line with no revert after
     // it, so this only spares a refused run. One train per commit: one whose plan passed the guard and then failed waits for a newer
     // green commit, or Quality; one the guard refused may go again, at most once an hour.
-    static string Train(string repository, string workflow, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+    static string Train(string repository, string workflow, bool releasePool, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
     {
         string Call(string[] args, string failure)
         {
@@ -310,7 +314,7 @@ static class PublishPendingCommand
             var ancestry = Call(["api", $"{root}/compare/{released}...{candidate}", "--jq", ".status"], $"couldn't compare {candidate} with {latest}'s commit").Trim();
             if (ancestry != "ahead") return $"{candidate} doesn't follow {latest}'s commit ({ancestry})";
         }
-        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true",
+        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", $"inputs[use_ab_ci]={(releasePool ? "true" : "false")}",
             "-f", $"inputs[commit]={candidate}"], "dispatching the release train failed");
         return $"dispatched the release train for {candidate}, {behind} commits behind main's head {head} (R0 and R1 green; newest release {newest?.Tag ?? "none"})";
     }

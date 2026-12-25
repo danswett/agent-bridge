@@ -1,3 +1,4 @@
+using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Keeper;
 using Xunit;
 
@@ -52,5 +53,90 @@ public sealed class KeeperTurnReportTests
         Assert.Equal(2, with.GetProperty("held").GetInt32());
         Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open)).TryGetProperty("oldest", out _));
         Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null)).TryGetProperty("oldest", out _));
+    }
+
+    // N10b (#9758, Eng m906): usage rides keeper.turn until §11.4 lands, an optional additive field. Unknown usage is left out, never 0 or
+    // null, and it rides between turns too.
+    [Fact]
+    public void The_report_carries_known_usage_and_leaves_it_out_when_unknown()
+    {
+        var request = Guid.NewGuid();
+        foreach (var turn in new[] { Open, null })
+        {
+            var with = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn, new KeeperUsage(1200, 200000)));
+            Assert.Equal(1200, with.GetProperty("usage").GetProperty("used").GetInt64());
+            Assert.Equal(200000, with.GetProperty("usage").GetProperty("size").GetInt64());
+            Assert.Equal(2, with.GetProperty("usage").EnumerateObject().Count());
+            Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn, null)).TryGetProperty("usage", out _));
+        }
+    }
+
+    [Fact]
+    public void A_usage_change_makes_a_report_due_between_turns_and_in_one()
+    {
+        object a = new();
+        var used = new KeeperUsage(1200, 200000);
+        foreach (var turn in new[] { Open, null })
+        {
+            Assert.False(KeeperTurnReport.Due(turn, used with { }, a, (turn, used, a, T0), T0));
+            Assert.True(KeeperTurnReport.Due(turn, used with { Used = 1300 }, a, (turn, used, a, T0), T0));
+            Assert.True(KeeperTurnReport.Due(turn, used, a, (turn, null, a, T0), T0));
+            Assert.True(KeeperTurnReport.Due(turn, null, a, (turn, used, a, T0), T0));
+        }
+    }
+
+    [Fact]
+    public async Task A_usage_change_alone_is_sent_with_the_usage_read_for_the_decision()
+    {
+        KeeperUsage?[] usages = [null, new KeeperUsage(10, 100), new KeeperUsage(10, 100), new KeeperUsage(50, 100), null];
+        var (sent, pass) = (new List<KeeperUsage?>(), -1);
+        using var done = new CancellationTokenSource();
+        var channel = new object();
+        // Each pass reads the channel first; the usage it reads is that pass's.
+        await KeeperTurnReport.RunAsync(() => null, () => usages[pass],
+            () => { if (++pass == usages.Length - 1) { done.Cancel(); } return channel; },
+            (_, u, _) => { sent.Add(u); return Task.FromResult<string?>(null); }, () => T0, _ => { }, TimeSpan.Zero, done.Token);
+        Assert.Equal([null, new KeeperUsage(10, 100), new KeeperUsage(50, 100), null], sent);
+    }
+
+    // #9148: a keeper that ends between turns on request says so in every report, open turn or not; one that does not leaves the field out.
+    [Fact]
+    public void The_report_says_the_keeper_ends_between_turns_only_when_it_does()
+    {
+        var request = Guid.NewGuid();
+        Assert.Equal("if-between", System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, ends: KeeperEndIfBetween.Ends)).GetProperty("ends").GetString());
+        Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open)).TryGetProperty("ends", out _));
+        // Both optional fields ride one report: the usage (N10b) and the ending (#9148).
+        var both = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open, new KeeperUsage(1, 2), KeeperEndIfBetween.Ends));
+        Assert.Equal(("if-between", 1L), (both.GetProperty("ends").GetString(), both.GetProperty("usage").GetProperty("used").GetInt64()));
+    }
+
+    // #9758 N10c: the usage carries the last call and the total since the keeper started once known, each token count left out while
+    // unknown (never 0 or null); a usage without them is the N10b shape an older host reads.
+    [Fact]
+    public void The_usage_carries_the_last_call_and_the_total_since_the_keeper_started_once_known()
+    {
+        var since = new DateTimeOffset(2026, 12, 24, 9, 0, 0, TimeSpan.Zero);
+        var full = new KeeperUsage(1200, 200000, new AcpCall("m", 10, 2, null, 7), new AcpTotal(3, 30, null, 0, null, since));
+        var usage = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(Guid.NewGuid(), Open, full)).GetProperty("usage");
+        Assert.Equal("""{"model":"m","inputTokens":10,"outputTokens":2,"cacheWriteTokens":7}""", usage.GetProperty("lastCall").GetRawText());
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(
+            """{"calls":3,"since":"2026-12-24T09:00:00.0000000+00:00","inputTokens":30,"cacheReadTokens":0}"""), System.Text.Json.Nodes.JsonNode.Parse(usage.GetProperty("total").GetRawText())));
+        var bare = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(Guid.NewGuid(), Open, full with { LastCall = new(null, null, null, null, null), Total = null }));
+        Assert.Equal("""{"used":1200,"size":200000,"lastCall":{}}""", bare.GetProperty("usage").GetRawText());
+        Assert.True(KeeperTurnReport.Due(Open, full with { Total = full.Total! with { Calls = 4 } }, Open, (Open, full, Open, T0), T0));
+    }
+
+    // #9148: the answer goes to the host whatever the decision, and a lost answer never undoes an ending.
+    [Fact]
+    public async Task The_keeper_answers_its_decision_and_a_lost_answer_never_undoes_an_ending()
+    {
+        var (request, log, sent) = (Guid.NewGuid(), new List<string>(), new List<string>());
+        Assert.False(await KeeperEndIfBetween.AnswerAsync(request, () => (false, "acp-run-1"),
+            (d, _) => { sent.Add(d.ToJsonString()); return Task.FromResult<string?>(null); }, log.Add, default));
+        Assert.Equal($$"""{"request":"{{request:D}}","result":"turn-open","turn":"acp-run-1"}""", sent.Single());
+        Assert.True(await KeeperEndIfBetween.AnswerAsync(request, () => (true, null), (_, _) => throw new IOException(), log.Add, default));
+        Assert.Equal(["keeper: end-if-between: turn-open (acp-run-1)", "keeper: end-if-between: ending (-)",
+            "keeper: the end-if-between answer was not taken (IOException)"], log);
     }
 }

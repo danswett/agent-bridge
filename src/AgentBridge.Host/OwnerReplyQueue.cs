@@ -134,13 +134,17 @@ internal sealed class OwnerReplyQueue
 
     internal (Func<bool> Current, Func<bool> Revoked) Recovery(DeliveryQueueItem item)
     {
+        // The queued incarnation is still the target across a restart that re-estimates its start within StartSlack (#8939).
+        bool Same(SessionProcess? live) => live is not null && live.Is(item.Process.Id, item.Process.StartedAt?.UtcTicks);
         bool Revoked() => item.Owner is null || !authorized(item.Owner) ||
             account() is { Length: > 0 } signedIn && signedIn != item.Account ||
-            source.ProcessOf(item.Target) is { Id: > 0, StartedAt: not null } process && process != item.Process;
+            // Copilot review (#9653): only another process revokes; the same pid at a start outside the slack is held, never
+            // dropped (#8939 design note), and Current's Same keeps it from typing.
+            source.ProcessOf(item.Target) is { Id: > 0, StartedAt: not null } process && process.Id != item.Process.Id;
         // A discovery hold is no fence: the item pins its process incarnation, and typing proves that process live again.
         bool Current() => !Revoked() && item.Sender.Owner && item.Owner?.Peer == item.Sender.Id &&
             readOnly() is null && launchHeld(item.Target) is null &&
-            account() == item.Account && source.ProcessOf(item.Target) == item.Process &&
+            account() == item.Account && Same(source.ProcessOf(item.Target)) &&
             source.GetForDelivery(item.Target) is { Agent: AgentKind.Copilot, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } live &&
             live.ProcessId == item.Process.Id && item.Address == item.Target;
         return (Current, Revoked);
