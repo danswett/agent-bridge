@@ -93,8 +93,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
-    // N7c2: this release's keepers take a person's answer to a permission prompt through the inbox (N7c1), so Ask runs headless.
-    public bool AnswersPermissions => true;
+    // N7c2: this release's keepers take a person's answer to a permission prompt through the inbox (N7c1), so Ask runs headless, but
+    // only while the host takes those answers (AnswerService.ApprovesPermissions: permissions.remoteApproval on). With it off an Ask
+    // session would wait on its first prompt for good, so it is refused, typed or not converted as on a path that cannot answer (#8539).
+    // Unset: never.
+    public Func<bool>? ApprovesPermissions { get; set; }
+    public bool AnswersPermissions => ApprovesPermissions?.Invoke() == true;
 
     // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
     // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start); alive: whether that
