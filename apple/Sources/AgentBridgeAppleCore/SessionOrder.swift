@@ -581,8 +581,10 @@ public extension SessionOrder {
     /// ignoring case. except: the group being renamed.
     @discardableResult
     func validateGroupName(_ name: String, except: String? = nil) throws -> String {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = name.trimmingCharacters(in: OrderRecord.space)
         guard !clean.isEmpty, clean.unicodeScalars.count <= 40 else { throw SessionGroupError.nameLength }
+        // order-records.md §3: a name the record would refuse is never written.
+        guard !OrderRecord.badText(clean) else { throw SessionGroupError.nameCharacters }
         let taken = ["Pinned", "Sessions", "Ended"] + groups.filter { $0.id != except }.map(\.name)
         if taken.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
             throw SessionGroupError.nameTaken

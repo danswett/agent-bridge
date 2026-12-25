@@ -42,6 +42,18 @@ private final class GroupStore: SessionOrderStorage {
     #expect((try? order.validateGroupName(String(repeating: "😀", count: 40))) != nil)
 }
 
+@Test func groupNamesTheRecordWouldRefuseAreNeverWritten() throws {
+    let order = SessionOrder()
+    for name in ["a\u{0}b", "Tab\there", "a\u{7F}b", "a\u{85}b"] {
+        #expect(throws: SessionGroupError.nameCharacters) { try order.createGroup(name) }
+    }
+    #expect(order.groups.isEmpty)
+    let work = try order.createGroup("\u{FEFF}\u{3000}Work\u{2029}\u{FEFF}")
+    #expect(order.groups == [SessionGroup(id: work, name: "Work")])
+    #expect(throws: SessionGroupError.nameCharacters) { try order.renameGroup(work, to: "W\u{1B}ork") }
+    #expect(order.groups == [SessionGroup(id: work, name: "Work")])
+}
+
 @Test func groupNamesAreTrimmedUniqueAndCapped() throws {
     let order = SessionOrder()
     let work = try order.createGroup(" Work ")
