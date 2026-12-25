@@ -1087,7 +1087,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (key, _, _) = await Named(headless);
         var channel = new KeeperChannelsTests.Chan();
         headless.Channels.Registered(key, channel, "1.0.0");
-        var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
+        var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
         Assert.NotNull(headless.Channels.Report(channel, ends, DateTimeOffset.UtcNow));
         void Answer(bool ending, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(channel,
             System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(key, ending, turn))));
@@ -1127,7 +1127,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var channel = new KeeperChannelsTests.Chan();
         headless.Channels.Registered(key, channel, "1.0.0");
         Assert.NotNull(headless.Channels.Report(channel, System.Text.Json.JsonSerializer.SerializeToElement(
-            AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+            AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
         var resumed = new List<Guid>();
         Task Resume(Guid k, CancellationToken _) { resumed.Add(k); return Task.CompletedTask; }
 
