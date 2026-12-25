@@ -394,7 +394,7 @@ public sealed class SessionService
                     return hello;
                 }
             case Ops.SessionAnswer:
-                return await AnswerAsync(channel, data, actionAudit, untracedAnswer);
+                return await AnswerAsync(channel, data, actionAudit, untracedAnswer, Person);
             case Ops.SessionReply:
                 return await ReplyAsync(channel, data, replyIntent);
             case Ops.AttachmentStart or Ops.AttachmentChunk or Ops.AttachmentDiscard when attachments is not null:
@@ -716,7 +716,7 @@ public sealed class SessionService
 
     // untraced: whether the local caller is one the host could not trace to a person (CallerKind.Other). Its answer goes under a sender
     // that says so (AnswerService.Untraced), which an approval to a headless session refuses; anything else it may answer as before.
-    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null)
+    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null, Func<bool>? byPerson = null)
     {
         // A request without an id, question or request UUID fails as a request; anything
         // that can be read gets an outcome.
@@ -745,6 +745,7 @@ public sealed class SessionService
         {
             // What every answer meets before anything is settled (AnswerService.DeliverCoreAsync): the machine read-only as it is now (G5),
             // and, where answers are audited, a durable intent admitted first, refused when it cannot be written, with its terminal after.
+            if (channel is SecureChannel && byPerson?.Invoke() != true) { return new AnswerResult(AnswerOutcome.Refused, "a Claude permission prompt is answered only by a person"); }
             if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnly) { return new AnswerResult(AnswerOutcome.Refused, readOnly); }
             var asked = source.Get(request.Id);
             Action<AnswerOutcome>? terminal = null;
@@ -755,6 +756,8 @@ public sealed class SessionService
                 if (terminal is null) { return new AnswerResult(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
             }
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
+            if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnlyNow) { terminal?.Invoke(AnswerOutcome.Refused); return new AnswerResult(AnswerOutcome.Refused, readOnlyNow); }
+            asked = source.Get(request.Id);
             var held = HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed);
             terminal?.Invoke(held.Outcome);
             if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
