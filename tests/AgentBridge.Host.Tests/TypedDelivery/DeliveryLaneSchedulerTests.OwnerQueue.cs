@@ -15,6 +15,10 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData(true, "pin")]
     [InlineData(true, "account")]
     [InlineData(true, "process")]
+    [InlineData(true, "reestimate")]
+    [InlineData(false, "reestimate")]
+    [InlineData(true, "skew")]
+    [InlineData(false, "skew")]
     [InlineData(false, "working")]
     [InlineData(false, "idle")]
     [InlineData(false, "disconnect")]
@@ -85,13 +89,24 @@ public sealed partial class DeliveryLaneSchedulerTests
             if (revoke == "disconnect") { connected = false; }
             if (revoke == "pin") { authorized = false; }
             if (revoke == "account") { account = "another-account"; }
-            if (revoke == "process") { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddSeconds(1)); await source.RefreshAsync(); }
+            // Copilot review (#9653): only another process revokes the reply; the same pid at another start is held (#8939).
+            if (revoke == "process")
+            {
+                File.Delete(Path.Combine(fixture.CopilotHome, "session-state", id, "inuse.100.lock"));
+                fixture.CopilotSession(id, 101);
+                fixture.Processes.Exit(AgentKind.Copilot, 100); fixture.Processes.Run(AgentKind.Copilot, 101); await source.RefreshAsync();
+            }
+            if (revoke == "skew") { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddHours(-1).AddMilliseconds(1500)); await source.RefreshAsync(); }
+            // #8939: a restarted host re-estimates the same process's start within SessionProcess.StartSlack; the reply still types.
+            if (revoke == "reestimate") { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddHours(-1).AddMilliseconds(400)); await source.RefreshAsync(); }
             Fixture.Append(events, Copilot.TurnEnd(3)); await source.RefreshAsync();
             console.Footer = null;
             if (revoke == "draft") { console.Text = "new person's draft"; }
             if (revoke == "off") { settings = settings with { LaneDelivery = false }; }
             await lane.Screens.RefreshAsync(id);
             await scheduler.DeliverNextAsync(id);
+            // A start outside the slack types nothing but stays queued: once the start reads back, the reply types.
+            if (revoke == "skew") { Assert.Equal(0, console.Submits); fixture.Processes.Run(AgentKind.Copilot, 100); await source.RefreshAsync(); await lane.Screens.RefreshAsync(id); }
             if (revoke is "draft" or "off")
             {
                 Assert.Equal(0, console.Submits);
@@ -104,7 +119,8 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.Equal(revoked ? 0 : 1, console.Submits);
             if (!revoked)
             {
-                Assert.Contains(request.Text!, console.Text);
+                // The person's own words, typed as written: no audit envelope reaches their transcript.
+                Assert.Equal(request.Text, console.Text);
                 var changed = await owner!.OfferAsync(request with { Text = "changed reply" }, proof, () => true);
                 Assert.Equal(AnswerOutcome.Refused, changed?.Outcome);
                 var again = await owner!.OfferAsync(request, proof, () => true);

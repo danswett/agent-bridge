@@ -9,8 +9,8 @@ import { ago } from '../../js/ui/time.js';
 import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
-import { approveRoute, checkLaunch, classifyRefusal, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
-import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE } from '../../js/ui/launch-view.js';
+import { approveRoute, checkLaunch, classifyRefusal, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, suggestFleetName, FLEET_NAME, MAX_PROMPT } from '../../js/launch.js';
+import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE, resumableIncompleteNote } from '../../js/ui/launch-view.js';
 
 const flush = () => new Promise((r) => setImmediate(r));
 const REQUEST = '2b6e1f0a-7c3d-4e5f-8a9b-0c1d2e3f4a5b';
@@ -129,6 +129,9 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.equal(readLaunchOptions({ version: '4' }).version, undefined);
   assert.equal(readLaunchOptions({ headless: false }).headless, false);
   assert.equal(readLaunchOptions({ headless: 'true' }).headless, null);
+  assert.equal(o.headlessForms, null);
+  assert.equal(readLaunchOptions({ headless: true, headlessForms: false }).headlessForms, false);
+  for (const raw of [true, 'false', 0]) { assert.equal(readLaunchOptions({ headless: true, headlessForms: raw }).headlessForms, null); }
   // #8558: the permissions a headless launch needs, as the machine says them.
   assert.equal(o.headlessPermissions, null);
   assert.equal(readLaunchOptions({ headless: true, headlessPermissions: 'allowAll' }).headlessPermissions, 'allowAll');
@@ -149,6 +152,17 @@ test('the incomplete resumable notice matches the shared client wording', () => 
   assert.equal(RESUMABLE_INCOMPLETE_NOTE, "Some sessions weren't checked in time. Reload choices to try again.");
 });
 
+test('an unreadable ownership store says running sessions could not be checked', () => {
+  assert.equal(resumableIncompleteNote('unreadable: IOException'), "Can't check running sessions: IOException. Reload choices to try again.");
+  // #8484 review: a bare type name of any length is shown, as the host sends it uncut.
+  const long = `${'Long'.repeat(30)}Exception`;
+  assert.equal(resumableIncompleteNote(`unreadable: ${long}`), `Can't check running sessions: ${long}. Reload choices to try again.`);
+  // #8484 review: a cause that is not a bare type name may carry a path or message, so it is never shown.
+  for (const other of ['deadline', 'unreadable: ', null, undefined, 'x unreadable: y', 'unreadable: C:\\Users\\me\\inbox.db is locked', 'unreadable: IO Exception']) {
+    assert.equal(resumableIncompleteNote(other), RESUMABLE_INCOMPLETE_NOTE);
+  }
+});
+
 test('launch options drop absent or malformed resumable omissions', () => {
   const olderHost = readLaunchOptions({});
   assert.equal(Object.hasOwn(olderHost, 'resumableIncomplete'), false);
@@ -160,6 +174,14 @@ test('launch options drop absent or malformed resumable omissions', () => {
   ]) {
     assert.deepEqual(readLaunchOptions({ resumableIncomplete: raw }), olderHost);
   }
+});
+
+// #9660 review: the host reads assignment numbers as Int32, so a larger one is refused here, not approved and then refused there.
+test('an assignment number past Int32 is refused before it is sent', () => {
+  const claimed = (prs) => checkLaunch({ agent: 'copilot', workspace: 'B', claim: '#9062', displayRole: 'builder',
+    assignment: { project: 'slipgates', repository: 'danswett/agent-bridge', workItems: [9062], prs } });
+  assert.equal(claimed([2147483647]), null);
+  assert.match(claimed([2147483648]), /assignment holds ids only/);
 });
 
 test('a launch the machine would refuse is caught before it is sent, in the machine\'s words', () => {
@@ -237,6 +259,18 @@ test('what a launch says matches its outcome, and a started session says where i
   assert.equal(describeLaunch(done('started'), { session: 's1' }).text, 'Session started.');
   assert.equal(describeLaunch(done('unconfirmed', { reason: 'it is asking whether to trust its folder; answer that at the machine' })).tone, 'warn');
   assert.match(describeLaunch(done('busy', { reason: 'a session is waiting at its trust prompt' })).text, /^Not launched: a session is waiting at its trust prompt\. Try again/);
+  // Chief S54 (Dec 18): a session still running headless, in plain words; a host from before sends the code alone, without the session.
+  // #8484 review: through the decoder, as the wire reply reaches the view, so the code survives it.
+  const headless = { outcome: 'refused', reason: 'This session is still running headless. Open it instead.', code: 'unsupported:console-retired', session: 's1' };
+  assert.equal(readLaunchResult(headless).code, 'unsupported:console-retired');
+  assert.deepEqual(describeLaunch(done('refused', { reason: headless.reason, detail: readLaunchResult(headless) })),
+    { text: 'This session is still running headless. Open it instead.', tone: 'warn' });
+  // #8484 review: an older host sent the code alone for a stale row or an unreadable store too, so it does not say the session runs.
+  assert.deepEqual(describeLaunch(done('refused', { reason: 'unsupported:console-retired' })),
+    { text: "Couldn't resume this session. If it's still in the session list, open it from there.", tone: 'warn' });
+  // #8484 review: only the reply's own session says it runs, never one the caller knows from elsewhere.
+  assert.deepEqual(describeLaunch(done('refused', { reason: 'unsupported:console-retired' }), { session: 's1' }),
+    { text: "Couldn't resume this session. If it's still in the session list, open it from there.", tone: 'warn' });
   assert.equal(describeLaunch(done('failed', { reason: 'it exited' })).tone, 'bad');
 });
 
@@ -499,6 +533,15 @@ test("a folder is approved at its machine: in the app's Settings on Windows, els
   assert.equal(approveRoute('Desk', 'windows'), "approve a folder at Desk, in the Slipgates app's Settings");
   assert.equal(approveRoute('Desk', 'linux'), 'at Desk, run: agent-bridge-host workspace add <folder>');
   assert.equal(approveRoute('Desk', null), 'at Desk, run: agent-bridge-host workspace add <folder>');
+});
+
+test('a suggested fleet name keeps only the host\'s characters, leaves room for a number, and is empty with no agent', () => {
+  assert.equal(suggestFleetName('Copilot', 'my/app & co', () => false), 'Copilot my app co');
+  const long = suggestFleetName('Copilot', 'w'.repeat(80), (n) => !n.endsWith(' 2'));
+  assert.match(long, / 2$/);
+  assert.ok(FLEET_NAME.test(long));
+  assert.equal(suggestFleetName(undefined, 'app', () => false), '');
+  assert.equal(suggestFleetName('Copilot', 'app', () => true), '');
 });
 
 // Every control the form builds is placed in it: a field left out of More options (Plan mode, #8145) never renders, whatever the host offers.
