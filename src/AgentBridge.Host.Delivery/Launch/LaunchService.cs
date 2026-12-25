@@ -364,7 +364,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         remoteFolderTrust = options.Config.RemoteFolderTrust;
         trustDevices = new HashSet<string>(options.Config.RemoteFolderTrustDevices, StringComparer.Ordinal);
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
-        source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+        if (source is not null)
+        {
+            source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+        }
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
