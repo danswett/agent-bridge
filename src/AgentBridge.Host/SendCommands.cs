@@ -25,7 +25,7 @@ public static class SendCommands
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null,
-        Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null)
+        Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, Func<Task<JsonElement>>? unread = null)
     {
         try
         {
@@ -99,7 +99,10 @@ public static class SendCommands
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", "")); }
             var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, roleClass, subject, attach.Count == 0 ? null : attach),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, longMessages: Path.Combine(root, LongMessages.Folder));
-            return Finish(result.Reply);
+            var exit = Finish(result.Reply);
+            // A test's injected exchange asks only through the `unread` seam, so its pinned op list stays the send's own.
+            if (exchange is null || unread is not null) { await UnreadNotice(root, profile, unread, error); }
+            return exit;
         }
         catch (ArgumentException e)
         {
@@ -130,6 +133,29 @@ public static class SendCommands
             if (reply.Doorbell == LiteDoorbell.Unproven) { error.WriteLine("send: doorbell off: the target session has no proven inbox reader (it never read its inbox, or its reader disconnected), so this went typed (or is held for a probe)"); }
             return exit;
         }
+    }
+
+    // #9085 S3b-2: `--session-id` names the target, so the host binds the caller's own session from its ancestry (session omitted).
+    // Best effort and after the result: any refusal or failure prints nothing, and stdout and the exit never change.
+    static async Task UnreadNotice(string root, string profile, Func<Task<JsonElement>>? unread, TextWriter error)
+    {
+        var budget = TimeSpan.FromSeconds(2);
+        try
+        {
+            JsonElement reply;
+            if (unread is not null) { reply = await unread(); }
+            else
+            {
+                using var cut = new CancellationTokenSource(budget);
+                await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)), budget, cut.Token);
+                await channel.HelloAsync(cut.Token);
+                reply = await channel.CallAsync(InboxReadOps.Unread, new { }, budget);
+            }
+            if (reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
+                && text.GetString() is { } line && line.StartsWith("[ab:inbox ", StringComparison.Ordinal) && !line.Any(char.IsControl))
+            { error.WriteLine(line); }
+        }
+        catch (Exception) { }
     }
 
     internal sealed record Input(string? Machine, string? Session, string? SessionId, string Text,
