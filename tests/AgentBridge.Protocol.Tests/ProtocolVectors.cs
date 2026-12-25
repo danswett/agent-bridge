@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
@@ -677,6 +677,13 @@ public static class ProtocolVectors
             .Valid("recorded-differently", new AnswerResult(AnswerOutcome.Unconfirmed, "the session recorded a different answer for \"spike\"; check at the machine", AnswerStage.Recorded))
             .Reads("an-unknown-outcome-reads-as-unconfirmed", """{"outcome":"future","reason":"later"}""")
             .Reads("an-unknown-stage-reads-as-typed", """{"outcome":"unconfirmed","reason":"later","stage":"acknowledged"}""");
+        f.Record<QuestionRequest>(Client)
+            .Valid("the-whole-of-a-cut-question", new QuestionRequest { Id = SessionId, Question = Form.Id });
+        f.Record<QuestionResult>(Host)
+            .Valid("not-asking", new QuestionResult { Outcome = QuestionProtocol.NotAsking })
+            .Valid("cut-at-the-machine", new QuestionResult { Outcome = QuestionProtocol.Cut })
+            .Valid("too-large", new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = QuestionProtocol.MaxBytes + 1, MaxBytes = QuestionProtocol.MaxBytes })
+            .Valid("the-whole-question", new QuestionResult { Question = Form, Digest = QuestionProtocol.Digest(Form) });
 
         ReplyRequest Reply(string? text, params string[] attachments) => new()
         {
@@ -946,6 +953,8 @@ public static class ProtocolVectors
         f.Record<FleetLaunchAgent>(HostToHost).Valid("installed-native-agent", new FleetLaunchAgent("copilot", ["gpt-6.1-sol"], [], []));
         f.Record<FleetLaunchWorkspace>(HostToHost).Valid("isolated-label-only", new FleetLaunchWorkspace("repo"));
         LaunchRequest New() => new() { Request = Request, Agent = "copilot", Workspace = "agent-bridge" };
+        var assigned = new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [9659] };
+        f.Record<LaunchAssignment>(Client).Valid("ids-only", assigned).Valid("a-project-and-repository", new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge" });
         var eleven = Enumerable.Range(0, 11).Select(i => new AttachmentRef { Id = $"00000000-0000-4000-8000-{i:000000000000}" }).ToList();
         f.Record<LaunchRequest>(Client, VectorChecks.Launch)
             .Valid("the-machines-defaults", new LaunchRequest { Request = Request })
@@ -955,6 +964,10 @@ public static class ProtocolVectors
             .Valid("a-transfer", New() with { Transfer = Bring })
             .Valid("a-prompt-at-its-16-KiB-limit", New() with { Prompt = Repeat('a', LaunchProtocol.MaxPrompt) })
             .Valid("a-model-with-brackets-and-colons", New() with { Model = "gpt-5.6[1m]:latest" })
+            .Valid("a-claimed-assignment", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned })
+            .Refused("an-assignment-without-a-claim", New() with { Assignment = assigned })
+            .Refused("an-assignment-with-a-title", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned with { Project = "Fix the roster" } })
+            .Refused("an-assignment-over-four-references", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned with { Prs = [1, 2, 3, 4] } })
             .Refused("a-prompt-led-by-a-byte-order-mark", New() with { Prompt = "\uFEFF/clear" })
             .Refused("a-prompt-led-by-a-hangul-filler", New() with { Prompt = "\u3164/clear" })
             .Refused("a-shell-command-led-by-a-variation-selector", New() with { Prompt = "\uFE0F!dir" })
@@ -1217,6 +1230,16 @@ public static class ProtocolVectors
         Answer = "spike: s6\nconfirm: true", AnsweredAt = T0.AddSeconds(40),
     };
     static readonly HistoryPart Approved = new() { Id = "Eh7Ti1Zp4Ua8Bx2L.0", Kind = HistoryPartKind.Question, At = T0, Question = Approval, Outcome = QuestionOutcome.Approved, AnsweredAt = T0.AddSeconds(5) };
+    static readonly HistoryPart Planned = new()
+    {
+        Id = "Fi8Uj2Aq5Vb9Cy3M.0", Kind = HistoryPartKind.Plan, At = T0,
+        Plan =
+        [
+            new PlanEntry { Content = "Read the failing test", Priority = PlanEntryPriority.High, Status = PlanEntryStatus.Completed },
+            new PlanEntry { Content = "Fix the parser", Priority = PlanEntryPriority.Medium, Status = PlanEntryStatus.InProgress },
+            new PlanEntry { Content = "Run the suite", Priority = PlanEntryPriority.Low, Status = PlanEntryStatus.Pending },
+        ],
+    };
     static readonly HistoryTurn Whole = new() { Id = TurnA, At = T0, Prompt = new HistoryPrompt { Text = "Run the tests" }, Parts = [Thought, Ran, Started, Approved, Reported, Said] };
     static readonly HistoryTurn Scheduled = new()
     {
@@ -1250,6 +1273,10 @@ public static class ProtocolVectors
             .Valid("reported-back-unnamed", new DelegateEvent { Agent = "agent-2", Event = DelegateEventKind.Reported, Outcome = SubagentOutcome.Done })
             .Reads("an-unknown-event-reads-as-unknown", """{"agent":"agent-1","event":"paused"}""")
             .Refused("an-agent-that-is-not-text", """{"agent":1,"event":"started"}""");
+        f.Record<PlanEntry>(Host)
+            .Valid("in-progress", Planned.Plan![1])
+            .Valid("only-its-content", new PlanEntry { Content = "Tidy up" })
+            .Reads("an-unknown-status-or-priority-reads-as-unknown", """{"content":"Ship it","priority":"urgent","status":"blocked"}""");
         f.Record<HistoryPart>(Host)
             .Valid("a-response", Said)
             .Valid("reasoning", Thought)
@@ -1263,6 +1290,7 @@ public static class ProtocolVectors
             .Valid("a-delegates-approval", Approved with { Question = Approval with { Agent = "agent-1" } })
             .Valid("a-question-left-unanswered", Answered with { Outcome = QuestionOutcome.Cancelled, Answer = null })
             .Valid("a-question-still-waiting", Answered with { Outcome = QuestionOutcome.Unknown, Answer = null, AnsweredAt = null })
+            .Valid("a-plan", Planned)
             .Reads("an-unknown-kind-reads-as-unknown", """{"id":"x.0","kind":"poll","at":"2026-10-28T04:22:43.182Z"}""")
             .Reads("an-unknown-outcome-reads-as-unknown-never-approved", Broken(Approved, j => j["outcome"] = "maybe"))
             // A question nobody can read is dropped, and a client skips the part.

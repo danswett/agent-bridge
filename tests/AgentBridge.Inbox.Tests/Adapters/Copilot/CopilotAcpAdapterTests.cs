@@ -9,6 +9,8 @@ using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
 using Xunit;
 using S = AgentBridge.Inbox.Contract.ReceiptState;
+using TurnKind = AgentBridge.Protocol.TurnKind;
+using UserMessageFrom = AgentBridge.Protocol.UserMessageFrom;
 
 // Plays the ACP agent side in memory with the spec's JSON shapes (https://agentclientprotocol.com/protocol/v1/prompt-turn); never a live runtime.
 public sealed class CopilotAcpAdapterTests
@@ -214,6 +216,171 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(adapter.ConfigRefusals, logged.Where(l => !l.StartsWith("acp: read-only", StringComparison.Ordinal))); // #9730 N7a's note is its own test's
         Assert.DoesNotContain(logged, l => l.Contains("SECRET-MARKER", StringComparison.Ordinal));
         Assert.True(await agent.Silent());
+    }
+
+    // N7b (#9730): the launch's Permissions choice is mirrored onto the session's allow_all option before anything else is set, and before the
+    // first prompt: on for allowAll, off for Ask (a loaded session can carry on from before, which no spawn flag resets).
+    [Fact]
+    public async Task An_allow_all_launch_turns_allow_all_on_first()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { AllowAll = true, Options = new(Model: "opus") };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("model", "sonnet", "sonnet", "opus"), Option("allow_all", "off", "off", "on"))[1..]);
+        agent.Reply(await Set("allow_all", "on"), Configs(Option("model", "sonnet", "sonnet", "opus"), Option("allow_all", "on", "off", "on")));
+        agent.Reply(await Set("model", "opus"), Configs(Option("model", "opus", "sonnet", "opus"), Option("allow_all", "on", "off", "on")));
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal("sess_1", adapter.SessionId);
+        Assert.Empty(adapter.ConfigRefusals);
+    }
+
+    [Fact]
+    public async Task An_ask_launch_of_a_loaded_session_turns_allow_all_off_before_any_prompt()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1") { AllowAll = false };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        agent.Reply(await agent.Next(), Configs(Option("allow_all", "true", "false", "true")));
+        agent.Reply(await Set("allow_all", "false"), Configs(Option("allow_all", "false", "false", "true")));
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal("sess_1", adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
+
+    // A refused or unanswered set fails the launch: no session is reported and nothing is prompted. An Ask launch whose allow_all has no off value
+    // fails without a set; never widened, never left as it was.
+    [Theory]
+    [InlineData(true, "refused")]
+    [InlineData(false, "refused")]
+    [InlineData(false, "no-off")]
+    [InlineData(false, "timeout")]
+    public async Task A_launch_whose_allow_all_cannot_be_matched_fails_before_any_prompt(bool allowAll, string how)
+    {
+        var time = new Stepped();
+        adapter = new(new AcpClient(agent), @"C:\work", time: time) { AllowAll = allowAll, ConfigureWithin = TimeSpan.FromHours(1) };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        var values = how == "no-off" ? new[] { "on" } : ["off", "on"];
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("allow_all", allowAll ? "off" : "on", values))[1..]);
+        if (how == "refused")
+        {
+            var id = (await Set("allow_all", allowAll ? "on" : "off")).GetProperty("id").GetInt64();
+            agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"no"}""" + "}");
+        }
+        if (how == "timeout")
+        {
+            await Set("allow_all", "off");
+            time.Advance(TimeSpan.FromHours(1));
+        }
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
+
+    // #9783 P1: an Ask launch is named only if its latest allow_all, read when the session is published, is off: a set answer that still says on,
+    // a later set's answer that says on, or a config_option_update after the last answer that restores on, fails the launch, new or loaded.
+    [Theory]
+    [InlineData("answer")]
+    [InlineData("load")]
+    [InlineData("model")]
+    [InlineData("update")]
+    public async Task An_ask_launch_whose_allow_all_is_on_when_published_fails_before_any_prompt(string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: how == "load" ? "sess_1" : null) { AllowAll = false, Options = how is "model" or "update" ? new(Model: "opus") : null };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var options = Configs(Option("model", "sonnet", "sonnet", "opus"), Option("allow_all", "on", "off", "on"));
+        agent.Reply(await agent.Next(), how == "load" ? options : """{"sessionId":"sess_1",""" + options[1..]);
+        var stillOn = how is "answer" or "load";
+        agent.Reply(await Set("allow_all", "off"), Configs(Option("model", "sonnet", "sonnet", "opus"), Option("allow_all", stillOn ? "on" : "off", "off", "on")));
+        if (how == "model") { agent.Reply(await Set("model", "opus"), Configs(Option("model", "opus", "sonnet", "opus"), Option("allow_all", "on", "off", "on"))); }
+        if (how == "update")
+        {
+            var set = await Set("model", "opus");
+            held.Open.Reset();
+            agent.Reply(set, Configs(Option("model", "opus", "sonnet", "opus"), Option("allow_all", "off", "off", "on")));
+            agent.Say(ConfigUpdate(Option("model", "opus", "sonnet", "opus") + "," + Option("allow_all", "on", "off", "on")));
+            await Handled();
+            held.Open.Set();
+        }
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
+
+    // #9783 P1 (Q25 m931): allow_all absent when the launch is configured but advertised on before the session is named, by a later set's answer
+    // or a config_option_update after the last answer, fails an Ask launch too, new or loaded: the latest advertised value decides, not the first.
+    [Theory]
+    [InlineData(false, "answer")]
+    [InlineData(false, "update")]
+    [InlineData(true, "answer")]
+    [InlineData(true, "update")]
+    public async Task An_ask_launch_whose_allow_all_appears_on_after_being_absent_fails_before_any_prompt(bool load, string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: load ? "sess_1" : null) { AllowAll = false, Options = new(Model: "opus") };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var options = Configs(Option("model", "sonnet", "sonnet", "opus"));
+        agent.Reply(await agent.Next(), load ? options : """{"sessionId":"sess_1",""" + options[1..]);
+        var set = await Set("model", "opus");
+        held.Open.Reset();
+        var answer = Option("model", "opus", "sonnet", "opus");
+        agent.Reply(set, Configs(how == "answer" ? [answer, Option("allow_all", "on", "off", "on")] : [answer]));
+        if (how == "update") { agent.Say(ConfigUpdate(answer + "," + Option("allow_all", "on", "off", "on"))); }
+        await Handled();
+        held.Open.Set();
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
+
+    // #9783 CCR: allow_all absent when configured, advertised on, then withdrawn before the session is named: it was once on and nothing
+    // says it is off now, so an Ask launch fails too, new or loaded. Only an allow_all never advertised keeps the spawn flag alone.
+    [Theory]
+    [InlineData(false, "answer")]
+    [InlineData(false, "update")]
+    [InlineData(true, "answer")]
+    [InlineData(true, "update")]
+    public async Task An_ask_launch_whose_allow_all_was_advertised_on_and_then_withdrawn_fails_before_any_prompt(bool load, string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: load ? "sess_1" : null) { AllowAll = false, Options = new(Model: "opus") };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var options = Configs(Option("model", "sonnet", "sonnet", "opus"));
+        agent.Reply(await agent.Next(), load ? options : """{"sessionId":"sess_1",""" + options[1..]);
+        var set = await Set("model", "opus");
+        held.Open.Reset();
+        var answer = Option("model", "opus", "sonnet", "opus");
+        agent.Reply(set, Configs(how == "answer" ? [answer, Option("allow_all", "on", "off", "on")] : [answer]));
+        if (how == "update") { agent.Say(ConfigUpdate(answer + "," + Option("allow_all", "on", "off", "on"))); }
+        agent.Say(ConfigUpdate(answer)); // withdrawn
+        await Handled();
+        held.Open.Set();
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
+    // A runtime that does not advertise allow_all keeps the spawn flag alone (AcpPermissions: an Ask spawn carries no allow flag, and one that
+    // would is refused before it starts), so approvals stay as the spawn set them; that is logged, and the launch goes on (Eng m912).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_runtime_without_allow_all_keeps_the_spawn_flag_and_says_so(bool allowAll)
+    {
+        var logged = new List<string>();
+        adapter = new(new AcpClient(agent), @"C:\work") { AllowAll = allowAll, Log = logged.Add };
+        await Ready();
+        Assert.Equal("sess_1", adapter.SessionId);
+        // N7a's initialize fact comes first: Ready's runtime does not echo the read-only shell opt-in.
+        Assert.Equal(["acp: read-only shell commands will each ask for permission (approveReadOnlyShellCommands: absent)",
+            $"allow_all={(allowAll ? "on" : "off")}: acp:config-not-offered"], logged);
     }
 
     // #9322: a mode the runtime does not offer is not run in another: the session is never named and the options after it are not sent.
@@ -1444,7 +1611,7 @@ public sealed class CopilotAcpAdapterTests
         adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
         var prompt = await Working("/every 1h report");
         Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
-        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
+        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","selfPaced":true}"""); // self-paced without the recurring flag is still recurring
         Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
         Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
         Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
@@ -1463,6 +1630,39 @@ public sealed class CopilotAcpAdapterTests
         }
     }
 
+    // #8288 row 1 (N1c): a loaded session's schedules are re-armed by keeper prompts, which go ahead of held mail and behind each other.
+    [Fact]
+    public async Task Keeper_prompts_go_ahead_of_held_mail_in_their_own_order()
+    {
+        Assert.Equal("acp:not-negotiated", adapter.Arm("/every 1h report"));
+        var prompt = await Working("mine");
+        var mail = adapter.SendAsync(Env("mail"), default);
+        Assert.Null(adapter.Arm("/every 1h report"));
+        Assert.Null(adapter.Arm("/after 5m tidy"));
+        Assert.True(await agent.Silent() && !mail.IsCompleted);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/after 5m tidy"), """{"stopReason":"end_turn"}""");
+        await Prompted("mail");
+        Assert.Equal(Outcome.Admitted, (await mail.WaitAsync(HangGuard)).Outcome);
+    }
+    // #9337 (r5013162729): nothing is steered while a keeper prompt is held (it would get ahead of the re-arm) or running (it would land in it).
+    [Fact]
+    public async Task Nothing_is_steered_while_a_keeper_prompt_is_held_or_running()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        Assert.Null(adapter.Arm("/every 1h report"));
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        var keeper = await Prompted("/every 1h report");
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        agent.Reply(keeper, """{"stopReason":"end_turn"}""");
+        await Prompted("now");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+    }
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {
@@ -1517,6 +1717,54 @@ public sealed class CopilotAcpAdapterTests
         Assert.All(await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Take(4).ToListAsync().AsTask().WaitAsync(HangGuard),
             e => Assert.True(e.TurnId is null && e.OperationId is null));
     }
+
+    // #9148: the keeper's end-if-between is decided under the gate that sends prompts. A turn that opened after the host last read the
+    // session idle (here a schedule firing) is never cut: the answer is turn-open and the turn runs to its end. Once the session is idle the
+    // gate closes, and no later prompt goes.
+    [Fact]
+    public async Task End_if_between_never_closes_on_an_open_or_starting_turn_and_once_closed_sends_no_prompt()
+    {
+        var fired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        adapter.Scheduled += n => { if (n.Fired) { fired.TrySetResult(); } };
+        var prompt = await Working("mine");
+        Assert.False(adapter.TryCloseBetweenTurns(out var open));
+        Assert.Equal("acp-turn-1", open);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Runtime("session.idle");
+        Runtime("user.message", """{"content":"report","source":"schedule-1"}""");
+        await fired.Task.WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open)); // the runtime said a turn is coming before it started it
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open));
+        Assert.Equal("acp-run-1", open);
+        Runtime("assistant.idle");
+        Assert.Equal("turn-end:idle", (await adapter.SubscribeAsync(0, default).FirstAsync(e => e.TurnId == "acp-run-1" && e.Kind.StartsWith("turn-end:"))
+            .AsTask().WaitAsync(HangGuard)).Kind);
+        Assert.False(adapter.TryCloseBetweenTurns(out open)); // background work until the session is idle
+        Runtime("session.idle");
+        await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard);
+        Assert.True(adapter.TryCloseBetweenTurns(out open));
+        Assert.Null(open);
+        var after = adapter.SendAsync(Env("after"), default);
+        Assert.True(await agent.Silent() && !after.IsCompleted);
+        Assert.True(adapter.TryCloseBetweenTurns(out _));
+    }
+
+    // #9796 review: with no session yet, or after the transport is lost, whether a turn runs is unknown, so the keeper never closes.
+    [Fact]
+    public async Task End_if_between_refuses_before_the_session_is_known_and_after_the_transport_is_lost()
+    {
+        Assert.False(adapter.TryCloseBetweenTurns(out var open));
+        Assert.Null(open);
+        await Ready();
+        agent.Close();
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "unknown").AsTask().WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open));
+        Assert.Null(open);
+    }
+
     async Task RuntimeTurn(int nth)
     {
         Runtime("assistant.turn_start", """{"turnId":"0"}""");
@@ -1597,6 +1845,20 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start", "turn-end:end_turn", "turn-start"], await Events(6));
         Assert.Equal((Outcome.Evidence, S.Processed, "acp-turn-1"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var r ? (r.Outcome, r.State, r.NativeId) : default);
         Assert.Null(adapter.Fault);
+    }
+    // #8305 (Arm): a keeper prompt goes ahead of held mail waiting to go again after an error answer, not behind it.
+    [Fact]
+    public async Task A_keeper_prompt_goes_ahead_of_a_prompt_backing_off()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        Fail(await Prompted("first"));
+        var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+        Assert.Null(adapter.Arm("/every 1h report"));
+        backoff.SetResult();
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("first"), """{"stopReason":"end_turn"}""");
     }
     [Fact]
     public async Task Error_answers_in_a_row_fault_the_session_under_fixed_log_codes_and_a_normal_turn_end_recovers_it()
@@ -1808,6 +2070,8 @@ public sealed class CopilotAcpAdapterTests
         (await clock.Pending(TimeSpan.FromSeconds(2))).SetResult();
         var again = await Prompted("first");
         Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-resending"), await during!.WaitAsync(HangGuard) is var d ? (d.Outcome, d.Reason) : default);
+        // The written line reaches the agent before the adapter marks it sent; its turn-start shows the write is over (#9477).
+        Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start"], await Events(4));
         var cancel = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
         Assert.Equal("session/cancel", (await agent.Next()).GetProperty("method").GetString());
         agent.Reply(again, """{"stopReason":"cancelled"}""");
@@ -2162,5 +2426,17 @@ public sealed class CopilotAcpAdapterTests
             }
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    [Theory]
+    [InlineData("system", TurnKind.Notification, UserMessageFrom.Notification)]
+    [InlineData("agent-1234", TurnKind.User, UserMessageFrom.Agent)]
+    [InlineData("user", TurnKind.User, null)]
+    [InlineData("schedule-daily", TurnKind.Scheduled, null)]
+    [InlineData(null, TurnKind.Scheduled, null)]
+    [InlineData("webhook", TurnKind.User, UserMessageFrom.Other)]
+    public void A_runtime_turn_is_attributed_by_its_source(string? source, TurnKind kind, UserMessageFrom? from)
+    {
+        Assert.Equal((kind, from), CopilotAcpAdapter.RuntimeSender(source));
     }
 }
