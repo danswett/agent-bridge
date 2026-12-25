@@ -199,7 +199,9 @@ internal sealed class MailboxReader
 
     // Exactly the stored page text (`last`: the newest page with messages) while the journal is certain and every message is
     // still mailboxed or read and passes Frame (SameOffer stays true after a drop, whose blob is kept); commits nothing.
-    internal InboxReply Replay(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) => Find(bound, token) is { } p &&
+    // Replay and commit need the session's id (#6669 resolves only): an id-less one would skip the CLI's ingest lock.
+    internal InboxReply Replay(string? session, ProcessAncestry caller, string token) => session is null ? Refuse("request", "session=none")
+        : Locked(session, caller, (bound, _) => Find(bound, token) is { } p &&
         !journal.Uncertain && journal.Mailbox(bound.Id).Count(e => p.Ids.Contains(e.Id) && e.State is "mailboxed" or "read" && Fenced(e, bound) is not null) == p.Ids.Length
             ? p.Reply : Refuse("page", $"session={bound.Id}"));
 
@@ -208,7 +210,8 @@ internal sealed class MailboxReader
     // only the part after the last one acked, so a reused or older token for it changes nothing; a whole-message page
     // served before the message's split was fixed acks nothing for it, and its parts are served next. A part page's
     // evidence never rebuilds (Durable frames whole messages), so after a restart it is refused, never changed.
-    internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
+    internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => session is null ? Refuse("request", "session=none")
+        : Locked(session, caller, (bound, _) =>
     {
         if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
         var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {journal.PageHash(page.Plain ?? page.Reply.Text!)}";
@@ -315,7 +318,8 @@ internal sealed class MailboxReader
         if (Self() is not { User: { } user, Level: { } level }) { return "ancestry-unreadable"; }
         foreach (var p in caller.Processes)
         {
-            if (p.User is null || p.Level is null) { return "ancestry-unreadable"; }
+            // A step with no start time cannot be ordered against its parent, so a reused pid could stand in it.
+            if (p.User is null || p.Level is null || p.StartedAt is null) { return "ancestry-unreadable"; }
             if (p.User != user || p.Level != level) { return "ancestry-foreign"; }
             if (p.Id == bound.Process.Id) { return null; }
         }

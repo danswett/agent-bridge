@@ -108,6 +108,8 @@ public sealed class MailboxReaderTests : IDisposable
             (Chain(Own(900, "pwsh.exe"), new PeerProcess(42, started, "node.exe") { User = "S-1-5-21-1" }), "ancestry-unreadable"),
             (Chain(Own(900, "pwsh.exe"), Own(42, "a"), Own(43, "b")), "ancestry-ambiguous"),
             (Chain(Own(900, "pwsh.exe")), "ancestry-unreadable"),
+            // A step with no start time cannot be ordered against its parent, so it may be a reused pid (mailbox-unrung-wake.md).
+            (Chain(new PeerProcess(900, null, "pwsh.exe") { User = "S-1-5-21-1", Level = 8192 }, Own(42, "node.exe")), "ancestry-unreadable"),
         ];
         foreach (var (caller, reason) in refused) { Assert.Equal(new InboxReply(Refused: reason), self.Read(null, caller)); }
         Assert.Equal(["mailboxed"], States());
@@ -137,6 +139,11 @@ public sealed class MailboxReaderTests : IDisposable
         var page = self.Read("s1", chain);
         Assert.Contains("secret words", page.Text);
         Assert.Null(page.Session);
+        // Replay and commit only resolve-by-id: an id-less one would skip the ingest lock, so it is refused before any bind.
+        Assert.Equal(new InboxReply(Refused: "request"), self.Replay(null, chain, "last"));
+        Assert.Equal(new InboxReply(Refused: "request"), self.Replay(null, chain, page.Page!));
+        Assert.Equal(new InboxReply(Refused: "request"), self.Commit(null, chain, page.Page!));
+        Assert.Equal(["mailboxed"], States());
     }
 
     [Fact]
