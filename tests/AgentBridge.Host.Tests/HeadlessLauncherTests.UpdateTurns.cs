@@ -56,9 +56,10 @@ public sealed partial class HeadlessLauncherTests
         Assert.Contains(lines, l => l.StartsWith("not stopping for the update yet: headless session", StringComparison.Ordinal));
     }
 
-    // Q2, #9043: an unattended bounded wait (AutoTurnWait) still refuses past its bound: TurnsBusyException, holds given back, none ended.
+    // Q2, #9043: an unattended bounded wait (AutoTurnWait) still refuses past its bound: TurnsBusyException, none ended; the idle hold is kept
+    // for the retry (CarryHolds, #8864), which adopts it.
     [Fact]
-    public async Task An_unattended_bounded_wait_refuses_past_its_bound_and_gives_every_hold_back()
+    public async Task An_unattended_bounded_wait_refuses_past_its_bound_and_keeps_its_holds_for_the_retry()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
@@ -71,7 +72,7 @@ public sealed partial class HeadlessLauncherTests
         Assert.Equal(1, busy.Busy);
         Assert.Empty(working.Channel.Sent);
         Assert.Empty(idle.Channel.Sent);
-        Assert.Equal((true, true), (Store()!.Launch(working.Key)!.Registered, Store()!.Launch(idle.Key)!.Registered));
+        Assert.Equal((true, true), (Store()!.Launch(working.Key)!.Registered, Store()!.Launch(idle.Key)!.Suspended));
         Assert.Empty(headless.Suspended());
         Assert.NotNull(await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)));
         StillTheKeepersClaim(working.Op!.Value);

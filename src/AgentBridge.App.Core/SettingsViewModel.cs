@@ -20,6 +20,8 @@ public interface IUpdater
     DateTimeOffset? DiscoveredAt => null;
     string? CheckSource => null;
     int? GitHubRemaining => null;
+    // A newer pre-release the last check passed over while "Include pre-releases" is off (#8409).
+    string? SkippedPrerelease => null;
     DateTimeOffset? GitHubQuotaAt => null;
     // Optional verified snapshot; null is unknown, never evidence that no releases are halted.
     HaltPolicySnapshot? HaltPolicy => null;
@@ -165,7 +167,8 @@ public sealed partial class SettingsViewModel : Observable
         LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
             + (Status?.PathWarning is { } warning ? $" - {warning}" : "")
             + (Status?.SenderCustody is { } custody ? $" - {custody}" : "")
-            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : ""),
+            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : "")
+            + (Status?.AgentsConfig is { } agents ? $" - {agents}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
@@ -300,7 +303,19 @@ public sealed partial class SettingsViewModel : Observable
         : $"Checked at {report.CheckedAt.ToLocalTime():g}. Detection alone does not verify sign-in, hook trust or a new session."
             + (Status.ReadOnly is { } why ? $" This host is read-only: {why}." : "");
 
-    public string AccountText => Status?.Account is { } a ? $"Signed in as {a.Login}" : "Not signed in: this machine's sessions are only in this app";
+    public string AccountText => AccountWords(Status?.Account, clock.GetUtcNow());
+
+    // How long before a sign-in ends the account line says to sign in again (#7608: a sign-in lasts 30 days and a host connected past
+    // its end is refused at its next reconnect).
+    public static readonly TimeSpan SignInEndsWarning = TimeSpan.FromDays(7);
+
+    public static string AccountWords(HostAccount? account, DateTimeOffset now) => account switch
+    {
+        null => "Not signed in: this machine's sessions are only in this app",
+        { ExpiresAt: { } ends } when ends <= now => $"Signed in as {account.Login}, but that sign-in ended on {ends.ToLocalTime():d}: sign in again",
+        { ExpiresAt: { } ends } when ends - now <= SignInEndsWarning => $"Signed in as {account.Login} until {ends.ToLocalTime():g}: sign in again before then to stay connected",
+        _ => $"Signed in as {account.Login}",
+    };
     public string RelayText => Status?.Relay is not { } r ? "" : r.State switch
     {
         RelayState.Connected => $"Connected to {Host(r.Url)}",
@@ -816,7 +831,13 @@ public sealed partial class SettingsViewModel : Observable
     // it fails, for the person to try again, as the banner's is (AutoUpdater.InstallAsync).
     string? Downloaded => updater.InstalledVersion is not null ? updater.Ready : null;
     static string Ready(string version) => AppUpdateViewModel.Ready(version);
-    string UpToDate => $"Up to date ({updater.InstalledVersion}).";
+    // A newer pre-release the check passed over is not "up to date" (#8409).
+    string UpToDate => updater.SkippedPrerelease is { } skipped
+        ? AppUpdateViewModel.SkippedLine(updater.InstalledVersion, skipped)
+        : $"Up to date ({updater.InstalledVersion}).";
+    // The no-update line a check here wrote, and the skipped pre-release it named: Reconcile follows background checks
+    // from it only while the line still says it, never over progress or an error.
+    string? noUpdateSaid, skippedSaid;
     // The app's Restart to update for the release downloaded (AutoUpdater.RestartToUpdateAsync),
     // given the confirmation to ask; unset, Settings stops the host and applies it itself. Null
     // from it: handed to Velopack; AutoUpdater.NotNow: the person chose not to; else why not.
@@ -889,11 +910,13 @@ public sealed partial class SettingsViewModel : Observable
                 updateVersion = null;
                 updateStatus = $"Version {found} is no longer the newest; check for updates again.";
             }
-            // "Up to date" from a check here, under a background download since gone: a newer
-            // release found since is said, never hidden behind it (Copilot, ac778916).
-            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater { Found: { } since } && updateStatus == UpToDate)
+            // "Up to date" (or a skipped pre-release) from a check here, under a background download since gone: a newer
+            // release found since is said, never hidden behind it (Copilot, ac778916); a background check that skipped a
+            // different pre-release since says that instead (#8409). Only while the line still says what the check here did.
+            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater observed && noUpdateSaid is { } wrote && updateStatus == wrote)
             {
-                updateStatus = $"Version {since} has been found since; check for updates again.";
+                if (observed.Found is { } since) { (updateStatus, noUpdateSaid) = ($"Version {since} has been found since; check for updates again.", null); }
+                else if (observed.SkippedPrerelease != skippedSaid) { (updateStatus, skippedSaid) = (UpToDate, observed.SkippedPrerelease); noUpdateSaid = updateStatus; }
             }
             return;
         }
@@ -1170,6 +1193,7 @@ public sealed partial class SettingsViewModel : Observable
         UpdateStatus = updateVersion is not { } v ? UpToDate
             : updater.Ready == v ? Ready(v)
             : $"Version {v} is available.";
+        (noUpdateSaid, skippedSaid) = updateVersion is null ? (updateStatus, updater.SkippedPrerelease) : (null, null);
         readyHere = updateVersion is { } found && updater.Ready == found ? found : null;
         foundAt = at;
         Raise(nameof(UpdateAvailable));
