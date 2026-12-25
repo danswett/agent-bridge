@@ -6,6 +6,8 @@ private actor ControlRelay: RelaySocket {
     enum Behavior: Sendable { case automatic, reversePair, silent, wrongType, refused }
     var behavior: Behavior
     let blobMaximum: Int?
+    /// The seats a seat read answers with; nil when the relay doesn't offer roleSeatsV1.
+    let seats: JSONValue?
     private var incoming: [RelaySocketMessage] = []
     private var waiter: CheckedContinuation<RelaySocketMessage, any Error>?
     private var client = ""
@@ -15,9 +17,10 @@ private actor ControlRelay: RelaySocket {
     private var clientPublicKey = Data()
     let account = RelayAccount(token: "fixture-token", accountId: "fixture-account", login: "fixture")
 
-    init(behavior: Behavior = .automatic, blobMaximum: Int? = 1_048_576) {
+    init(behavior: Behavior = .automatic, blobMaximum: Int? = 1_048_576, seats: JSONValue? = nil) {
         self.behavior = behavior
         self.blobMaximum = blobMaximum
+        self.seats = seats
     }
 
     func send(_ message: RelaySocketMessage) throws {
@@ -34,8 +37,11 @@ private actor ControlRelay: RelaySocket {
             #expect(json["mac"] == .string(RelayWire.hex(mac)))
             var ready: [String: JSONValue] = ["t": .string("ready"), "device": .string(client)]
             ready["blobs"] = blobMaximum.map { .object(["max": .number(Double($0))]) } ?? .null
+            if seats != nil {
+                ready["capabilities"] = .array([.string("relayV2"), .string(RoleSeats.capability)])
+            }
             try push(ready)
-        case "blob-put", "blob-delete", "forget":
+        case "blob-put", "blob-delete", "forget", "seat-read":
             controls.append(json)
             switch behavior {
             case .automatic: try respond(json)
@@ -79,7 +85,8 @@ private actor ControlRelay: RelaySocket {
     }
 
     private func respond(_ control: JSONValue, wrongType: Bool = false, refused: Bool = false) throws {
-        let type = control["t"] == .string("forget") ? "forget-result" : "blob-result"
+        let type = control["t"] == .string("seat-read") ? "seat-result"
+            : control["t"] == .string("forget") ? "forget-result" : "blob-result"
         var value: [String: JSONValue] = ["t": .string(wrongType ? (type == "blob-result" ? "forget-result" : "blob-result") : type), "id": control["id"]!]
         if refused {
             value["error"] = .string("quota")
@@ -87,6 +94,9 @@ private actor ControlRelay: RelaySocket {
         if control["t"] == .string("blob-put") {
             value["blob"] = .string("fixture-ticket")
             value["url"] = .string("https://relay.example/blob")
+        }
+        if control["t"] == .string("seat-read"), !refused {
+            value["seats"] = seats
         }
         try push(value)
     }
@@ -205,6 +215,52 @@ private func controlFixture(_ socket: ControlRelay) -> RelayBridge {
     await socket.setBehavior(.automatic)
     try await relay.forget(machineID: String(repeating: "a", count: 32))
     #expect(await socket.controls.map { $0["t"]?.string } == ["blob-delete", "forget"])
+    #expect(await socket.closed == false)
+    withExtendedLifetime(events) {}
+    await relay.disconnect()
+}
+
+/// 64 active seats, the relay's most (TableRoleSeatStore.MaxSeats): a reply past the 4096-byte control bound.
+private let fullSeats = JSONValue.array((0 ..< 64).map { (index: Int) -> JSONValue in
+    let digits = String(index, radix: 16)
+    let hex = String(repeating: "0", count: 12 - digits.count) + digits
+    return .object(["roleId": .string("00000000-0000-4000-8000-\(hex)"),
+                    "binding": .object(["state": .string("active"),
+                                        "holderSessionId": .string("11111111-0000-4000-8000-\(hex)")])])
+})
+
+@Test func aRelayWithoutRoleSeatsIsNeverAskedForThem() async throws {
+    let socket = ControlRelay()
+    let relay = controlFixture(socket)
+    let events = try await relay.connect()
+    #expect(try await relay.seatRead() == nil)
+    #expect(await socket.controls.isEmpty)
+    withExtendedLifetime(events) {}
+    await relay.disconnect()
+}
+
+@Test func aSeatReadReturnsTheHoldersOfAFullSeatResult() async throws {
+    let socket = ControlRelay(seats: fullSeats)
+    let relay = controlFixture(socket)
+    let events = try await relay.connect()
+    let holders = try #require(try await relay.seatRead())
+    #expect(holders.count == 64)
+    #expect(holders["11111111-0000-4000-8000-00000000003f"] == "00000000-0000-4000-8000-00000000003f")
+    #expect(await socket.controls.map { $0["t"]?.string } == ["seat-read"])
+    #expect(await socket.closed == false)
+    withExtendedLifetime(events) {}
+    await relay.disconnect()
+}
+
+@Test func aRefusedOrUnansweredSeatReadThrowsAndKeepsTheConnection() async throws {
+    let socket = ControlRelay(behavior: .refused, seats: .array([]))
+    let relay = controlFixture(socket)
+    let events = try await relay.connect()
+    await #expect(throws: RelayError.refused("The relay refused this request.")) { try await relay.seatRead() }
+    await socket.setBehavior(.silent)
+    await #expect(throws: RelayError.timeout) { try await relay.seatRead(timeout: .milliseconds(100)) }
+    await socket.setBehavior(.automatic)
+    #expect(try await relay.seatRead() == [:])
     #expect(await socket.closed == false)
     withExtendedLifetime(events) {}
     await relay.disconnect()

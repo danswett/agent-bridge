@@ -124,6 +124,8 @@ public final class SessionOrder {
     /// role's row is the role's, so its successor inherits its place, pin and group. Every public
     /// method takes a row's own key (machine, line feed, session).
     private var holders: [String: String] = [:]
+    /// Each held role shown at the last arrange, to the own key of the row showing it.
+    private var holding: [String: String] = [:]
 
     /// storage: where the order is kept, or nil to keep it only while the app runs. now: the clock
     /// a deletion's tombstone and a row's listing time read.
@@ -213,6 +215,14 @@ public final class SessionOrder {
 
     public func isPinned(_ key: String) -> Bool {
         state.pinned.contains(kept(key))
+    }
+
+    /// The pinned rows' own keys, as pwa/js/session-order.js pinnedKeys: a role's pin is told as its
+    /// holder's row while one is shown, and not at all while none is.
+    public var pinnedKeys: [String] {
+        state.pinned.flatMap { (key: String) -> [String] in
+            key.hasPrefix(RoleSeats.roleHost + "\n") ? holding[key].map { [$0] } ?? [] : [key]
+        }
     }
 
     /// holders: session id to role id, from RoleSeats.holders. Takes effect at the next arrange;
@@ -336,6 +346,8 @@ public final class SessionOrder {
         let rest = entries.filter { !pins.contains(kept($0.key)) }.sorted(by: precedes)
         shownPinned = pinned.map(\.key)
         shownSessions = rest.map(\.key)
+        let held = entries.map { (entry: SessionOrderEntry) -> (String, String) in (kept(entry.key), entry.key) }
+        holding = Dictionary(held.filter { $0.0 != $0.1 }, uniquingKeysWith: { (_: String, last: String) in last })
         return SessionArrangement(pinned: pinned, sessions: rest)
     }
 
@@ -702,7 +714,10 @@ public extension SessionOrder {
                 listingDirty = listingDirty || last != stamp
                 state.groupListed[key] = stamp
                 changed = changed || last == nil
-            } else if let last, stamp - last > 30 * 86_400_000, settled(String(key.prefix { $0 != "\n" })) {
+            } else if let last, stamp - last > 30 * 86_400_000,
+                      key.hasPrefix(RoleSeats.roleHost + "\n") || settled(String(key.prefix { $0 != "\n" }))
+            {
+                // A role has no machine to settle: pwa/js/session-order.js #rememberGroups forgets it by age alone.
                 write(member: true, key, nil)
                 state.groupListed[key] = nil
                 changed = true
