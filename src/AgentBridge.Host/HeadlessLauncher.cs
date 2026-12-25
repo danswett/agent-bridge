@@ -91,6 +91,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
     // False: the prompt could not be held, so the launch is refused before a keeper is started.
     public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
+    // #8288 row 11: a launch with attachments holds them with its first prompt (claimed now, staged into its append); null when held, else
+    // why not, and the launch is refused before a keeper is started. Unset: this host's inbox side takes none, so such a launch is refused.
+    public Func<Guid, string, string, IReadOnlyList<AttachmentRef>, string?>? HoldAttachedFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 
@@ -267,7 +270,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         abandoned.TryRemove(start.Key, out _);
         // #7803: a prompt that was not held (the account signed out under the launch, or as many launches as are kept already wait for
         // their keepers) was only logged, and the launch went on to answer Started for a session that then sat idle with no instructions.
-        if (start.Request.Prompt is { Length: > 0 } prompt && HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer) == false)
+        if (start.Request.Attachments is { Count: > 0 } refs)
+        {
+            var refusal = HoldAttachedFirstPrompt is { } attach ? attach(start.Key, start.Request.Prompt ?? "", start.Peer, refs) : LaunchProtocol.NoHeadlessAttachments("copilot");
+            if (refusal is not null)
+            {
+                pending.TryRemove(new(start.Key, waiting));
+                return new(LaunchOutcome.Refused, refusal);
+            }
+        }
+        else if (start.Request.Prompt is { Length: > 0 } prompt && HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer) == false)
         {
             pending.TryRemove(new(start.Key, waiting));
             return new(LaunchOutcome.Refused, NotHeld);

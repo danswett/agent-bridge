@@ -590,7 +590,8 @@ public sealed class HostInboxDeliveryTests : IDisposable
         var body = InboxPrompt.Decode(inbox.OrCreate()!.Load(launch)!.Fields.Payload.Span)!;
         Assert.Equal("what is this?", body.Text);
         var file = Assert.Single(body.Files);
-        Assert.Equal(("Screen-Shot.png", png), (file.Name, File.ReadAllBytes(file.Path)));
+        Assert.Equal("Screen-Shot.png", file.Name);
+        Assert.Equal(png, File.ReadAllBytes(file.Path));
         Assert.Empty(logged);
     }
 
