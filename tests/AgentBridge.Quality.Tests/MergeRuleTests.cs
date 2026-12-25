@@ -4268,6 +4268,7 @@ public partial class MergeRuleTests
     [InlineData("status", null, null, null, null, null, "independent-review", true)]
     [InlineData("schedule", null, null, null, null, null, null, true)]
     [InlineData("workflow_dispatch", null, null, null, null, null, null, true)]
+    [InlineData("push", null, null, "main", null, null, null, true)]
     [InlineData("pull_request_target", null, null, null, null, null, null, true)]
     [InlineData("check_suite", null, null, "main", null, null, null, false)]
     [InlineData("check_suite", null, null, "topic", null, null, null, true)]
@@ -4321,7 +4322,7 @@ public partial class MergeRuleTests
             github["github.event.check_suite.head_branch"] = branch;
             github["github.event.workflow_run.head_sha"] = eventName == "workflow_run" ? head : null;
             var sweep = eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch"
-                : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
+                : eventName == "push" || eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
             // Scoped admission cancels queued jobs, while the running writer's job guard survives cancellation.

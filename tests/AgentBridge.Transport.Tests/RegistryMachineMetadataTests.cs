@@ -6,13 +6,13 @@ using Xunit;
 namespace AgentBridge.Transport.Tests;
 
 // R2 (#4969): record-level machine metadata rides the session envelope with its own four groups and 512-byte budget.
-// It lands dark: the relay refuses the member until it advertises rosterMetadataMachineV1, so fixtures call the reader.
+// R2h advertises rosterMetadataMachineV1, so the relay admits the member; a group it does not name still refuses the record.
 public sealed class RegistryMachineMetadataTests
 {
     const string At = "2026-12-01T20:00:00Z";
-    const string Machine = $$"""{"o":[[1,"{{At}}","person-claim","untrusted","known"],[2,"{{At}}","host-observed","untrusted","known"]],"identity":[0,{"role":"agents","hostVersion":"0.1.1+abc"}],"load":[1,{"cpuPercent":50,"cores":8,"availableMemoryMiB":8192,"totalMemoryMiB":16384}],"connectivity":[1,{"hostOnline":true,"relayOnline":false,"lastSeen":"2026-12-01T19:59:30Z"}],"counts":[1,{"working":2,"waiting":1,"idle":0,"ending":0,"complete":true}]}""";
+    public const string Machine = $$"""{"o":[[1,"{{At}}","person-claim","untrusted","known"],[2,"{{At}}","host-observed","untrusted","known"]],"identity":[0,{"role":"agents","hostVersion":"0.1.1+abc"}],"load":[1,{"cpuPercent":50,"cores":8,"availableMemoryMiB":8192,"totalMemoryMiB":16384}],"connectivity":[1,{"hostOnline":true,"relayOnline":false,"lastSeen":"2026-12-01T19:59:30Z"}],"counts":[1,{"working":2,"waiting":1,"idle":0,"ending":0,"complete":true}]}""";
 
-    static JsonElement Record(string machine) => JsonDocument.Parse(
+    public static JsonElement Record(string machine) => JsonDocument.Parse(
         $$"""{"v":1,"machine":"machine","epoch":"0123456789abcdef","seq":1,"at":"{{At}}","truncated":false,"sessions":[{"id":"0123456789abcdef","node":"agent_bridge_0123456789abcdef","state":"idle","since":"{{At}}"}],"machineMetadata":{{machine}}}""").RootElement.Clone();
 
     static string? Check(string machine)
@@ -27,11 +27,11 @@ public sealed class RegistryMachineMetadataTests
     }
 
     [Fact]
-    public void Ingress_refuses_machine_metadata_until_the_relay_advertises_it()
+    public void Ingress_admits_advertised_machine_metadata_and_refuses_a_group_it_does_not_name()
     {
-        Assert.False(RosterMachineMetadata.Advertised);
-        Assert.Null(Check(Machine));
-        Assert.Equal("bad-record", RosterFields.Check(Record(Machine), "machine", out _, out _, out _));
+        Assert.True(RosterMachineMetadata.Advertised);
+        Assert.Null(RosterFields.Check(Record(Machine), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(Machine.Insert(Machine.Length - 1, RegistryRoleMetadataTests.Future)), "machine", out _, out _, out _));
     }
 
     [Theory]
@@ -44,7 +44,7 @@ public sealed class RegistryMachineMetadataTests
     public void Machine_metadata_is_retained_losslessly(string machine)
     {
         using var doc = JsonDocument.Parse(machine);
-        Assert.Equal(machine, RosterMachineMetadata.Read(doc.RootElement).GetRawText());
+        Assert.Equal(machine, RosterMachineMetadata.Read(doc.RootElement)?.GetRawText());
     }
 
     [Theory]
