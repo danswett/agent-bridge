@@ -1,4 +1,4 @@
-﻿using AgentBridge.Host;
+using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
@@ -247,6 +247,23 @@ public sealed class HeadlessLauncherTests : IDisposable
         var result = await launching.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal((LaunchOutcome.Failed, HeadlessLauncher.KeeperEnded), (result.Outcome, result.Reason));
         Assert.Equal(1, Volatile.Read(ref ended));
+    }
+
+    // #9757 CCR: Ask runs headless only while the host takes a person's answer to a permission prompt (permissions.remoteApproval),
+    // re-read each time; with it off, or never wired, the launch side treats this path as one that cannot answer.
+    [Fact]
+    public void Answering_permissions_follows_whether_the_host_takes_the_answers()
+    {
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }));
+        Assert.False(headless.AnswersPermissions);
+        var approves = false;
+        headless.ApprovesPermissions = () => approves;
+        Assert.False(headless.AnswersPermissions);
+        approves = true;
+        Assert.True(headless.AnswersPermissions);
+        approves = false;
+        Assert.False(headless.AnswersPermissions);
     }
 
     // F25 #7807: a keeper still unnamed past KeeperGiveUp (a hung ACP negotiation) is ended, by its own identity, and its launch given up once.
