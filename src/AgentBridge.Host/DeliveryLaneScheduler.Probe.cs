@@ -152,9 +152,10 @@ internal sealed partial class DeliveryLaneScheduler
     }
 
     // #9085 S3d-2: a head held only because its target refuses input was never probed, so its reader's first proof must wake it too.
+    // Durable state only (Q25): a restart restores the head without refusedSince, which only a dispatch sets.
     internal bool HeldByRefusal(string session)
     {
-        lock (sync) { return Head(session) is not null && refusedSince.ContainsKey(session); }
+        lock (sync) { return Head(session) is not null && TargetRefusal?.Invoke(session) is not null; }
     }
 
     // The probe's safe point, under a typed handoff's fences: admitted, no pending ring and an idle prompt of the same live Copilot or Claude Code

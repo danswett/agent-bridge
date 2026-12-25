@@ -100,6 +100,28 @@ public sealed partial class MailboxActivationTests
         Assert.Empty(console.Sent); Assert.Empty(journal.Rings(S));
     }
 
+    // #9085 S3d-2 (Q25 second P1): a restart restores the held head with no in-memory refusal mark, so the wake must rest on
+    // the durable head and the target's live refusal; the first proof after the restart still files the backlog.
+    [Fact]
+    public async Task After_a_restart_the_first_reader_proof_of_a_target_refusing_input_wakes_its_restored_backlog()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        refusal = "the session runs as administrator";
+        var (before, beforePump) = Open(reader: false);
+        await Send(before, beforePump, "held words");
+        await beforePump.DisposeAsync(); before.Dispose();
+        var replay = written.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray();
+        var (lane, pump) = Open(reader: false, replay: replay); using var owned = lane; await using var pumping = pump;
+        await pump.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(journal!.Mailbox(S)); Assert.Empty(console.Sent); Assert.Single(journal.PendingRecords(S));
+        var wakes = 0; lane.Offered += _ => wakes++;
+        adverts.Read(First);
+        await pump.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, wakes);
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+        Assert.Empty(console.Sent); Assert.Empty(journal.Rings(S));
+    }
+
     [Theory, InlineData("off"), InlineData("all"), InlineData("fleet")]
     public async Task Unavailable_launch_provenance_neither_breaks_typed_delivery_nor_stops_the_pump(string setting)
     {
