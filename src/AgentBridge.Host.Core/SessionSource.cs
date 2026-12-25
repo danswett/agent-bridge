@@ -879,6 +879,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         accounted.UnionWith(observed.SearchHelpers);
         // #9142: and a helper a session's own Claude process started directly (Claude Code's `rg --ant-search-server`), unless it is a session itself.
         accounted.UnionWith(observed.ClaudeChildOf.Where(c => pids.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
+        // #9142: a Claude this host launched holds nothing while the launch is followed (pid and start, before Until, its session not yet
+        // listed), nor do its direct Claude children; read after observing, as Copilot's. An expired or unknown launch claims nothing.
+        if (agent == AgentKind.Claude && PendingClaudeLaunches?.Invoke() is { Count: > 0 } starting)
+        {
+            var now = _time.GetUtcNow();
+            var launched = observed.Processes.Where(p => p.StartedAt is { } born && starting.Any(l => l.ProcessId == p.Id && l.StartedAt == born
+                && now < l.Until && !sessions.Any(s => s.Id == l.SessionId))).Select(p => p.Id).ToHashSet();
+            accounted.UnionWith(launched);
+            accounted.UnionWith(observed.ClaudeChildOf.Where(c => launched.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
+        }
         // The host's own usage probe is nobody's session (#200), and nor is the `claude auth status`
         // it asks before one, though only when this host started it: a person's own run of it holds
         // as any Claude process does.
