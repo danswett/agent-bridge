@@ -984,7 +984,7 @@ public sealed class SessionService
     }
 
     // #7698 S2: launch.options changed, told to each open channel whose hello offered launch. Announced in hello (LaunchProtocol.Notice)
-    // since every input is followed (#7698 S2b); a client that does not look for it ignores it.
+    // only once the launcher says so (#7698 S3); a client that does not look for it ignores it.
     void TellOptions(int version)
     {
         foreach (var (channel, watch) in helloWatches)

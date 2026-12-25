@@ -584,7 +584,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
 
-    public bool Notices => true;
+    // #7698 S3 turns this on, announcing LaunchProtocol.Notice in hello; until then the notice is sent but not advertised.
+    public bool Notices => false;
 
     public void Watched(int count)
     {
