@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Core.Usage;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -62,6 +63,48 @@ public sealed class CopilotStartupTests
         Assert.Equal([100], asked);
         Assert.Equal(Id, Assert.Single(source.Snapshot()).Id);
         Assert.Equal(100, source.ProcessOf(Id)?.Id);
+    }
+
+    // #9758 N10c: a headless (keeper) Copilot session paces the usage monitor exactly as a typed one does: it arrives once,
+    // opens the busy pace, and asks the collector to release its hold.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_headless_copilot_session_paces_usage_as_a_typed_one_does(bool headless)
+    {
+        using var f = new Fixture();
+        var at = f.Time.GetUtcNow();
+        const string Acp = @"""C:\Users\u\AppData\Local\GitHubCopilotCLI\copilot.exe"" --acp";
+        var listing = new Listing { Processes = [new("copilot", 100, at, headless ? Acp : Cli)] };
+        Fixture.Append(f.CopilotSession(Id, headless ? null : 100), Copilot.User("hello", 1));
+        await using var source = new SessionSource(f.Options(), listing, f.Time);
+        if (headless)
+        {
+            source.HeadlessSessions = runtimes => runtimes.ToDictionary(p => p.Id, _ => Id);
+            source.Headless = id => id == Id;
+        }
+        await source.RefreshAsync();
+        var copilot = new PaceRecorder();
+        await using var monitor = new UsageMonitor([copilot], source, new UsageOptions { CopilotHome = f.CopilotHome, ClaudeHome = f.ClaudeHome, CodexHome = f.CodexHome }, f.Time);
+
+        await monitor.PassAsync();
+        await monitor.PassAsync();
+
+        Assert.Equal(AgentKind.Copilot, Assert.Single(source.Snapshot()).Agent);
+        Assert.Equal([(true, true), (true, true)], copilot.Paced);
+        Assert.Equal((1, 1), (copilot.Arrived, copilot.Opened));
+    }
+
+    sealed class PaceRecorder : IUsageCollector
+    {
+        public List<(bool Open, bool Busy)> Paced { get; } = [];
+        public int Arrived { get; private set; }
+        public int Opened { get; private set; }
+        public AgentKind Agent => AgentKind.Copilot;
+        public Task<AgentUsage?> CollectAsync(CancellationToken cancellationToken = default) => Task.FromResult<AgentUsage?>(null);
+        public void Pace(bool sessionOpen, bool busy) => Paced.Add((sessionOpen, busy));
+        public void SessionArrived() => Arrived++;
+        public bool SessionOpened(DateTimeOffset now) { Opened++; return false; }
     }
 
     [Theory]

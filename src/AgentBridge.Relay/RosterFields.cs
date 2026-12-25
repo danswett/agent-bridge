@@ -27,6 +27,24 @@ public static class RosterFields
     public static bool ReaderHandlesPages(JsonElement hello) => ReaderFlag(hello, "pages");
     // Cut 4 (#6128): a reader that also takes shard-carrier pages is sent them, one frame per page, instead of update-needed.
     public static bool ReaderHandlesShards(JsonElement hello) => ReaderFlag(hello, "pages") && ReaderFlag(hello, "shards");
+    // #8996: the metadata groups a reader takes whole, from hello.registry.metadata. Anything malformed means none; unknown names are ignored.
+    public const int MaxReaderMetadataGroups = 16;
+    public static IReadOnlySet<string> ReaderMetadataGroups(JsonElement hello)
+    {
+        var none = new HashSet<string>(StringComparer.Ordinal);
+        if (hello.ValueKind != JsonValueKind.Object || hello.EnumerateObject().Count(p => p.NameEquals("registry")) != 1
+            || !hello.TryGetProperty("registry", out var caps) || caps.ValueKind != JsonValueKind.Object
+            || caps.EnumerateObject().Count(p => p.NameEquals("metadata")) != 1
+            || !caps.TryGetProperty("metadata", out var list) || list.ValueKind != JsonValueKind.Array
+            || list.GetArrayLength() > MaxReaderMetadataGroups) { return none; }
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var name in list.EnumerateArray())
+        {
+            if (name.ValueKind != JsonValueKind.String || !names.Add(name.GetString()!)) { return none; }
+        }
+        names.IntersectWith(RosterMetadataSignature.Groups);
+        return names;
+    }
     static bool ReaderFlag(JsonElement hello, string flag) => hello.ValueKind == JsonValueKind.Object
         && hello.EnumerateObject().Count(p => p.NameEquals("registry")) == 1
         && hello.TryGetProperty("registry", out var caps) && caps.ValueKind == JsonValueKind.Object
@@ -44,7 +62,7 @@ public static class RosterFields
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages", "view", "groups", "manifest", "shards"];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages", "view", "groups", "manifest", "shards", RosterMachineMetadata.Member, RosterMetadataSignature.Member];
     // Every session member is a field catalog entry (RosterFieldCatalog); a new field is one entry there.
     internal static readonly HashSet<string> SessionMembers = [.. RosterFieldCatalog.Fields.Select(f => f.Name)];
 
@@ -59,6 +77,8 @@ public static class RosterFields
         foreach (var p in record.EnumerateObject())
         {
             if (!RecordMembers.Contains(p.Name) || !seen.Add(p.Name)) { return "bad-record"; }
+            // The machine metadata budget reserves the canonical key width, not an escaped spelling.
+            if (p.NameEquals(RosterMachineMetadata.Member) && (!RosterMachineMetadata.Advertised || !p.ToString().StartsWith($"\"{RosterMachineMetadata.Member}\"", StringComparison.Ordinal))) { return "bad-record"; }
         }
         var shard = seen.Contains("view");
         if (!seen.IsSupersetOf(["v", "machine", "epoch", "seq", "at", "truncated"])
@@ -72,9 +92,13 @@ public static class RosterFields
         if (!TryTime(record.GetProperty("at"), out at)) { return "bad-record"; }
         if (seen.Contains("launch") && !FleetLaunchOffers.Valid(record.GetProperty("launch"))) { return "bad-record"; }
         if (seen.Contains("health") && MachineHealth.Read(record.GetProperty("health")) is null) { return "bad-record"; }
+        if (seen.Contains(RosterMachineMetadata.Member) && !MachineMetadataOk(record.GetProperty(RosterMachineMetadata.Member))) { return "bad-record"; }
         var truncated = record.GetProperty("truncated");
         if (truncated.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
-        if (seen.Contains("sig") && (!Is(record.GetProperty("sig"), JsonValueKind.String) || record.GetProperty("sig").GetString() is not { Length: > 0 and <= 256 } sig || !sig.All(IsBase64Url))) { return "bad-record"; }
+        if (seen.Contains("sig") && !SignatureOk(record.GetProperty("sig"))) { return "bad-record"; }
+        // #8996: signed metadata carries `msig` over the whole record and `sig` over its base; unsigned metadata carries neither.
+        if (seen.Contains("sig") && (seen.Contains(RosterMetadataSignature.Member) != RosterMetadataSignature.Carries(record))
+            || seen.Contains(RosterMetadataSignature.Member) && (!seen.Contains("sig") || !SignatureOk(record.GetProperty(RosterMetadataSignature.Member)))) { return "bad-record"; }
         // Page and set size sit inside the signed record, so a reader can prove which revision's set a page belongs to.
         if (seen.Contains("page") != seen.Contains("pages")) { return "bad-record"; }
         if (seen.Contains("pages") && (!Int(record.GetProperty("page"), out var page) || !Int(record.GetProperty("pages"), out var pages)
@@ -89,6 +113,16 @@ public static class RosterFields
             if (!SessionOk(s)) { return "bad-record"; }
         }
         return null;
+    }
+
+    static bool SignatureOk(JsonElement sig) =>
+        Is(sig, JsonValueKind.String) && sig.GetString() is { Length: > 0 and <= 256 } s && s.All(IsBase64Url);
+
+    static bool MachineMetadataOk(JsonElement m)
+    {
+        try { RosterMachineMetadata.Read(m); return true; }
+        catch (InvalidDataException) { return false; }
+        catch (InvalidOperationException) { return false; }
     }
 
     static bool SessionOk(JsonElement s)

@@ -189,8 +189,12 @@ internal sealed class SessionState
     readonly Queue<string> askedOrder = new();
     public bool Knows(string id) => askedIds.Contains(id);
 
+    // Whether the line being applied carried no time (its asks' AskedAt is then when it was read).
+    public bool Undated { get; set; }
+
     public void Ask(Question question)
     {
+        if (Undated) { question = question with { AskedAtGuessed = true }; }
         if (askedIds.Add(question.Id))
         {
             askedOrder.Enqueue(question.Id);

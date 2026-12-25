@@ -148,7 +148,10 @@ public sealed class RosterVerifier(string account, string generation, Func<TimeS
         return results;
     }
 
-    Offered OfferOne(Entry e)
+    // The caller's byte cap can keep a validated entry aside; only EvidenceFor may admit it.
+    public Offered OfferCandidate(Entry entry) => OfferOne(entry, storageCap: true);
+
+    Offered OfferOne(Entry e, bool storageCap = false)
     {
         if (_g.Find(e.Hash) is { } known)
         {
@@ -179,6 +182,7 @@ public sealed class RosterVerifier(string account, string generation, Func<TimeS
         var candidateParent = parents.Any(p => _candidate[p]);
         var overCap = reason is Invalid.Cap or Invalid.Budget;
         if (reason is not null && !overCap) { return new(e.Hash, Verdict.Refused, reason); }
+        if (storageCap) { reason ??= Invalid.Cap; overCap = true; }
 
         if (overCap || candidateParent)
         {

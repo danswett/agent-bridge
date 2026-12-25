@@ -34,6 +34,8 @@ public sealed class HostControlOptions
     // for the app's Settings. Null where nothing says.
     public Func<string?, SignInDevices>? SignInDevices { get; init; }
     public Func<Uri?> Relay { get; init; } = () => null;
+    // The relay a sign-in naming this one goes to: a release host's is always the one relay.
+    public Func<Uri, Uri> RelayFor { get; init; } = relay => relay;
     public Func<string?> AgentHaBridge { get; init; } = () => null;
     // What Home Assistant's refusals of this machine say now (HaAuthGuard.Problem), or null.
     public Func<string?> HomeAssistant { get; init; } = () => null;
@@ -223,7 +225,8 @@ public sealed class HostControl
 
     HostStatus StatusLocked(bool fresh = false)
     {
-        var now = Configured();
+        var (loaded, _) = HostSettings.Load(options.Folder);
+        var now = Settings(loaded, HostConfigFile.ReadName(options.Folder), options.Folder);
         return new HostStatus
         {
             Version = options.Version,
@@ -250,6 +253,8 @@ public sealed class HostControl
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
             InboxStore = options.InboxStore(),
+            AgentsConfig = loaded.AgentsProblems.Count == 0 ? null
+                : $"agents config has a problem: {string.Join("; ", loaded.AgentsProblems)}; run agent-bridge-host config show",
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
@@ -400,11 +405,15 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
-                return new ChannelReply(new { stopping = true }, _ =>
+                return new ChannelReply(new { stopping = true }, async _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
                     if (replacement) { options.PrepareReplacement?.Invoke(); }
-                    options.Stop(); return Task.CompletedTask;
+                    else if (options.Lifecycle is { } lifecycle && !await lifecycle.AnnounceStopAsync())
+                    {
+                        log("stopping without the relay hearing it: the stop announce was not accepted");
+                    }
+                    options.Stop();
                 }, RunsIfUnsent: true);
             case HostOps.Restart:
                 log("restarting: asked by the app");
@@ -576,7 +585,7 @@ public sealed class HostControl
     async Task<SignInStatus> SignInAsync(SignInRequest request)
     {
         if (options.LocalOnly) { throw new InvalidOperationException("this host was started with --local-only and does not use the relay"); }
-        var relayUri = request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL");
+        var relayUri = options.RelayFor(request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL"));
         CancellationTokenSource stop;
         int attempt;
         lock (gate)
