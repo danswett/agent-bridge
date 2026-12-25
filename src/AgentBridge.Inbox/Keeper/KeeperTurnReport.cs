@@ -29,7 +29,10 @@ public static class KeeperTurnReport
     public static IReadOnlyList<string>? Commands(IEnumerable<string> listed) =>
         listed.Where(Listed).Distinct(StringComparer.Ordinal).Take(MaxCommands).ToList() is { Count: > 0 } kept ? kept : null;
 
-    public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null, IReadOnlyList<string>? commands = null)
+    public const int MaxBackgroundWork = 10_000;
+
+    public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null, IReadOnlyList<string>? commands = null,
+        int? backgroundWork = null)
     {
         var data = new JsonObject
         {
@@ -73,6 +76,10 @@ public static class KeeperTurnReport
     public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<object?> channel,
         Func<KeeperTurn?, KeeperUsage?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
         RunAsync(turn, usage, () => null, channel, (t, u, _, c) => send(t, u, c), clock, log, every, ct);
+
+    public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<int?> background,
+        Func<object?> channel, Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, int?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock,
+        Action<string> log, TimeSpan every, CancellationToken ct) => Task.CompletedTask;
 
     // The usage and commands sent are the ones read for the decision, so a change is never lost between them.
     public static async Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<object?> channel,

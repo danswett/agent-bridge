@@ -129,6 +129,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     }
 
     // N2b: a session's slash commands from its keeper's fresh report; null when unknown, with no keeper connected or once stale.
+    public int? BackgroundOf(string session, DateTimeOffset now) => -1;
+
     public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;
 
