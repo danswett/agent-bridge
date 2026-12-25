@@ -73,6 +73,18 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Null((await Launcher(Config(), headless: new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }, headlessOn: () => true).OptionsAsync()).Headless);
     }
 
+    // L1b: with the Headless tick offered, the options say false only while the person turned agents.headless.forms off; absent means on.
+    [Fact]
+    public async Task Launch_options_say_headless_forms_are_off_only_beside_an_offered_headless_tick()
+    {
+        var off = await Launcher(Config(), headless: new Taken(), headlessOn: () => true, headlessFormsOn: () => false).OptionsAsync();
+        Assert.Equal((true, false), (off.Headless, off.HeadlessForms));
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => true, headlessFormsOn: () => true).OptionsAsync()).HeadlessForms);
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync()).HeadlessForms);
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false, headlessFormsOn: () => false).OptionsAsync()).HeadlessForms);
+        Assert.Contains("\"headlessForms\":false", System.Text.Json.JsonSerializer.Serialize(off, ProtocolJson.Options));
+    }
+
     [Fact]
     public async Task A_headless_request_the_account_check_refuses_reaches_nothing()
     {
@@ -568,6 +580,24 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
         Assert.Empty(steps);
         Assert.False(launcher.LaunchedSession(Session, source.ProcessOf(Session)));
+    }
+
+    // #6209 review: a headless launch's terminal audit row keeps the process its keeper bound, as a console launch's does, so an
+    // ungranted worker's audit is not left pending and a grant's process exit is tracked.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_headless_launch_through_the_gate_audits_its_bound_process(bool ungranted)
+    {
+        var launcher = Launcher(Config(), headless: new Playing(f));
+        var service = new SessionService(source, new("host-id", machineName, "windows", "0.1.0"), launcher: launcher);
+        var ingress = new GateLaunchIngress("local", "agent", "fixture", null, ungranted ? GateLaunchAudit.Ungranted : Guid.NewGuid().ToString("D"));
+        var profile = Path.Combine(f.Root, "profile");
+
+        var result = await GateLaunchAudit.LaunchAsync(launcher, Request(), ingress.Principal, new AgentAuditLog(profile), ingress,
+            registeredTarget: service.GrantTarget);
+
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        var terminal = Assert.Single(GateAuditProjection.Load(profile).Rows, row => row.Gate?.Phase == "terminal");
+        Assert.Equal(7100, terminal.Gate!.LaunchProcess!.Pid);
     }
 
     // A worker role's MCP narrowing (launch.workerMcp) rides Copilot's command line, which the keeper's ACP runtime does not take yet.

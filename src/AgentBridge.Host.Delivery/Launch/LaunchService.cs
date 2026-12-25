@@ -86,6 +86,7 @@ public interface ISessionLauncher
     bool LaunchedSession(string session, SessionProcess? process) => false;
     // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
+    bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
     // folder-trust question a launched agent is waiting on (trust, or quit).
@@ -128,6 +129,8 @@ public sealed class LaunchServiceOptions
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
     public Func<bool>? HeadlessOn { get; init; }
+    // L1b: the person's agents.headless.forms, read fresh: launch.options says headlessForms false beside an offered Headless tick while it is off.
+    public Func<bool>? HeadlessFormsOn { get; init; }
     // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
     public IInputOwnership? InputOwnership { get; init; }
@@ -307,7 +310,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
-    readonly Dictionary<Guid, Started> registering = [];
+    readonly Dictionary<Guid, Pending> registering = [];
     // A headless launch's session while its RequestRegistered handlers run: the process it registered with (RegisteredLaunch).
     readonly Dictionary<Guid, SessionProcess> headlessRegistering = [];
     // Launches no longer followed whose process still runs with no session, at a question only a person at the
@@ -445,13 +448,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
     {
-        Started? launch;
+        Pending? launch;
         SessionProcess? headlessBound;
         lock (pendingGate) { launch = registering.GetValueOrDefault(request); headlessBound = headlessRegistering.GetValueOrDefault(request); }
         // A headless launch has no console starter: its session is the one its authenticated keeper named, bound to the process it registered with.
         if (headlessBound is not null) { return process == headlessBound && provenance.Matches(request, session, process); }
         return launch is not null && process is { Id: > 0, StartedAt: not null }
-            && starter.Owns(launch, process.Id) == true && provenance.Matches(request, session, process);
+            && starter.Owns(launch.Started, process.Id) == true && provenance.Matches(request, session, process);
+    }
+
+    public bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process)
+    {
+        bool first;
+        lock (pendingGate)
+        {
+            // A headless launch's first observation is the process its keeper bound before registering.
+            first = headlessRegistering.TryGetValue(request, out var bound) ? process == bound
+                : registering.TryGetValue(request, out var launch) && launch.RegisteredProcess == process;
+        }
+        return first && RegisteredLaunch(request, session, process);
     }
 
     // agent-ha-bridge's $script:BridgeResumeCacheLimit: how many of the newest sessions in
@@ -604,6 +619,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
         var defaultAgent = Config.DefaultAgent != "auto" && executables.ContainsKey(Config.DefaultAgent) ? Config.DefaultAgent : agents.FirstOrDefault()?.Id;
         var defaultWorkspace = workspaces.FirstOrDefault(w => w.Label == Config.DefaultWorkspace)?.Label ?? workspaces.FirstOrDefault()?.Label;
+        var headlessOffered = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && await HeadlessAdmitsAsync(options.Headless, ct, budget);
         var result = new LaunchOptions
         {
             Agents = agents,
@@ -613,7 +629,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
-            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && await HeadlessAdmitsAsync(options.Headless, ct, budget) ? true : null,
+            Headless = headlessOffered ? true : null,
+            HeadlessForms = headlessOffered && options.HeadlessFormsOn?.Invoke() == false ? false : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
@@ -1812,9 +1829,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {Short(session)}: {e.Message}"); }
         try { SessionOwned?.Invoke(session, principal); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record could not note session {Short(session)}: {e.Message}"); }
-        auditRegistered?.Invoke(session);
         lock (pendingGate) { headlessRegistering[key] = bound; }
-        try { RequestRegistered?.Invoke(key, session); }
+        try
+        {
+            // Inside the registration scope, so the terminal audit's FirstRegisteredLaunch sees the process the keeper bound.
+            auditRegistered?.Invoke(session);
+            RequestRegistered?.Invoke(key, session);
+        }
         finally { lock (pendingGate) { headlessRegistering.Remove(key); } }
         var started = new LaunchResult(LaunchOutcome.Started) { Session = session, Launched = launched };
         PublishStatus(principal, key, "started", started);
@@ -2858,6 +2879,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (launchedOn.ContainsKey(s.Id)) { continue; }
                 launchedOn[s.Id] = p.Started;
                 p.Bound = s.Id;
+                // Keep Candidate's accepted observation, including null, before Noted reads discovery again.
+                p.RegisteredProcess = process;
+                p.RegistrationObserved = true;
             }
             return s.Id;
         }
@@ -3050,8 +3074,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             Noted(p, id);
-            Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));
+            WithRegistration(p, () =>
+            {
+                Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
+                RequestRegistered?.Invoke(p.Key, id);
+            });
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {
@@ -3073,7 +3100,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     void WithRegistration(Pending p, Action notify)
     {
-        lock (pendingGate) { registering[p.Key] = p.Started; }
+        lock (pendingGate) { registering[p.Key] = p; }
         try { notify(); }
         finally { lock (pendingGate) { registering.Remove(p.Key); } }
     }
@@ -3084,6 +3111,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     void Noted(Pending p, string id)
     {
         var process = source.ProcessOf(id);
+        // Grant evidence keeps the first observation, even null; ordinary provenance still refines.
+        lock (pendingGate)
+        {
+            if (!p.RegistrationObserved)
+            {
+                p.RegisteredProcess = process;
+                p.RegistrationObserved = true;
+            }
+        }
         if (process is { StartedAt: not null })
         {
             try { provenance.Bound(p.Key, id, process); }
@@ -3505,6 +3541,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public volatile string? LiveId;
         // The session the restore record was told of (#780).
         public string? NotedId;
+        public bool RegistrationObserved;
+        public SessionProcess? RegisteredProcess;
         public volatile string? Declined;
         // A launcher that registers before its window is ready: whether the last look found it
         // ready, when its session registered, whether its launch has already answered for a

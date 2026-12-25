@@ -133,7 +133,7 @@ public static class ClaudePlanner
     // Claude records a multi-select as its labels joined by ", ". When a label holds a comma
     // or two labels read the same, different selections can join to one string ("A", "B"
     // and "A, B"), and the record cannot say which was ticked.
-    static bool Joinable(ClaudeField field) =>
+    internal static bool Joinable(ClaudeField field) =>
         field.Options.Any(o => o.Contains(',', StringComparison.Ordinal))
         || field.Options.Select(InjectableText.Flatten).Distinct(StringComparer.Ordinal).Count() != field.Options.Count;
 

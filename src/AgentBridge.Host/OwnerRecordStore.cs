@@ -41,6 +41,10 @@ public sealed class OwnerRecordStore(string folder, P256KeyPair key, Action<stri
         lock (gate) { return ReadFile(FileOf(session), session) is { } record && record.LaunchedAt == launchedAt ? record : null; }
     }
 
+    // The session watch's owner (#6584): the trusted agent that launched this exact process, while its record is open.
+    public string? OwnerOf(string session, DateTimeOffset launchedAt) =>
+        Read(session, launchedAt) is { EndedAt: null } r ? $"agent:{r.LauncherDevice}/{r.LauncherSession}" : null;
+
     public void Ended(string session, DateTimeOffset launchedAt, DateTimeOffset at)
     {
         lock (gate)

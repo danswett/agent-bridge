@@ -52,6 +52,8 @@ export class SessionListView {
   #selected = null;
   #grab = null;
   #held = false;
+  // The row a mouse or pen is dragging: a redraw waits for the drop, as for a grab (#9544 review).
+  #dragging = null;
   // Drawn once: what comes after is news, and may move.
   #drawn = false;
   #motionRow = null;
@@ -162,6 +164,8 @@ export class SessionListView {
       this.#grab = null;
       this.#say('Move cancelled.');
     }
+    const dragged = this.#dragging;
+    if (dragged && this.moving && this.sessions.list().some((e) => SessionListView.key(e.hostId, e.session.id) === dragged)) { this.#held = true; return; }
     this.#draw();
   }
 
@@ -903,6 +907,7 @@ export class SessionListView {
       drop?.el.classList.add(drop.into ? 'drop-into' : drop.after ? 'drop-after' : 'drop-before');
     };
     const key = this.#keyOf(card);
+    this.#dragging = key;
     const move = (ev) => {
       if (ev.pointerId !== e.pointerId) { return; }
       // Rows are a grid of columns on a wide screen: the row under the pointer, in both directions.
@@ -924,22 +929,30 @@ export class SessionListView {
       document.removeEventListener('pointerup', up);
       document.removeEventListener('pointercancel', cancel);
       document.removeEventListener('keydown', esc, true);
+      win?.removeEventListener('blur', blurred);
       el.classList.remove('dragging');
       const target = drop;
       mark(null);
+      this.#dragging = null;
+      const held = this.#held;
+      this.#held = false;
       if (commit && target?.into) { this.#setGroup(card, target.el.dataset.group); return; }
       if (commit && target && this.order.place(key, target.el.dataset.key, target.after)) {
         this.#moved(el, () => this.render());
         this.#say('Moved');
-      }
+      } else if (held) { this.render(); }
     };
     const up = (ev) => { if (ev.pointerId === e.pointerId) { finish(true); } };
     const cancel = (ev) => { if (ev.pointerId === e.pointerId) { finish(false); } };
     const esc = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } };
+    // Another window taking focus mid-drag sends no pointerup or pointercancel: the drag is put back (#9545 review).
+    const win = this.container.ownerDocument.defaultView;
+    const blurred = () => finish(false);
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up);
     document.addEventListener('pointercancel', cancel);
     document.addEventListener('keydown', esc, true);
+    win?.addEventListener('blur', blurred);
   }
 
   // Grab, move, drop (ui.md §6.1): Space or Enter on the Move button grabs its row, Up and Down
@@ -1264,7 +1277,9 @@ function updateRow(updates, id, name, now, together = false, online = true) {
   let said = updateLine(s, now);
   if (idle) {
     said = s.available ? `Update available \u00b7 ${s.available} (running ${s.current ?? 'an older release'})`
-      : Number.isFinite(Date.parse(s.checkedAt)) ? `Up to date \u00b7 ${s.current ?? 'unknown'}` : 'Not checked yet';
+      : !Number.isFinite(Date.parse(s.checkedAt)) ? 'Not checked yet'
+      : s.skipped ? `Pre-release skipped \u00b7 ${s.skipped} (running ${s.current ?? 'unknown'})`
+      : `Up to date \u00b7 ${s.current ?? 'unknown'}`;
   }
   const checking = s.phase === 'checking';
   if (checking && !s.waiting) { said = 'Checking\u2026'; }
