@@ -58,7 +58,7 @@ private enum P1 {
     }
 }
 
-private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: MemoryAccountKeyStore = MemoryAccountKeyStore()) -> AccountKeyring { AccountKeyring(records: records, device: device, account: P1.account, store: store) }
+private func keyring(_ records: any AccountRecords, _ device: NoiseKeyPair, _ store: MemoryAccountKeyStore = MemoryAccountKeyStore()) -> AccountKeyring { AccountKeyring(records: records, device: device, account: P1.account, store: store) }
 
 @Test func thePWAKeyringVectorsMatchAndOnlyACanonicalManifestForThisAccountReads() throws {
     let manifest = try #require(AccountKeyP1.read(P1.pending, account: P1.account))
@@ -107,14 +107,43 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     #expect(try await keyring(records, NoiseKeyPair(), store).pull() == .waiting)
     let pending = await records.body("manifest/p1").flatMap { AccountKeyP1.read($0, account: P1.account) }?.pending
     #expect(await store.values[name] == nil && pending?.count == 2)
-    #expect(try await keyring(MemoryRecords(refusal: "needs-device-approval"), NoiseKeyPair(), store).pull() == .unavailable("needs-device-approval"))
+    #expect(try await keyring(MemoryRecords(refusal: "unavailable"), NoiseKeyPair(), store).pull() == .unavailable("unavailable"))
     #expect(await store.values.isEmpty)
 }
 
-@Test func aRefusedKeywrapReadIsUnavailableNotWaiting() async throws {
+/// session-order-roaming.md §6: `needs-device-approval` on any record get or put waits, and nothing is written after it.
+@Test func needsDeviceApprovalOnAManifestOrKeywrapReplyWaitsAndKeepsNothing() async throws {
+    let store = MemoryAccountKeyStore()
+    #expect(try await keyring(MemoryRecords(refusal: "needs-device-approval"), NoiseKeyPair(), store).pull() == .waiting)
+    let held = P1.records(served: true)
+    #expect(try await keyring(ApprovalOnly(held, kind: "keywrap"), P1.device(2), store).pull() == .waiting)
+    #expect(try await keyring(ApprovalOnly(MemoryRecords(), kind: "manifest", puts: true), NoiseKeyPair(), store).pull() == .waiting)
+    #expect(await store.values.isEmpty)
+    #expect(try await keyring(held, P1.device(2), store).pull() == P1.ready, "the next pass reads the key")
+}
+
+/// Answers `needs-device-approval` to one kind's gets (or puts) and passes the rest through.
+private struct ApprovalOnly: AccountRecords {
+    let inner: MemoryRecords, kind: String, puts: Bool
+    init(_ inner: MemoryRecords, kind: String, puts: Bool = false) { (self.inner, self.kind, self.puts) = (inner, kind, puts) }
+
+    func recordGet(kind: String, id: String) async -> AccountRecordResult {
+        kind == self.kind && !puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordGet(kind: kind, id: id)
+    }
+
+    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
+        kind == self.kind && puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
+    }
+}
+
+/// session-order-roaming.md §6: a keywrap read held for approval waits ("Waiting for another of your devices"); any other refusal is reported.
+@Test func aKeywrapReadHeldForApprovalWaitsAndOtherRefusalsAreUnavailable() async throws {
     let records = P1.records(served: true), store = MemoryAccountKeyStore()
     await records.refuseKeywraps("needs-device-approval")
-    #expect(try await keyring(records, P1.device(2), store).pull() == .unavailable("needs-device-approval"))
+    #expect(try await keyring(records, P1.device(2), store).pull() == .waiting)
+    #expect(await store.values.isEmpty)
+    await records.refuseKeywraps("unavailable")
+    #expect(try await keyring(records, P1.device(2), store).pull() == .unavailable("unavailable"))
     #expect(await store.values.isEmpty)
     await records.refuseKeywraps(nil)
     #expect(try await keyring(records, P1.device(2), store).pull() == P1.ready)
@@ -144,10 +173,13 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     guard case .ready = try await keyring(records, device).pull() else { Issue.record("the creator could not recover its key"); return }
 }
 
-@Test func aRefusedAskIsUnavailableNotWaiting() async throws {
+/// session-order-roaming.md §6: an ask held for approval waits; any other refusal is reported.
+@Test func anAskHeldForApprovalWaitsAndOtherRefusalsAreUnavailable() async throws {
     let records = P1.records(served: false)
     await records.refuseManifestPuts("needs-device-approval")
-    #expect(try await keyring(records, NoiseKeyPair()).pull() == .unavailable("needs-device-approval"))
+    #expect(try await keyring(records, NoiseKeyPair()).pull() == .waiting)
+    await records.refuseManifestPuts("unavailable")
+    #expect(try await keyring(records, NoiseKeyPair()).pull() == .unavailable("unavailable"))
     await records.refuseManifestPuts(nil)
     #expect(try await keyring(records, NoiseKeyPair()).pull() == .waiting)
 }
