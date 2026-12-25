@@ -195,7 +195,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (inherited is not null && !inherited.Contains(row.Nonce)) { continue; }
             // Ha3Fr: a refresh's replacement is the refresh's to name; an update waits on the refresh, not on it.
             if (inherited is null && refreshing.ContainsKey(request)) { continue; }
-            if (alive is not null && row.Keeper is { } k && Process(k) is { } p && !alive(p))
+            if (gone is not null && row.Keeper is { } k && Process(k) is { } p && gone(p))
             {
                 if (inherited is not null) { GiveUpResume(request, row.Session ?? "", "its keeper exited while loading the resumed session", row.Nonce); }
                 continue;

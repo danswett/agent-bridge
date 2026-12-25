@@ -109,6 +109,21 @@ public sealed partial class InboxStore
         .Where(x => x.Row.GivenUp || x.Row is { Suspended: false, Session: { } session } && OwnerOf(session) != InputOwner.Inbox)
         .Select(x => (Guid?)x.Request).FirstOrDefault();
 
+    // At the cap, prunes the oldest finished row (false when none is), in the caller's transaction.
+    bool MakeRoom()
+    {
+        if (Scalar<long>("SELECT count(*) FROM launches") < MaxLaunches) { return true; }
+        if (Finished() is not { } old) { return false; }
+        // #8306: a pruned ended row still fences late appends (Admit); the memory is bounded like the rows it outlives.
+        if (Launch(old) is { Ended: true, Session: { } gone })
+        {
+            Exec("INSERT OR IGNORE INTO ended VALUES($0, (SELECT coalesce(max(at), 0) + 1 FROM ended))", gone);
+            Exec("DELETE FROM ended WHERE at <= (SELECT max(at) FROM ended) - $0", MaxLaunches);
+        }
+        Exec("DELETE FROM launches WHERE request = $0", old);
+        return true;
+    }
+
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));
 
@@ -122,17 +137,7 @@ public sealed partial class InboxStore
     {
         using var t = Begin();
         if (Scalar<long>("SELECT count(*) FROM launches WHERE request = $0", requestId) > 0) { return "known-request"; }
-        if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
-        {
-            if (Finished() is not { } old) { return "backpressure: launches"; }
-            // #8306: a pruned ended row still fences late appends (Admit); the memory is bounded like the rows it outlives.
-            if (Launch(old) is { Ended: true, Session: { } gone })
-            {
-                Exec("INSERT OR IGNORE INTO ended VALUES($0, (SELECT coalesce(max(at), 0) + 1 FROM ended))", gone);
-                Exec("DELETE FROM ended WHERE at <= (SELECT max(at) FROM ended) - $0", MaxLaunches);
-            }
-            Exec("DELETE FROM launches WHERE request = $0", old);
-        }
+        if (!MakeRoom()) { return "backpressure: launches"; }
         // New custody, like an admission: it leaves the completion headroom above the admission threshold to accepted work (§4).
         if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         Exec("INSERT INTO launches VALUES($0, $1, NULL, $2)", requestId, nonce, clock().UtcTicks);
@@ -327,11 +332,7 @@ public sealed partial class InboxStore
                 if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
             }
             // At the cap, like BeginLaunch: the oldest finished row makes room (never from's, whose session is still inbox-owned).
-            if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
-            {
-                if (Finished() is not { } old) { return "backpressure: launches"; }
-                Exec("DELETE FROM launches WHERE request = $0", old);
-            }
+            if (!MakeRoom()) { return "backpressure: launches"; }
             if (from is null && Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
             if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
             // #8257 review: the session's holders read once more after every store wait, last before the handover commits; a refusal leaves
