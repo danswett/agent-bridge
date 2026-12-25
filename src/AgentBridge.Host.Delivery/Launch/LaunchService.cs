@@ -351,7 +351,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             ended: (session, process) => process.StartedAt is { } at && source.ProcessOf(session) != process && !starter.Running(new Started(process.Id, at)));
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
-        resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
+        resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome);
         var deliveryGate = gate ?? throw new ArgumentNullException(nameof(gate));
         requests = new OutcomeMemory<LaunchResult>(options.Time, options.RememberFor, deliveryGate,
             () => new LaunchResult(LaunchOutcome.Busy, "the host is preparing a departure"));

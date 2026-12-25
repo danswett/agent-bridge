@@ -174,6 +174,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // update replacing the last ("commands" event when it changes). Empty until the agent lists any.
     IReadOnlyList<string> commands = [];
     public IReadOnlyList<string> Commands { get { lock (gate) { return commands; } } }
+    readonly Dictionary<string, IReadOnlyList<string>> earlyCommands = new(StringComparer.Ordinal);
+    IReadOnlyList<string> Listed(JsonElement update) => update.TryGetProperty("availableCommands", out var listed) && listed.ValueKind == JsonValueKind.Array
+        ? [.. listed.EnumerateArray().Select(c => Text(c, "name")?.TrimStart('/')).OfType<string>().Where(n => n.Length > 0).Distinct().Take(capacity)] : [];
+    void ListCommands(IReadOnlyList<string> now) { if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); } }
     // #8288 row 10 (N10a): the session's usage (AcpUsage), null until the runtime reports any. No event says a change: updates come with every
     // model call and would crowd the turn events out of the log, so the keeper reads it when it reports. A malformed report is dropped, and
     // the first one logged ("acp:usage-malformed").
@@ -356,6 +360,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             configuring = id;
+            if (earlyCommands.TryGetValue(id, out var listedEarly)) { ListCommands(listedEarly); }
+            earlyCommands.Clear();
             Advertised(result);
             if (pendingConfig is { } e && e.Of == id) { config = e.Options; }
             permissionAdvertised |= pendingAdvertised.Contains(id);
@@ -1086,13 +1092,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 if (sessionId is null && loading && keptOf == resume) { kept.ApplyReplay(update); } else if (keptOf == sessionId) { kept.Apply(update, keptOf); }
             }
+            // #8425: a new session's commands can be listed before session/new answers, so before its id is known: kept by session until
+            // configuring names it (ConfigureAsync). The latest per session wins; a list never answered for is never applied.
+            if (method == "session/update" && resume is null && sessionId is null && configuring is null && Text(p, "sessionId") is { } unnamed
+                && Text(update, "sessionUpdate") == "available_commands_update" && !abandoned)
+            {
+                if (!earlyCommands.ContainsKey(unnamed) && earlyCommands.Count >= capacity) { earlyCommands.Clear(); }
+                earlyCommands[unnamed] = Listed(update);
+                return;
+            }
             // A load replays the session's commands before sessionId is set, so the session being loaded counts too.
             if (method == "session/update" && Text(p, "sessionId") is { } listing && listing == (sessionId ?? (resumeFailure is null ? resume : null))
                 && Text(update, "sessionUpdate") == "available_commands_update")
             {
-                IReadOnlyList<string> now = update.TryGetProperty("availableCommands", out var listed) && listed.ValueKind == JsonValueKind.Array
-                    ? [.. listed.EnumerateArray().Select(c => Text(c, "name")?.TrimStart('/')).OfType<string>().Where(n => n.Length > 0).Distinct().Take(capacity)] : [];
-                if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); }
+                ListCommands(Listed(update));
                 return;
             }
             // #8308 review: the session's own updates (its turn's tool calls, content) read while configuring are handled once it is set.
@@ -1138,14 +1151,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return (true, FirstMalformed());
         }
     }
-    // Under gate: an assistant.usage (a model call, a subagent's included) is the last call. Its token counts are each optional.
+    // Under gate: an assistant.usage (a model call, a subagent's included) is the last call, and is added to the total. Its token counts are
+    // each optional.
     bool Called(JsonElement data)
     {
         if (data.ValueKind != JsonValueKind.Object || !Tokens(data, "inputTokens", out var input) || !Tokens(data, "outputTokens", out var output)
             || !Tokens(data, "cacheReadTokens", out var read) || !Tokens(data, "cacheWriteTokens", out var write)) { return FirstMalformed(); }
-        usage = (usage ?? new(null, null, null)) with { LastCall = new(Text(data, "model"), input, output, read, write) };
+        var total = usage?.Total is { } t
+            ? new AcpTotal(t.Calls + 1, Sum(t.InputTokens, input), Sum(t.OutputTokens, output), Sum(t.CacheReadTokens, read), Sum(t.CacheWriteTokens, write), t.Since)
+            : new AcpTotal(1, input, output, read, write, Clock());
+        usage = (usage ?? new(null, null, null)) with { LastCall = new(Text(data, "model"), input, output, read, write), Total = total };
         return false;
     }
+    // A part no call reported stays unknown (null), never 0.
+    static long? Sum(long? sum, long? n) => n is { } x ? (sum ?? 0) + x : sum;
     bool FirstMalformed() => !usageLogged && (usageLogged = true);
     // A token count: absent (or null) is n = null and fine; present, it must be a whole nonnegative number.
     static bool Tokens(JsonElement e, string name, out long? n)
@@ -1459,8 +1478,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
 
 // #8288 row 10 (N10a): the session's usage as the runtime last reported it. Used and Size (tokens in the context window, and its size) come
 // from usage_update; LastCall from the latest assistant.usage, a subagent's included. A part never reported is null: unknown, never 0.
-public sealed record AcpUsage(long? Used, long? Size, AcpCall? LastCall);
+// Total (#9758 N10c): every assistant.usage this runtime saw summed, since Since (its first). It is counted since this keeper started: a
+// keeper restart (a resumed session too) starts a new total with a new Since, never one that continues or looks like the old.
+public sealed record AcpUsage(long? Used, long? Size, AcpCall? LastCall, AcpTotal? Total = null);
 public sealed record AcpCall(string? Model, long? InputTokens, long? OutputTokens, long? CacheReadTokens, long? CacheWriteTokens);
+public sealed record AcpTotal(long Calls, long? InputTokens, long? OutputTokens, long? CacheReadTokens, long? CacheWriteTokens, DateTimeOffset Since);
 
 // An open permission question as a person sees it: what the tool call would do, and the options the agent offered (allow once, always
 // allow, deny, ...). Answering means choosing one optionId.
