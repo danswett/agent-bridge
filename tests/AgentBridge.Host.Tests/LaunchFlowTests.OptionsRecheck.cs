@@ -6,11 +6,11 @@ using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-// #7698 S2b: while a channel watches, launch.options is read again every RecheckEvery (and soon after config.json is written), so
-// a change no event marks moves the version and is told without anyone asking. A failed or partial read changes nothing.
+// #7698 S2b: a change no event marks is found when launch.options is next asked, never on a timer, and config.json soon after it is
+// written while a channel watches; either moves the version and is told. A failed or partial read changes nothing.
 public sealed partial class LaunchFlowTests
 {
-    static readonly TimeSpan RecheckEvery = TimeSpan.FromSeconds(60);
+    static readonly TimeSpan AMinute = TimeSpan.FromSeconds(60);
 
     sealed class Owns : IInputOwnership
     {
@@ -31,6 +31,21 @@ public sealed partial class LaunchFlowTests
         lock (told) { return [.. told]; }
     }
 
+    [Fact]
+    public async Task While_watched_nothing_reads_again_on_a_timer()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var launcher = Launcher(Config(), time: time);
+        launcher.Watched(1);
+        await launcher.OptionsAsync();
+        var finds = 0;
+        locator.Finding = () => Interlocked.Increment(ref finds);
+
+        for (var i = 0; i < 10; i++) { time.Advance(TimeSpan.FromMinutes(1)); await Task.Delay(50); }
+
+        Assert.Equal(0, Volatile.Read(ref finds));
+    }
+
     [Theory]
     [InlineData("an agent gone from PATH")]
     [InlineData("Agency installed")]
@@ -38,7 +53,7 @@ public sealed partial class LaunchFlowTests
     [InlineData("agent launch turned on")]
     [InlineData("input ownership")]
     [InlineData("a new resumable session")]
-    public async Task A_recheck_while_watched_finds_a_change_no_event_marks_and_tells_it(string input)
+    public async Task The_next_ask_finds_a_change_no_event_marks_and_tells_it(string input)
     {
         Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
@@ -58,16 +73,15 @@ public sealed partial class LaunchFlowTests
             case "input ownership": owns.All = true; break;
             case "a new resumable session": Resumable("44444444-4444-4444-8444-444444444444", app, "Newer", DateTimeOffset.UtcNow); break;
         }
-        time.Advance(RecheckEvery);
+        await launcher.OptionsAsync();
 
         Assert.Equal([2], await ToldAsync(told, time, NoticeDelay, TimeSpan.FromSeconds(30), launcher));
     }
 
     [Theory]
-    [InlineData("no watcher left")]
     [InlineData("the read failed")]
     [InlineData("sessions were left out")]
-    public async Task A_recheck_changes_nothing_when_nobody_watches_or_its_read_is_not_whole(string why)
+    public async Task A_recheck_changes_nothing_when_its_read_is_not_whole(string why)
     {
         var (service, time, held) = await BudgetedAsync(hold: why == "sessions were left out");
         var fails = false;
@@ -76,14 +90,15 @@ public sealed partial class LaunchFlowTests
         Assert.Equal(1, (await service.OptionsResolvedAsync()).Options.Version);
         var told = Notices(service);
         service.Watched(1);
-        if (why == "no watcher left") { service.Watched(0); }
 
         held.Release.Reset();
         fails = true;
         Resumable("44444444-4444-4444-8444-444444444444", app, "Newer", DateTimeOffset.UtcNow);
         try
         {
-            for (var i = 0; i < 3; i++) { time.Advance(RecheckEvery); await Task.Delay(100); }
+            var read = service.RecheckAsync();
+            for (var i = 0; i < 3; i++) { time.Advance(AMinute); await Task.Delay(100); }
+            await read.WaitAsync(Patience);
             time.Advance(NoticeDelay);
             await Task.Delay(100);
             Assert.Empty(told);
@@ -92,7 +107,7 @@ public sealed partial class LaunchFlowTests
     }
 
     [Fact]
-    public async Task A_write_to_config_json_is_rechecked_at_once_not_at_the_next_minute()
+    public async Task A_write_to_config_json_is_rechecked_within_seconds_while_watched()
     {
         var folder = Directory.CreateDirectory(Path.Combine(f.Root, "config")).FullName;
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
@@ -106,11 +121,11 @@ public sealed partial class LaunchFlowTests
         removed = true;
         File.WriteAllText(Path.Combine(folder, "config.json"), "{}");
 
-        Assert.Equal([2], await ToldAsync(told, time, TimeSpan.FromMilliseconds(500), RecheckEvery / 2, launcher, () => launcher.ConfigSettling));
+        Assert.Equal([2], await ToldAsync(told, time, TimeSpan.FromMilliseconds(500), AMinute / 2, launcher, () => launcher.ConfigSettling));
     }
 
     [Fact]
-    public async Task A_channel_whose_hello_offered_launch_is_told_a_change_found_by_the_recheck()
+    public async Task A_channel_whose_hello_offered_launch_is_told_a_change_found_by_the_next_ask()
     {
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var launcher = Launcher(Config(), time: time);
@@ -120,7 +135,7 @@ public sealed partial class LaunchFlowTests
         await launcher.RecheckAsync();
 
         locator.Installed["claude"] = @"C:\fake\claude.exe";
-        time.Advance(RecheckEvery);
+        await launcher.OptionsAsync();
         var ready = ch.Events.WaitToReadAsync().AsTask();
         for (var end = DateTime.UtcNow + Patience; !ready.IsCompleted && DateTime.UtcNow < end;)
         {

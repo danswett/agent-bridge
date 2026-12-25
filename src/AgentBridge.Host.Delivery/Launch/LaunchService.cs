@@ -80,7 +80,7 @@ public interface ISessionLauncher
     event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
     // #7698 S2: what launch.options answers changed, with its version now. Gathered over NoticeDelay, and raised outside any lock.
     event Action<int>? OptionsChanged { add { } remove { } }
-    // #7698 S2b: how many channels watch now; launch.options is rechecked only while that is above zero.
+    // #7698 S2b: how many channels watch now; config.json is watched only while that is above zero.
     void Watched(int count) { }
     // Whether this launcher tells every change to launch.options, so hello may announce LaunchProtocol.Notice.
     bool Notices => false;
@@ -201,9 +201,7 @@ public sealed class LaunchServiceOptions
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
     // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
     public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
-    // #7698 S2b: while a channel watches, launch.options is read again this often to find what no event marks. Above zero.
-    public TimeSpan RecheckEvery { get; init; } = TimeSpan.FromSeconds(60);
-    // #7698 S2b: the folder holding the person's config.json; a write to it is rechecked after ConfigSettle, not at the next RecheckEvery.
+    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle.
     public string? ConfigFolder { get; init; }
     public TimeSpan ConfigSettle { get; init; } = TimeSpan.FromSeconds(1);
 
@@ -572,10 +570,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
-    // #7698 S2b: what no event marks (an agent put on PATH, config.json's workspaces and switches, git approval, input ownership)
-    // is found by reading launch.options again while any channel watches: every RecheckEvery, and ConfigSettle after config.json
-    // is written. A read that fails or leaves sessions out changes nothing. Both stop with the last watcher.
-    ITimer? recheck;
+    // #7698 S2b: what no event marks (an agent put on PATH, git approval, input ownership) is found when launch.options is next
+    // asked, never on a timer (#7698 bans fixed max-age rescans); config.json is read again ConfigSettle after it is written while
+    // any channel watches. A read that fails or leaves sessions out changes nothing. The watch stops with the last watcher.
+    bool watching;
     ITimer? settle;
     FileSystemWatcher? configWatch;
     int rechecks;
@@ -591,17 +589,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (versionGate)
         {
-            if (count > 0 && recheck is null)
+            if (count > 0 && !watching)
             {
-                recheck = options.Time.CreateTimer(_ => _ = RecheckAsync(), null, options.RecheckEvery, options.RecheckEvery);
+                watching = true;
                 configWatch = WatchConfig();
             }
-            else if (count <= 0 && recheck is not null)
+            else if (count <= 0 && watching)
             {
-                recheck.Dispose();
                 settle?.Dispose();
                 configWatch?.Dispose();
-                (recheck, settle, configWatch) = (null, null, null);
+                (watching, settle, configWatch) = (false, null, null);
             }
         }
     }
@@ -622,7 +619,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
-            log($"launch.options: config.json is not watched ({e.GetType().Name}); its changes are found within {options.RecheckEvery.TotalSeconds:0} s");
+            log($"launch.options: config.json is not watched ({e.GetType().Name}); its changes are found when launch.options is next asked");
             return null;
         }
     }
@@ -631,7 +628,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (versionGate)
         {
-            if (recheck is null) { return; }
+            if (!watching) { return; }
             settle?.Dispose();
             settle = options.Time.CreateTimer(_ => _ = RecheckAsync(), null, options.ConfigSettle, Timeout.InfiniteTimeSpan);
         }
