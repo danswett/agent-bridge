@@ -324,6 +324,9 @@ public sealed partial class SessionCardViewModel : Observable
     public bool UserMessageBelow => HasUserMessage && (HasResponse || ResponseDropped)
         && session.Activity is { Turn: { Length: > 0 } turn, ResponseTurn: { Length: > 0 } answered } && turn != answered;
     public bool UserMessageAbove => HasUserMessage && !UserMessageBelow;
+    // How the host took it (#6850): on the row while it is the reply this box last sent; not kept across reload.
+    public string SentMode => HasUserMessage && reply?.Marked is { } m && UserMessage == DeliveryEnvelope.ForDisplay(m.Text) ? m.Mark : "";
+    public bool HasSentMode => SentMode.Length > 0;
 
     // A prompt the person didn't type (#489, ui.md §6.4): never a bubble, but a label line in agent
     // colour at the column's start (a clock for a schedule, the driven diamond otherwise), two
@@ -393,7 +396,23 @@ public sealed partial class SessionCardViewModel : Observable
     }
 
     public QuestionViewModel? Question { get => question; private set => Set(ref question, value); }
-    public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
+    public ReplyViewModel? Reply
+    {
+        get => reply;
+        private set
+        {
+            if (ReferenceEquals(reply, value)) { return; }
+            if (reply is not null) { reply.PropertyChanged -= OnReplyChanged; }
+            Set(ref reply, value);
+            if (reply is not null) { reply.PropertyChanged += OnReplyChanged; }
+            Raise(nameof(SentMode)); Raise(nameof(HasSentMode));
+        }
+    }
+
+    void OnReplyChanged(object? _, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(ReplyViewModel.Marked)) { Raise(nameof(SentMode)); Raise(nameof(HasSentMode)); }
+    }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
     public SessionHeadlessViewModel? Headless { get => headless; private set => Set(ref headless, value); }
@@ -576,7 +595,7 @@ public sealed partial class SessionCardViewModel : Observable
     static readonly string[] ConversationProperties =
     [
         nameof(Response), nameof(HasResponse), nameof(ResponseTruncated), nameof(ResponseDropped), nameof(HasVoice),
-        nameof(UserMessage), nameof(HasUserMessage), nameof(UserMessageAbove), nameof(UserMessageBelow),
+        nameof(UserMessage), nameof(HasUserMessage), nameof(UserMessageAbove), nameof(UserMessageBelow), nameof(SentMode), nameof(HasSentMode),
         nameof(Prompt), nameof(HasPrompt), nameof(PromptIsSchedule), nameof(PromptIsDriven), nameof(PromptIsUnverified), nameof(PromptLabel),
         nameof(PromptBy), nameof(HasPromptBy), nameof(PromptPreview), nameof(HasPromptPreview), nameof(HasPromptText), nameof(PromptText),
         nameof(PromptAgeText), nameof(HasPromptAge), nameof(PromptToggleName), nameof(PromptToggleText), nameof(PromptOpen),

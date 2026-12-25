@@ -677,7 +677,11 @@
                             BorderThickness="1"
                             CornerRadius="{StaticResource AbRadiusCard}"
                             AutomationProperties.AutomationId="YourMessage">
-                            <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" />
+                            <StackPanel Spacing="4">
+                                <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" />
+                                <!-- How the host took it (#6850): Normal or Urgent, on the sent message's own row. -->
+                                <TextBlock HorizontalAlignment="Right" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Card.SentMode, Mode=OneWay}" Visibility="{x:Bind local:Ui.Show(Card.HasSentMode), Mode=OneWay}" />
+                            </StackPanel>
                         </Border>
                     </Grid>
 
@@ -910,7 +914,11 @@
                             BorderThickness="1"
                             CornerRadius="{StaticResource AbRadiusCard}"
                             AutomationProperties.AutomationId="YourMessageBelow">
-                            <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" />
+                            <StackPanel Spacing="4">
+                                <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" />
+                                <!-- How the host took it (#6850): Normal or Urgent, on the sent message's own row. -->
+                                <TextBlock HorizontalAlignment="Right" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Card.SentMode, Mode=OneWay}" Visibility="{x:Bind local:Ui.Show(Card.HasSentMode), Mode=OneWay}" />
+                            </StackPanel>
                         </Border>
                     </Grid>
                 </local:ReadingColumn>
