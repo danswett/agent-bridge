@@ -62,6 +62,9 @@ public sealed class StuckTurnCancelServiceTests
         rig.After(TimeSpan.Zero);
         rig.Row = Make(SessionStatus.Idle, background: new() { Agents = 1 });
         for (var i = 0; i < 30; i++) { rig.After(TimeSpan.FromMinutes(1)); }
+        // A shell aged out of Activity.Background (past 4 h) may still run: still not quiet.
+        rig.Row = Make(SessionStatus.Idle) with { BackgroundUnaged = new() { Shells = 1 } };
+        for (var i = 0; i < 11; i++) { rig.After(TimeSpan.FromMinutes(1)); }
         rig.Row = Make(SessionStatus.Working) with { StatusSince = Start };
         rig.After(TimeSpan.FromMinutes(1));
         rig.Row = Make(SessionStatus.Idle, question: new() { Id = "q", Kind = QuestionKind.Approval, Message = "?", AskedAt = Start });
