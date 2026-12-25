@@ -1591,6 +1591,28 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
     }
 
+    // CCR #9644 P1: mail offered while a runtime turn's start is between its gate holds waits for that turn; it is never written as ours.
+    [Fact]
+    public async Task Mail_offered_between_a_runtime_turns_start_holds_waits_for_that_turn()
+    {
+        await Ready();
+        Task<AdapterResult>? held = null;
+        adapter.Paused = type =>
+        {
+            if (type != "assistant.turn_start") { return; }
+            adapter.Paused = null;
+            Volatile.Write(ref held, adapter.SendAsync(Env("mail"), default));
+        };
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref held) is not null, HangGuard));
+        Assert.True(SpinWait.SpinUntil(() => adapter.Running is not null, HangGuard));
+        Assert.True(await agent.Silent() && !held!.IsCompleted);
+        Assert.Equal("acp-run-1", adapter.Running?.Turn);
+        Runtime("assistant.idle");
+        await Prompted("mail");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
     [Fact]
     public async Task Our_prompts_response_within_the_grace_ends_its_turn_once()
     {
