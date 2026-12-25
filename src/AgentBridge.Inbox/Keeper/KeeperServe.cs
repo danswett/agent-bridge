@@ -8,6 +8,13 @@ public sealed record KeeperDrainHandle(Func<CancellationToken, Task> Start, Func
 {
     public static KeeperDrainHandle Of(KeeperDrain drain, TimeSpan interval, Action<Exception>? failed = null) =>
         new(drain.OpenAsync, drain.DrainAsync, ct => drain.RunAsync(interval, ct, failed), drain);
+
+    // Work that may send (a loaded session's rearm, #9337) runs first in the start: after the name is committed and the drain is owned.
+    public KeeperDrainHandle Before(Func<CancellationToken, Task> first)
+    {
+        var start = Start;
+        return this with { Start = async ct => { await first(ct); await start(ct); } };
+    }
 }
 
 // L3c of headless launch (inbox-contract §6; Eng's L5 ruling, Dec 13: InboxHost runs in the keeper). What the keeper does once its runtime has
@@ -20,9 +27,11 @@ public static class KeeperServe
     // The host's events to its keeper, on the keeper's own pipe connection.
     public const string Wake = "keeper.wake", End = "keeper.end", EndIfBetween = KeeperEndIfBetween.Event;
     // Exit codes besides the runtime's own and KeeperMain.Refused.
-    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9;
+    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9, ModeRefused = 10;
     // The keeper's log line (to its stderr, which the host logs) when the session it was spawned to resume could not be loaded.
     public const string ResumeFailedCode = "[keeper-resume-failed]";
+    // #9322: the keeper's log line when the launch's mode was refused or not offered, so the launch ended before its first prompt.
+    public const string ModeRefusedCode = "[keeper-mode-refused]";
 
     // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,

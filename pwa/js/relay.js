@@ -9,7 +9,8 @@ import { concat, utf8 } from './bytes.js';
 
 export const DATA = 1;
 export const ID_BYTES = 16;
-export const CLOSE_CODES = Object.freeze({ authFailed: 4001, proofFailed: 4003, replaced: 4009 });
+// slowSubscriber: the relay closed a registry subscriber that fell behind (RelayHub.cs).
+export const CLOSE_CODES = Object.freeze({ authFailed: 4001, proofFailed: 4003, replaced: 4009, slowSubscriber: 1013 });
 
 const OPEN = 1;
 // A probe's payload: no channel kind (channels.js KIND starts at 1).
@@ -130,11 +131,11 @@ export class Relay {
           this.#records.delete(m.request);
           p.resolve(recordResult(m));
         }
-      } else if (m.t === 'blob-result' || m.t === 'feedback-result') {
+      } else if (m.t === 'blob-result' || m.t === 'feedback-result' || m.t === 'seat-result') {
         const p = this.#storageRequests.get(m.id);
         if (p?.result === m.t) {
           this.#storageRequests.delete(m.id);
-          const kind = m.t === 'feedback-result' ? 'feedback' : 'blob';
+          const kind = { 'feedback-result': 'feedback', 'seat-result': 'seat' }[m.t] ?? 'blob';
           if (typeof m.error === 'string') { p.reject(Object.assign(new Error(`the relay refused the ${kind} request: ${m.error}`), { relayReason: m.error })); } else { p.resolve(m); }
         }
       } else if (m.t === 'undeliverable') {
@@ -189,10 +190,17 @@ export class Relay {
   // One create-only URL for an already encrypted feedback envelope.
   feedbackPut(size) { return this.#blobRequest({ t: 'feedback-put', size }, 'feedback-result'); }
 
+  // The account's role seats (role-seats.js). A connected relay that keeps none (no roleSeatsV1) has none to give: [],
+  // so seats read before stop counting.
+  seatRead() {
+    if (!this.capabilities?.includes('roleSeatsV1')) { return this.open ? Promise.resolve([]) : Promise.reject(new Error('not connected to the relay')); }
+    return this.#blobRequest({ t: 'seat-read' }, 'seat-result').then((r) => r.seats ?? []);
+  }
+
   #blobRequest(message, result = 'blob-result', timeoutMs = 30000) {
     if (!this.open) { return Promise.reject(new Error('not connected to the relay')); }
     const id = ++this.#nextStorage;
-    const kind = result === 'feedback-result' ? 'feedback' : 'blob';
+    const kind = { 'feedback-result': 'feedback', 'seat-result': 'seat' }[result] ?? 'blob';
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { if (this.#storageRequests.delete(id)) { reject(new Error(`the relay did not answer the ${kind} request`)); } }, timeoutMs);
       this.#storageRequests.set(id, { result, resolve: (r) => { clearTimeout(timer); resolve(r); }, reject: (e) => { clearTimeout(timer); reject(e); } });

@@ -1327,6 +1327,59 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, notifier.Pending);
     }
 
+    // Session watch S3 (#6584): a queued R2 is kept while its idle episode is current, a queued R3 while the session is still gone.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_queued_idle_or_missing_watch_is_kept_only_while_still_true(bool changed)
+    {
+        var idle = S("aaaaaaaa-1111", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, idle);
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("2 sessions need you", "x", [new WatchNotice(WatchRule.Idle, idle.Id, null, TimeSpan.FromMinutes(21), false) { Since = idle.StatusSince },
+            new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false)]);
+        if (changed)
+        {
+            source.Sessions.Clear();
+            source.Sessions.Add(idle with { Status = SessionStatus.Working });
+            source.Sessions.Add(S("bbbbbbbb-2222", SessionStatus.Working));
+        }
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        if (changed) { Assert.Empty(Received()); return; }
+        Assert.Equal("1 idle with work, 1 missing: aaaaaaaa, bbbbbbbb", Assert.Single(Received()).Notification.GetProperty("body").GetString());
+    }
+
+    // An idle session with no question is not in Needs you: an R2-only digest opens it, as R4 does.
+    [Fact]
+    public async Task An_idle_with_work_digest_opens_its_session()
+    {
+        var idle = S("aaaaaaaa-1111", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, idle);
+        Subscribe(Phone);
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: aaaaaaaa",
+            [new WatchNotice(WatchRule.Idle, idle.Id, null, TimeSpan.FromMinutes(21), false) { Since = idle.StatusSince }]);
+        await notifier.PumpAsync();
+        Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, idle.Id, null),
+            Assert.Single(Received()).Notification.GetProperty("navigate").GetString());
+    }
+
+    // A queued R3 whose vanish a delayed stop or clean exit now explains is withdrawn, not sent on reconnect.
+    [Fact]
+    public async Task A_queued_missing_watch_that_is_now_explained_is_not_sent()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "1 missing: bbbbbbbb", [new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false)]);
+        notifier.MissingExplained = id => id == "bbbbbbbb-2222";
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {

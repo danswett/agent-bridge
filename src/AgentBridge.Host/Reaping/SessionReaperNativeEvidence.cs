@@ -7,10 +7,11 @@ namespace AgentBridge.Host.Reaping;
 internal static class SessionReaperNativeEvidence
 {
     public static async Task<SessionReaperEvidence> ReadAsync(string machine, ISessionSource source,
-        TimeProvider clock, CancellationToken ct, SessionHealthNativeEvidence? health = null)
+        TimeProvider clock, CancellationToken ct, SessionHealthNativeEvidence? health = null,
+        SessionReaperSettings? config = null)
     {
         var began = clock.GetUtcNow();
-        var readHealth = health?.Capture();
+        var readHealth = health?.Capture(config);
         await source.RefreshAsync(ct);
         var revision = source.Revision;
         var snapshot = source.CaptureStopSafety()
