@@ -124,6 +124,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             ? new(report.Usage.Size, report.Usage.Used, 100.0 * report.Usage.Used / report.Usage.Size, "complete") : null;
     }
 
+    public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) => null;
+
     // Other members, which a newer keeper may add (lastCall, §11.4), are ignored.
     static KeeperUsage? Usage(JsonElement data) =>
         data.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object

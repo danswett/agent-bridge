@@ -22,7 +22,10 @@ public static class KeeperTurnReport
 
     // The op's data. oldest is left out, never null, when there is none: a host from before #8660 refuses any field it does not know. ends
     // (#9148): KeeperEndIfBetween.Ends from a keeper that ends between turns on request, left out otherwise.
-    public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null)
+    public const int MaxCommands = 256, MaxCommandChars = 64;
+    public static IReadOnlyList<string>? Commands(IEnumerable<string> listed) => null;
+
+    public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null, IReadOnlyList<string>? commands = null)
     {
         var data = new JsonObject
         {
@@ -54,6 +57,10 @@ public static class KeeperTurnReport
     public static Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
         Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
         RunAsync(turn, () => null, channel, (t, _, c) => send(t, c), clock, log, every, ct);
+
+    public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<object?> channel,
+        Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
+        RunAsync(turn, usage, channel, (t, u, c) => send(t, u, null, c), clock, log, every, ct);
 
     // The usage sent is the one read for the decision, so a change is never lost between them.
     public static async Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<object?> channel,

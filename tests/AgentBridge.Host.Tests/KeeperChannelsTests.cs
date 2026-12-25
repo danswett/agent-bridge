@@ -223,6 +223,50 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.ContextOf(Session, now));
     }
 
+    // N2b (#8288 row 2, Eng m1035): the keeper's slash commands ride keeper.turn (§11.4 commands[]), in a turn or between turns, and become the
+    // session's. A report without them leaves them unknown (null, never empty); a malformed list is unknown too, never a refused turn; a stale
+    // report or a closed connection forgets them.
+    [Fact]
+    public void A_keepers_slash_commands_are_the_sessions_and_their_absence_is_unknown()
+    {
+        var channels = Channels();
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        JsonElement With(string? turn, object? commands)
+        {
+            var data = KeeperTurnReport.Payload(request, turn is null ? null : new KeeperTurn(turn, now, 0, 0));
+            if (commands is not null) { data["commands"] = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(commands)); }
+            return JsonSerializer.SerializeToElement(data);
+        }
+
+        Assert.Equal("reported", Result(channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request,
+            new KeeperTurn("acp-turn-1", now, 0, 0), commands: ["compact", "model"])), now)));
+        Assert.Equal("acp-turn-1", channels.TurnOf(Session, now)?.Turn.Turn);
+        Assert.Equal(["compact", "model"], channels.CommandsOf(Session, now));
+        Assert.Null(channels.CommandsOf(Session, now + KeeperTurnReport.Stale));
+        Assert.Null(channels.CommandsOf("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now));
+
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, new[] { "compact" }), now)));
+        Assert.Equal(["compact"], channels.CommandsOf(Session, now));
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, null), now)));
+        Assert.Null(channels.CommandsOf(Session, now));
+
+        foreach (var bad in new object[] { 7, "compact", new object[0], new object[] { 1 }, new[] { "" }, new[] { "a\nb" },
+            new[] { new string('a', KeeperTurnReport.MaxCommandChars + 1) }, Enumerable.Range(0, KeeperTurnReport.MaxCommands + 1).Select(i => $"c{i}").ToArray() })
+        {
+            channels.Report(keeper, With(null, new[] { "compact" }), now);
+            Assert.Equal("reported", Result(channels.Report(keeper, With("acp-turn-2", bad), now)));
+            Assert.Equal("acp-turn-2", channels.TurnOf(Session, now)?.Turn.Turn);
+            Assert.Null(channels.CommandsOf(Session, now));
+        }
+
+        channels.Report(keeper, With(null, new[] { "compact" }), now);
+        Assert.NotNull(channels.CommandsOf(Session, now));
+        keeper.Closing.SetResult();
+        Assert.Null(channels.CommandsOf(Session, now));
+    }
+
     // #9772 CCR: context use is optional on a roster row, so publishing it never depends on the inbox: with no usage cached the session is not
     // looked up at all, and a lookup that fails is unknown, not a failed roster.
     [Fact]
