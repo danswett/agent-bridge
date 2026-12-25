@@ -568,8 +568,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
-                        // A custody message is answered as custody-result (subjectCustodyV1), on the same request IDs.
-                        case "seat-result" or "custody-result":
+                        // A custody message is answered as custody-result (subjectCustodyV1), and a launch-index message as launch-index-result, on the same request IDs.
+                        case "seat-result" or "custody-result" or "launch-index-result":
                             if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }
                             else { Unhandled?.Invoke(j.Clone()); }
                             break;
