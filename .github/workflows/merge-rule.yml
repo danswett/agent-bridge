@@ -36,8 +36,11 @@ name: Merge rule
 #  - schedule and workflow_dispatch: a backstop for anything the events missed. That includes
 #    Dependabot's: runs it triggers may get a read-only token, so their posts can fail (allowed
 #    below), and the next scheduled run posts instead.
+#  - push to main: a merge moved main, and the rule waits for a sweep to record each new main.
+#    Without this, that record waited for main's CI to finish (~45 min) or a cron GitHub may drop
+#    (once, merges stalled an hour). It sweeps like main's CI finishing, in the same slot.
 # An event about one pull request or head judges only that head (--pr or --sha); the schedule,
-# dispatch and main's own CI finishing sweep every open pull request into main. The run uses a
+# dispatch, a push to main and main's own CI finishing sweep every open pull request into main. The run uses a
 # self-contained evaluator cached per main's exact commit and rules, from a sparse checkout of main's
 # quality/, and doesn't wait for a burst to settle. Setting the
 # repository variable FLEET_MERGERULE to `off` (read on every run) puts back the earlier path:
@@ -58,6 +61,8 @@ on:
     types: [completed]
   check_suite:
     types: [completed] # the only type Actions accepts here
+  push:
+    branches: [main]
   schedule:
     # Backstop only, every 30 minutes; the events above do the prompt work.
     # Same timer slowed, not a new timer. GitHub may run it later under load.
@@ -74,7 +79,7 @@ permissions: {}
 # The writer's always() job guard protects a RUNNING writer, including recovery, from cancellation.
 # Only a running job is protected; queued superseded work can cancel before runner allocation.
 # The global lock still orders every post.
-# A sweep (cron, dispatch, main's CI finishing) never cancels: one runs and the newest waits, as before;
+# A sweep (cron, dispatch, a push to main, main's CI finishing) never cancels: one runs and the newest waits, as before;
 # the shared writer lock below never cancels either.
 concurrency:
   group: >-

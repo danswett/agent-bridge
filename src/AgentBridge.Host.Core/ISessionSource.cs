@@ -152,7 +152,9 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
         || StartedAt is { } started && startedTicks is { } ticks && SameStart(started.UtcTicks, ticks));
 }
 
-public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
+// LastEventAt: the transcript's last record of any kind, including model and hook records that show no activity.
+public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete,
+    DateTimeOffset? LastEventAt = null);
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }
