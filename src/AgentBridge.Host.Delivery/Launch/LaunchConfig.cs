@@ -49,8 +49,10 @@ public sealed record LaunchConfig
     // The devices, by id, a person approved at the machine to answer from: none until they do.
     public IReadOnlyList<string> RemoteFolderTrustDevices { get; init; } = [];
     // The GitHub login a Copilot or Agency launch must be made as (launch.copilotAccount). Unset asks only
-    // that COPILOT_GITHUB_TOKEN be valid (#1518); quota never refuses (owner, Dec 13).
+    // that the credential spent be valid (#1518); quota never refuses (owner, Dec 13).
     public string? CopilotAccount { get; init; }
+    // launch.copilotAuth (#6893): auto (default), pat or cli.
+    public CopilotAuth CopilotAuth { get; init; } = CopilotAuth.Auto;
     public SessionJobCaps SessionCaps { get; init; } = new();
     // launch.workerMcp: for each role a coordinator may launch a worker as, the MCP servers (by
     // name, as in the person's own mcp-config.json) that worker keeps (#1525). A role not here
@@ -124,6 +126,14 @@ public sealed record LaunchConfig
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
             if (Get(l, "tokens") is { } tokens) { config = config with { Tokens = ReadTokens(tokens) }; }
+            if (Get(l, "copilotAuth") is { } cau)
+            {
+                config = config with { CopilotAuth = Text(cau, "launch.copilotAuth") switch
+                {
+                    "auto" or null => CopilotAuth.Auto, "pat" => CopilotAuth.Pat, "cli" => CopilotAuth.Cli,
+                    var other => throw new FormatException($"launch.copilotAuth '{other}' is not auto, pat or cli"),
+                } };
+            }
             if (Get(l, "sessionCaps") is { } caps)
             {
                 if (caps.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.sessionCaps is not an object"); }
@@ -253,9 +263,11 @@ public sealed record LaunchConfig
     {
         if (a.ValueKind != JsonValueKind.Object) { throw new FormatException($"{at} is not an object"); }
         var members = a.EnumerateObject().Select(p => p.Name).ToList();
+        // A member written twice is refused, never settled by whichever one the parser keeps (Copilot review, #7183).
+        if (members.Count != members.Distinct(StringComparer.Ordinal).Count()) { throw new FormatException($"{at} names a member twice"); }
         var source = Get(a, "source") is { } s ? Text(s, $"{at}.source") : null;
         if (source == "login" && members.All(m => m == "source")) { return AgentAccount.StoredLogin; }
-        if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Text(n, $"{at}.name") is { } name)
+        if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Name(n, $"{at}.name") is { } name)
         {
             return AgentToken.IsName(name) ? new(false, name) : throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)");
         }
@@ -270,9 +282,10 @@ public sealed record LaunchConfig
         foreach (var e in t.EnumerateArray())
         {
             var at = $"launch.tokens[{tokens.Count}]";
-            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note")))
-            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note"); }
-            var name = Get(e, "name") is { } n ? Text(n, $"{at}.name") : null;
+            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note"))
+                || e.EnumerateObject().GroupBy(p => p.Name, StringComparer.Ordinal).Any(g => g.Count() > 1))
+            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note, each at most once"); }
+            var name = Get(e, "name") is { } n ? Name(n, $"{at}.name") : null;
             if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)"); }
             // Windows credential targets ignore case, so `work` and `Work` would be one secret.
             if (tokens.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))) { throw new FormatException($"launch.tokens names '{name}' twice"); }
@@ -301,6 +314,10 @@ public sealed record LaunchConfig
         var s = v.GetString()!.Trim();
         return s.Length == 0 ? null : s;
     }
+
+    // Names are read as written: a padded name is refused, not trimmed into another secret's name.
+    static string Name(JsonElement v, string at) =>
+        v.ValueKind == JsonValueKind.String ? v.GetString()! : throw new FormatException($"{at} is not a string");
 
     static double Number(JsonElement v, string at, double min, double max, bool whole = false)
     {

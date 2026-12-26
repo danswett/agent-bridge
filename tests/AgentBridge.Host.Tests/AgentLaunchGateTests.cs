@@ -373,7 +373,8 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.False(result.Allowed);
         Assert.Contains("agents.inbound.exclude.workspaces", result.Reason);
         Assert.Equal(AgentPolicy.Off, HostSettings.CurrentLaunchAgents(folder).Policy);
-        Assert.False(HostSettings.LaunchRestrictionsOff(folder));
+        // #6840: the launch is refused by the policy itself; restrictions keep the last valid setting (here none yet, so the Phase-1 default).
+        Assert.True(HostSettings.LaunchRestrictionsOff(folder));
     }
 
     // #9075 review: a workspace entry left out of launch.workspaces could not be matched to an exclusion, so while one is set it blocks.
@@ -404,16 +405,17 @@ public sealed class AgentLaunchGateTests : IDisposable
         else { Assert.Null(problem); }
     }
 
-    // #9075 P2a: a grantless launch reads restrictions as launch does; an unknown key keeps them off, restrictions "on" or a fatal problem does not.
+    // #9075 P2a: a grantless launch reads restrictions as launch does; an unknown key keeps them off, restrictions "on" turns them on, and
+    // (#6840) a fatal problem read first keeps the Phase-1 default.
     [Theory]
     [InlineData("\"agents\":{\"restrictions\":\"off\",\"futureKey\":1,\"enabled\":true", true)]
     [InlineData("\"agents\":{\"restrictions\":\"on\",\"futureKey\":1,\"enabled\":true", false)]
-    [InlineData("\"agents\":{\"restrictions\":\"off\",\"enabled\":\"yes\"", false)]
+    [InlineData("\"agents\":{\"restrictions\":\"off\",\"enabled\":\"yes\"", true)]
     public void Launch_restrictions_stay_off_through_an_unknown_agents_key(string agents, bool off)
     {
         Write(Config(DefaultLimits).Replace("\"agents\":{\"enabled\":true", agents));
         Assert.Equal(off, HostSettings.LaunchRestrictionsOff(folder));
-        Assert.False(HostSettings.RestrictionsOff(folder));
+        Assert.Equal(off, HostSettings.RestrictionsOff(folder));
     }
 
     [Fact]

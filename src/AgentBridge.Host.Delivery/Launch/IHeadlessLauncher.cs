@@ -27,8 +27,14 @@ public interface IHeadlessLauncher
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 
+    // N7c2: whether this path's keepers report their permission prompts to be answered through the inbox (N7c1). A path that does not
+    // runs Allow all only (#8539): an Ask session would wait on its first prompt for good.
+    bool AnswersPermissions => false;
+
     // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
+    // #8439 part 2: the one launch a keeper refresh suspended, which Suspended leaves out so only the refresh resumes it.
+    HeadlessSuspended? Refreshed(Guid key) => Suspended().FirstOrDefault(s => s.Key == key);
     // Every session a launch suspended or left failed, on any account's store, read only and giving nothing up (ResumableRetention
     // protects them). Null when a store could not be read.
     IReadOnlySet<string>? SuspendedSessions() => Suspended().Select(s => s.Session).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -42,9 +48,11 @@ public interface IHeadlessLauncher
     string? Adopt(HeadlessSuspended s) => "unsupported";
 }
 
-// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session. Account: the
-// launch's own account choice (`login` or a token's name, never a value), so a resume runs as the launch did; null, copilot's configured source.
-public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth, string? Account = null);
+// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
+// Effort and context are null when the launch had none (and in a spawn file kept before they were). Account: the launch's own account
+// choice (`login` or a token's name, never a value), so a resume runs as the launch did; null, copilot's configured source.
+public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth,
+    string? Effort = null, string? Context = null, string? Account = null);
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.
@@ -55,6 +63,9 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<string>? Committed { get; init; }
     // The keeper is gone without naming a session: nothing was started, and what the launch prepared is given up.
     public Action? Ended { get; init; }
+    // The launch's effort and context (#8288 row 5): the keeper applies them after its session starts. Null: the runtime's default.
+    public string? Effort { get; init; }
+    public string? Context { get; init; }
     // The keeper process started (pid and start time): the launch's agent credential is bound to it (H2).
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
