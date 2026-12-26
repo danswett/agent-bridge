@@ -264,7 +264,8 @@ person's launch or a restore, is reopened headless. A new keeper loads it, keepi
 roles and the inbox's hold on its input, in the folder and with the model and permissions its launch
 kept; the answer is `started` with that `session`. This needs headless on and its folder still
 approved (and not excluded for an agent's resume). One that asks for permissions also needs keepers
-that can answer them. The resume's prompt is not typed; send it once the session runs. Its keeper is
+that can answer them. A resume that carries a prompt or attachments is `refused` with "a headless
+reopen carries no prompt or attachments; send them once it has started", and no `code`. Its keeper is
 resumed only once it is proven gone, and only once. When the keeper may still run, or the host
 cannot tell, the resume is `refused` as before with "This session runs headless, but it isn't
 running now", and no `code`. A host from before this sent `unsupported:console-retired` as the reason, with no `code`, for a
