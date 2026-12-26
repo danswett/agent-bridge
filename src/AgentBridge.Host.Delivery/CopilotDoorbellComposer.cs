@@ -78,7 +78,7 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
     {
         if (AgentBound(session) is not null) { return AgentReenterOwn(session, text, enter); }
         if (Bound(session) is not (_, { } p)) { return false; }
-        if (recovered is { } ring ? ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks
+        if (recovered is { } ring ? !p.Is(ring.Pid, ring.StartedAt)
             : !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
         var sent = Submit(session, p, text, enter, recovery: true, anchor: recovered is not null);
         if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }

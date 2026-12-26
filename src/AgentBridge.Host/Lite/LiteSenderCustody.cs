@@ -118,6 +118,16 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
 
     public bool IsIdle(Guid request) { lock (gate) { try { return File.Exists(FileOf(request)) && File.Exists(IdleOf(request)); } catch (Exception e) when (Unavailable(e)) { return false; } } }
 
+    // When the item was last marked idle (its marker's write time), or null when it is not marked: LiteSenderResend's back-off after a restart.
+    public DateTimeOffset? IdleSince(Guid request)
+    {
+        lock (gate)
+        {
+            try { return File.Exists(IdleOf(request)) ? new DateTimeOffset(File.GetLastWriteTimeUtc(IdleOf(request)), TimeSpan.Zero) : null; }
+            catch (Exception e) when (Unavailable(e)) { return null; }
+        }
+    }
+
     // Readable items marked idle: held, and no attempt of theirs may have left. Only marked items are read (decrypted).
     public LiteCustodyItem[] Resendable()
     {
@@ -275,6 +285,7 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // Refusals the receiver makes before any delivery attempt, codes the lane never reports, so this attempt typed nothing.
     // Any other refusal (busy, notReplyTarget, deliveryFailed, a refused reoffer) may follow typed keys and keeps custody.
     static readonly HashSet<string> BeforeDelivery = [LiteReceiver.Off, LiteReceiver.Malformed, LiteReceiver.Sender, LiteReceiver.AddMismatch, LiteReceiver.Target, LiteReceiver.Rate];
+    internal static bool IsBeforeDelivery(string? code) => code is not null && BeforeDelivery.Contains(code);
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     // Each request with attempts in flight. Custody is released only when the last one ends, so the id stays bound to its message
@@ -282,9 +293,11 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // Fresh: this flight took the custody (an inherited item stays held). Left: some attempt may have reached the receiver's lane.
     // Settled: an answer released it. Other: some attempt ended other than proven offline. Clean: when this flight began, no earlier
     // attempt may have left (fresh, or marked idle); only a clean flight whose every attempt was proven offline marks the item idle.
-    sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean; }
+    sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean, Gone, Resend; }
     public const string Stale = "resendStale";
     readonly Dictionary<Guid, Flight> flights = [];
+    // #10218: ids whose resend shared its flight with another attempt; that attempt may have delivered or be unsettled.
+    readonly HashSet<Guid> overlapped = [];
 
     public string Self => inner.Self;
     public string Account => inner.Account;
@@ -314,6 +327,9 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
 
     internal bool Holds(Guid request) => custody.Holds(request);
 
+    // Reads and clears whether another attempt overlapped this id's resend.
+    internal bool Overlapped(Guid request) { lock (flights) { return overlapped.Remove(request); } }
+
     // Only an agent's message carrying its principal can be re-sealed, so only it is held for resend.
     static bool Resendable(LiteCustodyItem item) => item is { Kind: "agent", Credential: not null };
 
@@ -336,7 +352,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             var clean = (fresh || custody.IsIdle(item.Request)) && Resendable(item) && !(request is IDictionary<string, object?> m && m.ContainsKey("attachments"));
             try { custody.Attempting(item.Request); }
             catch { if (fresh && !flights.ContainsKey(item.Request)) { custody.Release(item.Request); } throw; }
-            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh, Clean = clean }; }
+            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh, Clean = clean, Resend = resend }; }
+            else { if (resend || flight.Resend) { overlapped.Add(item.Request); } flight.Resend |= resend; }
             flight.Out++;
         }
         var id = item.Request.ToString("D");
@@ -358,17 +375,19 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             // Under the lock, so no new attempt can join between the check and the release.
             lock (flights)
             {
+                var before = ack is { Status: "refused" } && ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off });
                 if (ack is { Status: "delivered" } or { Status: "queued", Durable: true } && ack.Request == id) { flight.Settled = true; }
-                else if (left && !(ack is { Status: "refused" } &&
-                    ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off })))
-                { flight.Left = true; }
-                flight.Other |= !offline;
+                else if (left && !before) { flight.Left = true; }
+                // #6854: a resend refused before delivery is never kept silently. Rate or off may pass, so it stays idle for a later round;
+                // any other such refusal (the session ended, the sender not allowed) will not, so its custody is released.
+                flight.Other |= !offline && !(resend && before);
+                flight.Gone |= resend && before && ack!.Code is not (LiteReceiver.Rate or LiteReceiver.Off);
                 if (--flight.Out == 0)
                 {
                     flights.Remove(item.Request);
                     // A clean item whose every attempt here found its host offline stays held and is resent once the host returns (#6952).
-                    if (!flight.Settled && !flight.Left && !flight.Other && flight.Clean) { custody.Idle(item.Request); }
-                    var released = flight.Settled || (flight.Fresh && !flight.Left && !custody.IsIdle(item.Request));
+                    if (!flight.Settled && !flight.Left && !flight.Other && !flight.Gone && flight.Clean) { custody.Idle(item.Request); }
+                    var released = flight.Settled || ((flight.Fresh || flight.Gone) && !flight.Left && !custody.IsIdle(item.Request));
                     if (released) { custody.Release(item.Request); }
                     // Decided here, under the lock: held for resend, released with nothing delivered, or kept (an attempt may have left,
                     // or one was settled by a delivery: never undeliverable then, which would invite a duplicate fallback).

@@ -32,6 +32,7 @@ public sealed class SessionReaperService : IAsyncDisposable
     readonly CancellationTokenSource stop;
     readonly SemaphoreSlim gate = new(1, 1);
     readonly StaleSessionDryRunPlanner stalePlanner;
+    readonly BacklogPolicy backlogPolicy;
     // The one supervisor scheduler: each cycle drives one evidence tick; the gatherer runs no timer of its own.
     readonly SessionEvidenceGatherer health;
     Dictionary<SessionHealthIdentity, SessionHealthObservation?>? facts;
@@ -47,9 +48,11 @@ public sealed class SessionReaperService : IAsyncDisposable
     internal IDisposable? Subscription { get; set; }
     internal SessionEvidenceSnapshot HealthSnapshot => health.Current;
     internal SupervisorActionAdapter? Actions { get; set; }
+    // Null when the session has no delivery lane to measure.
+    internal Func<string, DeliveryBacklog?>? ReadBacklog { get; set; }
     // Episodes already told this host run; the notice journal keeps the same answer across restarts.
     readonly HashSet<Guid> noticed = [];
-    int filed;
+    int filed, unconfirmed;
 
     // A session changed: the next pass runs at the floor rather than waiting for a deadline.
     public void Nudge() => Volatile.Read(ref changed).TrySetResult();
@@ -65,6 +68,7 @@ public sealed class SessionReaperService : IAsyncDisposable
         clock = time ?? TimeProvider.System;
         // The policy threshold is independent of the shared evidence cadence.
         stalePlanner = new(TimeSpan.FromMinutes(15), clock);
+        backlogPolicy = new(BacklogPolicySettings.Default, clock);
         health = new(() => facts?.Keys ?? throw new InvalidDataException("health evidence unavailable"),
             (identity, _) => Task.FromResult(facts?.GetValueOrDefault(identity)), TimeSpan.FromSeconds(30), clock);
         stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
@@ -81,6 +85,7 @@ public sealed class SessionReaperService : IAsyncDisposable
         if (!await gate.WaitAsync(0, ct)) { return null; }
         try
         {
+            filed = unconfirmed = 0;
             var began = clock.GetTimestamp();
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2), clock);
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
@@ -128,6 +133,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                 due = SessionReaperPolicy.NextDue(snapshot, clock.GetUtcNow());
                 if (config.StalePolicy) { receipt = await PlanStaleAsync(receipt, evidence.Health, config.SupervisorActions, token); }
                 else { health.Invalidate(); }
+                if (config.StalePolicy && config.SupervisorActions) { await NoticeBacklogAsync(evidence.Health, token); }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
             catch (Exception e) when (NonFatal(e) && e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
@@ -150,7 +156,10 @@ public sealed class SessionReaperService : IAsyncDisposable
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
             if (receipt.Stale is { } stale)
-                log(filed > 0 ? $"session reaper stale: intents={stale.Count}; notices filed={filed}" : $"session reaper stale dry-run: intents={stale.Count}; no effects");
+                log(filed > 0 || unconfirmed > 0 ? $"session reaper stale: intents={stale.Count}; notices filed={filed}" + (unconfirmed > 0 ? $"; unconfirmed={unconfirmed}" : "")
+                    : $"session reaper stale dry-run: intents={stale.Count}; no effects");
+            else if (filed > 0 || unconfirmed > 0)
+                log($"session reaper stale: planning incomplete; notices filed={filed}; unconfirmed={unconfirmed}");
             foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
             {
                 try { subscriber(receipt); }
@@ -169,7 +178,6 @@ public sealed class SessionReaperService : IAsyncDisposable
     async Task<SessionReaperReceipt> PlanStaleAsync(SessionReaperReceipt receipt,
         IReadOnlyList<SessionReaperHealthFact>? evidence, bool act, CancellationToken token)
     {
-        filed = 0;
         if (evidence is null || evidence.Select(fact =>
                 Guid.TryParseExact(fact.Identity.Session, "D", out var id) || Guid.TryParseExact(fact.Identity.Session, "N", out id)
                     ? id.ToString("N") : fact.Identity.Session).Distinct(StringComparer.OrdinalIgnoreCase).Count() != evidence.Count)
@@ -206,13 +214,44 @@ public sealed class SessionReaperService : IAsyncDisposable
                         var result = await actions.ExecuteAsync(new(episode, fact.Identity, SupervisorActionKind.NotifySession), token);
                         if (result is { Outcome: SupervisorActionOutcome.Requested, ReceiptWritten: true })
                         { noticed.Add(episode); filed++; reason = "notice filed"; }
-                        else { reason = $"notice {result.Outcome.ToString().ToLowerInvariant()} ({result.Reason})"; }
+                        else
+                        {
+                            // A notice may have been sent without its outcome recorded: never report that as no effects.
+                            if (result.Outcome == SupervisorActionOutcome.Unknown || result is { ReceiptWritten: false, Outcome: not SupervisorActionOutcome.Refused })
+                                unconfirmed++;
+                            reason = $"notice {result.Outcome.ToString().ToLowerInvariant()} ({result.Reason})";
+                        }
                     }
                 }
                 intents.Add(new(fact.Identity.Session, intent.State.ToString(), intent.Revision, intent.EnteredAt, intent.Operation, reason));
             }
         }
         return receipt with { Stale = intents, Health = rows, StaleProblem = problem };
+    }
+
+    // One notice per overloaded backlog, named by its oldest undelivered message: delivering that message ends the episode,
+    // and the same message after a restart answers Known from the notice journal rather than notifying twice.
+    async Task NoticeBacklogAsync(IReadOnlyList<SessionReaperHealthFact>? evidence, CancellationToken token)
+    {
+        if (evidence is null || Actions is not { } actions || ReadBacklog is not { } read) return;
+        var host = new Guid(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(machine)).AsSpan(0, 16));
+        var count = 0;
+        foreach (var id in evidence.Select(fact => fact.Identity))
+        {
+            if (!Guid.TryParse(id.Session, out var session)) continue;
+            if (read(id.Session) is not { } queue) continue;
+            var target = new BacklogPolicyTarget(id.Profile, host, id.HostRun, session, id.Launch);
+            var facts = new BacklogPolicyFacts(target, queue.Available ? queue.Depth : null, queue.OldestAge ?? TimeSpan.Zero,
+                queue.ObservedAt, queue.Available, queue.Available);
+            if (backlogPolicy.Evaluate(BacklogPolicyState.Initial(target), facts).Severity != BacklogPolicySeverity.Overloaded
+                || queue.OldestId is not { } oldest) continue;
+            var request = new Guid(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                string.Join('|', id.Profile, session.ToString("N"), "backlog", oldest))).AsSpan(0, 16));
+            if (noticed.Contains(request)) continue;
+            var result = await actions.ExecuteAsync(new(request, id, SupervisorActionKind.NotifyBacklog), token);
+            if (result is { Outcome: SupervisorActionOutcome.Requested, ReceiptWritten: true }) { noticed.Add(request); count++; }
+        }
+        if (count > 0) log($"session reaper backlog: notices filed={count}");
     }
 
     // An episode is named by what outlives a host restart: the session's own state start and its exact process.

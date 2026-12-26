@@ -47,7 +47,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         // §4, as for answers: this host is the append's sender and its custody is this store, so a session's settled appends are acknowledged
         // before the next is admitted, and a long-lived session's replies never fill its live/unacknowledged record slots.
         inbox.AckSettled(request.Id, Verb.Append);
-        var (receipt, refused) = inbox.Admit(envelope);
+        var (receipt, refused) = inbox.Admit(envelope, owned: true);
         // The store's own refusals (backpressure, its gate) take no custody and are retried.
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         // A retry of this key finds the first operation: its later envelope only conflicts. Anything else under a reused key is refused
@@ -55,6 +55,27 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }
         wake(request.Id);
         return Map(inbox.Outcome(key)?.Receipt ?? receipt);
+    }
+
+    // A retry of a reply already admitted: its retained outcome, read before the session's ownership, so one admitted before its session
+    // ended is told target-ended, never not-owned (and resent elsewhere). The same sender, session and payload only; else refused undisclosed.
+    // A reply with attachments is the same payload only re-encoded with the files it was first staged with (files, as for a live retry): its
+    // digest then binds the words and the files; without them it is not known to be the same reply. Null for a request this store has not admitted.
+    public ReplyResult? Replied(ReplyRequest request, string? peer, IReadOnlyList<InboxPromptFile>? files = null)
+    {
+        if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.Sent(key) is not { } first) { return null; }
+        var origin = request.Sender is { Owner: false } agent
+            ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
+        var attached = request.Attachments?.Count ?? 0;
+        var bytes = attached == 0 ? Encoding.UTF8.GetBytes(request.Text ?? "")
+            : files?.Count == attached ? InboxPrompt.Encode(request.Text ?? "", files) : null;
+        if (bytes is null || first.Origin != origin || first.Fields.Verb != Verb.Append || first.Fields.Destination.LogicalSessionId != request.Id
+            || first.Fields.ContentType != (attached == 0 ? "text/plain" : InboxPrompt.ContentType)
+            || !first.Fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
+        {
+            return Refused("identity-conflict");
+        }
+        return inbox.Outcome(key) is { } outcome ? Map(outcome.Receipt) : null;
     }
 
     // Headless ask_user Q3: a person's answer to a form the session's keeper reported open (keeper.question), as an inbox Answer, never typed.
@@ -74,7 +95,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         // §4: this host is the answer's sender and its custody is this store, so a session's settled answers are acknowledged before the next
         // is admitted; sequential questions reuse the session's two protected answer slots.
         inbox.AckSettled(request.Id, Verb.Answer);
-        var (receipt, refused) = inbox.Admit(envelope);
+        var (receipt, refused) = inbox.Admit(envelope, owned: true);
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return new(AnswerOutcome.Refused, "identity-conflict"); }
         wake(request.Id);
@@ -142,7 +163,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             Schedule.NextTurn, turn, 0, null, "text/plain", 0, Convert.ToHexStringLower(SHA256.HashData([])), ReadOnlyMemory<byte>.Empty, now, null,
             key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
-        var (receipt, refused) = inbox.Admit(envelope);
+        var (receipt, refused) = inbox.Admit(envelope, owned: true);
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         // Two same-key calls that missed the retry lookup may fence different turns; the later one replays the first if caller and session match.
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Replay(inbox, key, session, origin) ?? Refused("identity-conflict"); }
