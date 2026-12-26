@@ -2151,6 +2151,8 @@ summary {
      them its height and a shorter one makes the box taller rather than letting them overlap (#6850). */
   .reply-box .attach { grid-column: 1; grid-row: 3; margin: 0; }
   .reply-box .reply-urgent { grid-column: 1; grid-row: 2; margin: 0; }
+  /* #10108's bolt widened column 1 and wrapped the empty box's placeholder; the word alone fits. */
+  .reply-box .reply-urgent .icon { display: none; }
   .reply .text-wrap { grid-column: 2; grid-row: 2 / span 2; margin: 0 var(--ab-space-1); }
   .reply .reply-input {
     height: var(--tap); min-height: 92px; max-height: 164px; padding: 10px 0; line-height: 24px;
@@ -2280,6 +2282,7 @@ summary {
   :root[data-platform="ios"][data-standalone="true"] .reply .attachments { grid-column: 1 / -1; grid-row: 1; }
   :root[data-platform="ios"][data-standalone="true"] .reply-box .attach { grid-column: 1; grid-row: 3; margin: 0; }
   :root[data-platform="ios"][data-standalone="true"] .reply-box .reply-urgent { grid-column: 1; grid-row: 2; margin: 0; }
+  :root[data-platform="ios"][data-standalone="true"] .reply-box .reply-urgent .icon { display: none; }
   :root[data-platform="ios"][data-standalone="true"] .reply-tools { display: contents; }
   :root[data-platform="ios"][data-standalone="true"] .reply .text-wrap { grid-column: 2; grid-row: 2 / span 2; }
   :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: 92px; }
