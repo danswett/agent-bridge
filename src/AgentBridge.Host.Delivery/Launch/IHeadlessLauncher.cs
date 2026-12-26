@@ -41,6 +41,8 @@ public interface IHeadlessLauncher
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
     // Null once the keeper named the session again; else why not (given up unless held: then suspended).
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
+    // A resume of a launch already starting: nothing is given up (the starting one owns the row).
+    const string AlreadyStarting = "its launch is already starting";
     // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
     void GiveUpResume(Guid key, string session, string reason) { }
     // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
