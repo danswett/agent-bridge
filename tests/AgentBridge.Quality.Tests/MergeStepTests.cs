@@ -311,7 +311,7 @@ public sealed class MergeStepTests : IDisposable
     // Only pull requests into main are listed, and arm-check refuses any other base; a rename's previous path comes from REST
     // before arm-check judges it, which refuses a rename without one.
     [Theory]
-    [InlineData("base", "", 0, "")]
+    [InlineData("base", "", 0, "marks comment")]
     [InlineData("renamed", "", 0, "files main merge")]
     [InlineData("renamed", "files", 1, "files")]
     public void A_base_other_than_main_never_merges_and_a_rename_is_judged_with_its_previous_path(string change, string failing, int exit, string calls)
@@ -431,14 +431,14 @@ public sealed class MergeStepTests : IDisposable
     // Anything that is not the stale-only line, or a guard that fails or can't be read, is no refresh.
     // arm-check refuses running, unlisted and other-head itself; Refresh's own guards for them are defense in depth.
     [Theory]
-    [InlineData("fresh", "0\n", "", "")]
-    [InlineData("rule-off", "0\n", "", "")]
+    [InlineData("fresh", "0\n", "marks comment", "")]
+    [InlineData("rule-off", "0\n", "marks comment", "")]
     [InlineData("stack-base", "1\n", "stack", "it is the base of another open pull request")]
     [InlineData("stack-unreadable", "x", "stack", "whether it is a stack base is unreadable")]
     [InlineData("no-branch", "0\n", "", "whether it is a stack base is unreadable")]
-    [InlineData("running", "0\n", "", "")]
-    [InlineData("unlisted", "0\n", "", "")]
-    [InlineData("other-head", "0\n", "", "")]
+    [InlineData("running", "0\n", "marks comment", "")]
+    [InlineData("unlisted", "0\n", "marks comment", "")]
+    [InlineData("other-head", "0\n", "marks comment", "")]
     [InlineData("dirty", "0\n", "", "it conflicts with main (DIRTY)")]
     public void It_refreshes_nothing_it_cannot_show_is_safe(string shape, string stack, string calls, string why)
     {

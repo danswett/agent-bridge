@@ -2353,6 +2353,10 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+A candidate `arm-check` refuses, other than only as stale (the refresh tells those), is told why (#10089): one bot comment a
+head, its `arm: no` reasons quoted in a fence no reason can close, marked `<!-- merge-step-refusal head=<sha> -->`. A rerun at
+that head leaves a comment that says the same alone and edits one whose reasons changed; when the earlier comments can't be
+read it posts nothing. A comment that fails is a warning, never a failed run (`MergeStepTests`).
 `agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
 the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
 (8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
