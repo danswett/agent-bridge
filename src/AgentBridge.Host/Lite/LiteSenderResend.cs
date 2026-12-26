@@ -43,7 +43,7 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             if (await sender.ResendAsync(item, ct).ConfigureAwait(false) is not { } outcome || outcome.Code == CustodialLiteLink.Stale) { continue; }
             sent++;
             if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = clock.GetUtcNow() + RefusedBackOff; } // from the refusal, not the round's start
-            log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + code + ")" : "")}");
+            log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + Loggable(code) + ")" : "")}");
             if (tell is not null && outcome.Kind != LiteKind.Delivered) { tried.Add((item, outcome)); }
         }
         if (tried.Count > 0)
@@ -58,8 +58,8 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
 
     // Ids and the code only, never the message text.
     static string Notice(LiteCustodyItem item, LiteOutcome outcome) => outcome.Kind == LiteKind.Unconfirmed
-        ? $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but not confirmed ({outcome.Code ?? "unconfirmed"}); it may have been delivered and will not be resent"
-        : $"held message {item.Request:D} to {item.Session} on {item.Peer} was not delivered when resent ({outcome.Code ?? outcome.Kind.ToString()}) and will not be resent; send it again if it is still needed";
+        ? $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but not confirmed ({(outcome.Code is { } c ? Loggable(c) : "unconfirmed")}); it may have been delivered and will not be resent"
+        : $"held message {item.Request:D} to {item.Session} on {item.Peer} was not delivered when resent ({(outcome.Code is { } code ? Loggable(code) : outcome.Kind.ToString())}) and will not be resent; send it again if it is still needed";
 
     void Queue(string session, string key, string text)
     {
@@ -78,6 +78,10 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             catch (Exception e) when (e is not OutOfMemoryException) { log?.Invoke($"lite resend: notice {n.Key}: {e.GetType().Name}"); return false; }
         });
     }
+
+    // The code is the peer's text: log it only when it is a short plain token, so a peer cannot forge or corrupt a log line.
+    static string Loggable(string code) =>
+        code.Length is > 0 and <= 40 && code.All(c => char.IsAsciiLetterOrDigit(c) || c is ':' or '_' or '.' or '-') ? code : "other";
 
     public async Task RunAsync(TimeSpan every, TimeProvider time, CancellationToken ct)
     {
