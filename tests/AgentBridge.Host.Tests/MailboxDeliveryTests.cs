@@ -26,7 +26,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     Action? onMode, onAdapter; // onAdapter: inside the lane's own fence, as it reads the target's adapter
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
-    long position; bool current = true, revoked, recoverable = true, failAppend, failRemove; Action? onRing; string? failure;
+    long position; bool current = true, revoked, recoverable = true, failAppend, failRemove; Action? onRing; string? failure, refusal;
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
@@ -132,6 +132,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             BeginFence = () => { fenced++; return new Fence(() => fenced--); },
             Adapter = _ => { onAdapter?.Invoke(); return agent; },
             TargetFailure = _ => failure,
+            TargetRefusal = _ => refusal,
             Mailbox = mail,
             Flag = (session, text) => flags.Add((session, text)),
             QueueStore = queue,
