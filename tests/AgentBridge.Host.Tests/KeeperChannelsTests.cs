@@ -313,6 +313,21 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.BackgroundOf(Session, now));
     }
 
+    // #10009 CCR: a close landing between a report's registration check and its writes forgets the connection first, so the report is refused
+    // and caches nothing a closed connection could leave behind.
+    [Fact]
+    public void A_report_racing_its_connections_close_caches_nothing()
+    {
+        var keeper = new Chan();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { ReportChecked = () => keeper.Closing.TrySetResult() };
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var data = KeeperTurnReport.Payload(request, null, backgroundWork: 2);
+
+        Assert.Equal("not-registered", Reason(channels.Report(keeper, JsonSerializer.SerializeToElement(data), now)));
+        Assert.Null(channels.BackgroundOf(Session, now));
+    }
+
     // #9772 CCR: context use is optional on a roster row, so publishing it never depends on the inbox: with no usage cached the session is not
     // looked up at all, and a lookup that fails is unknown, not a failed roster.
     [Fact]

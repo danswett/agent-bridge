@@ -23,6 +23,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // N9 (#8288 row 9): and its last background work count (0 is none), forgotten likewise.
     readonly ConcurrentDictionary<Guid, (int Count, DateTimeOffset At)> backgrounds = new();
     public Action<string> Log { get; init; } = _ => { };
+    // Test seam: runs after a report's registration check, before its writes, so a test can land a close in between.
+    internal Action? ReportChecked { get; init; }
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
     readonly ConcurrentDictionary<Guid, string?> releases = new();
@@ -96,38 +98,45 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        ReportChecked?.Invoke();
+        // #10009: rechecked and written under the lock a close forgets the connection's state under, so a close landing after the check
+        // above can never leave this report's turn, usage, commands or background count cached for a connection that is gone.
         lock (gate)
         {
-            if (data.TryGetProperty("ends", out var ends) && ends.ValueKind == JsonValueKind.String && ends.GetString() == KeeperEndIfBetween.Ends
-                && channels.TryGetValue(request, out var still) && ReferenceEquals(still, channel)) { between[request] = channel; }
+            if (!channels.TryGetValue(request, out var still) || !ReferenceEquals(still, channel))
+            {
+                between.TryRemove(new(request, channel));
+                return Refused("not-registered", "no keeper is registered for that request on this connection");
+            }
+            if (data.TryGetProperty("ends", out var ends) && ends.ValueKind == JsonValueKind.String && ends.GetString() == KeeperEndIfBetween.Ends) { between[request] = channel; }
             else { between.TryRemove(new(request, channel)); }
-        }
-        // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
-        // informs a display, so it never costs the turn report its hold and cancel rest on.
-        if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
-        // N2b: the slash commands likewise: absent or malformed is unknown, never a refused turn.
-        if (Commands(data) is { } listed) { commands[request] = (listed, now); } else { commands.TryRemove(request, out _); }
-        // N9: the background work count likewise.
-        if (data.TryGetProperty("backgroundWork", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt32(out var count)
-            && count is >= 0 and <= KeeperTurnReport.MaxBackgroundWork) { backgrounds[request] = (count, now); }
-        else { backgrounds.TryRemove(request, out _); }
-        turns.TryGetValue(request, out var was);
-        if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
-        {
-            if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
+            // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
+            // informs a display, so it never costs the turn report its hold and cancel rest on.
+            if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
+            // N2b: the slash commands likewise: absent or malformed is unknown, never a refused turn.
+            if (Commands(data) is { } listed) { commands[request] = (listed, now); } else { commands.TryRemove(request, out _); }
+            // N9: the background work count likewise.
+            if (data.TryGetProperty("backgroundWork", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt32(out var count)
+                && count is >= 0 and <= KeeperTurnReport.MaxBackgroundWork) { backgrounds[request] = (count, now); }
+            else { backgrounds.TryRemove(request, out _); }
+            turns.TryGetValue(request, out var was);
+            if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
+            {
+                if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
+                return new { result = "reported" };
+            }
+            var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch,
+                o.ValueKind == JsonValueKind.Object ? (oldest, queued) : null);
+            turns[request] = (turn, now);
+            if (was.Turn?.Turn != id)
+            {
+                if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
+                var first = turn.Oldest is { } w ? $", the oldest op {w.Op:D} queued {w.Since.UtcDateTime:HH:mm:ss}Z" : "";
+                Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent){first}");
+            }
+            else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
             return new { result = "reported" };
         }
-        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch,
-            o.ValueKind == JsonValueKind.Object ? (oldest, queued) : null);
-        turns[request] = (turn, now);
-        if (was.Turn?.Turn != id)
-        {
-            if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
-            var first = turn.Oldest is { } w ? $", the oldest op {w.Op:D} queued {w.Since.UtcDateTime:HH:mm:ss}Z" : "";
-            Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent){first}");
-        }
-        else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
-        return new { result = "reported" };
     }
 
     // A session's open turn as its keeper last reported it, and when; null between turns, with no keeper connected, or once the report is
