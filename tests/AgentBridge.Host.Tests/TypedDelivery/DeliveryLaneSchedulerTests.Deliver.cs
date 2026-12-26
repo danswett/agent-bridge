@@ -25,4 +25,18 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal([a.ToString(), b.ToString()], f.Sent.Take(2).Select(h => h.Id));
         Assert.Equal([c.ToString()], f.Scheduler.ReadQueue("target").Messages.Select(m => m.Request));
     }
+
+    [Fact]
+    public void Deliver_now_after_a_topic_replacement_promotes_only_what_the_queue_showed_up_to_the_choice()
+    {
+        using var f = new Fake(dispatch: true);
+        var a = Guid.NewGuid(); var b = Guid.NewGuid(); var a2 = Guid.NewGuid();
+        f.Scheduler.Offer(a, "target", Quality, "ci v1", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        f.Scheduler.Offer(b, "target", Sre, "sre", () => true);
+        f.Scheduler.Offer(a2, "target", Quality, "ci v2", () => true, priority: new("normal", Topic: "ci"), verifiedPrincipal: Peer);
+        var shown = f.Scheduler.ReadQueue("target").Messages.Select(m => m.Request).ToArray();
+        Assert.Equal([a2.ToString(), b.ToString()], shown);
+        Assert.Equal(QueueActionOutcome.Done, f.Scheduler.Promote("target", b.ToString("D"), through: true).Outcome);
+        Assert.Equal(shown, f.Records.Where(r => r.State == "promoted").Select(r => r.Header.Id));
+    }
 }
