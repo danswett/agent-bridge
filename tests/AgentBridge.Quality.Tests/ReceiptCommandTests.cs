@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -267,7 +268,7 @@ public sealed class ReceiptCommandTests
         new { context, state, description, target_url = url, creator = new { login }, created_at = $"2026-12-16T10:{minute:00}:00Z" };
 
     int Carry(string[]? extra = null, bool samePatch = true, object[]? oldStatuses = null, object[]? newStatuses = null, string baseSha = NewBase,
-        object[]? oldBaseStatuses = null, string fork = "")
+        object[]? oldBaseStatuses = null, string fork = "", string? notAncestor = null)
     {
         oldBaseStatuses ??= [Status("independent-review", "success", "parent read", Comment), Status("independent-review-2", "success", "parent read", Comment)];
         oldStatuses ??= [Status("independent-review", "success", "gpt-6.1-sol CLEAN FULL exact head", Comment),
@@ -287,6 +288,7 @@ public sealed class ReceiptCommandTests
         }));
         ReceiptCarry.Git git = (args, input) => args.Contains("diff") ? (0, args[^2] == OldBase || samePatch ? "diff A" : "diff B")
             : args[0] == "patch-id" ? (0, (input == "diff A" ? new string('1', 40) : new string('2', 40)) + " " + new string('0', 40))
+            : args[0] == "merge-base" && args[1] == "--is-ancestor" && args[2] == notAncestor ? (1, "")
             : args[0] == "merge-base" && args[1] != "--is-ancestor" ? (0, fork + "\n")
             : (0, "");
         string[] args = ["--pr", "7", "--head", Head, "--carry-from", Old, "--old-base", OldBase, "--new-base", NewBase, "--key-path", "fixture.pem", .. extra ?? []];
@@ -360,6 +362,37 @@ public sealed class ReceiptCommandTests
             Assert.True(arm.Clean(p, Head, pair, [earlier, Old]));
             Assert.False(arm.Clean(p, Old, pair, [earlier, Old]));
         });
+    }
+
+    // PR #10091 review: a second carry replaces the first carry's suffix instead of stacking it, so arm-check still counts it.
+    [Fact]
+    public void A_receipt_carried_twice_keeps_one_suffix_and_passes_arm_check()
+    {
+        Assert.Equal(0, Carry(oldStatuses: [Status("independent-review", "success", $"gpt-6.1-sol: CLEAN FULL {Old} (carried from cccccccc)", Comment),
+            Status("independent-review-2", "success", $"claude-sonnet-5.5: CLEAN FULL {Old} (carried from cccccccc)", Comment)]));
+        var posted = calls.Where(c => c.Method == "POST" && c.Path == "/repos/danswett/agent-bridge/statuses/" + Head)
+            .Select(c => JsonSerializer.Deserialize<JsonElement>(c.Body).GetProperty("description").GetString()!).ToList();
+        Assert.Equal(2, posted.Count);
+        Assert.All(posted, d =>
+        {
+            Assert.Single(Regex.Matches(d, "carried from"));
+            Assert.EndsWith($"CLEAN FULL {Head} (carried from bbbbbbbb)", d, StringComparison.Ordinal);
+        });
+    }
+
+    // PR #10091 review: a DELTA from a commit the rebased head no longer contains, or a structured read of another head, is not carried.
+    [Theory]
+    [InlineData("rebased-delta")]
+    [InlineData("other-head")]
+    public void A_structured_receipt_that_would_not_hold_on_the_new_head_is_not_carried(string why)
+    {
+        var earlier = new string('e', 40);
+        var other = new string('d', 40);
+        string Read(string model) => why == "rebased-delta" ? $"{model}: CLEAN DELTA {earlier}..{Old}" : $"{model}: CLEAN FULL {other}";
+        Assert.Equal(2, Carry(oldStatuses: [Status("independent-review", "success", Read("gpt-6.1-sol"), Comment),
+            Status("independent-review-2", "success", Read("claude-sonnet-5.5"), Comment)], notAncestor: earlier));
+        Assert.DoesNotContain(calls, c => c.Method == "POST" && c.Path.Contains("/statuses/", StringComparison.Ordinal));
+        Assert.Contains("nothing carried", output.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
