@@ -234,7 +234,7 @@ public sealed record HostSettings(bool RemoteApproval)
     // anyway would read a setting meant as off as on.
     static HostSettings Off => Default with
     {
-        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
+        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false, Unread = true }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
         AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,

@@ -326,6 +326,103 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CopilotAuth auth, CancellationToken cancellationToken) { Auths.Add(auth); return CheckAsync(expectedLogin, cancellationToken); }
     }
 
+    LaunchConfig WithAccount(string agent, AgentAccount account, params AgentToken[] tokens) => Config(c => c with
+    {
+        CopilotAccount = "octo-pat",
+        Tokens = tokens,
+        Agents = new Dictionary<string, AgentConfig>(c.Agents) { [agent] = c.Agent(agent) with { Account = account } },
+    });
+
+    static LaunchRequest LaunchOf(string agent = "copilot") => new() { Request = Guid.NewGuid().ToString(), Agent = agent, Workspace = "App" };
+
+    // Reading a named token lands next (#7720): until then every token source refuses, a name not listed for copilot or agency
+    // with its own reason, before any worktree or process and never falling back to the user-level token.
+    [Theory]
+    [InlineData("nope", "not a token listed for copilot")]
+    [InlineData("claude-key", "not a token listed for copilot")]
+    [InlineData("work", "cannot be read by this host yet")]
+    public async Task A_Copilot_token_source_refuses_before_any_worktree_and_never_falls_back_to_the_user_level_token(string name, string reason)
+    {
+        var account = new FakeAccount(LaunchAccount.Allowed("fake-user-pat"));
+        var worktrees = Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0;
+        var result = await Launcher(WithAccount("copilot", new(false, name), new AgentToken("claude-key", "claude", null), new AgentToken("work", "copilot", null)), account: account).LaunchAsync(LaunchOf(), "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains($"token '{name}'", result.Reason);
+        Assert.Contains(reason, result.Reason);
+        Assert.Empty(account.Asked);
+        Assert.Empty(starter.Specs);
+        Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
+    }
+    [Fact]
+    public async Task A_Copilot_login_source_skips_the_check_and_clears_every_token_override_in_the_child()
+    {
+        var account = new FakeAccount(LaunchAccount.Refuse("should not be asked"));
+        await Launcher(WithAccount("copilot", AgentAccount.StoredLogin), account: account).LaunchAsync(LaunchOf(), "phone");
+        var environment = Assert.Single(starter.Specs).Environment!;
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
+        Assert.Empty(account.Asked);
+    }
+
+    [Fact]
+    public async Task A_token_source_on_an_agent_other_than_Copilot_refuses_in_this_release()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var result = await Launcher(WithAccount("claude", new(false, "claude-key"), new AgentToken("claude-key", "claude", null)), account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf("claude"), "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("only Copilot and Agency take a token", result.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task An_Agency_login_source_clears_every_token_override_in_the_child()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        await Launcher(WithAccount("agency", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("agency"), "phone");
+        var environment = Assert.Single(starter.Specs).Environment!;
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
+    }
+
+    // An explicit login on Claude or Codex clears the variables each reads ahead of its stored login, so an inherited API key
+    // never bills instead; with no account set, nothing changes.
+    [Theory]
+    [InlineData("claude", true)]
+    [InlineData("claude", false)]
+    [InlineData("codex", true)]
+    [InlineData("codex", false)]
+    public async Task A_Claude_or_Codex_login_source_clears_its_api_key_overrides_in_the_child(string agent, bool explicitLogin)
+    {
+        locator.Installed[agent] = agent == "codex" ? @"C:\fake\codex.cmd" : @"C:\fake\claude.exe";
+        var config = explicitLogin ? WithAccount(agent, AgentAccount.StoredLogin) : Config();
+        await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf(agent) with { Prompt = "go" }, "phone");
+        var environment = Assert.Single(starter.Specs).Environment!;
+        var names = agent == "claude"
+            ? new[] { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY" }
+            : new[] { "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_AUDIENCE", "OPENAI_SPIFFE_ID" };
+        foreach (var name in names)
+        {
+            Assert.Equal(explicitLogin, environment.ContainsKey(name));
+            if (explicitLogin) { Assert.Null(environment[name]); }
+        }
+        // Q16 on #10114: a configured provider's env_key would bill ahead of the stored login, so Codex is held to its built-in one.
+        var args = string.Join(" ", starter.Specs[0].Arguments);
+        Assert.Equal(explicitLogin && agent == "codex", args.Contains("-c model_provider=openai", StringComparison.Ordinal));
+    }
+
+    // Copilot review on #10114: -c overrides apply in order and --oss outranks them, so a provider switch in extraArgs is refused.
+    [Theory]
+    [InlineData("-c|model_provider=team")]
+    [InlineData("--oss")]
+    [InlineData("--local-provider|ollama")]
+    public async Task A_Codex_login_source_refuses_extraArgs_that_switch_the_provider(string extras)
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig>(c.Agents) { ["codex"] = c.Agent("codex") with { Account = AgentAccount.StoredLogin, ExtraArgs = extras.Split('|') } } });
+        var result = await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("codex") with { Prompt = "go" }, "phone");
+        Assert.Equal((LaunchOutcome.Refused, true), (result.Outcome, result.Reason?.Contains("provider") == true));
+        Assert.Empty(starter.Specs);
+    }
+
     [Fact]
     public async Task A_Copilot_launch_hands_the_child_the_checked_token_and_leaves_GH_TOKEN_and_GITHUB_TOKEN_alone()
     {
