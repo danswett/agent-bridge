@@ -91,6 +91,263 @@ public class TranscriptFileSizeTests
         Assert.Equal(10 + 2 * SessionTracker.TranscriptStep - 1, tracker.Update(discovered with { ProcessId = 101 }).TranscriptBytes);
     }
 
+    // Q8's read of #8458 (P1-1): the stuck-turn watch's reading is how far a successful pass parsed, served with that pass's session. A pass
+    // whose stat sees an appended working event but whose content read fails is no reading at all, so an old idle is never acted on; a
+    // trailing line not yet finished is not consumed, so the transcript reads as grown.
+    [Fact]
+    public async Task A_turn_reading_is_the_consumed_position_of_a_successful_pass_never_a_stat_taken_before_a_failed_read()
+    {
+        using var f = new Fixture();
+        const string id = "77777777-7777-4777-8777-777777777777";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+
+        var idle = source.TurnReading(id);
+        Assert.NotNull(idle);
+        Assert.Equal(SessionStatus.Idle, idle.Value.Session.Status);
+        Assert.Equal(new FileInfo(path).Length, idle.Value.Consumed);
+        Assert.Equal(path, idle.Value.Transcript);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes[^idle.Value.Anchor!.Length..], idle.Value.Anchor);
+        Assert.NotEmpty(idle.Value.Anchor);
+
+        Fixture.Append(path, Copilot.TurnStart(4));
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            await source.RefreshAsync();
+            Assert.Null(source.TurnReading(id));
+        }
+
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        var working = source.TurnReading(id);
+        Assert.NotNull(working);
+        Assert.Equal(SessionStatus.Working, working.Value.Session.Status);
+        Assert.Equal(new FileInfo(path).Length, working.Value.Consumed);
+
+        File.AppendAllText(path, "{\"type\":\"assistant.turn_end\"");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        var partial = source.TurnReading(id);
+        Assert.NotNull(partial);
+        Assert.True(partial.Value.Consumed < new FileInfo(path).Length);
+    }
+
+    // #8458 HsmcQ: the reading's session is the committed, unbudgeted one the stop checks read (GetForStop), never the listed form, whose
+    // budget can drop every sub-agent (escaped text) while a running task agent counts in no background.
+    [Fact]
+    public async Task A_turn_reading_is_the_committed_full_session_not_the_budgeted_list_form()
+    {
+        using var f = new Fixture();
+        const string id = "7a7a7a7a-7a7a-47a7-87a7-7a7a7a7a7a7a";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("c1", "task", new { }, 3),
+            Copilot.SubagentStarted("c1", "a1", 4, mode: "sync"));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+
+        var reading = source.TurnReading(id);
+        Assert.NotNull(reading);
+        Assert.Null(source.Snapshot().Single(s => s.Id == id).Activity.History);
+        Assert.NotNull(reading.Value.Session.Activity.History);
+        Assert.Equal(source.GetForStop(id), reading.Value.Session);
+        Assert.Contains(reading.Value.Session.Subagents ?? [], a => !a.Finished);
+    }
+
+    // Q8 at dfb20a52 and Q17 at f04588e9 (P1s on #8458): a transcript emptied or replaced resets the parser, which dates nothing, while the
+    // status keeps its old idle time. No consumed length is given, even when that read fails after parsing and the next pass finds it
+    // unchanged, until the new transcript itself dates the status.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_reset_transcript_gives_no_consumed_length_until_it_dates_the_status_itself(bool readFails)
+    {
+        using var f = new Fixture();
+        const string id = "66666666-6666-4666-8666-666666666666";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        Assert.NotNull(tracker.TranscriptConsumed);
+        File.WriteAllText(path, readFails ? "{\"type\":\"session.info\"}\n" : "");
+        tracker.Tail!.AfterParse = readFails ? () => throw new IOException("anchor read failed") : null;
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+        tracker.Tail.AfterParse = null;
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+        Fixture.Append(path, Copilot.TurnStart(5), Copilot.TurnEnd(6));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
+    }
+
+    // #8458 HmNUq: a reset with dated turns whose anchor read fails publishes, next unchanged pass, the new transcript's anchor.
+    [Fact]
+    public void A_reset_whose_anchor_read_failed_publishes_the_new_transcripts_anchor()
+    {
+        using var f = new Fixture();
+        const string id = "68686868-6868-4686-8686-686868686868";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again, longer", 7), Copilot.TurnStart(8), Copilot.TurnEnd(9));
+        tracker.Tail!.AfterParse = () => throw new IOException("anchor read failed");
+        tracker.Update(discovered);
+        tracker.Tail.AfterParse = null;
+        tracker.Update(discovered);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
+        Assert.NotEmpty(tracker.TranscriptAnchor);
+    }
+
+    // #8458 Hn7dK: a reset whose anchor read failed, then a same-size rewrite before the next pass, is parsed again, never paired with the
+    // replacement's anchor while it keeps the first parse's Idle.
+    [Fact]
+    public void A_same_size_rewrite_after_an_anchorless_reset_is_parsed_again()
+    {
+        using var f = new Fixture();
+        const string id = "69696969-6969-4696-8696-696969696969";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        string[] idle = [Copilot.User("again", 7), Copilot.TurnStart(8), Copilot.TurnEnd(9)];
+        File.WriteAllText(path, "");
+        Fixture.Append(path, idle);
+        tracker.Tail!.AfterParse = () => throw new IOException("anchor read failed");
+        tracker.Update(discovered);
+        tracker.Tail.AfterParse = null;
+        var working = new[] { Copilot.User("again" + new string('x', idle[2].Length + 1), 7), Copilot.TurnStart(8) };
+        File.WriteAllText(path, "");
+        Fixture.Append(path, working);
+        Assert.Equal(new FileInfo(path).Length, idle.Sum(l => l.Length + 1));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
+    }
+
+    // #8458 Q24 P1 at 372d9f8e: a read that parsed and then lost its anchor forces a replay next pass; one that resets the parser and
+    // then fails must not publish the reset default Idle (the live stuck-turn cancel reads the snapshot), and the replay is tried again.
+    [Fact]
+    public void A_forced_replay_that_fails_keeps_the_running_turn_and_is_tried_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var f = new Fixture();
+        const string id = "6a6a6a6a-6a6a-46a6-86a6-6a6a6a6a6a6a";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 7), Copilot.TurnStart(8));
+        tracker.Tail!.AfterParse = () => throw new IOException("anchor read failed");
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        tracker.Tail.AfterParse = null;
+        var length = new FileInfo(path).Length;
+        using (var held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+        {
+            // The replay forced by the missing anchor resets the parser, then cannot read the transcript.
+            held.Lock(0, length);
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+            Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+            held.Unlock(0, length);
+        }
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
+    }
+
+    // #8458 Hp5Kx: a malformed line after a dated Idle may have been a turn start, a tool or a question: no consumed length (no recovery
+    // reading), even once a later event dates the status (Hsma8 below).
+    [Fact]
+    public void A_malformed_line_after_a_dated_idle_gives_no_reading_even_once_a_later_event_dates_the_status()
+    {
+        using var f = new Fixture();
+        const string id = "6a6a6a6a-6a6a-46a6-86a6-6a6a6a6a6a6a";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.NotNull(tracker.TranscriptConsumed);
+        Fixture.Append(path, "{\"type\":\"assistant.turn_start\",\"data\":{");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.True(tracker.TranscriptComplete);
+        Assert.Null(tracker.TranscriptConsumed);
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+        Fixture.Append(path, Copilot.TurnStart(5));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal((SessionStatus.Working, (long?)null), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
+    }
+
+    // #8458 Hsma8: a later dated status change does not bring back work a malformed line lost. A malformed subagent.started, then the task
+    // call's completion and the turn's end, dates an Idle that never saw the running agent: no reading until the transcript is read anew.
+    [Fact]
+    public void A_malformed_subagent_start_gives_no_reading_after_a_later_dated_idle_until_a_reset()
+    {
+        using var f = new Fixture();
+        const string id = "6b6b6b6b-6b6b-46b6-86b6-6b6b6b6b6b6b";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        var started = Copilot.SubagentStarted("c1", "a1", 6);
+        Fixture.Append(path, Copilot.User("more", 4), Copilot.TurnStart(5), started[..^1], Copilot.ToolDone("c1", 7), Copilot.TurnEnd(8));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.Null(tracker.TranscriptConsumed);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 9), Copilot.TurnStart(10), Copilot.TurnEnd(11));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        tracker.Update(discovered);
+        Assert.Equal(new FileInfo(path).Length, tracker.TranscriptConsumed);
+    }
+
+    // Q8's P1 at dfb20a52, again on #8458's threads: a metadata event (session.start, session.resume) changes no status, so the default Idle it
+    // dates is not the runtime's own idle. A cold start or a reset transcript that holds only metadata gives no consumed length.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Metadata_alone_never_dates_the_default_idle(bool reset)
+    {
+        using var f = new Fixture();
+        const string id = "67676767-6767-4676-8676-676767676767";
+        var path = f.CopilotSession(id, 100);
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        if (reset)
+        {
+            Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+            tracker.Update(discovered);
+            Assert.NotNull(tracker.TranscriptConsumed);
+            File.WriteAllText(path, "");
+        }
+        Fixture.Append(path, Copilot.Event("session.start", new { selectedModel = "m" }, 10), Copilot.Event("session.resume", new { selectedModel = "m" }, 11));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.Null(tracker.TranscriptConsumed);
+        Fixture.Append(path, Copilot.TurnStart(12), Copilot.TurnEnd(13));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
+    }
+
     [Fact]
     public async Task Published_transcript_sizes_stay_bound_to_the_right_sessions_and_host()
     {
