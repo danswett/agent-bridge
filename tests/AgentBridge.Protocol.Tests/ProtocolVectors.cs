@@ -367,6 +367,11 @@ public static class ProtocolVectors
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
+        f.Record<QueueActionRequest>(Host)
+            .Valid("discard", new QueueActionRequest("session-1", Request, SessionQueueActions.Discard, "sent to the wrong session"));
+        f.Record<QueueActionResult>(Host)
+            .Valid("done", new QueueActionResult(QueueActionOutcome.Done))
+            .Valid("refused", new QueueActionResult(QueueActionOutcome.Refused, "the message is being delivered now"));
         var draftDeferral = new QueueDeferral("composerNotEmpty", T0, T0.AddSeconds(-30), 150, true);
         f.Record<QueueDeferral>(Host)
             .Valid("draft-blocked", draftDeferral)

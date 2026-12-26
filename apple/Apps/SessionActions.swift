@@ -15,6 +15,8 @@ struct SessionActions: View {
     @State private var confirmResend = false
     @State private var uploading = false
     @State private var attachments: [(UUID, String)] = []
+    /// The question the confirm sheet shows, pinned when it opened: the sheet never re-renders onto a newer one.
+    @State private var confirmingEscaped: BridgeQuestion?
 
     private var replyText: Binding<String> {
         Binding(get: { host.replyDrafts[sessionID] ?? "" }, set: { host.replyDrafts[sessionID] = $0 })
@@ -122,6 +124,7 @@ struct SessionActions: View {
             .onChange(of: attachments.map(\.0)) { host.attachmentDrafts[sessionID] = attachments }
             .onChange(of: attempt?.result) { removeSubmittedReplyAttachments() }
             .onChange(of: question?.id) { resetQuestion() }
+            .onChange(of: question) { if confirmingEscaped != nil, question != confirmingEscaped { confirmingEscaped = nil } }
             .onChange(of: host.connectionID) { stopConfirmation = nil; confirmResend = false; attachments = [] }
         }
         #if os(macOS)
@@ -165,17 +168,49 @@ struct SessionActions: View {
             }
             if let reason = host.readOnlyReason ?? question.readOnlyReason(capabilities: host.capabilities, sessionAgent: session?.agent ?? "unknown") {
                 Text(reason).foregroundStyle(.secondary)
+            } else if let mode = question.escapedApprove(capabilities: host.capabilities) {
+                switch mode {
+                case .confirm:
+                    Button("Approve once…", systemImage: "checkmark.shield") { confirmingEscaped = question }.disabled(answerDisabled(question))
+                case .device: Text("Approve this at \(host.name), or from a device approved there.").foregroundStyle(.secondary)
+                case .machine: Text("\(host.name) takes this approval only at the machine.").foregroundStyle(.secondary)
+                case .many: Text("Too many hidden characters to show here. Approve this at \(host.name).").foregroundStyle(.secondary)
+                }
+                Button("Deny", systemImage: "xmark", role: .destructive) { answer(["decision": .string("deny")]) }.disabled(answerDisabled(question))
             } else {
                 if question.fields.isEmpty {
                     TextField("Answer", text: $answerText, axis: .vertical).lineLimit(2 ... 8)
                 } else {
                     ForEach(question.fields) { field in QuestionFieldEditor(field: field, value: binding(field.name)) }.id(question.id)
                 }
-                Button("Send Answer", systemImage: "paperplane", action: answer)
+                Button("Send Answer", systemImage: "paperplane") { answer() }
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(busy || !host.isLive || deliveryBlocked || loadedQuestionID != question.id || attempt?.operation.data["question"]?.string == question.id && attempt?.result?["outcome"]?.string == "delivered")
+                    .disabled(answerDisabled(question))
             }
         }
+        .sheet(item: $confirmingEscaped) { shown in
+            EscapedApprovalSheet(question: shown, title: session?.title ?? "Session", machine: host.name) { confirmEscaped(shown) }
+        }
+    }
+
+    private func answerDisabled(_ question: BridgeQuestion) -> Bool {
+        busy || !host.isLive || deliveryBlocked || loadedQuestionID != question.id
+            || attempt?.operation.data["question"]?.string == question.id && attempt?.result?["outcome"]?.string == "delivered"
+    }
+
+    /// Signed on the sheet's own button, only for the question the sheet showed, on the connection it was shown on.
+    private func confirmEscaped(_ shown: BridgeQuestion) {
+        do {
+            guard let question, question == shown, !answerDisabled(question), let session, host.readOnlyReason == nil,
+                  let peer = host.peerKey else { throw BridgeOperationError("This approval changed. Review it again.") }
+            let operation = try shown.confirmApproval(sessionID: sessionID, current: question, currentQuestionID: loadedQuestionID, capabilities: host.capabilities,
+                                                      sessionAgent: session.agent, machinePublicKey: peer, signerPrivateKey: store.signingKey(for: host))
+            let connection = host.connectionID
+            Task {
+                guard host.connectionID == connection else { return }
+                await host.perform(operation, slot: slot)
+            }
+        } catch { self.error = BridgeShownError.sentence(for: error) }
     }
 
     private func binding(_ name: String) -> Binding<JSONValue?> {
@@ -192,14 +227,14 @@ struct SessionActions: View {
         error = nil
     }
 
-    private func answer() {
+    private func answer(_ chosen: [String: JSONValue]? = nil) {
         do {
             guard let question, let session else { return }
             if host.readOnlyReason != nil {
                 throw BridgeOperationError("This machine is read-only. Answer at the machine.")
             }
             let operation = try question.answer(sessionID: sessionID, currentQuestionID: loadedQuestionID,
-                                                values: values, text: question.fields.isEmpty ? answerText : nil, capabilities: host.capabilities, sessionAgent: session.agent)
+                                                values: chosen ?? values, text: question.fields.isEmpty ? answerText : nil, capabilities: host.capabilities, sessionAgent: session.agent)
             Task { await host.perform(operation, slot: slot) }
         } catch { self.error = BridgeShownError.sentence(for: error) }
     }
