@@ -84,6 +84,7 @@ size_cap:
     - { pr: 7746, head: 4f03390f777f2729997a2dc3e45e9971bdd15664, reason: "QL R11b Dec 22 size grant (sensitive; tools/AgentBridge.Quality), 471 WHOLE, exact head only, void on growth" }
     - { pr: 7747, head: 4e328a950e6d294fa12c8a718f7d6e039cb97c34, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7746, 320 WHOLE vs its base lane-ci/ci-cluster-2-prs), exact head only, void on growth" }
     - { pr: 7748, head: ab4d38f7cb6ea1d1e4b09fb4f259ab16c0b6361c, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7747, 477 WHOLE vs its base lane-ci/ci-cluster-3-classify), exact head only, void on growth" }
+    - { pr: 7748, head: f087c9ac13d15fc0b7295fdecfae99d892c31265, reason: "Chief S56 Dec 23 grant relayed by QL R13 (was QL R13 00:10 grant) for the exact head: 481 S, exact head only, void on growth" }
     - { pr: 8048, head: 2daa0e8eb4ecb95880fbb75c2edfc6d6574f86f4, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7748, 484 WHOLE vs its base lane-ci/ci-cluster-4-wire), exact head only, void on growth" }
     - { pr: 9077, head: b886e37f384edb51c5f63dec8770bc81aae2d81d, reason: "QL R11b Dec 22 size grant for the exact head: 604 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 9076, head: 5ae555bc3310f57120e7e57e8132691ee79bf0ca, reason: "QL R12 Dec 22 size grant for the exact head: 574 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
@@ -112,6 +113,8 @@ size_cap:
     - { pr: 9132, head: ac53dd1e53ae283c986fdecf90a1ab5a8e4400fe, reason: "QL R11b Dec 22 size grant for the exact head: 545 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7276, head: d297f24229c5e0d84b00d8d9ab64294f16ed378b, reason: "QL R12 Dec 22 size grant for the exact head: 569 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
     - { pr: 8626, head: 183c06b7ab23c1d5b79f41ff0c1949d170d03276, reason: "QL R11b/R12 Dec 22 size grant carried to a clean main merge (S56 Dec 22 14:00; base updates/keeper-refresh): 572 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 9043, head: 0a6bd1eeb22c508c3d4d58bfa39d8e730b279ae8, reason: "Chief S56 19:03 Dec 22 exception relayed by QL R13 (owner P0 updates fix; both-family DELTA b2591f5a..0a6bd1ee CLEAN): 555 WHOLE sensitive, exact head only, void on growth" }
+    - { pr: 8529, head: 505fd346e569c9f3075a6cf7c25b7b48812b287f, reason: "Chief S56 Dec 22 re-point (main merge + MergeRuleTests.cs test-list union): 534 WHOLE sensitive, lands with both families CLEAN on the DELTA, exact head only, void on growth" }
     - { pr: 8195, head: 33213d471152a5df60447f94a842ccf3195706f4, reason: "QL R11b Dec 22 size grant for the exact head: 643 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8593, head: 10553db6e71584908ddce1343f6e3ed8bf18a8b3, reason: "QL R11b Dec 22 size grant for the exact head: 520 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7183, head: cc020a6daae523dca84fdd65f904b8816252b886, reason: "QL R11b Dec 22 size grant for the exact head: 620 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
@@ -124,6 +127,7 @@ size_cap:
     - { pr: 8485, head: 63792e4f809d4558db59fed15d3cbc9db447327a, reason: "QL R11b Dec 22 size grant carried to a clean main merge (S56 Dec 22 14:00): 824 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7679, head: e04df0f8bf01adcceddccba5ff4d63c72641bf9d, reason: "QL R11b Dec 22 size grant for the exact head: 532 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8824, head: 95101ae105f95de34d2bfcc57d79da40dc2e5687, reason: "QL R11b Dec 22 size grant for the exact head: 543 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8824, head: 6fc13bf342caaa4c2ff1b04e713e90a0e8684069, reason: "Chief S56 18:03 Dec 22 exception relayed by Eng R7b: 545 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
     - { pr: 8194, head: 39768ab750ceea53f358eb23641f1934b49de765, reason: "QL R11b Dec 22 size grant for the exact head: 1020 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 9119, head: efabbeb7ff74f0a9b97e1851a98295ab43dfb9cd, reason: "QL R11b Dec 22 size grant for the exact head: 452 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 5477, head: 823037732cc4d25221c5779126ffc3868f4d374d, reason: "QL R11b Dec 22 size grant for the exact head: 562 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
@@ -138,6 +142,25 @@ size_cap:
     - { pr: 4338, head: 3487a4130063c9dafb85ad45ad7fd8fbee8bad90, reason: "QL R11b Dec 22 size grant for the exact head: 455 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8196, head: 04aef3dded17b6cfc76fb3e003d2454a8c9243ec, reason: "QL R11b Dec 22 size grant for the exact head: 737 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 2981, head: 26806efcb15f6f554796968de291ab0f835415e3, reason: "QL R11b Dec 22 size grant for the exact head: 824 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 4338, head: 3f4d871a0bb4c59355624a5c5091cc749480db6a, reason: "QL R13 Dec 22 23:56 written size grant for the exact head: 520 S, exact head only, void on growth" }
+    - { pr: 8458, head: 05524ab832b33ddb308757786ec4311048b0dc39, reason: "Chief S56 Dec 22 size grant for the exact head: 1820 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
+    - { pr: 8316, head: 424baf89fd5fcf73b80c41f3f22ff824af989831, reason: "QL R12 Dec 22 size grant for the exact head: 979 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
+    - { pr: 8904, head: 8b0ff970bd8dce63d869724dae787a364b111621, reason: "QL R12 Dec 22 size grant for the exact head: 659 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
+    - { pr: 8377, head: ad8b9856989bb5fe81f9bc0c504e7faf5db677ac, reason: "Chief S56 Dec 22 size grant for the exact head: 1032 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
+    - { pr: 8257, head: 558bc3ee1388d040e527f195356792a09dac9e64, reason: "Chief S56 Dec 22 size grant (m320 terms) for the exact head: 1971 WHOLE sensitive, needs FULL two-family reads, exact head only, void on growth" }
+    - { pr: 7780, head: 30e4fec8a0779583378bdea9ab23030fe2617511, reason: "Chief S56 Dec 22 re-point (relayed ~14:36 PT; chain S54 m1140 -> S55 Dec 21 -> S56), deletion-only, 9278 WHOLE, exact head only, void on growth" }
+    - { pr: 8389, head: 21363aa5dfa1c3521ffa99ebc9d651580908b9c8, reason: "Chief S56 Dec 22 exception moved by QL R13 (both-family DELTA 30fd6e03..21363aa5 CLEAN): 552 WHOLE sensitive, exact head only, void on growth" }
+    - { pr: 9104, head: 02e4a257edb5fcc4144b9663632d40069ca74c0f, reason: "Chief S56 Dec 22 size grant relayed by Eng R7b and QL R13 (APPUI; 244 lines are test-vector JSON): 528 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
+    - { pr: 9132, head: 47e9cb9cc9f2e2544adf85e525006bdf09b9e18e, reason: "Chief S56 Dec 22 size grant relayed by QL R13 (lands first, before #8663): 548 WHOLE sensitive (GitHub +535/-13), needs two-family reads, exact head only, void on growth" }
+    - { pr: 8782, head: a05bbcbf5f42707d86ebc1eb0ce6de7fe799aa9c, reason: "Chief S56 Dec 22 grant (m4855, reverses split ruling) for the exact head: 740 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
+    - { pr: 8730, head: ad5ffe48443aff5fe43cf399db7ab20a31ccc263, reason: "QL R12 Dec 22 size grant for the exact head: 641 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
+    - { pr: 8832, head: 1583826f7e11e5a1e60043fc9d518fb09add0010, reason: "QL R12 Dec 22 re-point of the QL R11b grant to a main merge: 684 WHOLE sensitive (+644/-40), needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8353, head: 9b1d618ef2668e70af0d4e1908bbe38bd231d161, reason: "Chief S56 Dec 23 grant relayed by QL R13 for the exact head: 449 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8048, head: 874fba352b9ed633df09460913925b1894cc3c53, reason: "QL R13 Dec 23 written size grant for the exact head: 499 S, exact head only, void on growth" }
+    - { pr: 5156, head: bb333eb84cfc608ad6dbc93a8cf16d2d3a1f1e1e, reason: "QL R13 Dec 23 written size grant for the exact head: 519 S, exact head only, void on growth" }
+    - { pr: 8259, head: 8a16aaf716741777dd9b6a95a6d3c90d5047fce4, reason: "QL R13 Dec 23 written size grant for the exact head: 503, exact head only, void on growth" }
+    - { pr: 8260, head: 254e538f067f313538049316d1507d5df5161518, reason: "QL R13 Dec 23 written size grant for the exact head: 502, exact head only, void on growth" }
+    - { pr: 8451, head: 024693fc679fcccfd688fd6e4c9669377322e24d, reason: "QL R13 Dec 23 re-point of the QL R11b grant to the exact head, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
