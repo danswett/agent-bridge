@@ -9,7 +9,7 @@ public sealed class SessionEvidenceGathererTests
     static readonly TimeSpan Budget = TimeSpan.FromSeconds(10);
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
     static readonly Guid HostRun = Guid.NewGuid(), Launch = Guid.NewGuid(), Source = Guid.NewGuid();
-    readonly FakeTimeProvider clock = new(Now);
+    readonly SkewedClock clock = new(Now);
     readonly List<SessionHealthIdentity> listed = [Target(1), Target(2), Target(3)];
     readonly ConcurrentDictionary<SessionHealthIdentity, int> reads = new();
     Func<SessionHealthIdentity, CancellationToken, Task<SessionHealthObservation?>?> special = (_, _) => null;
@@ -404,4 +404,37 @@ public sealed class SessionEvidenceGathererTests
         Assert.Equal((SessionHealthEvidence.Current, TimeSpan.Zero), (recovered.Evidence, recovered.Age));
         Assert.Equal(clock.GetUtcNow(), recovered.EnteredAt);
     }
-}
+
+    [Fact]
+    public async Task Reads_recover_after_the_clock_steps_back_without_waiting_for_it_to_catch_up()
+    {
+        var id = listed[0];
+        listed.RemoveRange(1, 2);
+        SessionHealthObservation? next = null;
+        special = (_, _) => Task.FromResult(next);
+        var gatherer = Gatherer();
+        SessionHealthObservation Fact(long revision) =>
+            new(id, Source, revision, revision, clock.GetUtcNow(), clock.GetUtcNow().AddMinutes(1)) { Complete = true, Working = true };
+        async Task<SessionHealthState> Tick(long revision)
+        {
+            next = Fact(revision);
+            clock.Advance(TimeSpan.FromSeconds(30));
+            next = next with { At = clock.GetUtcNow(), ValidUntil = clock.GetUtcNow().AddMinutes(1) };
+            return (await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait)).Sessions[id];
+        }
+
+        Assert.Equal(SessionHealthEvidence.Current, (await Tick(1)).Evidence);
+        clock.Skew = TimeSpan.FromMinutes(-10);
+        // The step back itself is a gap; after it, an older revision is still refused and a newer one recovers.
+        Assert.Equal(SessionHealthEvidence.Unknown, (await Tick(2)).Evidence);
+        Assert.Equal(1L, (await Tick(0)).Revision);
+        var recovered = await Tick(3);
+        Assert.Equal((SessionHealthEvidence.Current, 3L, TimeSpan.Zero), (recovered.Evidence, recovered.Revision, recovered.Age));
+        Assert.Equal(clock.GetUtcNow(), recovered.EnteredAt);
+    }
+
+    sealed class SkewedClock(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        public TimeSpan Skew { get; set; }
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Skew;
+    }}

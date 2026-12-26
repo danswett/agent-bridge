@@ -764,6 +764,53 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Equal("notice refused (disabled)", Assert.Single(due.Stale!, intent => intent.Operation == "notify-session").Reason);
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_switch_turned_off_while_the_attempt_is_audited_refuses_the_notice(bool stale, bool actions)
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        var current = Acting;
+        await using var service = Supervised(() => Unresponsive(Target, since), () => current, entry =>
+        {
+            audit.Add(entry);
+            if (entry.Outcome == "attempted") current = Acting with { StalePolicy = stale, SupervisorActions = actions };
+            return true;
+        });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(notices);
+        Assert.Equal("notice refused (disabled)", Assert.Single(due.Stale!, intent => intent.Operation == "notify-session").Reason);
+        Assert.Equal(["attempted", "refused"], audit.Select(entry => entry.Outcome));
+        Assert.Single(audit.Select(entry => entry.Request).Distinct());
+    }
+
+    [Fact]
+    public async Task An_unconfirmed_notice_is_still_reported_when_planning_fails_later_in_the_cycle()
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        var other = Target with { Session = Guid.NewGuid().ToString("N") };
+        var broken = false;
+        await using var service = Supervised(() =>
+        {
+            var evidence = Unresponsive(Target, since);
+            return evidence with { Health = [evidence.Health![0], new(other, evidence.Health[0].Observation! with { Identity = other })] };
+        }, () => broken ? throw new IOException("fixture") : Acting, entry =>
+        {
+            if (entry.Outcome != "attempted") { broken = true; return false; }
+            audit.Add(entry);
+            return true;
+        });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        log.Clear();
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal(1, Assert.Single(notices).Value);
+        Assert.NotNull(due.Problem);
+        Assert.Contains(log, line => line == "session reaper stale: planning incomplete; notices filed=0; unconfirmed=1");
+    }
+
     [Fact]
     public async Task A_notice_whose_outcome_could_not_be_recorded_is_reported_unconfirmed_not_dry_run()
     {
