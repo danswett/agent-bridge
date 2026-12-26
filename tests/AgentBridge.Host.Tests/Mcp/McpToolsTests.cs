@@ -452,4 +452,14 @@ public sealed class McpToolsTests
         var denied = new FakeHost { Answer = (op, d) => throw new McpToolException("not allowed", McpFailure.Refused) };
         Assert.Equal("refused", (string?)(await McpTools.EndAsync(denied, Session1, null))["outcome"]);
     }
+
+    // #10155: end is listed below read+reply+launch, so a "policy" refusal must say how to get the scope it needs.
+    [Fact]
+    public async Task End_refused_for_policy_points_at_the_read_reply_launch_adoption()
+    {
+        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "refused", ["reason"] = "policy" } };
+        var r = await McpTools.EndAsync(host, Session1, null);
+        Assert.Equal("policy", (string?)r["reason"]);
+        Assert.Contains("read+reply+launch", (string?)r["next"]);
+    }
 }

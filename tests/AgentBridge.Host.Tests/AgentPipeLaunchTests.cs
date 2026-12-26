@@ -1036,10 +1036,11 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Contains("launch_agent_session", names);
         Assert.Contains("read_launch_result", names);
         foreach (var name in new[] { "end_agent_session", "resume_agent_session", "wait_for_launch" })
-        { Assert.Equal(scope == AgentProtocol.ScopeReadReplyLaunch, names.Contains(name)); }
+        { Assert.Contains(name, names); }
         if (scope != AgentProtocol.ScopeReadReplyLaunch)
         {
-            Assert.All(replies.Skip(3), reply => Assert.True((bool?)reply["result"]!["isError"]));
+            Assert.All(replies.Skip(3), reply => Assert.True((bool?)reply["result"]!["isError"] == true
+                || (string?)reply["result"]!["structuredContent"]?["outcome"] == "refused"));
         }
         var result = replies[1]["result"]!;
         Assert.Null(result["isError"]);
@@ -1048,7 +1049,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(refusal, (string?)answer["reason"]);
         Assert.Equal(refusal is null, (bool?)answer["registered"]);
         Assert.True(JsonNode.DeepEquals(answer, replies[2]["result"]!["structuredContent"]));
-        var sent = Assert.Single(calls);
+        Assert.Equal(scope == AgentProtocol.ScopeReadReplyLaunch ? new[] { LaunchProtocol.Launch }
+            : new[] { LaunchProtocol.Launch, FleetStopCommands.Op, FleetResumeCommands.Op }, calls.Select(c => c.Op));
+        var sent = calls[0];
         Assert.Equal(LaunchProtocol.Launch, sent.Op);
         Assert.Equal(Guid.Empty.ToString("D"), sent.Data.GetProperty("grant").GetString());
         Assert.Equal(refusal is null ? 1 : 0, launcher.Launches);

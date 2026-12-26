@@ -1110,7 +1110,9 @@ Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT
 server also derives tools from the accepted session principal and scope: `read`, `read+reply`
 and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `list_fleet_sessions`
 and `find_fleet_session`; only `read+reply+launch` additionally exposes `launch_agent_session`,
-`end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`.
+`end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`. Since
+#10155 `end_agent_session`, `resume_agent_session` and `wait_for_launch` are also listed for any
+scope granting `session.launch`; listing is not authorization (an under-scoped end is refused `policy`).
 `find_fleet_session` with `name` (and optionally `machine`, nothing else) is the
 `sessions find --name` lookup: every `fleet.list` page of one snapshot, exact native names,
 live current rows only, answering `found`, `ambiguous` or `notFound`; names never route.
