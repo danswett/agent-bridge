@@ -84,6 +84,8 @@ public struct UserDefaultsSessionOrderStorage: SessionOrderStorage {
 public final class SessionOrder {
     /// Rows remembered whose sessions aren't shown now, bounded so the record never grows without end.
     static let maxKeys = 300
+    /// Vacant roles' rows, kept apart from that trim for their successors, are bounded on their own.
+    static let maxRoles = 100
     static let storageKey = "agent-bridge.app.order"
     static let maxGroups = 32
     static let day: TimeInterval = 86400
@@ -100,6 +102,17 @@ public final class SessionOrder {
         var groupDeviceTag: String?
         /// This device's collapsed groups (session-order-roaming.md §3): never in groupRecords.
         var collapsedGroups: [String] = []
+        /// What adoption took from a session's own row, by that row's key: given back if the row is
+        /// its own again (#8188). at: when it was taken, so the oldest go first past maxKeys.
+        var adopted: [String: Adopted] = [:]
+    }
+
+    private struct Adopted: Codable {
+        var role: String
+        var pinned: Bool
+        var listed: Bool
+        var group: String?
+        var at: Int64
     }
 
     private let storage: (any SessionOrderStorage)?
@@ -123,6 +136,12 @@ public final class SessionOrder {
     private var holders: [String: String] = [:]
     /// Each held role shown at the last arrange, to the own key of the row showing it.
     private var holding: [String: String] = [:]
+    /// Holders read since the last arrange: rows on screen keep resolving as they were arranged
+    /// until the next arrange takes them, with adoption (#9544).
+    private var staged: [String: String]?
+    /// Session ids the last arrange showed on two or more machines: two sessions, and a seat names a
+    /// session, not its machine, so neither row is the role's.
+    private var twice: Set<String> = []
 
     /// storage: where the order is kept, or nil to keep it only while the app runs. now: the clock
     /// a deletion's tombstone and a row's listing time read.
@@ -168,6 +187,12 @@ public final class SessionOrder {
         let tag = record["groupDeviceTag"] as? String ?? ""
         state.groupDeviceTag = tag.count == 32 && tag.allSatisfy { "0123456789abcdef".contains($0) } ? tag : nil
         state.collapsedGroups = strings("collapsedGroups").filter(live.contains)
+        for (key, value) in record["adopted"] as? [String: Any] ?? [:] {
+            guard let value = value as? [String: Any], let role = value["role"] as? String else { continue }
+            state.adopted[key] = Adopted(role: role, pinned: value["pinned"] as? Bool == true,
+                                         listed: value["listed"] as? Bool == true, group: value["group"] as? String,
+                                         at: (value["at"] as? Double).map { Int64($0) } ?? 0)
+        }
         return (state, groups, RegisterMap(records?["membership"]))
     }
 
@@ -221,20 +246,25 @@ public final class SessionOrder {
         }
     }
 
-    /// holders: session id to role id, from RoleSeats.holders. Takes effect at the next arrange;
-    /// whether they changed.
+    /// holders: session id to `account/roleId`, from RoleSeats.holders. Takes effect at the next
+    /// arrange; whether they changed.
     @discardableResult
     public func setHolders(_ holders: [String: String]) -> Bool {
-        guard holders != self.holders else { return false }
-        self.holders = holders
+        guard holders != (staged ?? self.holders) else { return false }
+        staged = holders
         return true
     }
 
-    /// A row's key as kept: its role's, if its session holds one.
+    private static func isRole(_ key: String) -> Bool {
+        key.hasPrefix(RoleSeats.roleHost + "\n")
+    }
+
+    /// A row's key as kept: its role's, if its session holds one and is shown on one machine at most.
     func kept(_ key: String) -> String {
         guard let cut = key.firstIndex(of: "\n"), cut > key.startIndex,
-              key[..<cut] != RoleSeats.roleHost,
-              let role = holders[key[key.index(after: cut)...].lowercased()] else { return key }
+              key[..<cut] != RoleSeats.roleHost else { return key }
+        let id = key[key.index(after: cut)...].lowercased()
+        guard !twice.contains(id), let role = holders[id] else { return key }
         return RoleSeats.roleKey(role)
     }
 
@@ -244,6 +274,10 @@ public final class SessionOrder {
         let had = state.pinned.contains(role) || state.order.contains(role)
         var changed = false
         let pin = state.pinned.firstIndex(of: own), row = state.order.firstIndex(of: own)
+        if pin != nil || row != nil || rawGroup(own) != nil, state.adopted[own] == nil {
+            state.adopted[own] = Adopted(role: role, pinned: pin != nil, listed: pin != nil || row != nil,
+                                         group: rawGroup(own), at: nowMs)
+        }
         if pin != nil || row != nil {
             if had {
                 drop(own)
@@ -264,6 +298,26 @@ public final class SessionOrder {
             changed = true
         }
         return changed
+    }
+
+    /// A row adopted that is its own again (its session id now on two machines, or holding no role):
+    /// its pin, place beside the role's row, and group come back. The role's row keeps its own.
+    private func unadopt(_ own: String) {
+        guard let backup = state.adopted.removeValue(forKey: own) else { return }
+        if backup.listed, !state.pinned.contains(own), !state.order.contains(own) {
+            func put(_ list: inout [String]) {
+                list.insert(own, at: list.firstIndex(of: backup.role) ?? 0)
+            }
+            if backup.pinned {
+                put(&state.pinned)
+            } else {
+                put(&state.order)
+            }
+        }
+        if let group = backup.group, groups.contains(where: { $0.id == group }), rawGroup(own) == nil {
+            write(member: true, own, group)
+            state.groupListed[own] = nowMs
+        }
     }
 
     /// The same events as pwa/js/sessions-store.js; a reconnect snapshot is a baseline, not activity.
@@ -306,9 +360,27 @@ public final class SessionOrder {
         for entry in entries {
             observe(entry, snapshot: !settled(entry.machine))
         }
+        if let staged {
+            holders = staged
+            self.staged = nil
+        }
+        var machineOf: [String: String] = [:]
+        twice = []
+        for entry in entries {
+            let id = entry.session.id.lowercased()
+            if let machine = machineOf[id], machine != entry.machine {
+                twice.insert(id)
+            }
+            machineOf[id] = machineOf[id] ?? entry.machine
+        }
         var adopted = false
-        for entry in entries where settled(entry.machine) && kept(entry.key) != entry.key {
-            adopted = adopt(entry.key, as: kept(entry.key)) || adopted
+        for entry in entries where settled(entry.machine) {
+            if kept(entry.key) != entry.key {
+                adopted = adopt(entry.key, as: kept(entry.key)) || adopted
+            } else if state.adopted[entry.key] != nil {
+                unadopt(entry.key)
+                adopted = true
+            }
         }
         let changed = remember(knownLive ?? entries, settled: settled) || adopted
         placeNew(entries.filter { settled($0.machine) }, all: entries, changed: changed)
@@ -357,8 +429,28 @@ public final class SessionOrder {
         guard changed || !fresh.isEmpty else { return }
         state.order.insert(contentsOf: fresh, at: 0)
         let live = Set(all.map { kept($0.key) })
-        for index in state.order.indices.reversed() where state.order.count + state.pinned.count > Self.maxKeys && !live.contains(state.order[index]) {
+        // A role's row outlasts that trim, for its successor (session-order-roaming.md §13).
+        for index in state.order.indices.reversed() where state.order.count + state.pinned.count > Self.maxKeys
+            && !live.contains(state.order[index]) && !Self.isRole(state.order[index]) {
             state.order.remove(at: index)
+        }
+        // Past maxRoles roles' rows, the vacant ones placed lowest go, with their groups.
+        var roles = state.order.filter(Self.isRole).count
+        for index in state.order.indices.reversed() where roles > Self.maxRoles {
+            let key = state.order[index]
+            guard Self.isRole(key), !live.contains(key) else { continue }
+            if rawGroup(key) != nil {
+                write(member: true, key, nil)
+            }
+            state.groupListed[key] = nil
+            state.order.remove(at: index)
+            roles -= 1
+        }
+        // The oldest backups go past the cap, never one of a session shown: its row may yet be its own.
+        let shown = Set(all.map(\.key))
+        let spare = state.adopted.filter { !shown.contains($0.key) }.sorted { $0.value.at < $1.value.at }
+        for (key, _) in spare.prefix(max(0, state.adopted.count - Self.maxKeys)) {
+            state.adopted[key] = nil
         }
         save()
     }
@@ -661,10 +753,9 @@ public extension SessionOrder {
                 listingDirty = listingDirty || last != stamp
                 state.groupListed[key] = stamp
                 changed = changed || last == nil
-            } else if let last, stamp - last > 30 * 86_400_000,
-                      key.hasPrefix(RoleSeats.roleHost + "\n") || settled(String(key.prefix { $0 != "\n" }))
-            {
-                // A role has no machine to settle: pwa/js/session-order.js #rememberGroups forgets it by age alone.
+            } else if let last, stamp - last > 30 * 86_400_000, !Self.isRole(key),
+                      settled(String(key.prefix { $0 != "\n" })) {
+                // A role's group is a stable preference: it outlasts a vacancy (session-order-roaming.md §13).
                 write(member: true, key, nil)
                 state.groupListed[key] = nil
                 changed = true
