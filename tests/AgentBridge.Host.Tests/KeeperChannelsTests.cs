@@ -131,8 +131,7 @@ public sealed class KeeperChannelsTests
     public void A_replaced_connections_turn_is_forgotten_with_it()
     {
         var channels = new KeeperChannels(s => s == Session ? request : null, r => r == request ? Session : null);
-        var (old, replacement) = (new Chan(), new Chan());
-        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var (old, replacement, now) = (new Chan(), new Chan(), DateTimeOffset.Parse("2026-12-16T18:05:00Z"));
         channels.Registered(request, old);
         channels.Report(old, Turn(request, "acp-turn-1"), now);
         Assert.NotNull(channels.OpenTurnSince(Session, now));
@@ -141,36 +140,23 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.OpenTurnSince(Session, now));
     }
 
-    // #8458 (c): the fleet row asks for a session's turn on every publish; with no turn open on any keeper, the launch is not looked up.
-    [Fact]
-    public void With_no_turn_open_the_launch_is_not_looked_up()
-    {
-        var looked = 0;
-        var channels = new KeeperChannels(s => { looked++; return s == Session ? request : null; });
-        Assert.Null(channels.TurnOf(Session, DateTimeOffset.UtcNow));
-        Assert.Equal(0, looked);
-    }
-
     // Fable's read of #8463 (P1): the fleet row reads an open turn from memory alone, never the store, even while turns are open. A turn's
-    // session is resolved once, when its keeper first reports it open, and forgotten when the turn ends or the connection closes.
+    // session is resolved once, when its keeper first reports it open, and forgotten when the turn ends or the connection closes (#8458 c).
     [Fact]
     public void The_rows_turn_reading_never_looks_up_the_store()
     {
-        var looked = 0;
-        var resolved = 0;
+        var (looked, resolved) = (0, 0);
         var channels = new KeeperChannels(s => { looked++; return s == Session ? request : null; }, r => { resolved++; return r == request ? Session : null; });
-        var keeper = new Chan();
+        var (keeper, now) = (new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
         channels.Registered(request, keeper);
-        var now = DateTimeOffset.Parse("2026-12-16T18:01:00Z");
         Assert.Null(channels.OpenTurnSince(Session, now));
-
+        Assert.Null(channels.TurnOf(Session, now));
         channels.Report(keeper, Turn(request, "acp-turn-1"), now);
         channels.Report(keeper, Turn(request, "acp-turn-1", held: 1), now);
         for (var i = 0; i < 100; i++) { Assert.Null(channels.OpenTurnSince("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now)); }
         Assert.Equal(DateTimeOffset.Parse("2026-12-16T18:00:00Z"), channels.OpenTurnSince(Session, now));
         Assert.Null(channels.OpenTurnSince(Session, now + KeeperTurnReport.Stale));
         Assert.Equal((0, 1), (looked, resolved));
-
         channels.Report(keeper, Turn(request, null), now);
         Assert.Null(channels.OpenTurnSince(Session, now));
         channels.Report(keeper, Turn(request, "acp-turn-2"), now);
@@ -185,12 +171,10 @@ public sealed class KeeperChannelsTests
     [Fact]
     public void A_turn_whose_session_cannot_be_resolved_yet_is_resolved_on_a_later_report()
     {
-        var fail = true;
-        var asked = 0;
+        var (fail, asked) = (true, 0);
         var channels = new KeeperChannels(_ => null, r => { asked++; return fail ? throw new InvalidOperationException("store") : Session; });
-        var keeper = new Chan();
+        var (keeper, now) = (new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
         channels.Registered(request, keeper);
-        var now = DateTimeOffset.Parse("2026-12-16T18:01:00Z");
         Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1"), now)));
         Assert.Null(channels.OpenTurnSince(Session, now));
         fail = false;
@@ -206,13 +190,11 @@ public sealed class KeeperChannelsTests
     [Fact]
     public async Task A_report_while_its_session_is_being_looked_up_asks_the_store_no_second_time()
     {
-        using var looking = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
+        using ManualResetEventSlim looking = new(), release = new();
         var asked = 0;
         var channels = new KeeperChannels(_ => null, _ => { if (Interlocked.Increment(ref asked) == 1) { looking.Set(); release.Wait(TimeSpan.FromSeconds(30)); } return Session; });
-        var keeper = new Chan();
+        var (keeper, now) = (new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
         channels.Registered(request, keeper);
-        var now = DateTimeOffset.Parse("2026-12-16T18:01:00Z");
         var first = Task.Run(() => channels.Report(keeper, Turn(request, "acp-turn-1"), now));
         Assert.True(looking.Wait(TimeSpan.FromSeconds(30)));
         Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 1), now)));
@@ -229,8 +211,7 @@ public sealed class KeeperChannelsTests
     [InlineData(true)]
     public async Task A_lookup_overtaken_by_the_turns_end_or_a_reconnect_is_not_installed(bool reconnect)
     {
-        using var looking = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
+        using ManualResetEventSlim looking = new(), release = new();
         var asked = 0;
         var channels = new KeeperChannels(_ => null, _ => { if (Interlocked.Increment(ref asked) == 1) { looking.Set(); release.Wait(TimeSpan.FromSeconds(30)); } return Session; });
         var (old, now) = (new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
@@ -238,12 +219,7 @@ public sealed class KeeperChannelsTests
         var first = Task.Run(() => channels.Report(old, Turn(request, "acp-turn-1"), now));
         Assert.True(looking.Wait(TimeSpan.FromSeconds(30)));
         var keeper = old;
-        if (reconnect)
-        {
-            old.Closing.SetResult();
-            keeper = new Chan();
-            channels.Registered(request, keeper);
-        }
+        if (reconnect) { old.Closing.SetResult(); keeper = new Chan(); channels.Registered(request, keeper); }
         else { channels.Report(old, Turn(request, null), now); }
         release.Set();
         await first;
@@ -259,8 +235,7 @@ public sealed class KeeperChannelsTests
     {
         var newer = Guid.Parse("5f0c2a7e-1b3d-4e5f-8a9b-0c1d2e3f4a5b");
         var channels = new KeeperChannels(s => s == Session ? newer : null, _ => Session);
-        var (old, now) = (new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
-        var fresh = new Chan();
+        var (old, fresh, now) = (new Chan(), new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
         channels.Registered(request, old);
         channels.Registered(newer, fresh);
         channels.Report(old, Turn(request, "acp-turn-1"), now);
