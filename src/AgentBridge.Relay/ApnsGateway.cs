@@ -83,8 +83,9 @@ public sealed class ApnsGateway(RelayOptions options, TimeProvider? clock = null
         {
             lock (host)
             {
-                var now = clock.GetUtcNow().ToUnixTimeMilliseconds();
-                foreach (var q in new[] { account, host }) { while (q.Count > 0 && now - q.Peek() > 60_000) { q.Dequeue(); } }
+                // Monotonic timestamps, so a wall-clock correction can't refill or freeze a window.
+                var now = clock.GetTimestamp();
+                foreach (var q in new[] { account, host }) { while (q.Count > 0 && clock.GetElapsedTime(q.Peek(), now) > TimeSpan.FromMinutes(1)) { q.Dequeue(); } }
                 if (account.Count >= options.MaxApnsPerMinute || host.Count >= options.MaxApnsPerHostPerMinute) { return false; }
                 account.Enqueue(now);
                 host.Enqueue(now);
