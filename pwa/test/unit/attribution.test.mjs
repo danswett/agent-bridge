@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { readSession } from '../../js/protocol.js';
+import { NO_TIME, readSession, readTurnHeader } from '../../js/protocol.js';
 import { FOLD_AFTER, NAME_MAX, aloud, askToStopText, backgroundCounts, cleanLabel, delegateEvents, delegateFold, delegateGaps, earlierLabel, delegateList, delegateName, delegateTime, delegateTitle, descendants, eventParts, mainVoice } from '../../js/attribution.js';
 import { clock } from '../../js/ui/time.js';
 
@@ -473,6 +473,11 @@ test('lines before the oldest turn shown go into Earlier until the start is reac
   // Time is never guessed: an untimed turn takes no line, so its lines stay with the turn before it.
   const late = [{ id: 'a', name: 'A', status: 'working', startedAt: minsAgo(5) }];
   assert.deepEqual(gapped(late, [TURNS[0], { id: 't2', at: null }]).gaps, { t1: ['Started delegate A · 5m'] });
+  // A turn decoded without `at` carries NO_TIME, which is untimed too.
+  const undated = readTurnHeader({ id: 't2' }).at;
+  assert.equal(undated, NO_TIME);
+  assert.deepEqual(gapped(late, [TURNS[0], { id: 't2', at: undated }]).gaps, { t1: ['Started delegate A · 5m'] });
+  assert.deepEqual(gapped(late, [{ id: 't0', at: undated }]).gaps, { null: ['Started delegate A · 5m'] });
   // No turn with a time (no history): every line is the latest gap's, as delegateEvents has them.
   assert.deepEqual(gapped(list, [{ id: 't9', at: null }]), { earlier: [], gaps: { null: delegateEvents({ subagents: list }, NOW).map((l) => words(l)) } });
   assert.deepEqual(gapped(list, []).gaps, { null: delegateEvents({ subagents: list }, NOW).map((l) => words(l)) });
