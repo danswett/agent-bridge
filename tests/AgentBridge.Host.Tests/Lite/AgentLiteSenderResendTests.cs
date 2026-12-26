@@ -299,6 +299,27 @@ public partial class AgentLiteSenderTests
         Assert.Equal(notices[0], notices[1]);
     }
 
+    // #10086 Q23: deliveryFailed can come after the keys reached the receiver, so it is told as outcome unknown, never "send it again";
+    // only a pre-delivery refusal (proof of non-delivery) carries retry advice.
+    [Theory]
+    [InlineData(LiteReceiver.DeliveryFailed, false)]
+    [InlineData(LiteReceiver.Target, true)]
+    public async Task A_refusal_after_delivery_may_have_started_is_told_as_unknown_never_send_it_again(string code, bool retry)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var notices = new List<(string Session, string Key, string Text)>();
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(),
+            notify: (s, k, t) => { notices.Add((s, k, t)); return true; });
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("refused", code, request.ToString("D"), 0));
+        await resend.RunOnceAsync(default);
+        Assert.Single(notices);
+        Assert.Contains(code, notices[0].Text);
+        Assert.Equal(retry, notices[0].Text.Contains("send it again"));
+        if (!retry) { Assert.Contains("outcome is unknown", notices[0].Text); }
+    }
+
     // #6854: the refusal code comes from the peer, so the log line names it only when it is one of the host's known refusal codes; anything
     // else (a newline, a forged log line, a plain but unknown token that may carry private text) is logged as "other".
     [Theory]
