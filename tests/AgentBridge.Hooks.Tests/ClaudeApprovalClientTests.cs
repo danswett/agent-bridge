@@ -60,16 +60,17 @@ public sealed class ClaudeApprovalClientTests
         }
     }
 
-    async Task<string?> Ask(string waitReply, string? hostImage = null)
+    async Task<string?> Ask(string waitReply, string? hostImage = null, string ev = Event)
     {
         await using var server = new NamedPipeServerStream(_pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         var serving = Serve(server, waitReply);
-        var verdict = await ClaudeApprovalClient.AskAsync(_pipe, hostImage ?? Environment.ProcessPath!, Token, Event, _log.Add);
+        var verdict = await ClaudeApprovalClient.AskAsync(_pipe, hostImage ?? Environment.ProcessPath!, Token, ev, _log.Add);
         await serving.WaitAsync(TimeSpan.FromSeconds(10));
         return verdict;
     }
 
     [WindowsTheory(PipeOnly)]
+    [Trait("Category", "Network")]
     [InlineData("{\"re\":RE,\"ok\":true,\"result\":{\"verdict\":\"allow\"}}", "allow", null)]
     [InlineData("{\"re\":RE,\"ok\":true,\"result\":{\"verdict\":\"deny\"}}", "deny", null)]
     [InlineData("{\"re\":RE,\"ok\":true,\"result\":{\"verdict\":\"none\",\"reason\":\"timeout\"}}", null, "timeout")]
@@ -86,6 +87,7 @@ public sealed class ClaudeApprovalClientTests
     }
 
     [WindowsFact(PipeOnly)]
+    [Trait("Category", "Network")]
     public async Task A_pipe_served_by_any_other_image_hears_nothing()
     {
         var squatted = Path.Combine(Path.GetDirectoryName(Environment.ProcessPath)!, "agent-bridge-host.exe");
@@ -95,6 +97,15 @@ public sealed class ClaudeApprovalClientTests
     }
 
     [WindowsFact(PipeOnly)]
+    [Trait("Category", "Network")]
+    public async Task A_cjk_event_within_the_event_cap_is_still_asked()
+    {
+        var ev = "{\"tool_name\":\"" + new string('漢', 11_000) + "\"}";
+        Assert.Equal("allow", await Ask("{\"re\":RE,\"ok\":true,\"result\":{\"verdict\":\"allow\"}}", ev: ev));
+        Assert.Equal(ev, _heard[2].GetProperty("data").GetProperty("event").GetString());
+    }
+    [WindowsFact(PipeOnly)]
+    [Trait("Category", "Network")]
     public async Task No_host_is_no_verdict()
     {
         Assert.Null(await ClaudeApprovalClient.AskAsync(_pipe, Environment.ProcessPath!, Token, Event, _log.Add));
