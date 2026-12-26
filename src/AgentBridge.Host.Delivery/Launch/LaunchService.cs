@@ -2079,6 +2079,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (failed is null) { _ = FollowResumedAsync(headless, s, ct); }
         else if (holding is not null && failed == holding) { log($"launch {Short(s.Key)}: not resumed, {holding}; it stays suspended"); return HeldPrefix + holding; }
         else if (stale is not null && failed == stale) { log($"launch {Short(s.Key)}: not resumed, {stale}; it stays suspended"); return HeldPrefix + stale; }
+        else if (failed == IHeadlessLauncher.AlreadyStarting) { log($"launch {Short(s.Key)}: not resumed, {failed}; it stays suspended"); return HeldPrefix + failed; }
         return failed;
     }
 

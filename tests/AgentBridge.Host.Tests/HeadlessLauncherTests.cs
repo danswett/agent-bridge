@@ -739,6 +739,29 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Store()!.LaunchOf(session));
     }
 
+    // #10078 review (P1, r5060660530): a second resume of a launch already starting leaves the first alone; it gives nothing up.
+    [Fact]
+    public async Task A_second_resume_of_a_starting_launch_gives_nothing_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Equal(IHeadlessLauncher.AlreadyStarting, await headless.ResumeAsync(Start(key), session, CancellationToken.None));
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Equal(key, Store()!.LaunchOf(session));
+    }
+
     // A resumed keeper that ends without loading its session (the CLI could not load it): the row is marked resume-failed, never loaded
     // again, its spawn settings dropped, and the host raises the session's error.
     [Fact]
