@@ -15,7 +15,8 @@ public static class RosterRoleMetadata
         ["name"] = ["launcher-claim", "person-claim", "host-observed"],
         ["lifecycle"] = ["launcher-claim"],
         ["launch"] = ["launcher-claim", "host-observed"],
-        ["assignment"] = ["launcher-claim", "person-claim", "host-observed"],
+        // #9727: session-claim is the session's own fleet.assign, for assignment only; untrusted like every host-origin source.
+        ["assignment"] = ["launcher-claim", "person-claim", "host-observed", "session-claim"],
         ["queue"] = ["host-observed"],
         ["usage"] = ["host-observed"],
     };
@@ -146,8 +147,13 @@ public static class RosterRoleMetadata
                 if (payload.TryGetProperty("roleId", out var id)) { RoleId.Parse(StrictJson.String(id, "roleId"), "roleId"); }
                 break;
             case "name":
-                StrictJson.Members(payload, ["source"], ["source"], group);
-                if (!named || StrictJson.String(payload.GetProperty("source"), "source") is not ("person" or "launcher" or "import"))
+                StrictJson.Members(payload, ["source", "cleared"], ["source"], group);
+                var source = StrictJson.String(payload.GetProperty("source"), "source");
+                // A clear is the person's own versioned tombstone over a row with no name (R3b, #4971).
+                var cleared = payload.TryGetProperty("cleared", out var c) && (c.ValueKind == JsonValueKind.True
+                    ? true : throw new InvalidDataException("cleared must be true"));
+                if (cleared ? named || source != "person" || o[2].GetString() != "person-claim"
+                    : !named || source is not ("person" or "launcher" or "import"))
                 { throw new InvalidDataException("invalid name metadata"); }
                 break;
             case "launch":
@@ -166,7 +172,7 @@ public static class RosterRoleMetadata
                 var refs = payload.GetProperty("refs");
                 if (StrictJson.String(payload.GetProperty("provider"), "provider") is not ("github" or "ado" or "other")
                     || !IsId(StrictJson.String(payload.GetProperty("project"), "project"))
-                    || !IsId(StrictJson.String(payload.GetProperty("repository"), "repository"))
+                    || !IsRepository(StrictJson.String(payload.GetProperty("repository"), "repository"))
                     || !Optional(payload, "worktreeId", IsId) || !Optional(payload, "statusRef", IsId)
                     || !Optional(payload, "head", IsSha) || !Optional(payload, "branch", IsBranch)
                     || refs.ValueKind != JsonValueKind.Array || refs.GetArrayLength() > 4)
@@ -235,6 +241,11 @@ public static class RosterRoleMetadata
     static bool IsUuid(string s) => s.Length == 36 && s.Select((c, i) => i is 8 or 13 or 18 or 23 ? c == '-' : c is (>= '0' and <= '9') or (>= 'a' and <= 'f')).All(x => x);
 
     static bool IsSha(string s) => s.Length is 40 or 64 && s.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    // An id, or an owner/name label as a provider names it (#8950): two 1-100 character segments of [A-Za-z0-9_.-], neither starting with `.`, 128 characters in all, never a path or URL.
+    static bool IsRepository(string s) => IsId(s) || s.Length <= 128 && s.Split('/') is [var owner, var name]
+        && new[] { owner, name }.All(seg => seg.Length is > 0 and <= 100 && seg[0] != '.'
+            && seg.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '.' or '-'));
 
     // A branch label: slash-separated segments of [A-Za-z0-9_.-], none `.` or `..`, never a path.
     static bool IsBranch(string s) => s.Length is >= 1 and <= 128 && s.Split('/').All(seg => seg.Length > 0 && seg is not ("." or "..")

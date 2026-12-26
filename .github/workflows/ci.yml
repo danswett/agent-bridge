@@ -143,9 +143,9 @@ jobs:
       light-pwa: ${{ steps.select.outputs.light-pwa }}
       suites: ${{ steps.select.outputs.suites }}
       test-projects: ${{ steps.select.outputs.test-projects }}
-      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2).
+      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2), and not the release train: the leg is waived, and a train waited on it (Dec 23).
       whole-solution: ${{ steps.whole-ring.outputs.whole-ring == 'true' && 'true' || steps.select.outputs.whole-solution }}
-      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
       product-ref: ${{ steps.reuse-head.outputs.ref }}
       # Main's trusted open flaky issues, compacted (KnownFlakes); empty elsewhere or when the read failed.
@@ -1052,7 +1052,7 @@ jobs:
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || matrix.os == 'ubuntu-latest' && 40 || 30 }}
     # A release dispatch's windows-11-arm leg may fail without failing the run: both gates already waive that failure (#2454),
     # so it never stopped a release, yet it painted one that shipped red (Dec 16: the train's run 49833308434 published
     # v0.1.14443 and is red on this leg alone), and a red run that shipped teaches everyone to ignore red. The job itself stays
@@ -1327,7 +1327,8 @@ jobs:
         run: |
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" --of 4 --filter "$env:TEST_FILTER"
           exit $LASTEXITCODE
-        timeout-minutes: 20
+        # Run 51291552944: ubuntu 3/4 and 4/4 hit 20m on ab-ci-linux (attempt 2's 4/4 step ran 20m13s); slow self-hosted Linux needs room.
+        timeout-minutes: 30
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
           TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}

@@ -127,9 +127,9 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (input.Replaces is not null && (!FleetSessionId.IsCanonical(input.Replaces) || input.Resume is not null)) { return "replaces"; }
         if (input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null) { return "displayRole"; }
         if (input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)) { return "seatRole"; }
-        // true asks for headless (unset: the host decides, headless by default for this route); false is typed (--typed).
-        if (input.Headless == true && (input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
-            || input.Effort is not null || input.Context is not null)) { return "headless"; }
+        // true asks for headless (unset: the host decides, headless by default for this route); false is typed (--typed). An effort or
+        // context goes with either (#8288 headless parity: the keeper's runtime applies them).
+        if (input.Headless == true && (input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated)) { return "headless"; }
         if (LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole, Lifecycle = input.Lifecycle }) is not null)
         { return "claim"; }
         return LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
@@ -347,14 +347,11 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     FleetLaunchReceipt Recorded(FleetLaunchContext context, GrantCounterResult record)
     {
         var row = record.Reservation!;
-        if (row.Caps is null) { return new(context.Input.Request, row.Grant, row.Generation,
-            new(row.Outcome switch { GrantLaunchOutcome.Refused => LaunchOutcome.Refused,
-                GrantLaunchOutcome.Failed => LaunchOutcome.Failed, _ => LaunchOutcome.Unconfirmed }),
-            null, false, null, null, "policy"); }
         var outcome = row.Outcome switch { GrantLaunchOutcome.Started => LaunchOutcome.Started, GrantLaunchOutcome.Refused => LaunchOutcome.Refused,
             GrantLaunchOutcome.Failed => LaunchOutcome.Failed, _ => LaunchOutcome.Unconfirmed };
         return new(context.Input.Request, row.Grant, row.Generation, new(outcome) { Session = row.Target?.Session },
-            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps, row.Reason);
+            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps,
+            row.Caps is null ? "policy" : row.Reason);
     }
     // On a registered (started) receipt, this reason is a note: the start's audit proof could not be read; the launch is not refused.
     internal const string AuditPending = "audit-unavailable";

@@ -22,7 +22,7 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal } from '../launch.js';
+import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal, suggestFleetName } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
@@ -212,8 +212,16 @@ export class LaunchPanel {
   // no launches now, the only thing that brings the page to mind while it isn't open.
   // sessions(hostId): the ids of the sessions that machine lists now; session(hostId, id): one of
   // them, or null. Each session registered or changed is handed in (sessionSeen).
-  constructor(root, { service, jump = () => false, pick = () => {}, launched = () => {}, waiting = () => {}, sessions = () => [], session = () => null, storage = storageOrNull() }) {
-    Object.assign(this, { root, service, jump, pick, launched, waiting, sessions, session, storage });
+  // Fleet name (ui.md 6.15 rule 5): whether the person has typed in the box since it was last suggested, and the names this page
+  // launched sessions with, not suggested again though their sessions may not be listed yet.
+  #nameEdited = false;
+  #launchedNames = new Set();
+  // Launches started unnamed on a machine not shown, each handled once (the service reports an entry many times).
+  #heldUnnamed = new Set();
+
+  // titles: every machine's listed live sessions' titles (a session launched with a fleet name is listed under it).
+  constructor(root, { service, jump = () => false, pick = () => {}, launched = () => {}, waiting = () => {}, sessions = () => [], session = () => null, titles = () => [], storage = storageOrNull() }) {
+    Object.assign(this, { root, service, jump, pick, launched, waiting, sessions, session, titles, storage });
     // The busy listed again once it can have ended, and a launch reported unconfirmed followed
     // until its session registers (../launch-follow.js, #896).
     this.#follow = new LaunchFollow({
@@ -224,7 +232,10 @@ export class LaunchPanel {
       signal: this.#alive.signal,
     });
     // Every machine's: one launched on and then left is still followed.
-    service.onAny?.((entry) => this.#follow.follow(entry?.hostId, entry, (id) => !!this.session(entry?.hostId, id), (id) => this.session(entry?.hostId, id)));
+    service.onAny?.((entry) => {
+      this.#follow.follow(entry?.hostId, entry, (id) => !!this.session(entry?.hostId, id), (id) => this.session(entry?.hostId, id));
+      this.#heldName(entry);
+    });
     this.#build();
   }
 
@@ -240,8 +251,9 @@ export class LaunchPanel {
   // The form's own complaint about what is picked (#press): { text, tone }. It stays until a setting
   // changes, not until the machine's next list redraws the panel (ui.md §7).
   #localLine = null;
-  // Copilot review (#8484), as the app's: the session a refused resume named, and whether the list reloaded after it has lost it.
-  // Resume is then left unpicked, not quietly New session with the first message still there, until the person picks again.
+  // Copilot review (#8484), as the app's: the session a resume asked for, from the press (Reload choices may drop it before the
+  // refusal comes) or as a refusal named it, and whether a list has lost it since. Resume is then left unpicked, not quietly New
+  // session with the first message still there, until the person picks again. A resume that started has left the list for that reason.
   #refusedResume = null;
   #resumeGone = false;
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
@@ -258,6 +270,9 @@ export class LaunchPanel {
 
   // A session registered or changed on a machine shown.
   sessionSeen(hostId, session) { this.#follow.session(hostId, session); }
+
+  // Any machine's listed sessions changed: the typed fleet name may be taken now, or free again.
+  rosterChanged() { if (this.#options) { this.#drawNameError(); } }
 
   // Everything tied to the signed-in account goes with it.
   clear() {
@@ -285,7 +300,7 @@ export class LaunchPanel {
     e.machineField = h('label', { class: 'launch-field launch-machine', hidden: true }, h('span', { class: 'launch-label' }, 'Machine'), e.machine);
     e.resume = h('select', { name: 'resume', onchange: () => this.#draw() });
     e.agent = h('select', { name: 'agent', onchange: () => this.#draw() });
-    e.workspace = h('select', { name: 'workspace', onchange: () => this.#drawHeadless() });
+    e.workspace = h('select', { name: 'workspace', onchange: () => { this.#drawHeadless(); this.#suggestName(); } });
     e.profile = h('select', { name: 'profile' });
     e.model = h('select', { name: 'model' });
     e.effort = h('select', { name: 'effort' });
@@ -298,10 +313,14 @@ export class LaunchPanel {
     e.headless = h('input', { type: 'checkbox', name: 'headless', onchange: () => { this.#headlessFor[e.agent.value] = e.headless.checked; this.#drawHeadless(); } });
     // Plan mode (owner, Dec 16): an explicit choice for each launch, never a default.
     e.plan = h('input', { type: 'checkbox', name: 'plan' });
+    // L1b: beside a ticked Copilot Headless tick while the machine says the person's agents.headless.forms is off.
+    e.formsOff = h('p', { class: 'note launch-forms-off', hidden: true }, "Agent forms are off on this machine: a headless session's forms are cancelled.");
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
-    e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by' });
+    e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by',
+      'aria-describedby': 'launch-fleet-name-error', oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
+    e.nameError = h('span', { class: 'note warn launch-name-error', id: 'launch-fleet-name-error', hidden: true });
     for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
     // A remembered choice no longer offered, said once at its control (ui.md 6.15 rule 4).
     e.gone = Object.fromEntries(['agent', 'workspace', ...TUNING].map((k) => [k, h('span', { class: 'note launch-gone', hidden: true })]));
@@ -309,7 +328,7 @@ export class LaunchPanel {
       resume: field('Resume', e.resume),
       agent: field('Agent', e.agent, e.gone.agent),
       workspace: field('Workspace', e.workspace, e.gone.workspace),
-      profile: field('Profile', e.profile),
+      profile: field('Profile', e.profile, e.gone.profile),
       model: field('Model', e.model, e.gone.model),
       effort: field('Effort', e.effort, e.gone.effort),
       context: field('Context', e.context, e.gone.context),
@@ -318,7 +337,7 @@ export class LaunchPanel {
       headlessNeeds: h('p', { class: 'note launch-headless-needs', hidden: true }, 'Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console.'),
       plan: h('label', { class: 'check launch-plan', hidden: true }, e.plan, ' Plan mode (Codex plans before it acts)'),
       prompt: field('First message', e.prompt, e.count),
-      fleetName: field('Fleet name', e.fleetName),
+      fleetName: field('Fleet name', e.fleetName, e.nameError),
     };
     e.note = h('p', { class: 'note launch-note', role: 'status' });
     e.busy = h('p', { class: 'note warn launch-busy', role: 'status', hidden: true });
@@ -336,7 +355,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : name === 'headless' ? [e.fields.headless, e.formsOff] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -694,10 +713,11 @@ export class LaunchPanel {
     e.fields.headless.hidden = !(shown && (!needs || e.permissions.value === needs));
     e.fields.headlessNeeds.hidden = !(shown && e.fields.headless.hidden);
     e.headless.checked = this.#headlessFor[agent?.id] === true;
-    // Effort and context hide, and are not sent, while Headless is ticked: its runtime applies only the model (fleet launch --headless
-    // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.
+    // Effort and context stay shown, and are sent, with Copilot's Headless ticked: its headless start applies them as a console one does
+    // (#8288, #8424). A ticked headless Codex launch still hides them and sends neither: nothing applies them there yet.
     const ticked = !e.fields.headless.hidden && e.headless.checked;
-    for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || ticked; }
+    for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || (ticked && agent?.id !== 'copilot'); }
+    e.formsOff.hidden = !(ticked && agent?.id === 'copilot' && o?.headlessForms === false);
     // Plan mode only for a ticked headless Codex launch the host offers it for. Unticked whenever it hides, so it never goes with a launch
     // it was not picked in sight for.
     e.fields.plan.hidden = !(ticked && agent?.id === 'codex' && agent.plan);
@@ -855,7 +875,18 @@ export class LaunchPanel {
     const agent = this.#agent(e.agent.value);
     LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), [fresh ? mem.workspace : null, o.defaults.workspace]);
     if (lost('workspace', (!resume || resume.remote) && o.workspaces.length > 0)) { LaunchPanel.#gone(e.gone.workspace, goneNote(mem.workspace, name)); } else if (fresh) { LaunchPanel.#gone(e.gone.workspace, ''); }
-    if (agent?.profiles) { LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], agent.defaults.profile ?? AGENT_DEFAULT, agent.id); }
+    if (agent?.profiles) {
+      // As the tuning below (#7711 L7e): another agent (or machine) starts from that agent's remembered profile here, else its default.
+      const was = e.profile.dataset.scope !== agent.id ? mem.agents[agent.id]?.profile ?? null : undefined;
+      const rem = mem.agents[agent.id]?.profile;
+      const held = was === undefined && rem != null && e.profile.value === rem;
+      LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], [was, agent.defaults.profile ?? AGENT_DEFAULT], agent.id);
+      if (was !== undefined) { LaunchPanel.#gone(e.gone.profile, was !== null && e.profile.value !== was ? goneNote(was, name) : ''); }
+      else if (held && e.profile.value !== rem) { LaunchPanel.#gone(e.gone.profile, goneNote(rem, name)); }
+    } else {
+      // No profiles here: forget the scope, so returning to the last agent starts from its remembered profile again.
+      e.profile.dataset.scope = '';
+    }
     for (const axis of ['model', 'effort', 'context']) {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
       // Another agent (or machine): that agent's remembered value here, else its default.
@@ -881,6 +912,7 @@ export class LaunchPanel {
     this.#drawHeadless();
     e.fields.prompt.hidden = false;
     e.fields.fleetName.hidden = !!resume;
+    this.#suggestName();
     e.prompt.placeholder = agent?.needsPrompt && !resume ? `${agent.label} starts on a first message: what should it do?` : 'What should the session do first? (optional)';
 
     const noAgent = o.agents.length === 0;
@@ -943,7 +975,8 @@ export class LaunchPanel {
       if (!e.fields[axis].hidden) { launch[axis] = e[axis].value; }
     }
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
-    if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value.trim(); }
+    // As typed: the host refuses a space at either end, so it is said here, not trimmed away. Blank sends none.
+    if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value; }
     if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
     // Omitted unless ticked, never false: a host from before the field sees the request it always saw.
     if (!e.fields.plan.hidden && e.plan.checked) { launch.plan = true; }
@@ -965,7 +998,7 @@ export class LaunchPanel {
         : null)
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
       ?? (launch.transfer ? null : checkLaunch(launch))
-      ?? (launch.fleetName != null && !FLEET_NAME.test(launch.fleetName) ? 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters' : null)
+      ?? (launch.fleetName != null ? this.#nameProblem(launch.fleetName)?.replace(/^./, (c) => c.toLowerCase()).replace(/\.$/, '') ?? null : null)
       ?? (launch.headless && this.#options.workspaces.find((w) => w.label === launch.workspace)?.isolate
         ? 'a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless' : null)
       // The host refuses it (nothing answers a headless Codex session's approval requests yet): said here, the permissions left as picked.
@@ -973,6 +1006,7 @@ export class LaunchPanel {
         ? 'a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet' : null)
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
+      this.#drawNameError();
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       if (this.#resumeGone) { this.#resumeASession(); }
       return;
@@ -1001,6 +1035,7 @@ export class LaunchPanel {
     }
     this.#jumped = null;
     this.#localLine = null;
+    this.#refusedResume = launch.resume ?? null;
     this.launched(target.hostId);
     this.service.submit({ hostId: target.hostId, launch });
   }
@@ -1251,8 +1286,64 @@ export class LaunchPanel {
   }
 
   // So does the fleet name a started launch took: its session holds it, so a second launch under it would be refused.
+  // A launch that started holds its name now: the box is suggested afresh, past it.
+  // One started with none (the box blank) used that clear: a box still blank is suggested afresh too (#7970).
   #clearName(sent) {
-    if (sent != null && this.els.fleetName.value.trim() === sent) { this.els.fleetName.value = ''; }
+    if (sent == null) { this.#unnamedStarted(); return; }
+    this.#launchedNames.add(sent);
+    if (this.els.fleetName.value !== sent) { return; }
+    this.els.fleetName.value = '';
+    this.#nameEdited = false;
+    this.#suggestName();
+  }
+
+  // A launch started on a machine not shown (picked away while it ran) holds its name too: the
+  // box, unless edited, is suggested past it; an edit is kept, its problem drawn again.
+  #heldName(entry) {
+    const started = entry?.state === 'done' && entry.outcome === 'started';
+    const sent = started ? entry.answer?.fleetName : null;
+    if (started && sent == null && entry.hostId !== this.#target?.hostId && !this.#heldUnnamed.has(entry.request)) {
+      this.#heldUnnamed.add(entry.request);
+      this.#unnamedStarted();
+      return;
+    }
+    if (sent == null || entry.hostId === this.#target?.hostId || this.#launchedNames.has(sent)) { return; }
+    this.#launchedNames.add(sent);
+    if (this.els.fleetName.value === sent) { this.#nameEdited = false; }
+    this.#suggestName();
+  }
+
+  #unnamedStarted() {
+    if (this.els.fleetName.value.trim()) { return; }
+    this.#nameEdited = false;
+    this.#suggestName();
+  }
+
+  // An edit or a clear is the person's: no redraw replaces it.
+  #suggestName() {
+    const e = this.els;
+    if (!this.#options) { return; }
+    // The text is kept, but whether it is still taken is drawn again.
+    if (this.#nameEdited) { this.#drawNameError(); return; }
+    const listed = new Set(this.titles());
+    e.fleetName.value = e.fields.fleetName.hidden ? ''
+      : suggestFleetName(this.#agent(e.agent.value)?.label, e.workspace.value, (n) => listed.has(n) || this.#launchedNames.has(n));
+    this.#drawNameError();
+  }
+
+  #nameProblem(name) {
+    if (!FLEET_NAME.test(name)) { return 'A fleet name is 1 to 64 letters, digits, spaces or _.+()- characters.'; }
+    if (name !== name.trim()) { return 'A fleet name has no space at either end.'; }
+    return this.titles().includes(name) ? `A live session is already named ${name}.` : null;
+  }
+
+  #drawNameError() {
+    const e = this.els;
+    const name = e.fleetName.value;
+    const problem = !e.fields.fleetName.hidden && name.trim() ? this.#nameProblem(name) : null;
+    e.nameError.textContent = problem ?? '';
+    e.nameError.hidden = !problem;
+    if (problem) { e.fleetName.setAttribute('aria-invalid', 'true'); } else { e.fleetName.removeAttribute('aria-invalid'); }
   }
 
   #markStarted(hostId, request, session) {
@@ -1297,6 +1388,7 @@ export class LaunchPanel {
     if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
     if (entry.outcome === 'refused' && entry.answer?.resume && hostId === this.#target?.hostId) { this.#refusedResume = entry.answer.resume; }
+    if (started && hostId === this.#target?.hostId && entry.answer?.resume && entry.answer.resume === this.#refusedResume) { this.#refusedResume = null; this.#resumeGone = false; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
