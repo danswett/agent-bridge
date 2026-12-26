@@ -14,11 +14,12 @@ internal sealed partial class DeliveryLaneScheduler
             if (cursor is not null && request is not null ||
                 request is not null && !Guid.TryParseExact(request, "D", out _))
             { throw new ArgumentException("queueRequest must be a UUID and cannot accompany queueCursor"); }
-            var loaded = sessions.TryGetValue(session, out var lanes)
-                ? lanes.Urgent.Concat(lanes.Queueable).ToDictionary(i => i.Header.Id) : [];
+            // Lane order, not arrival order: Promote(through) batches by lane, so what is shown is what a choice takes.
             var pending = journal.PendingRecords(session);
-            var items = pending.Where(r => loaded.ContainsKey(r.Header.Id))
-                .Select(r => loaded[r.Header.Id]).OrderBy(i => i.Header.Priority == "urgent" ? (int)i.Sender : 3).ToArray();
+            var pendingIds = pending.Select(r => r.Header.Id).ToHashSet();
+            var items = (sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable) : [])
+                .Where(i => pendingIds.Contains(i.Header.Id))
+                .OrderBy(i => i.Header.Priority == "urgent" ? (int)i.Sender : 3).ToArray();
             var count = items.Length;
             var durable = QueueStore is not null && !uncertain && !journal.Uncertain && count == pending.Length &&
                 items.All(i => Guid.TryParse(i.Header.Id, out var id) && recoverable.Contains(id));

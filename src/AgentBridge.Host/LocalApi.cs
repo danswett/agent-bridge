@@ -550,7 +550,7 @@ public static class LocalApi
         // Shaped inside the service, so hello.changed compares what this caller is told (#651).
         return await sessions.HandleAsync(channel, op, data, hello => callers.Classify(channel).Kind switch
         {
-            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability)
+            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability or SessionQueueActions.DeliverCapability)
                 || channel is LocalChannel && credentials?.IsCredentialed(channel) != true), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
@@ -560,7 +560,7 @@ public static class LocalApi
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : [], .. Signals()] },
-            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability)), .. Signals()] },
+            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability or SessionQueueActions.DeliverCapability)), .. Signals()] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op or SessionQueueActions.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,

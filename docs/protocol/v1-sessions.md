@@ -402,7 +402,7 @@ owner's own message, so a client may label that sender verified; absent for ever
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
 at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
 recovered previews use the first 160 UTF-8 bytes of the saved normalized body.
-Urgent entries use delivery precedence, then queueable FIFO.
+Entries are listed in lane order: urgent entries by delivery precedence, then the queueable lane in its delivery order. This is the order a deliver action follows.
 At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
 pending count. Send optional `queueCursor` from `next` to continue; `truncated`
 means more entries follow. Cursors are opaque and bound to the session and pending
@@ -417,7 +417,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-No actions or push updates are offered.
+`session.queue.action` (`sessions.queue.discard`/`promote`/`deliver`, for the person in the app only) takes `{id, request, action, reason?}` and returns `{outcome: done|gone|refused|failed, reason?}`. `discard` removes one entry. `promote` moves one entry to the urgent lane. `deliver` promotes the named entry and every entry listed before it (the cutoff), in listed order. `done` means promoted, not delivered: delivery follows on the lane as usual. Agents get `refused`. No push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.

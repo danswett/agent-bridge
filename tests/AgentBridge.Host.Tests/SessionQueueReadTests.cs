@@ -161,7 +161,7 @@ public sealed class SessionQueueReadTests
         Task<object?> Act(string action, string? reason, AgentAuditLog? log) => service.HandleAsync(new ReadChannel(), SessionQueueActions.Op,
             JsonSerializer.SerializeToElement(new { id = Id, request = message, action, reason }), null, log);
         await Assert.ThrowsAsync<ArgumentException>(() => Act("discard", " ", audit));
-        await Assert.ThrowsAsync<ArgumentException>(() => Act("deliver", "now", audit));
+        await Assert.ThrowsAsync<ArgumentException>(() => Act("expedite", "now", audit));
         Assert.Equal(QueueActionOutcome.Refused, Assert.IsType<QueueActionResult>(await Act("discard", "stale", null)).Outcome);
         Assert.Empty(asked);
         Assert.Equal(QueueActionOutcome.Done, Assert.IsType<QueueActionResult>(await Act("discard", "stale", audit)).Outcome);
@@ -172,6 +172,10 @@ public sealed class SessionQueueReadTests
         var hello = Assert.IsType<HelloResult>(await service.HandleAsync(new ReadChannel(), Ops.Hello, default));
         Assert.Contains(SessionQueueActions.DiscardCapability, hello.Capabilities);
         Assert.Contains(SessionQueueActions.PromoteCapability, hello.Capabilities);
+        Assert.Contains(SessionQueueActions.DeliverCapability, hello.Capabilities);
+        Assert.Equal(QueueActionOutcome.Done, Assert.IsType<QueueActionResult>(await Act("deliver", "batch", audit)).Outcome);
+        Assert.Equal((Id, message, "deliver"), asked[^1]);
+        Assert.Equal("deliver: batch", GateAuditProjection.Load(profile).Rows.Last(r => r.Action == SessionQueueActions.Op).Reason);
         Assert.Equal(QueueActionOutcome.Done, Assert.IsType<QueueActionResult>(await Act("promote", null, audit)).Outcome);
         Assert.Equal((Id, message, "promote"), asked[^1]);
         Assert.Equal("promote", GateAuditProjection.Load(profile).Rows.Last(r => r.Action == SessionQueueActions.Op).Reason);
