@@ -13,6 +13,8 @@ public sealed record LaunchConfig
 
     // false turns launching off on this machine: hello leaves sessions.launch out.
     public bool Enabled { get; init; } = true;
+    // The section was refused (SectionOff), so whatever it chose, an agent's account among it, is unknown: resuming refuses too.
+    public bool Unread { get; init; }
     public bool HiddenConsole { get; init; } = true;
     public IReadOnlyList<WorkspaceConfig> Workspaces { get; init; } = [];
     public string? DefaultWorkspace { get; init; }
@@ -76,7 +78,7 @@ public sealed record LaunchConfig
         var problems = new List<string>();
         var retention = new List<string>();
         if (launch is not { } l || l.ValueKind == JsonValueKind.Null) { return (Default, problems); }
-        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object" + SectionOff]); }
+        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false, Unread = true }, ["launch is not an object" + SectionOff]); }
         try
         {
             var config = Default;
@@ -182,7 +184,7 @@ public sealed record LaunchConfig
         catch (FormatException e)
         {
             problems.Add(e.Message + SectionOff);
-            return (Default with { Enabled = false }, problems);
+            return (Default with { Enabled = false, Unread = true }, problems);
         }
     }
 
