@@ -13,6 +13,7 @@ public sealed class OfflineMachineViewModel : Observable
 
     readonly Func<string, CancellationToken, Task<string?>> forget;
     readonly TimeProvider time;
+    readonly Action? dueMoved;
     string name;
     DateTimeOffset lastSeen;
     string? start;
@@ -20,7 +21,8 @@ public sealed class OfflineMachineViewModel : Observable
     bool busy;
     string? error;
 
-    public OfflineMachineViewModel(KnownMachine m, Func<string, CancellationToken, Task<string?>> forget, TimeProvider time)
+    // dueMoved: NextDue may have moved earlier (an arm), so the app's timer is re-armed.
+    public OfflineMachineViewModel(KnownMachine m, Func<string, CancellationToken, Task<string?>> forget, TimeProvider time, Action? dueMoved = null)
     {
         Id = m.Id;
         name = m.Name;
@@ -28,6 +30,7 @@ public sealed class OfflineMachineViewModel : Observable
         start = m.Start;
         this.forget = forget;
         this.time = time;
+        this.dueMoved = dueMoved;
     }
 
     public string Id { get; }
@@ -77,6 +80,7 @@ public sealed class OfflineMachineViewModel : Observable
             armedAt = time.GetUtcNow();
             error = null;
             Changed();
+            dueMoved?.Invoke();
             return;
         }
         armedAt = null;
@@ -96,7 +100,14 @@ public sealed class OfflineMachineViewModel : Observable
         Changed();
     }
 
-    // Each second: an arm lapses, and "last seen" moves on.
+    // When Tick next has something to draw (#7700): an arm's lapse, or "last seen" reading on.
+    internal DateTimeOffset NextDue()
+    {
+        var seen = Words.NextChange(lastSeen, time.GetUtcNow());
+        return armedAt is { } at && at.AddSeconds(ConfirmSeconds) < seen ? at.AddSeconds(ConfirmSeconds) : seen;
+    }
+
+    // When due: an arm lapses, and "last seen" moves on.
     internal void Tick()
     {
         if (armedAt is { } at && time.GetUtcNow() - at >= TimeSpan.FromSeconds(ConfirmSeconds))

@@ -208,6 +208,9 @@ public sealed class LaunchServiceOptions
     // Test-only: runs before each folder is checked, where a test holds the pass as a stuck git would.
     internal Action<string?, CancellationToken>? BeforeFolderCheck { get; init; }
 
+    // Test-only: where git is and when it last changed, in place of the one found on PATH (#7698 S3).
+    internal Func<string?>? GitStamp { get; init; }
+
     // Test-only: runs when a pass ends, however it ends.
     internal Action? PassEnded { get; init; }
 
@@ -548,13 +551,152 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         (await ResolveAsync(cancellationToken, listResumable: false)).Options;
 
     // OptionsAsync with what was left out kept on the result (client-visible disclosure is #95 S2 to S4).
+    // #7698 S3: askers at the same version share one read, which no one asker's cancellation stops; each stops waiting on its own.
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<Resolved> read;
+        lock (versionGate)
+        {
+            if (reading is not { IsCompleted: false } || readingAt != optionsVersion)
+            {
+                var before = readingAt = optionsVersion;
+                reading = Task.Run(() => ReadAsync(before), CancellationToken.None);
+                _ = reading.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            read = reading;
+        }
+        return await read.WaitAsync(cancellationToken);
+    }
+
+    Task<Resolved>? reading;
+    int readingAt;
+    // While a channel watches, the last whole read at the version it was stamped with, and the mark of what no event marks taken
+    // before it (Eng R7b, #10045): an ask whose mark differs, or whose checked sessions' ownership moved, reads in full (S2b).
+    (int Version, Scan Scan, string Mark)? held;
+
+    async Task<Resolved> ReadAsync(int before)
+    {
         using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
-        int before;
-        lock (versionGate) { before = optionsVersion; }
-        var resolved = await ResolveAsync(cancellationToken, logged: true, budget.Token);
-        return resolved with { Options = resolved.Options with { Version = Compared(before, resolved.Options) } };
+        (int Version, Scan Scan, string Mark)? h;
+        bool watched;
+        lock (versionGate) { (watched, h) = (watching, watching && held is { } x && x.Version == before ? x : null); }
+        var mark = watched ? await MarkAsync() : null;
+        var scan = h is { } k && k.Mark == mark && await OwnersUnmovedAsync(k.Scan, budget.Token) ? k.Scan : null;
+        if (scan is not null) { scan = await ProfilesRereadAsync(scan); }
+        var resolved = scan is null
+            ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
+            : await FinishAsync(scan, CancellationToken.None, budget.Token);
+        var version = Compared(before, resolved.Options);
+        Hold(resolved, version, mark);
+        return resolved with { Options = resolved.Options with { Version = version } };
+    }
+
+    // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept.
+    void Hold(Resolved resolved, int version, string? mark)
+    {
+        lock (versionGate)
+        {
+            if (resolved.Omitted is null && resolved.Scan is { } scan && mark is not null && watching && version == optionsVersion) { held = (version, scan, mark); }
+        }
+    }
+
+    // What a read depends on that no event marks, cheap to take: where each agent is found, the workspaces configured, the
+    // resumable candidates (each store's list is kept until its watcher sees a change), and where git is and when it last changed.
+    async Task<string> MarkAsync()
+    {
+        var mark = new System.Text.StringBuilder();
+        var executables = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var l in Launchers.All)
+        {
+            if (locator.Find(l, Config.Agent(l.Id)) is { } exe) { executables[l.Id] = exe; }
+            mark.Append(l.Id).Append('=').Append(executables.GetValueOrDefault(l.Id)).Append('\n');
+        }
+        foreach (var w in Config.Workspaces)
+        {
+            var physical = Folders.Physical(w.Path);
+            mark.Append(w.Label).Append('|').Append(w.Path).Append('|').Append(w.Isolate).Append('|').Append(physical).Append('|').Append(physical is not null && options.IsSystemDirectory(physical)).Append('\n');
+        }
+        if (Config.ResumeCount > 0)
+        {
+            // Round-trip times: a record's ToString drops the fraction of a second.
+            foreach (var e in await CandidatesAsync(executables, CancellationToken.None))
+            {
+                mark.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+            }
+        }
+        return mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString();
+    }
+
+    // The git a worktree check starts (by name, so off PATH) and its write time.
+    static string? GitStamp()
+    {
+        string[] names = OperatingSystem.IsWindows() ? ["git.exe", "git.cmd", "git.bat"] : ["git"];
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            foreach (var name in names)
+            {
+                try
+                {
+                    var path = Path.Combine(dir.Trim().Trim('"'), name);
+                    if (File.Exists(path)) { return $"{path} {File.GetLastWriteTimeUtc(path).Ticks}"; }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+            }
+        }
+        return null;
+    }
+
+    // Agency's profiles are cached by its catalog, not marked: a held scan takes them again at each ask.
+    async Task<Scan> ProfilesRereadAsync(Scan scan)
+    {
+        var agents = new List<LaunchAgent>(scan.Agents.Count);
+        foreach (var a in scan.Agents)
+        {
+            if (Launchers.Find(a.Id) is { TakesProfile: true } && scan.Executables.TryGetValue(a.Id, out var exe))
+            {
+                var (profiles, profile) = await ProfilesAsync(exe, CancellationToken.None);
+                agents.Add(a with { Profiles = profiles, Defaults = (a.Defaults ?? new LaunchTuning()) with { Profile = profile } });
+            }
+            else { agents.Add(a); }
+        }
+        return scan with { Agents = agents };
+    }
+
+    // The recheck runs off the caller so a read that blocks cannot hold the reply past its budget; one stuck recheck is waited on
+    // again by the next ask of the same scan, and any other scan reads in full rather than start a second.
+    (Task<bool> Task, Scan Scan)? ownersCheck;
+
+    async Task<bool> OwnersUnmovedAsync(Scan scan, CancellationToken budget)
+    {
+        Task<bool> check;
+        lock (versionGate)
+        {
+            if (ownersCheck is { Task.IsCompleted: false } running)
+            {
+                if (!ReferenceEquals(running.Scan, scan)) { return false; }
+                check = running.Task;
+            }
+            else
+            {
+                check = Task.Run(() => OwnersUnmoved(scan, budget), CancellationToken.None);
+                ownersCheck = (check, scan);
+            }
+        }
+        try { return await check.WaitAsync(budget); }
+        catch (OperationCanceledException) { return false; }
+    }
+
+    // The input ownership of each session the held read checked, read again; a read that fails or does not finish counts as moved.
+    bool OwnersUnmoved(Scan scan, CancellationToken budget)
+    {
+        foreach (var (id, was) in scan.Owners)
+        {
+            if (budget.IsCancellationRequested) { return false; }
+            try { if ((options.InputOwnership?.Read(id, budget) ?? default) != was) { return false; } }
+            catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+        }
+        return true;
     }
 
     int Compared(int before, LaunchOptions answer)
@@ -582,7 +724,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
 
-    // #7698 S3 turns this on, announcing LaunchProtocol.Notice in hello; until then the notice is sent but not advertised.
+    // Sent but not advertised (#10056 review): a resumable store's change and an input no event marks move the options with no notice.
     public bool Notices => false;
 
     public void Watched(int count)
@@ -598,7 +740,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 settle?.Dispose();
                 configWatch?.Dispose();
-                (watching, settle, configWatch) = (false, null, null);
+                (watching, settle, configWatch, held) = (false, null, null, null);
             }
         }
     }
@@ -645,8 +787,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
                 int before;
                 lock (versionGate) { before = optionsVersion; }
+                var mark = await MarkAsync();
                 var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
-                if (resolved.Omitted is null) { Compared(before, resolved.Options); }
+                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options), mark); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
             if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
@@ -703,7 +846,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (versionGate)
         {
-            if (change.Kind == SessionChangeKind.Removed) { return models.Remove(change.Id); }
+            // Any session that ends can leave the resumable list, including one live before this service was built.
+            if (change.Kind == SessionChangeKind.Removed) { models.Remove(change.Id); return true; }
             var model = change.Session?.Model;
             if (models.TryGetValue(change.Id, out var was) && was == model) { return false; }
             models[change.Id] = model;
@@ -716,7 +860,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // The options, with what a launch needs that a client is not sent: each launcher's
     // executable and each resumable session's entry.
-    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null);
+    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null, Scan? Scan = null);
 
     // logged: launch.options, the only call logged.
     // budget: expires the folder checks of launch.options; a launch has none.
@@ -775,7 +919,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             .ToList();
 
         Lap();
-        var (entries, omitted) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null);
+        var (entries, omitted, owners) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null, []);
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
@@ -798,6 +942,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             UpdatedAt = e.Entry.Updated,
         }).ToList();
 
+        var resolved = await FinishAsync(new Scan(agents, workspaces, resumableList, executables, [.. entries.Select(e => e.Entry)], omitted, owners), ct, budget);
+        if (logged)
+        {
+            // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
+            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({resolved.Options.Resumable.Count} sessions)");
+        }
+        ct.ThrowIfCancellationRequested();
+        return resolved;
+    }
+
+    // #7698 S3: what a read finds by looking (agents, workspaces, resumable sessions), which a held answer keeps.
+    internal sealed record Scan(IReadOnlyList<LaunchAgent> Agents, IReadOnlyList<LaunchWorkspace> Workspaces, IReadOnlyList<ResumableSession> Resumable,
+        IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Entries, Omission? Omitted, IReadOnlyList<(string Id, OwnershipRead Read)> Owners);
+
+    // The parts read at every ask, held or not: defaults, busy, trust, agent launch and headless, then the byte budget.
+    async Task<Resolved> FinishAsync(Scan scan, CancellationToken ct, CancellationToken budget)
+    {
+        var (agents, workspaces, executables, omitted) = (scan.Agents, scan.Workspaces, scan.Executables, scan.Omitted);
         var defaultAgent = Config.DefaultAgent != "auto" && executables.ContainsKey(Config.DefaultAgent) ? Config.DefaultAgent : agents.FirstOrDefault()?.Id;
         var defaultWorkspace = workspaces.FirstOrDefault(w => w.Label == Config.DefaultWorkspace)?.Label ?? workspaces.FirstOrDefault()?.Label;
         var headlessOffered = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && await HeadlessAdmitsAsync(options.Headless, ct, budget);
@@ -805,7 +967,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Agents = agents,
             Workspaces = workspaces,
-            Resumable = resumableList,
+            Resumable = scan.Resumable,
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
@@ -826,13 +988,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = result with { Agents = [.. result.Agents.Select(a => a with { Models = [.. a.Models.Take(Math.Max(8, a.Models.Count - 8))] })] };
         }
-        if (logged)
-        {
-            // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
-            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions)");
-        }
-        ct.ThrowIfCancellationRequested();
-        return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
+        return new Resolved(result, executables, scan.Entries, omitted, scan);
     }
 
     // Model, effort and context for a launcher, as agent-ha-bridge's Get-BridgeTuningOptions
@@ -902,9 +1058,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // store, each once and under its own agent, with the live ones left out (two CLIs on one
     // transcript would corrupt it) and only those in approved folders kept, before the list is
     // cut to resumeCount. Newest first.
-    async Task<(List<Offered> Offered, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
+    async Task<(List<Offered> Offered, Omission? Omitted, List<(string Id, OwnershipRead Read)> Owners)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
     {
-        if (Config.ResumeCount <= 0) { return ([], null); }
+        if (Config.ResumeCount <= 0) { return ([], null, []); }
         var candidates = await CandidatesAsync(executables, ct);
         var once = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = candidates.Where(e => once.Add(e.Id))
@@ -958,7 +1114,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             omitted = new Omission(unchecked_ + (omitted?.Count ?? 0), $"{UnreadablePrefix}{cause}", unchecked_);
         }
-        return (offered, omitted);
+        // #7698 S3: what a held answer reads again; a live session's was not read, and its end is an event.
+        List<(string Id, OwnershipRead Read)> owners = [.. eligible.Where(x => x.Read is not null && !busy.Contains(x.Entry.Id)).Select(x => (x.Entry.Id, x.Read!.Value))];
+        return (offered, omitted, owners);
     }
 
     // Approval can ask git (a worktree's top and marker), so each folder is asked once per pass,
@@ -2902,8 +3060,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         // A question whose root or words change is another question, under a new
                         // id: a command signed for the one shown must not answer it. The id and what
                         // it names are one value, so nobody ever sees one with the other's words.
+                        // One still unreadable is the same question: a new id on each look made every look a change (#7698 S3).
                         var was = p.Trust;
-                        p.Trust = was is not null && StartupQuestions.SameQuestion(read, was.Screen) ? was with { Screen = read } : new TrustSnapshot(Guid.NewGuid().ToString(), read);
+                        p.Trust = was is not null && (read is null && was.Screen is null || StartupQuestions.SameQuestion(read, was.Screen)) ? was with { Screen = read } : new TrustSnapshot(Guid.NewGuid().ToString(), read);
                         if (p.Trust.Id != was?.Id) { OptionsStale(); }
                     }
                     if (question != p.Question && !p.Closed)
