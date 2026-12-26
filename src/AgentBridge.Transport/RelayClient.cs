@@ -43,6 +43,10 @@ public sealed record PresenceSnapshot(IReadOnlyList<PresenceEntry> Presence, IRe
 
 public sealed record PushResult(int Status, string? Error);
 
+// How a native push went (#2442 A5a): the relay's refusal (invalid, too-large, rate-limited, configuration) or APNs's
+// answer (accepted, transient, invalid-registration with Apple's time, rejected), and a short reason.
+public sealed record ApnsPushResult(string Status, string? Reason, DateTimeOffset? Unregistered = null);
+
 public sealed class RelayRefusedException(WebSocketCloseStatus? status, string? reason)
     : Exception($"relay closed the connection: {(int?)status} {reason}")
 {
@@ -145,6 +149,18 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30));
         }
         finally { pushes.TryRemove(id, out _); }
+    }
+
+    // A native push (#2442 A5a, docs/design/ios-push-path.md): the record sealed for one installation, sent through this
+    // account's relay to APNs. A relay without apnsPushV1 never sees the frame; the caller gets "unsupported" instead.
+    // account is the registration's relay account (ApnsStore.Account); the relay refuses "cross-account" unless it is this connection's.
+    public const string ApnsPushCapability = "apnsPushV1";
+    public async Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId = null, int priority = 10, int ttl = 3600, CancellationToken ct = default)
+    {
+        if (!Capabilities.Contains(ApnsPushCapability)) { return new ApnsPushResult("unsupported", null); }
+        var r = await BlobRequestAsync(id => new { t = "apns-push", id, account, apns = new { keyId, record, target, token }, collapseId, priority, ttl }, ct);
+        return new ApnsPushResult(r.GetProperty("status").GetString()!, r.TryGetProperty("reason", out var why) ? why.GetString() : null,
+            r.TryGetProperty("unregistered", out var at) && at.ValueKind == JsonValueKind.Number && at.TryGetInt64(out var ms) ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null);
     }
 
     // The blob store (docs/protocol/blobs.md): a write-once URL for one blob for the device
@@ -527,6 +543,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                             }
                             break;
                         case "blob-result":
+                        case "apns-push-result":
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;

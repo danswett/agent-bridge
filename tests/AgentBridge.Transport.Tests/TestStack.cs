@@ -142,7 +142,7 @@ public sealed class TestRelay : IAsyncDisposable
     public Func<string, string, (string, string)?>? Route { get; set; }
 
     public static async Task<TestRelay> StartAsync(Action<RelayOptions>? configure = null,
-        HttpMessageHandler? releaseFeed = null, TimeProvider? releaseTime = null)
+        HttpMessageHandler? releaseFeed = null, TimeProvider? releaseTime = null, HttpMessageHandler? apns = null)
     {
         var github = new FakeGitHub();
         var ghApp = await github.StartAsync();
@@ -172,6 +172,7 @@ public sealed class TestRelay : IAsyncDisposable
             b.Logging.AddProvider(new CaptureLogger(logs));
             b.Services.AddSingleton(releaseTime ?? TimeProvider.System);
             b.Services.AddHttpClient("release-hints").ConfigurePrimaryHttpMessageHandler(() => releaseFeed ?? new EmptyReleaseFeed());
+            if (apns is not null) { b.Services.AddHttpClient("apns").ConfigurePrimaryHttpMessageHandler(() => apns); }
         });
         await app.StartAsync();
         self = new TestRelay { App = app, Url = new Uri(app.Urls.First()), GitHub = github, PushService = push, VapidKey = vapid, Taps = taps, Logs = logs };

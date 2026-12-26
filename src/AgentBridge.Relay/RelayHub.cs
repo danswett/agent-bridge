@@ -11,7 +11,7 @@ namespace AgentBridge.Relay;
 
 // Routes opaque frames between the devices of one account. It sees routing ids, sizes and
 // timing, and nothing a session says: payloads are Noise ciphertext end to end.
-public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageSockets messages, LaunchClaimService claims, RoleSeatBackend seatBackend)
+public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageSockets messages, LaunchClaimService claims, RoleSeatBackend seatBackend, ApnsRelay apns)
 {
     static readonly HashSet<string> Kinds = ["host", "app", "pwa", "phone", "test"];
     // WebSocket 1013, try again later: a registry subscriber that stopped reading.
@@ -298,7 +298,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered)
                 .Where(c => c is not (RoleSeatIngress.RelayCapability or RoleSeatIngress.CustodyCapability) || seatBackend.Store is not null)
                 .Where(c => c != LaunchIndexIngress.RelayCapability || seatBackend.LaunchScopeKey is not null)
-                .Where(c => c != RelayMessageIngress.RoleSendCapability || seatBackend.Store is not null && options.Messages.Enabled) });
+                .Where(c => c != RelayMessageIngress.RoleSendCapability || seatBackend.Store is not null && options.Messages.Enabled)
+                .Concat(apns.Advertised ? [ApnsRelay.Capability] : []) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
         string end = "closed";
@@ -476,6 +477,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                         metrics.Pushed(r);
                         await c.SendJsonAsync(new { t = "push-result", id, status = r.Status, error = r.Error });
                     });
+                }
+                else if (m.TryGetProperty("t", out var at) && at.GetString() == "apns-push" && m.TryGetProperty("id", out var aid) && aid.TryGetInt64(out var nid))
+                {
+                    var c = conn;
+                    var message = m.Clone();
+                    _ = Task.Run(async () => await c.SendJsonAsync(await apns.HandleAsync(c.Account.Id, c.DeviceId, nid, message)));
                 }
                 else if (m.TryGetProperty("t", out var bt) && bt.GetString() is "blob-put" or "blob-get" or "blob-delete")
                 {
