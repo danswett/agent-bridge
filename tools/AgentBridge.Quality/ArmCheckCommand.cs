@@ -51,7 +51,7 @@ sealed class AutoArmConfig
     static readonly Regex Sha = new(@"\b[0-9a-f]{7,40}\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // The receipt command's own carry across a plain merge of main (pipeline-rules row 147) names the old head.
-    static readonly Regex Carried = new(@"\s*\(carried from [0-9a-f]{7,40}\)\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    static readonly Regex Carried = new(@"(?:\s*\(carried from [0-9a-f]{7,40}\))+\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // A status sits on the head commit, so a receipt that names no sha is about the head; one that names a sha must name the head.
     public bool Clean(StatusFact? receipt, string head) => Read(receipt, head, "FULL");

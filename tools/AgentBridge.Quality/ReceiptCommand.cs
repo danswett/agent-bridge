@@ -168,7 +168,8 @@ static class ReceiptCommand
                         posters, Need("old-base"), carry, Need("new-base")) is { } baseWhy)
                     throw new Refusal($"nothing carried: {baseWhy}.");
                 var plan = ReceiptCarry.Plan(Read(HttpMethod.Get, $"/repos/{repo}/commits/{carry}/statuses?per_page=100", token, 200),
-                    Read(HttpMethod.Get, $"/repos/{repo}/commits/{head}/statuses?per_page=100", token, 200), posters, repo, pr, carry, head);
+                    Read(HttpMethod.Get, $"/repos/{repo}/commits/{head}/statuses?per_page=100", token, 200), posters, repo, pr, carry, head,
+                    git(options.GetValueOrDefault("git-dir") ?? "."));
                 posts = plan.Posts ?? throw new Refusal($"nothing carried: {plan.Refusal}.");
             }
             foreach (var post in posts)
