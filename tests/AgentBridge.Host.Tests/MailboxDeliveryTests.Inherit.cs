@@ -234,4 +234,47 @@ public sealed partial class MailboxDeliveryTests
         (revoked, now) = (false, first); // judged on `first` again: nothing latched against it
         Assert.True(rig.Mail.Readable(item, () => false));
         Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
-    }}
+    }
+
+    // #9890 review: a resume landing after the authority was chosen on the filing incarnation (here, during the filing fence's own probe)
+    // holds the reliable mail; it is never read or dropped as revoked on that fence, and the next judgement inherits it.
+    [Fact]
+    public void A_resume_during_the_filing_fences_probe_holds_the_mail_and_the_next_judgement_inherits_it()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target;
+        var resumeOnProbe = false;
+        inherit = (_, _) => now != target ? (() => true, () => false) : null; // a rebuild exists only for a newer incarnation
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        bool Probe(bool seen) { if (resumeOnProbe) { now = resumed; return true; } return seen; }
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => Probe(current), () => Probe(revoked), durable: item).State);
+        resumeOnProbe = true;
+        Assert.False(rig.Mail!.Authorized(S));
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        resumeOnProbe = false;
+        Assert.True(rig.Mail.Readable(item, () => false));
+    }
+
+    // #9890 review: the inherited authority cannot be rebuilt and discovery changes before the mail is judged (the session briefly
+    // unadvertised): one sample of the live incarnation holds it, never judged on the filing fence that pins the replaced one.
+    [Fact]
+    public void A_failed_rebuild_racing_a_discovery_change_holds_the_mail_on_one_sample_of_the_live_incarnation()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target;
+        var rebuilt = true;
+        inherit = (_, _) => { if (rebuilt) { return (() => true, () => false); } now = null; return null; };
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
+        doors.Close(target); doors.Advertise(resumed);
+        (now, rebuilt) = (resumed, false);
+        Assert.False(rig.Mail!.Readable(item, () => true)); // the filing fence still says readable
+        (now, revoked) = (resumed, true); // the filing fence pins the replaced incarnation
+        Assert.False(rig.Mail.Authorized(S));
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        (now, rebuilt) = (resumed, true);
+        Assert.True(rig.Mail.Readable(item, () => false));
+    }
+}

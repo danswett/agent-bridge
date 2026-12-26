@@ -34,15 +34,20 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? !a.Revoked() && a.Current() : unknown(); // revocation first: it latches
     // #6760: the same, but a reliable message a newer incarnation of its session inherits is judged on that incarnation (Inherited),
     // and held while its authority cannot be rebuilt (#8824 review), never judged on the filing fence.
-    internal bool Readable(DeliveryQueueItem item, Func<bool> unknown) => journal.MailboxOf(item.Request) is { } e && e.Accepted.Session == item.Target
-        ? Inherited(e) is { } a ? !a.Revoked() && a.Current() : !Inheritable(e) && Readable(item.Request, unknown)
-        : Readable(item.Request, unknown);
+    // #9890 review: the live incarnation is sampled once, and the filing fence judges only while it is unchanged (Known's rule).
+    internal bool Readable(DeliveryQueueItem item, Func<bool> unknown)
+    {
+        if (journal.MailboxOf(item.Request) is not { } e || e.Accepted.Session != item.Target) { return Readable(item.Request, unknown); }
+        var live = Current?.Invoke(e.Accepted.Session);
+        if (Inherited(e, live) is { } a) { return !a.Revoked() && a.Current(); }
+        if (Inheritable(e, live)) { return false; }
+        return Inherits(e) ? Same(e, live) && Readable(item.Request, unknown) && Same(e, live) : Readable(item.Request, unknown);
+    }
     // #6760 (QL R11b): every offer's and restart's fence pins the incarnation that filed the message, so a resume revoked its unread
     // reliable mail. Inherit is its authority rebuilt on the session's live, newer incarnation (null when there is none); mail with a TTL keeps its own.
     // Its flag: the offer left an incarnation-free trust this run (Remember's sender).
     internal Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
     // #8824 Q17: recovery pins only the sender's host, so mail filed this run is inherited only while its offer's own sender trust holds too.
-    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => Inherited(e, Current?.Invoke(e.Accepted.Session));
     // `live` is sampled before the rebuild and must still be live after it (#8824 review): a relaunch racing it is held, never latched.
     (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e, DoorbellTarget? live)
     {
@@ -305,14 +310,24 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return known.All(a => !a.Revoked()) && known.Any(a => a.Current());
     }
 
-    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => Inherited(e) is { } inherited ? inherited : Inheritable(e) ? Held : authority.TryGetValue(e.Id, out var a) ? a
-        : recover(e) is { } r ? authority[e.Id] = r : null;
+    // #9890 review: one sample of the live incarnation decides inherited, held or filing fence. A resume after that choice (during the
+    // fence's probe, or a failed rebuild racing discovery) holds the mail rather than letting the filing fence revoke it; the next judgement inherits.
+    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e)
+    {
+        var live = Current?.Invoke(e.Accepted.Session);
+        if (Inherited(e, live) is { } inherited) { return inherited; }
+        if (Inheritable(e, live)) { return Held; }
+        (Func<bool> Current, Func<bool> Revoked)? found = authority.TryGetValue(e.Id, out var a) ? a : recover(e) is { } r ? authority[e.Id] = r : null;
+        if (found is not { } f) { return null; }
+        return Inherits(e) ? (() => Same(e, live) && f.Current() && Same(e, live), () => Same(e, live) && f.Revoked() && Same(e, live)) : f;
+    }
+    bool Inherits(MailboxEntry e) => Inherit is not null && Current is not null && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null;
+    bool Same(MailboxEntry e, DoorbellTarget? live) => Current?.Invoke(e.Accepted.Session) == live;
     // #8824 review: reliable mail a newer live incarnation inherits, whose authority could not be rebuilt (its payload briefly unreadable,
     // a sharing lock), is held until it can be, never judged on the replaced incarnation's retained fence and dropped as revoked.
-    bool Inheritable(MailboxEntry e) => Inherit is not null && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Successor(e) is not null;
+    bool Inheritable(MailboxEntry e, DoorbellTarget? live) => Inherit is not null && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Successor(e, live) is not null;
     // The session's live incarnation when it is not the one that filed the message and did not start before it (Inherit's rule:
     // a PID change is a resume; the same pid is the same process within StartSlack, else possibly a reused one, held, #8927).
-    DoorbellTarget? Successor(MailboxEntry e) => Successor(e, Current?.Invoke(e.Accepted.Session));
     static DoorbellTarget? Successor(MailboxEntry e, DoorbellTarget? now) => e.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } && now is not null
         && now.Pid != pid && now.StartedAt >= start ? now : null;
     static readonly (Func<bool> Current, Func<bool> Revoked) Held = (() => false, () => false);
