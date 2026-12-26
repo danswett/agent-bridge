@@ -493,6 +493,8 @@ export class ReplyBox {
     e.form.dataset.hold = this.#hold.updating ? (this.#hold.drawn ? 'drawn' : 'quiet') : 'none';
     // Offline, the words can still be written, to go once it is back; a question would take them.
     e.input.disabled = !!this.#session?.question;
+    // Urgent goes with the words: held back by a question, it is no Tab stop (#6850).
+    e.urgent.disabled = e.input.disabled;
     // The link gone with the question it led to: focus goes to the words, not the top of the page.
     if (linked && (e.held.hidden || !e.held.contains(e.toQuestion)) && !e.input.disabled) { e.input.focus(); }
     e.attach.hidden = !this.#attach;
