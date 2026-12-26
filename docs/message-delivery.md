@@ -453,7 +453,8 @@ session gets one `system` notice keyed `lite-resend:<request id>`: the request i
 never the message text. Only a refusal with positive proof nothing was delivered (`off`, `malformed`,
 `lite-sender`, `lite-add`, `lite-target`, `rate`) tells it the message was not delivered and to send it again;
 every other refusal (`busy`, `notReplyTarget`, `composerNotEmpty`, `noSuchSession`, `notSameAccount`,
-`deliveryFailed`) and an unconfirmed item say the outcome is unknown and to check before resending. A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
+`deliveryFailed`) and an unconfirmed item say the outcome is unknown and to check before resending. So does any code when an agent attempt for the same item overlapped the resend
+(#10218). A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
 one is dropped with a log line). A script's item, or one held before items carried their principal
 (which still accepts its unchanged retry), is never resent.
 
