@@ -403,6 +403,26 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 3", "a fresh suggestion past the name just taken");
     }
 
+    // A name this page sent is taken until the roster lists it; from then the roster alone says, so once that session ends the name is free.
+    [Fact]
+    public async Task A_sent_fleet_name_is_free_again_once_the_roster_has_listed_it_and_dropped_it()
+    {
+        ui.Post(() => { launch.FleetName = "SG Gone"; launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        ui.Post(() => launch.FleetName = "SG Gone");
+        await Wait.UntilAsync(() => launch.FleetNameError.Contains("already named SG Gone"), "the name sent is taken before the roster lists it");
+
+        // The box stays blank while the roster lists and drops the session: the roster's reads free the name, not the box's check.
+        ui.Post(() => launch.FleetName = "");
+        await RosterLists(("SG Gone", true));
+        await RosterLists();
+        ui.Post(() => launch.FleetName = "SG Gone");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
+        Assert.Equal("SG Gone", Sent().Last().GetProperty("fleetName").GetString());
+    }
+
     [Fact]
     public async Task An_edited_or_cleared_fleet_name_survives_redraws_and_blank_sends_none()
     {
@@ -506,6 +526,51 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
         Assert.Equal(("claude-opus-5.5", "high"), (again.Model!.Value, again.Effort!.Value));
         Assert.Equal("", again.ModelNote);
+    }
+
+    // #7711 L7e (Q6): the Profile picked is remembered on the machine for that agent, the offered id only; another machine's and
+    // another agent's are never used, and one no longer offered falls back with its note and is never sent.
+    [Fact]
+    public async Task Launch_remembers_the_profile_picked_for_each_agent_on_a_machine_and_nothing_else_about_it()
+    {
+        options = options with
+        {
+            Agents =
+            [
+                new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Profiles = ["work", "home"], Defaults = new LaunchTuning { Profile = "home" } },
+                new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Profiles = ["home"] },
+            ],
+        };
+        await launch.RefreshAsync();
+        var prefs = new AppPreferences
+        {
+            LaunchChoices = new Dictionary<string, LaunchMemory> { ["elsewhere"] = new() { Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Profile: "work") } } },
+        };
+        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        var first = Page();
+        await Wait.UntilAsync(() => first.ShowForm, "the choices");
+        Assert.Equal("home", first.Profile!.Value);
+        ui.Post(() => { first.Profile = Pick(first.Profiles, "work"); first.Agent = Pick(first.Agents, "claude"); });
+        Assert.Equal("", first.Profile!.Value); // Claude starts from its own default, not Copilot's pick
+        Assert.Equal(new LaunchAgentMemory(Profile: "work"), prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"]);
+        var stored = JsonSerializer.Serialize(prefs.LaunchChoices[Machine.LocalKey]);
+        Assert.DoesNotContain("credit", stored, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("token", stored, StringComparison.OrdinalIgnoreCase);
+
+        var again = Page();
+        await Wait.UntilAsync(() => again.ShowForm, "the choices again");
+        ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
+        Assert.Equal(("work", ""), (again.Profile!.Value, again.ProfileNote));
+
+        options = options with { Agents = [options.Agents[0] with { Profiles = ["home"] }, options.Agents[1]] };
+        await launch.RefreshAsync();
+        var gone = Page();
+        await Wait.UntilAsync(() => gone.ShowForm, "the choices without it");
+        Assert.Equal("home", gone.Profile!.Value);
+        Assert.Equal("work is no longer offered on Test PC. Using the default.", gone.ProfileNote);
+        Assert.Equal("home", gone.Settings().Profile);
+        ui.Post(() => gone.Profile = Pick(gone.Profiles, ""));
+        Assert.Equal("", gone.ProfileNote);
     }
 
     // A remembered value no longer offered falls back to the default, says so once at its control, and is never sent.
@@ -1772,6 +1837,26 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     static TransferSource Laptop() => new(LaptopId, "Laptop", new byte[65],
         [new ResumableSession { Id = Brought, Agent = AgentKind.Claude, Launcher = "claude", Title = "Fix the flaky test" }]);
 
+    // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
+    [Fact]
+    public async Task A_machine_asked_over_a_short_channel_that_does_not_serve_offers_nothing_even_with_no_key()
+    {
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead]));
+        await using var ch = await LocalClient.ConnectAsync(remoteHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        Assert.Null(await Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
+    // One that serves but whose channel proved no key cannot be signed for: that is a failure to answer, never an empty offer.
+    [Fact]
+    public async Task A_serving_machine_asked_over_a_channel_that_proved_no_key_fails_rather_than_offering_nothing()
+    {
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead, TransferProtocol.ServeCapability]));
+        await using var ch = await LocalClient.ConnectAsync(remoteHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        await Assert.ThrowsAsync<IOException>(() => Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
     [Fact]
     public async Task A_session_from_a_third_machine_is_brought_to_another_with_a_command_signed_for_the_machine_it_is_on()
     {
@@ -1949,6 +2034,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         release.SetResult();
         await reading;
         Assert.Equal("", launch.FleetNameError);
+        Assert.Empty(main.FleetCards); // nor its cards (#7771 review): not the last account's machines or update status
     }
 
     [Fact]

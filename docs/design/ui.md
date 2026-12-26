@@ -1075,7 +1075,7 @@ owner changes them too.
 - **Leading:** the status glyph, aligned to line 1.
 - **Line 1:** the title. Semibold means unread messages, and the 6 px Bridge dot appears at
   the trailing edge.
-- **Line 2:** at most two facts, for example "3 delegates · DEV-VM1", "Editing
+- **Line 2:** at most two facts, for example "3 delegates · Desktop", "Editing
   LaunchView.xaml.cs · ULTRA" or "Driven by an agent · ULTRA" (in agent colour).
 - **Trailing:** the age (tabular), when there's no unread dot.
 - **PWA lane state:** an errored row uses an Errored or Lane parked badge in place of
@@ -1158,7 +1158,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   - **The title:** 24/32 bold, between Back and More, **at most two lines** with an ellipsis.
     The full title is the h2's text, so it is read in full, and it is in Details.
   - **One meta line, never wrapped:** glyph · status (§2.2) · machine, and the account only
-    when it isn't the person's own ("Delegating to 2 agents · DEV-VM2"). The status is never
+    when it isn't the person's own ("Delegating to 2 agents · Desktop"). The status is never
     shortened. The account, then the machine, give way with an ending ellipsis, and their full
     text is still read. The repository is in Details.
   - **The tabs, on their own row of 48:** Conversation, Delegates, Tools.
@@ -1223,6 +1223,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   | 4 | Message | The host's sentence for what is wrong (#800), plain text, never a link | When sent |
   | 5 | Last activity | Age of the last transcript event, e.g. "3m ago" | For an error, when sent, not away |
   | 6 | Not responding since | Clock time it went silent (§6.13) | When not responding, not away |
+  | 6a | Mail stuck | "3 held since 12:02 (inbox not read)": the host's mailbox hold past its stuck time (v1-sessions.md `mailboxStuck`) | When sent, not away |
   | 7 | Driven by | The driver's principal, else "an agent" | When agent-driven, not away |
   | 8 | Agent | The agent's name, e.g. "Copilot", "Claude", "Codex" | Always |
   | 9 | Model | As the host reports it | When sent |
@@ -1249,7 +1250,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   is copied or read alone. A value wraps rather than being cut off; only Folder shortens, and
   only by its middle. A label may wrap too. While the session's machine is away (§2.2), Status
   reads the away words, "Offline · last seen 5m ago" or "Reconnecting…", whose time is the only
-  one in the state group; In this state, Last activity, Not responding since and Driven by are left out, since
+  one in the state group; In this state, Last activity, Not responding since, Mail stuck and Driven by are left out, since
   they may no longer be so. The other rows stay as last known, and Updated says how old they are. Every value can be selected and copied. The ages and durations tick
   with the row's own clock. The PWA draws it as a `dl`; the Windows app reads each row as
   "Row, value". Both clients take the list from one shared definition where they can, and a
@@ -3904,9 +3905,10 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
-   - **Today** the Windows app remembers all of these but Account, which waits for #7720, and
-     offers rule 7's Approve a folder. The phone does not yet: it starts from the host's defaults
-     and shows the CLI approval hint until its #7711 slice lands.
+   - **Today** both clients remember all of these but Account, which waits for #7720. Until then
+     they remember the Profile pick (its offered id only), and #7720 drops that memory when it
+     removes Profile: it never carries into Account. The Windows app offers rule 7's Approve a
+     folder; the phone shows the CLI approval hint until its #7711 slice lands.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
      in the Windows app now and on the phone with its #7711 slice, and the host's
      `launch.permissions` default becomes `allowAll` with #7711
@@ -4447,13 +4449,13 @@ and is never a precedent. **Not yet enforced** names the issue that tracks a rul
 ### 9.2 Names, keys and announcements by surface
 
 - **Glyphs** carry their state as an accessible name. A row reads as "Plan Migration to
-  Windows App, delegating to 3 agents, DEV-VM1": its parts (title, status, driver, machine;
+  Windows App, delegating to 3 agents, Desktop": its parts (title, status, driver, machine;
   a strip item's name, state, time and parent) are joined with commas, while the status's own
   facts keep " · ". So a delegate's name read aloud has no comma of its own: "," and the
   commas drawn like it (U+055D,
   U+060C, U+066B, U+07F8, U+1363, U+1802, U+1808, U+201A, U+2E41, U+2E4C, U+3001, U+A4FE,
   U+A60D, U+A6F5, U+FE10, U+FE11, U+FE50, U+FE51, U+FF0C, U+FF64) become a space, and a run of
-  spaces one. A name of "x, idle, DEV-VM2" reads "Delegate x idle DEV-VM2 asks", never as
+  spaces one. A name of "x, idle, Desktop" reads "Delegate x idle Desktop asks", never as
   facts of its own; what is drawn keeps them. The same goes for the title and for a semicolon
   or a sentence stop (". ", "! " or "? " and one at the end, as a run; a dot inside a word such
   as "v1.2" stays): each becomes a space, so a title of "Fix. Idle; done" reads "Fix Idle done"

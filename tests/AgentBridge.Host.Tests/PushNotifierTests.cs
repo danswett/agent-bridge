@@ -1380,6 +1380,22 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(Received());
     }
 
+    // #9712 review: a host warning queued while offline is not sent on reconnect once its condition has cleared.
+    [Fact]
+    public async Task A_queued_host_notice_whose_condition_cleared_is_not_sent()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("This host needs you", "Host CPU high.",
+            [new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high.", Condition = "cpu" }]);
+        notifier.HostStillTrue = _ => false;
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {
@@ -1397,6 +1413,24 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
         Assert.Equal("1 waiting at a prompt: bbbbbbbb", notice.GetProperty("body").GetString());
         Assert.DoesNotContain("secret", notice.GetRawText());
+    }
+    // #6579 (S5c): a host notice is not about a session, so a rebuilt digest keeps it even after every session part has gone.
+    [Fact]
+    public async Task A_queued_watch_keeps_its_host_notice_when_the_session_part_has_gone()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "x", [new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false),
+            new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high." }]);
+        source.Sessions.Add(S("bbbbbbbb-2222", SessionStatus.Working));
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        var shown = Assert.Single(Received()).Notification;
+        Assert.Equal("This host needs you", shown.GetProperty("title").GetString());
+        Assert.Equal("Host CPU high.", shown.GetProperty("body").GetString());
     }
 
     [Fact]

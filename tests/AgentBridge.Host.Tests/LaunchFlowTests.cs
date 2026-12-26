@@ -118,7 +118,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null, string? configFolder = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -167,6 +167,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             HeadlessFormsOn = headlessFormsOn,
             InputOwnership = inputOwnership,
             CurrentWorkspaces = currentWorkspaces,
+            ConfigFolder = configFolder,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -211,7 +212,8 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
-        starter.BeforeStart = () =>
+        // The console's connection, which the real starter waits on before it takes the creation fence (SessionConsole.ExchangeAsync).
+        starter.Connecting = _ =>
         {
             Assert.True(Task.Run(() =>
             {
@@ -224,6 +226,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
         Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
         Assert.Single(starter.Specs);
+    }
+
+    // #9142 (#9968 CCR P1): a Claude start is fenced as a Copilot one is: discovery reading the launches still starting waits from the
+    // client's creation through its register, so it never sees the suspended Claude before the launch follows it.
+    [Fact]
+    public async Task Discovery_inside_a_claude_start_waits_for_its_register_and_then_sees_the_launch()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        Task<IReadOnlyList<PendingClaudeLaunch>>? read = null;
+        starter.BeforeStart = () =>
+        {
+            read = Task.Run(launcher.PendingClaudeLaunches);
+            Assert.False(read.Wait(TimeSpan.FromMilliseconds(200)));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Equal(starter.Pids[0], Assert.Single(await read!.WaitAsync(Patience)).ProcessId);
     }
 
     [Theory]

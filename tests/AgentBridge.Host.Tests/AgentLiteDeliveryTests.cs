@@ -78,6 +78,10 @@ public sealed partial class AgentLiteDeliveryTests
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
         public bool Watch, KeepArm;
+        // Holds the watcher's transcript reads, as a thread pool that has not run it yet would (#9714).
+        public ManualResetEventSlim? HoldReads;
+        // One per watcher pass waiting on the clock, and one as its watch ends (BusyQueueWatcher.Paused).
+        public readonly SemaphoreSlim Passes = new(0);
         public string? Transcript;
         public Exception? FilesThrows;
         public SessionFiles? Files(string id) => FilesThrows is { } e ? throw e : Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
@@ -101,7 +105,7 @@ public sealed partial class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = LiteComposition.StrictComposer(Launches), BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = LiteComposition.StrictComposer(Launches), BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) { Paused = () => Passes.Release(), Taken = (path, from, request) => { HoldReads?.Wait(); return AgentBridge.Host.Delivery.AgentReplies.ClaudeQueue.Taken(path, from, request); } } : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;
@@ -2503,6 +2507,16 @@ public sealed partial class AgentLiteDeliveryTests
     {
         for (var spent = TimeSpan.Zero; spent <= limit && !done(); spent += BusyQueueWatcher.Poll) { f.Clock.Advance(BusyQueueWatcher.Poll); await Task.Delay(5); }
     }
+    // The watch's own steps wait for the watcher to be waiting on the clock (or done), never on real time (#9714); the guard only ends a hang.
+    static async Task Watched(Fixture f, Func<bool> done, TimeSpan limit)
+    {
+        for (var spent = TimeSpan.Zero; spent <= limit && !done(); spent += BusyQueueWatcher.Poll)
+        {
+            Assert.True(await f.Passes.WaitAsync(TimeSpan.FromSeconds(30)), "the watcher never came to wait on the clock");
+            if (done()) { return; }
+            f.Clock.Advance(BusyQueueWatcher.Poll);
+        }
+    }
     [Fact]
     public async Task With_the_watch_on_a_taken_prompt_is_noticed_without_another_send_and_a_silent_one_is_reported_watchEnded_and_stays_held()
     {
@@ -2512,7 +2526,7 @@ public sealed partial class AgentLiteDeliveryTests
             var taken = BusyClaude(ReplyStage.Queued); taken.Watch = true; taken.Transcript = path;
             Assert.Equal(LiteKind.Queued, (await SendNew(taken.Build())).Outcome);
             File.AppendAllText(path, TakenRow(Assert.Single(taken.Typed).Text!) + "\n");
-            await Tick(taken, () => taken.Store.Records().Single().State == BusyQueueStore.Delivered, TimeSpan.FromSeconds(30));
+            await Watched(taken, () => taken.Store.Records().Single().State == BusyQueueStore.Delivered, TimeSpan.FromSeconds(30));
             var done = taken.Store.Records().Single();
             Assert.Equal((BusyQueueStore.Delivered, false), (done.State, done.Held));
             Assert.False(taken.Store.SlotHeld(Target));
@@ -2520,12 +2534,30 @@ public sealed partial class AgentLiteDeliveryTests
             var silent = BusyClaude(ReplyStage.Queued); silent.Watch = true; silent.Transcript = path;
             Assert.Equal(LiteKind.Queued, (await SendNew(silent.Build())).Outcome);
             File.AppendAllText(path, System.Text.Json.JsonSerializer.Serialize(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Assert.Single(silent.Typed).Text! }, new { type = "tool_use", input = new { type = "user" } } } } }) + "\n");   // Claude quoting the frame has not taken it
-            await Tick(silent, () => silent.Store.Records().Single().Reason == "watchEnded", TimeSpan.FromSeconds(130));
+            await Watched(silent, () => silent.Store.Records().Single().Reason == "watchEnded", TimeSpan.FromSeconds(130));
             var ended = silent.Store.Records().Single();
             Assert.Equal((BusyQueueStore.Unconfirmed, "watchEnded", true), (ended.State, ended.Reason, ended.Held));
             Assert.True(silent.Store.SlotHeld(Target));
         }
         finally { File.Delete(path); }
+    }
+    // #9714: a watcher whose first read runs late is still waited for, never outrun by the clock.
+    [Fact]
+    public async Task With_the_watch_on_a_watcher_that_reads_late_still_notices_a_taken_prompt()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "lite-watch-" + Guid.NewGuid().ToString("N") + ".jsonl"); File.WriteAllText(path, "");
+        using var hold = new ManualResetEventSlim();
+        try
+        {
+            var f = BusyClaude(ReplyStage.Queued); f.Watch = true; f.Transcript = path; f.HoldReads = hold;
+            Assert.Equal(LiteKind.Queued, (await SendNew(f.Build())).Outcome);
+            File.AppendAllText(path, TakenRow(Assert.Single(f.Typed).Text!) + "\n");
+            var ticking = Watched(f, () => f.Store.Records().Single().State == BusyQueueStore.Delivered, TimeSpan.FromSeconds(30));
+            _ = Task.Delay(TimeSpan.FromSeconds(1)).ContinueWith(_ => hold.Set(), TaskScheduler.Default);
+            await ticking;
+            Assert.Equal(BusyQueueStore.Delivered, f.Store.Records().Single().State);
+        }
+        finally { hold.Set(); File.Delete(path); }
     }
     // D2b-2c (#3856): the slot survives a host restart (derived from the transcript), a Claude restart frees it, and a held send keeps its arm.
     static string EnqueueRowAt(string framed, string at) => System.Text.Json.JsonSerializer.Serialize(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = framed });
@@ -2659,8 +2691,18 @@ public sealed partial class AgentLiteDeliveryTests
             else { Assert.Equal(outcome == AnswerOutcome.Unconfirmed ? LiteKind.Unconfirmed : LiteKind.Queued, (await SendNew(f.Build())).Outcome); }
             await Tick(f, () => d.PendingAt > first, TimeSpan.FromMinutes(2));
             Assert.True(d.PendingAt > first);
-            f.Clock.Advance(TimeSpan.FromMinutes(11));
-            await Tick(f, () => d.PendingAt >= f.Clock.GetUtcNow() - TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+            // #8486: step through the 11 minutes, as real time passes, rather than jump them. A single jump could land before the
+            // keeper had re-armed its 1 minute delay, which would then start from the far side of the jump and never fall due.
+            var past = f.Clock.GetUtcNow() + TimeSpan.FromMinutes(11);
+            // One wall-clock deadline for the whole walk: it only guards against a hang (the asserts below then fail).
+            var guard = System.Diagnostics.Stopwatch.StartNew();
+            for (var i = 0; i < 120 && !(f.Clock.GetUtcNow() >= past && d.PendingAt >= f.Clock.GetUtcNow() - TimeSpan.FromSeconds(10)); i++)
+            {
+                f.Clock.Advance(TimeSpan.FromSeconds(10));
+                // Let an overdue keeper catch up before time moves on, so a slow scheduler can't fail a healthy keeper.
+                while (d.PendingAt < f.Clock.GetUtcNow() - BusyQueueArmKeeper.Every - TimeSpan.FromSeconds(10) && guard.Elapsed < TimeSpan.FromSeconds(60)) { await Task.Delay(5); }
+            }
+            Assert.True(f.Clock.GetUtcNow() >= past);
             Assert.True(d.PendingAt >= f.Clock.GetUtcNow() - TimeSpan.FromSeconds(10));
             d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), f.Clock.GetUtcNow(), f.Drivers.Arm);
             Assert.Equal((true, "sess-9 on SENDER"), d.PromptSender);
