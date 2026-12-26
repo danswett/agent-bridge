@@ -46,13 +46,14 @@ private func clearAndSend(_ box: BridgeReplyBox, capabilities: Set<String> = cap
     #expect(BridgeReplyBox.input(refused(clearable: false))?.clearable == false)
     #expect(BridgeReplyBox.input(.object(["outcome": .string("refused")])) == nil)
     #expect(BridgeReplyBox.input(.object(["input": .object(["marks": .array([])])])) == nil)
-    let cleared = try #require(BridgeReplyBox.cleared(.object(["cleared": .object(["text": .string(boxText), "marks": .array([.array([.number(3), .number(6)])]),
-                                                                                    "truncated": .bool(false)])])))
+    let marks: JSONValue = .array([.array([.number(3), .number(6)])])
+    let reply: JSONValue = .object(["cleared": .object(["text": .string(boxText), "marks": marks, "truncated": .bool(false)])])
+    let cleared = try #require(BridgeReplyBox.cleared(reply))
     #expect(cleared.text == boxText && cleared.marks.count == 1 && !cleared.clearable)
 }
 
 @Test func clearAndSendSignsTheBoxItShowsOnTheSameRequestAsTheReply() throws {
-    let operation = try clearAndSend(try #require(BridgeReplyBox.input(refused())))
+    let operation = try clearAndSend(#require(BridgeReplyBox.input(refused())))
     #expect(operation.op == "session.reply" && operation.requestID == clearRequest)
     #expect(operation.data["request"]?.string == clearRequest.uuidString.lowercased() && operation.data["text"]?.string == "go on")
     #expect(operation.data["attachments"] == nil)
@@ -72,15 +73,15 @@ private func clearAndSend(_ box: BridgeReplyBox, capabilities: Set<String> = cap
     #expect(BridgeBase64URL.encode(Data(HMAC<SHA256>.authenticationCode(for: bytes, using: key))) == clear["mac"]?.string)
 }
 
-@Test func aDigestMismatchRefusesToSign() throws {
+@Test func aDigestMismatchRefusesToSign() {
     // The box shown must be the box named: a digest that is not the shown text's is never signed.
     #expect(throws: BridgeOperationError.self) {
-        try clearAndSend(try #require(BridgeReplyBox.input(refused(digest: BridgeEscaped.digest("something else")))))
+        try clearAndSend(#require(BridgeReplyBox.input(refused(digest: BridgeEscaped.digest("something else")))))
     }
-    #expect(throws: BridgeOperationError.self) { try clearAndSend(try #require(BridgeReplyBox.input(refused(truncated: true)))) }
-    #expect(throws: BridgeOperationError.self) { try clearAndSend(try #require(BridgeReplyBox.input(refused(clearable: false)))) }
+    #expect(throws: BridgeOperationError.self) { try clearAndSend(#require(BridgeReplyBox.input(refused(truncated: true)))) }
+    #expect(throws: BridgeOperationError.self) { try clearAndSend(#require(BridgeReplyBox.input(refused(clearable: false)))) }
     #expect(throws: BridgeOperationError.self) {
-        try clearAndSend(try #require(BridgeReplyBox.input(refused())), capabilities: ["sessions.reply"])
+        try clearAndSend(#require(BridgeReplyBox.input(refused())), capabilities: ["sessions.reply"])
     }
 }
 
