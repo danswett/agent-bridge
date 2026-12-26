@@ -297,12 +297,13 @@ public sealed partial class InboxStore
     // queries an ingested receipt, and evidence still moves it forward). It is marked with this reason, in the receipt history like any move,
     // and is no longer in flight, so the session stops holding an update (SuspendAll). What was only admitted, or is held, stays as it is:
     // recovery decides. Only what entered that state since the turn began (its keeper's clock, on this machine; CloseSlack for the gap) is
-    // the stuck turn's (Fable's read): an older receipt, and one being reconciled, keep their state, mark and body. The count marked.
+    // the stuck turn's (Fable's read): an older receipt, and one being reconciled, keep their state, mark and body. A final one (LiveRow: an
+    // idle-settled turn) is never reopened. The count marked.
     public int CloseTurnByHost(string session, DateTimeOffset since) => Progress(() =>
     {
         using var t = Begin();
         var open = Rows("SELECT r.op, r.state, r.revision FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
-            " AND r.state IN ($1, $2) AND r.reconciling = 0 AND (r.reason IS NULL OR r.reason <> $3)" +
+            " AND r.state IN ($1, $2) AND r.reconciling = 0 AND (r.reason IS NULL OR r.reason <> $3) AND " + LiveRow() +
             " AND (SELECT min(h.at) FROM receipt_history h WHERE h.op = r.op AND h.state = r.state) >= $4",
             r => (Op: r.GetGuid(0), State: (Contract.ReceiptState)r.GetInt32(1), Revision: r.GetInt64(2)),
             session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, TurnClosedByHost, (since - CloseSlack).UtcTicks);
