@@ -182,7 +182,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (problem is not null || settings.SectionProblems.Any()) { return Policy("settings"); }
                 if (caller.Credential is { } live && !credentials.IsLive(live)) { return Policy("caller-credential"); }
                 // The restrictions-off opening for a nested caller is rechecked at dispatch, so turning restrictions on refuses one already admitted.
-                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
+                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch && c.Scope != AgentProtocol.ScopeReadReplyLaunch)) { return Policy("restrictions-caller"); }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
             var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);

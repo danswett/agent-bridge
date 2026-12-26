@@ -122,8 +122,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData(AgentProtocol.ScopeRead, 0, "person-launch", "read+reply+launch")]
     [InlineData(AgentProtocol.ScopeReadReply, 0, "person-launch", "read+reply+launch")]
     [InlineData(AgentProtocol.ScopeReadReplyLaunch, 1, "person-launch", "agent-started")]
-    [InlineData(AgentProtocol.ScopeReadReplyLaunch, 0, AgentCredentials.AdoptedLaunch, "adopted")]
-    public async Task A_caller_without_scope_at_depth_or_adopted_is_refused_audited_and_launches_nothing(string scope, int depth, string launch, string reason)
+    public async Task A_caller_without_scope_or_at_depth_is_refused_audited_and_launches_nothing(string scope, int depth, string launch, string reason)
     {
         var pipe = Open(scope: scope, depth: depth, launch: launch);
 

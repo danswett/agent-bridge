@@ -547,7 +547,7 @@ An authenticated agent or script connection never becomes a person, even after i
 revoked or expires and even if its process later classifies as the app or CLI.
 Agents, untraced callers and partial ancestry cannot authorize either. Adopt requires the host's
 discovered process id and start time, never a caller-supplied process. Scope defaults to `read`;
-the person may pick `read+reply`, never `read+reply+launch`. Host-launched sessions cannot be adopted.
+the person may pick `read+reply` or `read+reply+launch` (#10155: an adopted Chief launches and ends sessions; depth stays 0, and resume and `CaptureLocal` still refuse an adopted caller). Host-launched sessions cannot be adopted.
 The provenance check and adoption use the same captured process, even if discovery changes.
 The profile keeps their registered process ids and exact start times in `launch-provenance.json`,
 independently of credentials, so a surviving process remains ineligible after a host restart,

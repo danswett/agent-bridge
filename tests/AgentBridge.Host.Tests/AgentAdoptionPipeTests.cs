@@ -434,7 +434,7 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
     [InlineData("""{"session":"missing"}""")]
     [InlineData("""{"session":null}""")]
     [InlineData("""{"session":123}""")]
-    [InlineData("""{"session":"88888888-8888-4888-8888-888888888888","scope":"read+reply+launch"}""")]
+    [InlineData("""{"session":"88888888-8888-4888-8888-888888888888","scope":"admin"}""")]
     public async Task Invalid_adoption_requests_fail_without_issuing(string body)
     {
         if (!OperatingSystem.IsWindows()) { return; }
