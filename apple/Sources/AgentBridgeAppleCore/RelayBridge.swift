@@ -136,6 +136,8 @@ public actor RelayBridge {
     private var sendTail: Task<Void, any Error>?
     private var queuedSends = 0
     public private(set) var blobMaximum = 0
+    /// Whether the relay's ready offered RoleSeats.capability; one that didn't is never asked.
+    private var seatsOffered = false
     private var nextControlID = 0
     private var controlRequests: [Int: CheckedContinuation<JSONValue, any Error>] = [:]
     private var controlTypes: [Int: String] = [:]
@@ -269,6 +271,15 @@ public actor RelayBridge {
         }
     }
 
+    /// The person's seat read (roster-seats-phase1.md "Wire"): session id to role id, or nil when the
+    /// relay doesn't offer it. A refused read throws, and the caller keeps the holders it had.
+    public func seatRead(timeout: Duration = .seconds(15)) async throws -> [String: String]? {
+        guard seatsOffered else { return nil }
+        let result = try await control(expected: "seat-result", timeout: timeout) { RoleSeats.readMessage(id: $0) }
+        guard let holders = RoleSeats.holders(result: result) else { throw RelayError.invalidMessage }
+        return holders
+    }
+
     private func control(expected: String, timeout: Duration = .seconds(30), message: (Int) throws -> JSONValue) async throws -> JSONValue {
         try Task.checkCancellation()
         guard authenticated, !closed, controlRequests.count < 64 else { throw RelayError.disconnected }
@@ -358,8 +369,10 @@ public actor RelayBridge {
     }
 
     private func receiveControl(_ text: String) throws {
-        guard text.utf8.count <= 4096 else { throw RelayError.invalidMessage }
+        guard text.utf8.count <= 65561 else { throw RelayError.invalidMessage }
         let json = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+        // Only a seat read's reply (up to 64 seats) may pass the control bound, as Wire.MaxFrame bounds it on Windows.
+        guard text.utf8.count <= 4096 || json["t"]?.string == "seat-result" else { throw RelayError.invalidMessage }
         switch json["t"]?.string {
         case "challenge":
             guard !proved, !authenticated, let eph = json["eph"]?.string,
@@ -371,6 +384,7 @@ public actor RelayBridge {
         case "ready":
             guard proved, !authenticated, json["device"]?.string == identity.deviceID else { throw RelayError.invalidMessage }
             authenticated = true
+            seatsOffered = RoleSeats.offered(ready: json)
             if let maximum = json["blobs"]?["max"]?.number, maximum.isFinite, maximum > 0, maximum <= 1_073_741_824 {
                 blobMaximum = Int(maximum)
             }
@@ -402,7 +416,7 @@ public actor RelayBridge {
                 }
             }
         case "error": throw RelayError.refused("The relay refused the connection. Sign in again if your session expired.")
-        case "blob-result", "forget-result":
+        case "blob-result", "forget-result", "seat-result":
             guard let rawID = json["id"]?.number, rawID > 0, rawID <= Double(Int32.max), rawID.rounded() == rawID else { throw RelayError.invalidMessage }
             let id = Int(rawID)
             guard let expected = controlTypes[id] else { return }
