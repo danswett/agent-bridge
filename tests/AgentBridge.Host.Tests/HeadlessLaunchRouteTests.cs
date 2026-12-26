@@ -1077,9 +1077,10 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData(true, false)]
     public async Task A_session_resumed_after_an_update_is_a_launch_of_this_host_once_its_keeper_registers(bool allowAll, bool owned)
     {
-        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned, RegisterAfter = TimeSpan.FromMilliseconds(600) };
-        // #10126: an owned resume waits as long as its keeper takes to register; a short follow raced the first refresh.
-        var launcher = Launcher(Config(), headless: resuming, follow: owned ? TimeSpan.FromSeconds(30) : TimeSpan.FromMilliseconds(300));
+        // #10126: only the owned resume registers late; the unowned one registers at once so the follow reaches Owns and rejects it.
+        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned, RegisterAfter = owned ? TimeSpan.FromMilliseconds(600) : TimeSpan.Zero };
+        // An owned resume waits as long as its keeper takes to register: a frozen clock never runs its follow out, so the test timeout bounds it.
+        var launcher = Launcher(Config(), headless: resuming, follow: owned ? null : TimeSpan.FromMilliseconds(300));
         var resumed = new List<(string Session, LaunchedWith With)>();
         var started = 0;
         launcher.SessionResumed += (s, w) => { lock (resumed) { resumed.Add((s, w)); } };
