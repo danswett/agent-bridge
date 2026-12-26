@@ -325,6 +325,34 @@ public partial class AgentLiteSenderTests
         if (!retry) { Assert.Contains("outcome is unknown", notices[0].Text); }
     }
 
+    // #10218: an agent retry that overlaps the host's resend may have delivered (r5060637361) or be unsettled (r5060470372), so even a
+    // before-delivery refusal of the resend itself is told as outcome unknown, never "send it again".
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_agent_retry_overlapping_a_resend_is_told_as_unknown_never_send_it_again(bool delivered)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var s = Custodial(rig, custody);
+        var notices = new List<(string Session, string Key, string Text)>();
+        var resend = new LiteSenderResend(s, () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(),
+            notify: (a, k, t) => { notices.Add((a, k, t)); return true; });
+        var (entered, gate) = (new TaskCompletionSource(), new TaskCompletionSource());
+        rig.Link.Reply = async (_, _) => { entered.SetResult(); await gate.Task; return new LiteAck("refused", LiteReceiver.Target, request.ToString("D"), 0); };
+        var run = resend.RunOnceAsync(default);
+        await entered.Task;
+        rig.Link.Reply = delivered
+            ? (_, _) => Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0))
+            : (_, _) => throw new IOException("channel lost");
+        try { await s.SendAsync(Caller, Held(request), default); } catch (IOException) { }
+        gate.SetResult();
+        await run;
+        Assert.All(notices, n => Assert.DoesNotContain("send it again", n.Text));
+        Assert.All(notices, n => Assert.Contains("outcome is unknown", n.Text));
+    }
+
     // #6854: the refusal code comes from the peer, so the log line names it only when it is one of the host's known refusal codes; anything
     // else (a newline, a forged log line, a plain but unknown token that may carry private text) is logged as "other".
     [Theory]
