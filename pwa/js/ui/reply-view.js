@@ -226,6 +226,7 @@ export class ReplyBox {
       this.#sent = { request: saved.request, text: saved.answer.text, files: [] };
       this.#show(saved);
     }
+    this.#note(saved);
   }
 
   destroy() {
@@ -621,8 +622,9 @@ export class ReplyBox {
       hidden = long.file;
       if (hidden) { files.push(hidden); }
     }
-    // Checked as it will be sent, with a stand-in request the length of a real one.
-    const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text: body, attachments: files }));
+    // Checked as it will be sent, mode and all, with a stand-in request the length of a real one.
+    const mode = this.els.urgent.checked ? 'steer' : 'queue';
+    const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text: body, attachments: files, mode }));
     if (problem) {
       this.#error(`${capitalise(problem)}.`);
       this.els.input.focus();
@@ -635,17 +637,16 @@ export class ReplyBox {
     for (const f of files) { f.offered = true; }
     let entry;
     const sentText = replyRequest({ sessionId, request: '', text: body }).text;
-    const urgent = this.els.urgent.checked;
     this.#claiming = true;
     this.#sync();
-    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files, mode: urgent ? 'steer' : 'queue' }); }
+    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files, mode }); }
     catch (error) { this.#error(error.message); return; }
     finally { this.#claiming = false; this.#sync(); }
     // Refused unsent: its machine takes nothing now.
     if (!entry) { for (const f of files) { f.offered = false; } return; }
     this.els.urgent.checked = false;
     this.els.urgentNote.hidden = true;
-    this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments, urgent };
+    this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments };
     this.#show(this.entry);
     if (!this.#lifecycle.signal.aborted) { this.#onSend?.(); }
   }
@@ -661,19 +662,26 @@ export class ReplyBox {
     const { service, hostId, sessionId } = this.replying;
     try {
       const entry = await service.resend(hostId, sessionId);
-      if (entry && this.#sent) { this.#sent = { request: entry.request, text: entry.answer.text === previous.answer.text ? this.#sent.text : entry.answer.text, files: entry.answer.attachments, urgent: this.#sent.urgent }; }
+      if (entry && this.#sent) { this.#sent = { request: entry.request, text: entry.answer.text === previous.answer.text ? this.#sent.text : entry.answer.text, files: entry.answer.attachments }; }
       this.#show(this.entry);
     } catch (error) { this.#error(error.message); }
+  }
+
+  // The note under an accepted reply comes from the entry, the mode it went with, so a rebuilt box
+  // shows it too (Q12 on #9990).
+  #note(entry) {
+    if (entry?.state !== 'done' || !['delivered', 'queued'].includes(entry.outcome)) { return; }
+    this.els.urgentNote.textContent = urgentNote(entry.detail, entry.answer?.mode === 'steer');
+    this.els.urgentNote.hidden = !this.els.urgentNote.textContent;
   }
 
   #show(entry) {
     const e = this.els;
     let cleared = false;
+    this.#note(entry);
     if (entry?.state === 'done' && this.#sent?.request === entry.request) {
       const accepted = ['delivered', 'queued'].includes(entry.outcome);
       if (accepted) {
-        e.urgentNote.textContent = urgentNote(entry.detail, this.#sent.urgent);
-        e.urgentNote.hidden = !e.urgentNote.textContent;
         // Accepted: what went comes out of the box, and only that. Anything typed while it was
         // on its way stays; a box no longer beginning with it has been rewritten, and is kept.
         const value = e.input.value;
