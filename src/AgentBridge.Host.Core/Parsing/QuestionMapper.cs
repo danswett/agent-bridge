@@ -516,12 +516,15 @@ internal static class QuestionMapper
     // listed under the message, each question's under its own text (never one merged list: a
     // description read under the wrong question answers the wrong thing).
     //
-    // Claude's prompt also takes free text ("Type something"), but no field offers it:
-    // agent-ha-bridge's only walk to it overshoots the list by two rows and was never run
-    // against a real question, and a wrong walk answers in the person's name. A prompt
-    // the keys cannot drive at all (no questions, more than the tool's four, or an option
-    // past the ninth that a multi-select can only tick by its digit) is answered at the
-    // machine, as agent-ha-bridge leaves it to the terminal.
+    // Claude's prompt also takes free text ("Type something else", the row after its last option).
+    // A question asked by itself with one choice offers it (#7947, owner Dec 16): that walk was
+    // captured against a live Claude Code 2.1.340 prompt and every key of it is held to the screen
+    // (Delivery's ClaudeOther). No other shape offers it yet: agent-ha-bridge's own walk overshot
+    // the list by two rows and was never run against a real question, a wrong walk answers in the
+    // person's name, and several questions (a tab row and a review screen) and a list of several
+    // choices have not been planned. A prompt the keys cannot drive at all (no questions, more
+    // than the tool's four, or an option past the ninth that a multi-select can only tick by its
+    // digit) is answered at the machine, as agent-ha-bridge leaves it to the terminal.
     public static Question FromClaudeAskUserQuestion(string id, JsonElement input, DateTimeOffset askedAt)
     {
         var fields = new List<Field>();
@@ -564,6 +567,7 @@ internal static class QuestionMapper
             }
         }
         if (fields.Count is 0 or > 4 || Json.IsLossy(input)) { drivable = false; }
+        if (drivable && fields is [{ Type: FieldType.Choice } alone]) { fields[0] = alone with { AllowOther = true }; }
         var message = questions.Count == 0 ? "Claude needs an answer." : string.Join("\n\n", questions);
         return new Question
         {
@@ -574,6 +578,65 @@ internal static class QuestionMapper
             Fields = fields,
             AskedAt = askedAt,
             AnswerAtMachine = drivable ? null : true,
+        };
+    }
+    // Codex's blocking question (#7947): request_user_input { questions: [ { id, header, question, options: [ { label,
+    // description } ] } ] }, which Codex offers in Plan mode and draws as a numbered list (codex-cli 0.172.0, captured live,
+    // Dec 16). Codex records each answer under the question's id, so the id is the field's name; descriptions go under the
+    // message, each question's under its own text, as Claude's do. Codex adds a last row of its own, "None of the above", with
+    // notes behind Tab: that is its free text, and it is not offered here yet.
+    //
+    // Listed to be answered at the machine, always, for now. Nothing types into this prompt yet, and two things seen at the
+    // keyboard say why it must not be typed into blind: a digit selects that option and submits at once, with no Enter, and
+    // the list wraps, so no number of Ups reaches a known row. Null when it cannot be read as such a question: nothing is
+    // listed for a call the host cannot describe.
+    public static Question? FromCodexRequestUserInput(string id, JsonElement input, DateTimeOffset askedAt)
+    {
+        if (Json.Arr(input, "questions") is not { } list) { return null; }
+        var fields = new List<Field>();
+        var questions = new List<string>();
+        foreach (var q in list.EnumerateArray())
+        {
+            var (name, text) = (Json.Str(q, "id"), Json.Str(q, "question"));
+            if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(text) || fields.Any(f => f.Name == name)) { return null; }
+            var note = new StringBuilder(text);
+            var options = new List<Option>();
+            if (Json.Arr(q, "options") is { } opts)
+            {
+                foreach (var o in opts.EnumerateArray())
+                {
+                    var label = o.ValueKind == JsonValueKind.String ? Json.Text(o) : Json.Str(o, "label");
+                    if (string.IsNullOrWhiteSpace(label)) { continue; }
+                    options.Add(new Option(label));
+                    if (Json.Str(o, "description") is { Length: > 0 } description)
+                    {
+                        note.Append(note.Length == text.Length ? "\n\n- **" : "\n- **").Append(label).Append("**: ").Append(description);
+                    }
+                }
+            }
+            if (options.Count == 0) { return null; }
+            questions.Add(note.ToString());
+            fields.Add(new Field
+            {
+                Name = name,
+                Title = Json.Str(q, "header"),
+                Description = Json.Str(q, "header") is null ? null : text,
+                Type = FieldType.Choice,
+                Options = options,
+                Required = true,
+            });
+        }
+        if (fields.Count == 0) { return null; }
+        var message = string.Join("\n\n", questions);
+        return new Question
+        {
+            Id = id,
+            Kind = QuestionKind.Form,
+            Message = Cut(message),
+            Truncated = IsCut(message),
+            Fields = fields,
+            AskedAt = askedAt,
+            AnswerAtMachine = true,
         };
     }
 }

@@ -171,14 +171,12 @@ struct LaunchView: View {
                             if let error = attempt.error {
                                 Text(error)
                             }
-                            if attempt.uncertain {
-                                Button("Check Launch Again") {
-                                    if let actionHost {
-                                        Task { await actionHost.retry("launch") }
-                                    }
-                                }
-                                .disabled(actionHost?.isLive != true || actionHost?.instance != attempt.hostInstance || !attempt.canRetry)
-                                Text("The same launch identity is reused. A host restart prevents retrying an uncertain launch.").font(.caption)
+                            if attempt.uncertain, let actionHost {
+                                MutationRecovery(host: actionHost, slot: "launch", attempt: attempt) { [questions = pendingTrust] in
+                                    // Dismissing a receipt must never dismiss its folder question.
+                                    trustQuestions = questions
+                                    removeLaunchFiles(attempt.submittedFiles, from: actionHost)
+                                }.disabled(busy)
                             }
                         }
                     }
@@ -285,7 +283,10 @@ struct LaunchView: View {
     private func removeSubmittedAttachments(on completedHost: HostStore? = nil) {
         guard let target = completedHost ?? actionHost, let attempt = target.attempts["launch"], let result = attempt.result,
               !["busy", "refused"].contains(result["outcome"]?.string ?? "") else { return }
-        let used = Set(attempt.operation.data["attachments"]?.array?.compactMap { $0["id"]?.string.flatMap(UUID.init(uuidString:)) } ?? [])
+        removeLaunchFiles(attempt.submittedFiles, from: target)
+    }
+
+    private func removeLaunchFiles(_ used: Set<UUID>, from target: HostStore) {
         guard !used.isEmpty else { return }
         // A started process consumes its files even if it later fails to register. Keep
         // the immutable attempt for receipt checking, but never reuse its IDs in a new launch.

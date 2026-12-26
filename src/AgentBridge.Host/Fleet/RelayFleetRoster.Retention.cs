@@ -20,7 +20,17 @@ public sealed partial class RelayFleetRoster
     RetainedView? pendingCheckpoint;
     Task checkpointWriter = Task.CompletedTask;
     bool checkpointWriting;
-    internal bool HasRetainedDisplay => !RegistryReads.FreshRequested && Volatile.Read(ref published) is null && Volatile.Read(ref retained) is not null;
+    public bool HasRetainedDisplay => !RegistryReads.FreshRequested && Volatile.Read(ref published) is null && Volatile.Read(ref retained) is not null;
+    RetainedState? restored;
+
+    // Copilot review (#9119): aged on the monotonic clock, as ReadDisplayAsync ages the retained view.
+    public IReadOnlyList<FleetMachine> Restored(string account)
+    {
+        var held = Volatile.Read(ref restored);
+        if (held is null || held.View.Account != account) { return []; }
+        var elapsed = clock.GetElapsedTime(held.Captured);
+        return held.View.Rows.Where(r => r.Expires - held.View.CapturedAt > elapsed).Select(r => r.Machine).ToList();
+    }
 
     static FleetMachine DisplayOnly(FleetMachine machine) => machine with
     {
@@ -103,16 +113,20 @@ public sealed partial class RelayFleetRoster
             { cache[row.Machine.Id] = (row.Machine with { ConnectionUnavailable = false, Rehydrated = row.Rehydrated }, clock.GetTimestamp() - (long)((CacheAge - (row.Expires - now)).TotalSeconds * clock.TimestampFrequency)); }
             previousRegistry = new(view.Generation, view.Revision,
                 rows.Select(r => JsonSerializer.SerializeToElement(new { machine = r.Machine.Id })).ToImmutableArray());
-            Volatile.Write(ref retained, new(view with { CapturedAt = now, Rows = rows }, clock.GetTimestamp()));
+            var state = new RetainedState(view with { CapturedAt = now, Rows = rows }, clock.GetTimestamp());
+            Volatile.Write(ref retained, state);
+            Volatile.Write(ref restored, state);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException)
         { retentionLog("fleet reader checkpoint: read failed"); }
     }
 
+    // Counted once (RosterStats): a read handed to ReadScopedAsync is counted there; a retained one here, its completion refusals
+    // charged to that same read.
     public Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
+        if (ct.IsCancellationRequested) { ReadMetrics.Record(RosterReadMiss.Canceled); ct.ThrowIfCancellationRequested(); }
         var held = Volatile.Read(ref retained);
         if (RegistryReads.FreshRequested || Volatile.Read(ref published) is not null || held is null) { return ReadScopedAsync(ct); }
         var epoch = Volatile.Read(ref connectionEpoch);
@@ -126,25 +140,29 @@ public sealed partial class RelayFleetRoster
                 || !ReferenceEquals(held, Volatile.Read(ref retained)) || Volatile.Read(ref published) is not null)
             { throw new InvalidOperationException("refused: retained fleet account or publication changed"); }
         }
-        Check();
+        try { Check(); }
+        catch (InvalidOperationException) { ReadMetrics.Record(RosterReadMiss.AccountChanged); throw; }
         var members = Members();
         var elapsed = clock.GetElapsedTime(held.Captured);
         var machines = held.View.Rows.Where(r => r.Expires - held.View.CapturedAt > elapsed && members?.Contains(r.Machine.Id) != false)
             .Select(r => DisplayOnly(r.Machine)).ToImmutableArray();
         if (machines.IsEmpty) { return ReadScopedAsync(ct); }
+        var attempt = ReadMetrics.Begin();
+        attempt.Succeed();
         return Task.FromResult(new FleetRosterSnapshot(held.View.Account, machines)
         {
             Completion = build =>
             {
                 lock (accountGate)
                 {
-                    Check();
+                    try { Check(); }
+                    catch (InvalidOperationException) { attempt.Fail(RosterReadMiss.AccountChanged); throw; }
                     var final = Members();
                     if (members is null ? final is not null : final is null || !members.SetEquals(final))
-                    { throw new InvalidOperationException("refused: fleet membership changed during retained lookup"); }
+                    { attempt.Fail(RosterReadMiss.MembershipChanged); throw new InvalidOperationException("refused: fleet membership changed during retained lookup"); }
                     if (held.View.Rows.Any(r => machines.Any(m => m.Id == r.Machine.Id)
                         && r.Expires - held.View.CapturedAt <= clock.GetElapsedTime(held.Captured)))
-                    { throw new InvalidOperationException("refused: retained fleet history expired"); }
+                    { attempt.Fail(RosterReadMiss.Stale); throw new InvalidOperationException("refused: retained fleet history expired"); }
                     return build();
                 }
             },

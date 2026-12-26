@@ -19,7 +19,11 @@
 import { CLOSE_CODES, Relay } from './relay.js';
 import { ChannelSet } from './channels.js';
 import { ReconnectBackoff } from './backoff.js';
+import { FleetRegistryView } from './fleet-registry-view.js';
 import { AppTimings } from './app-timings.js';
+
+// How long a registry get may go unanswered before it is asked again: a relay that drops it must not leave the view waiting.
+export const REGISTRY_BASELINE_MS = 30_000;
 
 // Long enough that switching to another app and back, to copy something, say, keeps everything
 // as it was; short enough that a phone put away stops talking within seconds.
@@ -71,6 +75,19 @@ export class BridgeConnection {
   #timings = new AppTimings({ log: (line) => this.#emit('log', line) });
   relay = null;
   presence = [];
+  // Every machine's sessions as the relay's registry tells them; unsigned until hostSign (#1776).
+  registry = new FleetRegistryView();
+  #registryBatch = [];
+  #registryEarly = null;
+  #registryTries = 0;
+  #registryMark = null;
+  #registryBytes = 0;
+  #registryRequest = null;
+  #registryTimer = null;
+  #registryDeadline = null;
+  #registryExpiry = null;
+  // The last connection was closed as a slow registry subscriber: the next one does not start the backoff over.
+  #slowDrop = false;
   // The account's machines that are offline (relay.js); null while the relay keeps no roster.
   known = null;
   // 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'resting' | 'replaced' | 'signed-out' | 'stopped'
@@ -167,6 +184,7 @@ export class BridgeConnection {
     this.known = null;
     this.channels.attach(null);
     r?.close();
+    this.#registryForget();
     this.#setState('stopped');
   }
 
@@ -209,6 +227,7 @@ export class BridgeConnection {
       this.#emit('lost', { code: 1000, reason: 'resting', resting: true });
       this.channels.attach(null);
       r.close(1000, 'resting');
+      this.#registryOffline();
     }
   }
 
@@ -218,6 +237,123 @@ export class BridgeConnection {
     if (!this.relay?.open) { return Promise.reject(new Error('not connected to the relay')); }
     if (this.known === null) { return Promise.resolve('unsupported'); }
     return this.relay.forget(machineId);
+  }
+
+  // Match a complete baseline to its request, then replay only contiguous changes before publishing.
+  #registryFrame(r, m, bytes) {
+    if (this.relay !== r || this.#registryRequest === null) { return; }
+    const early = this.#registryEarly;
+    const watermark = (f) => typeof f.generation === 'string' && /^[0-9a-f]{16}$/.test(f.generation) && Number.isSafeInteger(f.revision) && f.revision >= 0;
+    const machine = (f) => typeof f.machine === 'string' && f.machine.length > 0 && f.machine.length <= 64;
+    if (m.t === 'registry-changed') {
+      if (!watermark(m) || m.revision === 0 || !machine(m)
+        || 'known' in m || (m.removed === true ? 'record' in m || 'online' in m
+          : 'removed' in m || typeof m.online !== 'boolean' || (m.online ? !m.record || typeof m.record !== 'object' || Array.isArray(m.record) : m.record !== null))) {
+        this.#registryResync(r, 'invalid change'); return;
+      }
+      if (early) {
+        bytes ??= new TextEncoder().encode(JSON.stringify(m)).byteLength;
+        if (early.length >= 256 || bytes > 2 * 1024 * 1024 - this.#registryBytes) { this.#registryResync(r, 'bootstrap overflow'); return; }
+        this.#registryBytes += bytes;
+        early.push(m); return;
+      }
+      if (!this.#registryChanged(m)) { this.#registryResync(r, 'stream gap or generation change'); return; }
+    } else if (m.t === 'registry' && m.id === this.#registryRequest && early) {
+      if (typeof m.error === 'string') {
+        if (m.error === 'slow-down') { this.#registryResync(r, 'get refused: slow-down'); }
+        else { this.#emit('log', `registry get refused: ${m.error}`); this.#registryOffline(); }
+        return;
+      }
+      if (!watermark(m)) { this.#registryResync(r, 'invalid baseline watermark'); return; }
+      if (!Array.isArray(m.known)) {
+        if (!machine(m) || this.#registryBatch.length >= 256) { this.#registryResync(r, 'invalid baseline part'); return; }
+        this.#registryBatch.push(m); return;
+      }
+      const parts = this.#registryBatch;
+      if ('machine' in m || 'part' in m || 'of' in m || !m.known.every((f) => f && machine(f) && typeof f.online === 'boolean')
+        || new Set(m.known.map((f) => f.machine)).size !== m.known.length
+        || new Set(parts.map((f) => f.machine)).size !== parts.length
+        || new Set(parts.map((f) => f.part)).size !== parts.length
+        || !parts.every((f) => f.generation === m.generation && f.revision === m.revision && f.of === parts.length
+          && Number.isInteger(f.part) && f.part >= 1 && f.part <= parts.length && !('known' in f)
+          && typeof f.online === 'boolean' && (f.online ? f.record && typeof f.record === 'object' && !Array.isArray(f.record) : f.record === null))) {
+        this.#registryResync(r, 'incomplete baseline'); return;
+      }
+      this.#registryMark = { generation: m.generation, revision: m.revision };
+      for (const c of early) {
+        if (!this.#registryChanged(c, false)) { this.#registryResync(r, 'buffered stream gap or generation change'); return; }
+      }
+      this.registry.applyGet([...parts, m]);
+      this.#registryMark.revision = m.revision;
+      for (const c of early) { this.#registryChanged(c); }
+      this.#registryBatch = [];
+      this.#registryEarly = null;
+      this.#registryBytes = 0;
+      this.#registryTries = 0;
+      clearTimeout(this.#registryDeadline);
+      this.#registryDeadline = null;
+    } else { return; }
+    this.#registryShown();
+  }
+
+  #registryChanged(m, apply = true) {
+    const mark = this.#registryMark;
+    if (!mark || m.generation !== mark.generation) { return false; }
+    if (m.revision <= mark.revision) { return true; }
+    if (m.revision !== mark.revision + 1) { return false; }
+    if (apply) { this.registry.applyChanged(m); }
+    mark.revision = m.revision;
+    return true;
+  }
+
+  #registryGet(r, subscribe = false) {
+    this.#registryOffline();
+    this.#registryEarly = [];
+    this.#registryRequest = r.watchRegistry(subscribe);
+    this.#registryDeadline = setTimeout(() => {
+      this.#registryDeadline = null;
+      if (this.relay === r) { this.#registryResync(r, `get unanswered after ${REGISTRY_BASELINE_MS} ms`); }
+    }, REGISTRY_BASELINE_MS);
+  }
+
+  #registryResync(r, reason) {
+    this.#registryOffline();
+    this.#emit('log', `registry ${reason}; ${this.#registryTries < 5 ? 'asking again' : 'retry limit reached'}`);
+    if (this.#registryTries >= 5) { return; }
+    this.#registryTimer = setTimeout(() => {
+      this.#registryTimer = null;
+      if (this.relay === r && r.open) { this.#registryGet(r); }
+    }, 1000 * 2 ** this.#registryTries++);
+  }
+
+  // Each change is drawn, and again when a record would read differently by time alone (a live one
+  // going stale), so an expired record is not shown live until the next frame.
+  #registryShown() {
+    clearTimeout(this.#registryExpiry);
+    const delay = this.registry.nextExpiry();
+    this.#registryExpiry = Number.isFinite(delay) ? setTimeout(() => this.#registryShown(), Math.min(Math.max(delay, 0), 2 ** 31 - 1)) : null;
+    this.#registryExpiry?.unref?.();
+    this.#emit('registry', this.registry);
+  }
+
+  // Another account may sign in next: nothing of this one's machines is kept, not even offline.
+  #registryForget() {
+    this.registry.clear();
+    this.#registryOffline();
+  }
+
+  #registryOffline() {
+    clearTimeout(this.#registryTimer);
+    this.#registryTimer = null;
+    clearTimeout(this.#registryDeadline);
+    this.#registryDeadline = null;
+    this.#registryBatch = [];
+    this.#registryEarly = null;
+    this.#registryMark = null;
+    this.#registryRequest = null;
+    this.#registryBytes = 0;
+    this.registry.offline();
+    this.#registryShown();
   }
 
   #connect() {
@@ -235,6 +371,7 @@ export class BridgeConnection {
       this.known = known;
       this.#emit('presence', list);
     };
+    r.onRegistry = (m, bytes) => this.#registryFrame(r, m, bytes);
     r.onClose = (e) => this.#dropped(r, e);
     r.onReceive = () => { if (this.relay === r) { this.#unwatch(); } };
     this.#connecting = r;
@@ -243,8 +380,13 @@ export class BridgeConnection {
       if (this.#connecting !== r || this.state === 'resting') { r.close(1000, 'resting'); return; }
       this.#connecting = null;
       this.relay = r;
-      this.#backoff.reset();
+      // After a slow-subscriber close the backoff keeps growing, or a reader that cannot keep up reconnects every second.
+      if (!this.#slowDrop) { this.#backoff.reset(); }
+      this.#slowDrop = false;
       this.channels.attach(r);
+      this.#registryTries = 0;
+      if (r.capabilities?.includes('registryStreamV1') && r.watchRegistry) { this.#registryGet(r, true); }
+      else { this.#registryOffline(); this.#emit('log', 'registry stream unsupported; using host probes'); }
       this.#setState('connected', r.login ?? '');
       this.#emit('ready', r);
     }, (e) => {
@@ -293,9 +435,12 @@ export class BridgeConnection {
       this.relay = null;
       this.channels.attach(null);
       this.#emit('lost', e);
+      this.#registryOffline();
     }
     if (this.state === 'stopped' || this.state === 'resting') { return; }
+    this.#slowDrop = e.code === CLOSE_CODES.slowSubscriber;
     if (e.code === CLOSE_CODES.authFailed || e.code === CLOSE_CODES.proofFailed) {
+      this.#registryForget();
       this.#setState('signed-out', 'The relay no longer accepts this sign-in.');
       this.#emit('signed-out', e);
       return;

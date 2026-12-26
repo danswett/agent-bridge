@@ -56,12 +56,12 @@ test("a press the machine refuses says why on the machine's row, and Check all a
   // the block, and every button that can cause it points at it (#858).
   const row = rowOf(page);
   await expect(row).toHaveClass(/selected/);
-  const error = row.locator(':scope > .machine-error');
+  const error = row.locator(':scope > .machine-tile > .machine-error');
   await expect(error).toHaveCount(1);
   const look = await row.evaluate((li) => {
     const bg = (el) => getComputedStyle(el).backgroundColor;
-    const err = li.querySelector(':scope > .machine-error');
-    const blk = li.querySelector(':scope > .machine-block');
+    const err = li.querySelector(':scope > .machine-tile > .machine-error');
+    const blk = li.querySelector(':scope > .machine-tile > .machine-block');
     return { error: bg(err), row: bg(li), block: bg(blk), gap: err.getBoundingClientRect().top - blk.getBoundingClientRect().bottom };
   });
   expect(look.error).toBe('rgba(0, 0, 0, 0)');

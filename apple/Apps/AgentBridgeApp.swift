@@ -18,12 +18,7 @@ struct AgentBridgeApp: App {
         .onChange(of: scenePhase) { _, phase in
             store.notifications.setForeground(phase == .active)
             #if os(iOS)
-                if phase == .background {
-                    store.suspend()
-                }
-                if phase == .active, store.hasStarted {
-                    store.resume()
-                }
+                store.mobilePhaseChanged(phase)
             #endif
         }
         #if os(macOS)

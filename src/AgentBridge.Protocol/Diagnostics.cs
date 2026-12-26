@@ -128,5 +128,19 @@ public sealed record DiagnosticsJournalPart(IReadOnlyList<JsonElement> Entries, 
     long EvictedByCount, long EvictedByAge, long EvictedByBytes, long RejectedOversized, long RejectedMalformed, long DroppedOnLoad,
     bool LoadFailed, long PersistFailures, DiagnosticsMissing? Missing = null);
 
+// The roster's own figures since the host started (RosterStats), only ever inside this end-to-end
+// read (owner, Dec 15: the roster itself carries the band word only). Counts and milliseconds or
+// seconds only: never a cause, machine, session or account. A latency or record figure with nothing
+// measured yet is null; Machines, Online and StaleMaxS are null while no roster has been published.
+public sealed record DiagnosticsRoster(DateTimeOffset Since, long Reads, long ReadMisses,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? ReadP95Ms, long ListCalls, long ListFailed, long ListSlow,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? ListP95Ms, long FindCalls,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? FindP95Ms, long Refused, long Published,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? PublishP95Ms,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? Machines,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? Online,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? StaleMaxS);
+
+// Roster: optional, absent from a host that keeps no roster figures and from older hosts.
 public sealed record DiagnosticsSnapshot(int Schema, DateTimeOffset At, DiagnosticsHost Host, DiagnosticsRestart LastRestart,
-    DiagnosticsRelay Relay, DiagnosticsHolds Holds, DiagnosticsReadiness Readiness, DiagnosticsJournalPart Journal);
+    DiagnosticsRelay Relay, DiagnosticsHolds Holds, DiagnosticsReadiness Readiness, DiagnosticsJournalPart Journal, DiagnosticsRoster? Roster = null);

@@ -24,15 +24,17 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
     readonly HttpClient http;
     // The reporters' user and machine names to mask in an issue's note (Eng ruling m242), as the worker was given them.
     readonly IReadOnlyCollection<string> users, machines;
+    readonly FeedbackScreenshotDrop? screenshots;
 
-    public FeedbackGitHubPrivateStore(IFeedbackGitHubTokenProvider tokens, IReadOnlyCollection<string>? users = null, IReadOnlyCollection<string>? machines = null)
-        : this(tokens, new HttpClientHandler { AllowAutoRedirect = false }, users, machines) { }
+    public FeedbackGitHubPrivateStore(IFeedbackGitHubTokenProvider tokens, IReadOnlyCollection<string>? users = null, IReadOnlyCollection<string>? machines = null,
+        FeedbackScreenshotDrop? screenshots = null)
+        : this(tokens, new HttpClientHandler { AllowAutoRedirect = false }, users, machines, screenshots) { }
 
     internal FeedbackGitHubPrivateStore(IFeedbackGitHubTokenProvider tokens, HttpMessageHandler handler,
-        IReadOnlyCollection<string>? users = null, IReadOnlyCollection<string>? machines = null)
+        IReadOnlyCollection<string>? users = null, IReadOnlyCollection<string>? machines = null, FeedbackScreenshotDrop? screenshots = null)
     {
         this.tokens = tokens;
-        (this.users, this.machines) = (users ?? [], machines ?? []);
+        (this.users, this.machines, this.screenshots) = (users ?? [], machines ?? [], screenshots);
         http = new HttpClient(handler) { BaseAddress = new Uri("https://api.github.com/") };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("slipgates-feedback-inbox");
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
@@ -114,6 +116,17 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
                 || receivedTicks < 0 || receivedTicks > DateTimeOffset.MaxValue.UtcTicks)
             {
                 throw new InvalidOperationException("Private feedback bundle metadata requires reconciliation.");
+            }
+        }
+        // Once per run: a retry after a run that never uploaded its artifact links the new run. A completed bundle is not revisited
+        // (this runner keeps no receipts, so revisiting would relink every report every run); the upload step runs even on failure.
+        if (screenshots?.Write(bundleHash, record.PrivateContent) is { } file)
+        {
+            var shot = $"<!-- slipgates-bundle-screenshot:{bundleHash}:{Hash(screenshots.RunUrl)} -->";
+            if (!comments.Any(body => body.StartsWith(shot, StringComparison.Ordinal)))
+            {
+                await PostCommentAsync(number, $"{shot}\nScreenshot: `{file}` in the `{FeedbackScreenshotDrop.ArtifactName}` artifact of "
+                    + $"{screenshots.RunUrl} (repository readers; the artifact expires, the record below keeps the base64).", cancellationToken);
             }
         }
         var json = JsonSerializer.Serialize(record with { ReceivedAt = new DateTimeOffset(receivedTicks, TimeSpan.Zero) });

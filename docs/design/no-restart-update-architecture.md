@@ -1,6 +1,10 @@
 # No-restart update architecture (#6371)
 
 Status: design for review (Opus writes; gpt-6-astra reviews before build slices, owner 21:07 PT Dec 8).
+**Superseded in part by [#8397](https://github.com/danswett/agent-bridge/issues/8397):** its decision D1
+(owner, Dec 18, 2026, [#8400](https://github.com/danswett/agent-bridge/issues/8400)) gives every machine one
+layout with no on/off setting, so the slot activation in §7 and U10 ("the owner turns `SlotActivation` on")
+will not happen. The owner's requirements quoted below still stand.
 Epic: [#6362](https://github.com/danswett/agent-bridge/issues/6362). S4 [#6367](https://github.com/danswett/agent-bridge/issues/6367) and
 S5 [#6368](https://github.com/danswett/agent-bridge/issues/6368) stay HELD for approved design/census; S4 also needs timings.
 Doc only: §6 check/pins/test selection and §5a journal/outbox/queue/restart tests need explicit scope
@@ -75,6 +79,9 @@ takes no session lock; the card says Ready only after validation (#2279).
 Keep three managed slots (active, rollback until next success, staging), plus older leased slots
 (app N with host N+2, for example). Delete only after the last lease ends. Count leased slots in
 pre-staging free space; refuse/defer with `low-disk` (epic item 7), never fill the disk.
+On main (U9b): `SlotPreparation.Prepare` and `SlotMigration.Prepare` check the root's volume before writing (payload
+expanded size, plus the package when uncached, plus max(10%, 256 MiB)); short or unreadable, the install is deferred
+as Refused with code `low-disk`, no backoff. Retention is #8100.
 
 ## 4. (b) Swap with no restart
 
@@ -238,9 +245,17 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    while, under the lock, the cutoff has not passed and the new pair that passed (host and launcher) still runs. A
    failed verdict, a damaged health file, an old pair still running at its cutoff, a new pair that ended or was
    replaced before its pass was committed, or the cutoff itself starts recovery, carried to completion under the lock.
-   It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. Still
-   to come: recovery clears its transaction before any rollback health gate (U5), and a commit leaves the writer
-   intent and baseline handoff to the registry-writer handoff's cleanup.
+   It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. A
+   commit or finished recovery closes the switch under the lock (#7824): the baseline handoff first (while its record
+   still stands as the takeover), then the record, then the writer intent once its helper provably exited (otherwise
+   no-handoff reconciliation clears it later). Still to come: recovery clears its transaction before any rollback
+   health gate (U5).
+   `UpdateObserverLoop` (U4) is the root observer's loop around it: each look carries on a recovery already
+   begun, leaves terminal failed recovery, and otherwise reconciles under the lock, completing a published switch
+   pending health. A relaunched observer finds the old pair gone and does not exit it again. No caller yet.
+   `InstallProcesses` (U4) finds this installation's pairs by image and parent: a host whose parent is the
+   launcher beside it, never the same image run as an agent's helper; any doubt names no pair, so the switch
+   fails safe through its health gate. Only a slot launcher the root alias started passes 75 up as Switch.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
@@ -296,6 +311,12 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    app pin, leases, original baseline and journaled queue (no empty recut). Startup follows the link;
    only successor strict health commits replay/write resumption, even for a late-healthy rollback pair.
    Until then, retain evidence/leases and owed message/launch IDs; never promote an unhealthy slot.
+   **Interruption and retry (#7824).** Sleep, power loss or a reboot can outlast the whole 60 s deadline mid-switch.
+   Recovery begun after that deadline records its own recovery deadline (now plus the rollback reserve), so its steps
+   still run. Without failure evidence the switch is marked interrupted: it was cut off, not judged, so nothing counts
+   against its release. `UpdateReconciler.RetryRecovery` (startup re-probe or owner retry) returns a failed recovery to
+   recovering at the step it reached, under a strictly later recovery deadline, and the record is cleared once every
+   step is done. The app stays pinned to the last-healthy slot meanwhile.
 
 **Custody:** app `UpdateCoordinator` or host stager (U7) requests the isolated committer;
 the acknowledged root observer outlives both hosts and owns health/recovery, never relying on exit 75.
@@ -438,7 +459,7 @@ Pins: Restart now = App/Host/HostLauncher/Injector; Target = Host; S7 also adds 
 ## 7. (e) How S4 and S5 get there: ordered slices
 
 - **Review.** Every slice starts red-first under its size cap; update/install/signing need two families (Quality).
-- **Activation.** `SlotActivation` stays off when absent, owner-only on, until U10.
+- **Activation.** `SlotActivation` stays off when absent, owner-only on, until U10. Superseded: #8400 removes the setting (D1, one layout).
 - **Filing.** Before closing #6371, the lead files/links U2-U11 under #6362 and records S7's explicit U1 scope.
 - **Prerequisites, not U10 paperwork:** S0 census in #6362 before implementation; S4/U4-U6 also need
   S1 timings and owner-approved, gpt-6-astra-reviewed design. S5/U7 needs design/census; design work may continue.

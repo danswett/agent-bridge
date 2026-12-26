@@ -88,7 +88,8 @@ internal sealed class DurableInbox
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
                 return new FileStream(path + ".lock", options);
             }
-            catch (IOException) when (elapsed.Elapsed < TimeSpan.FromSeconds(5)) { Thread.Sleep(10); }
+            // Long enough for a burst of writers on a loaded machine: CI run 49925559263 starved one at 5 s.
+            catch (IOException) when (elapsed.Elapsed < TimeSpan.FromSeconds(30)) { Thread.Sleep(10); }
         }
     }
 

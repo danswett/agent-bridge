@@ -79,6 +79,7 @@ public sealed class FleetHostBuildTests
     [InlineData(null, 0)]
     [InlineData(null, 1)]
     [InlineData(null, 2)]
+    [InlineData(null, 3)]
     public async Task Build_changes_during_the_final_probe_and_warnings_before_probe_failures_are_retained(
         string? finalVersion, int failingProbe)
     {
@@ -92,7 +93,7 @@ public sealed class FleetHostBuildTests
         {
             OnProbe = read =>
             {
-                if (failingProbe == 1) { throw new InvalidOperationException("fixture placement verb refused"); }
+                if (failingProbe is 1 or 3) { throw new InvalidOperationException("fixture placement verb refused"); }
                 if (read == 2) { roster.Version = finalVersion; }
             }
         };
@@ -101,7 +102,7 @@ public sealed class FleetHostBuildTests
         var logs = new List<string>();
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
         await using var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
-            (_, _) => failingProbe == 2 ? throw new TimeoutException("fixture later probe timed out") : Task.FromResult(Candidate(Self, 2)),
+            (_, _) => failingProbe is 2 or 3 ? throw new TimeoutException("fixture later probe timed out") : Task.FromResult(Candidate(Self, 2)),
             (_, sent) =>
             {
                 sends.Add(sent.Target!);
@@ -111,13 +112,15 @@ public sealed class FleetHostBuildTests
         { BuildRoster = roster, MinimumHostVersion = Minimum };
 
         var receipt = await adapter.RunAsync(caller, input);
-        if (failingProbe > 0 || finalVersion is not null)
+        // #7793: one host that cannot be observed (1 the peer, 2 this host) is passed over and the other takes the
+        // launch; the request is refused, with the first failure's reason, only when neither can be (3).
+        if (failingProbe == 3 || finalVersion is not null)
         {
             Assert.Empty(sends);
             Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
-            Assert.Equal(failingProbe > 0 ? "unavailable" : "policy", receipt.Reason);
+            Assert.Equal(failingProbe == 3 ? "unavailable" : "policy", receipt.Reason);
         }
-        else { Assert.Equal(Peer, Assert.Single(sends)); }
+        else { Assert.Equal(failingProbe == 1 ? Self : Peer, Assert.Single(sends)); }
         var warning = Assert.Single(logs, l => l.Contains(Peer) && l.Contains(Minimum));
         Assert.Contains(finalVersion ?? "unknown", warning);
         Assert.Contains(Peer, receipt.PlacementReason);

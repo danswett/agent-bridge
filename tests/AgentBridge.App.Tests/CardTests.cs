@@ -275,6 +275,27 @@ public sealed class CardTests : IAsyncLifetime
         await Assert.ThrowsAsync<JsonException>(() => connection.SetSessionTitleAsync("s1", "New"));
     }
 
+    // #6853: as the phone (session-card.js), the figure is the host's word only while its rows are:
+    // not while the machine is back but not yet confirmed, when Away says nothing.
+    [Fact]
+    public void Queue_figure_shows_only_while_the_machines_rows_are_current()
+    {
+        var ctx = Context();
+        var current = true;
+        ctx.Current = () => current;
+        var queued = new QueueDeferral("busy", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, 1500, false) { PendingCount = 15 };
+        var card = new SessionCardViewModel(Make.Session() with { QueueDeferral = queued }, ctx);
+        try
+        {
+            Assert.Contains("15 waiting to be typed, oldest 25m", card.Line.Facts);
+            current = false;
+            Assert.DoesNotContain(card.Line.Facts, f => f.Contains("waiting to be typed"));
+            current = true;
+            Assert.Contains("15 waiting to be typed, oldest 25m", card.Line.Facts);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task Queue_reads_opt_in_without_replacing_the_sessions_subscription_record()
     {
@@ -284,7 +305,7 @@ public sealed class CardTests : IAsyncLifetime
         {
             await card.Queue.RefreshAsync();
             Assert.Equal("4", card.Queue.Badge);
-            Assert.Contains("4 queued messages", card.RowLabel);
+            Assert.Contains("4 waiting to be typed", card.RowLabel);
             Assert.Null(card.Session.Queue);
             var sent = Assert.Single(host.Sent(Ops.SessionGet));
             Assert.Equal(card.Id, sent.GetProperty("id").GetString());
@@ -1827,6 +1848,61 @@ public sealed class CardTests : IAsyncLifetime
             Assert.False(r.ShowResend);
             r.Refresh();
             Assert.Equal(remaining, r.Text);
+            Assert.Single(host.Sent(Ops.SessionReply));
+        }
+        finally { r.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_queued_reply_is_asked_after_with_the_same_request_when_the_session_moves_and_its_line_clears_once_typed()
+    {
+        var calls = 0;
+        host.On(Ops.SessionReply, _ => ++calls == 1 ? new ReplyResult(AnswerOutcome.Queued, null) : calls == 2 ? new ReplyResult(AnswerOutcome.Queued, null) : new ReplyResult(AnswerOutcome.Delivered, null));
+        var working = Make.Session() with { Status = SessionStatus.Working };
+        var r = new ReplyViewModel(working, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+
+            // Unchanged status asks nothing; each change asks once, with the same request and words.
+            r.Update(working, takesFiles: false);
+            Assert.Single(host.Sent(Ops.SessionReply));
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 2, "the first recheck");
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+            await Task.Delay(100);
+            r.Update(working, takesFiles: false);
+            await Wait.UntilAsync(() => r.StatusText != "queued, will type when the session is ready", "the typed reply");
+
+            var sent = host.Sent(Ops.SessionReply).Select(d => d.Deserialize<ReplyRequest>(ProtocolJson.Options)!).ToList();
+            Assert.Equal(3, sent.Count);
+            Assert.Single(sent.Select(s => s.Request).Distinct());
+            Assert.All(sent, s => Assert.Equal("carry on", s.Text));
+            Assert.Equal((ReceiptMark.Check, Tone.None), (r.StatusMark, r.StatusTone));
+            // Once typed, nothing more is asked.
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Task.Delay(50);
+            Assert.Equal(3, host.Sent(Ops.SessionReply).Count);
+        }
+        finally { r.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_reply_queued_in_an_inbox_is_never_asked_after()
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Queued, "inbox:queued"));
+        var working = Make.Session() with { Status = SessionStatus.Working };
+        var r = new ReplyViewModel(working, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+            r.Update(working with { Status = SessionStatus.Idle }, takesFiles: false);
+            await Task.Delay(50);
             Assert.Single(host.Sent(Ops.SessionReply));
         }
         finally { r.Detach(); }

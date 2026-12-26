@@ -36,10 +36,10 @@ public sealed record SessionLoad(LoadState State, int Processes, double? CpuPerc
 // are not in it, so it can only under-state a saturated machine.
 // The Window fields are over the last two samples (10 s while active) for the fleet feed: the mean and the
 // highest single CPU sample, and the Processor Queue Length now, its mean and its highest. Null
-// is unknown, never 0.
+// is unknown, never 0. CommittedPercent is the commit charge as a percentage of the commit limit (Windows only; elsewhere unknown).
 public sealed record MachineLoad(int Processors, double? CpuPercent, long? AvailableMemoryBytes,
     double? WindowCpuMean = null, double? WindowCpuPeak = null, int? RunQueue = null, double? RunQueueAvg = null, int? RunQueueMax = null,
-    long? TotalMemoryBytes = null);
+    long? TotalMemoryBytes = null, double? CommittedPercent = null);
 
 // SampledAt is when the snapshot was taken; a consumer compares it to its own clock for the age.
 public sealed record ProcessLoadReport(DateTimeOffset SampledAt, MachineLoad Machine, IReadOnlyDictionary<string, SessionLoad> Sessions);
@@ -60,6 +60,7 @@ public sealed class ProcessLoadSampler : IAsyncDisposable
     readonly int processors;
     readonly Func<long?> availableMemory;
     readonly Func<long?> totalMemory;
+    readonly Func<double?> committedMemory;
     readonly TimeSpan interval;
     readonly Func<int?> runQueue;
     readonly object gate = new();
@@ -79,7 +80,7 @@ public sealed class ProcessLoadSampler : IAsyncDisposable
     });
 
     public ProcessLoadSampler(ISessionSource source, IProcessTable table, TimeProvider? time = null, int? processors = null,
-        Func<long?>? availableMemory = null, TimeSpan? interval = null, Func<int?>? runQueue = null, Func<long?>? totalMemory = null)
+        Func<long?>? availableMemory = null, TimeSpan? interval = null, Func<int?>? runQueue = null, Func<long?>? totalMemory = null, Func<double?>? committedMemory = null)
     {
         this.runQueue = runQueue ?? SystemRunQueue.Read;
         this.source = source;
@@ -88,6 +89,7 @@ public sealed class ProcessLoadSampler : IAsyncDisposable
         this.processors = Math.Max(1, processors ?? Environment.ProcessorCount);
         this.availableMemory = availableMemory ?? SystemMemory.Available;
         this.totalMemory = totalMemory ?? SystemMemory.Total;
+        this.committedMemory = committedMemory ?? SystemMemory.CommittedPercent;
         this.interval = interval ?? DefaultInterval;
     }
 
@@ -251,7 +253,7 @@ public sealed class ProcessLoadSampler : IAsyncDisposable
         var queues = window.Where(w => w.Queue is not null).Select(w => w.Queue!.Value).ToList();
         return new MachineLoad(processors, cpu, memory,
             cpus.Count > 0 ? Math.Round(cpus.Average(), 1) : null, cpus.Count > 0 ? cpus.Max() : null,
-            queue, queues.Count > 0 ? Math.Round(queues.Average(), 1) : null, queues.Count > 0 ? queues.Max() : null, totalMemory());
+            queue, queues.Count > 0 ? Math.Round(queues.Average(), 1) : null, queues.Count > 0 ? queues.Max() : null, totalMemory(), committedMemory());
     }
 
     static bool Reused(ProcessReading parent, ProcessReading child) =>
@@ -426,6 +428,20 @@ static class SystemMemory
     // the OS will not say. The runtime's own figure is only as fresh as its last collection.
     public static long? Available() => Read(total: false);
     public static long? Total() => Read(total: true);
+
+    // The commit charge as a percentage of the commit limit (Windows: GlobalMemoryStatusEx's page-file pair). Null elsewhere: Linux's
+    // CommitLimit binds only under strict overcommit, so Committed_AS against it is no measure of pressure.
+    public static double? CommittedPercent()
+    {
+        if (!OperatingSystem.IsWindows()) { return null; }
+        try
+        {
+            var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+            return GlobalMemoryStatusEx(ref status) && status.TotalPageFile > 0 && status.AvailablePageFile <= status.TotalPageFile
+                ? Math.Round((double)(status.TotalPageFile - status.AvailablePageFile) / status.TotalPageFile * 100, 1) : null;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return null; }
+    }
 
     static long? Read(bool total)
     {

@@ -34,9 +34,11 @@ internal static class ActionlintFindings
     static readonly Dictionary<string, string> Targets = new(StringComparer.Ordinal)
     {
         [".github/workflows/ci.yml"] = "publish",
-        [".github/workflows/merge-rule.yml"] = "evaluate",
+        // Two jobs wait in the global writer's queue there: the judge, and the carry of a checkpoint to a merge commit.
+        [".github/workflows/merge-rule.yml"] = "evaluate,carry",
         [".github/workflows/full-red.yml"] = "report",
         [".github/workflows/relay.yml"] = "staging",
+        [".github/workflows/infra-deploy.yml"] = "staging",
         // "" is the workflow's own concurrency.
         [".github/workflows/full.yml"] = ""
     };
@@ -62,8 +64,9 @@ internal static class ActionlintFindings
             if ((exit == 0) != (items.GetArrayLength() == 0))
                 return Unread($"actionlint exited {exit} with {items.GetArrayLength()} findings");
             var queues = new Dictionary<string, (int Line, int Column)>(StringComparer.Ordinal);
-            foreach (var (path, job) in Targets)
-                if (JobQueue(Path.Combine(root, path), job) is { } at) queues.Add(path, at);
+            foreach (var (path, jobs) in Targets)
+                foreach (var job in jobs.Split(','))
+                    if (JobQueue(Path.Combine(root, path), job) is { } at) queues.Add($"{path}\n{job}", at);
             var let = new HashSet<string>(StringComparer.Ordinal);
             var failed = false;
             foreach (var item in items.EnumerateArray())
@@ -83,10 +86,10 @@ internal static class ActionlintFindings
                 var line = item.GetProperty("line").GetInt64();
                 var column = item.GetProperty("column").GetInt64();
                 var file = FormattableString.Invariant($"file={Property(path)},line={line},col={column}");
-                if (queues.TryGetValue(path, out var queue) && !let.Contains(path) &&
-                    allowed.Length != 0 && message == allowed && kind == "syntax-check" && line == queue.Line && column == queue.Column)
+                var site = queues.FirstOrDefault(q => q.Key.StartsWith(path + "\n", StringComparison.Ordinal) && !let.Contains(q.Key) && line == q.Value.Line && column == q.Value.Column).Key;
+                if (site is not null && allowed.Length != 0 && message == allowed && kind == "syntax-check")
                 {
-                    let.Add(path);
+                    let.Add(site);
                     output.WriteLine($"::notice {file},title=actionlint exception (#951)::{Message(message)}");
                 }
                 else
@@ -95,11 +98,11 @@ internal static class ActionlintFindings
                     output.WriteLine($"::error {file},title=actionlint {Property(kind)}::{Message(message)}");
                 }
             }
-            foreach (var path in queues.Keys)
-                if (allowed.Length != 0 && !let.Contains(path))
+            foreach (var site in queues.Keys)
+                if (allowed.Length != 0 && !let.Contains(site))
                 {
                     failed = true;
-                    Unread($"{path}'s {(Targets[path] is "" ? "workflow" : Targets[path])} sets queue: max, but actionlint didn't report the exception workflow-lint.yml lets through; if actionlint now knows queue, remove the exception (#951)");
+                    Unread($"{site.Split('\n')[0]}'s {(site.Split('\n')[1] is "" ? "workflow" : site.Split('\n')[1])} sets queue: max, but actionlint didn't report the exception workflow-lint.yml lets through; if actionlint now knows queue, remove the exception (#951)");
                 }
             return failed ? 1 : 0;
         }

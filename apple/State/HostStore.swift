@@ -1,4 +1,5 @@
 import AgentBridgeAppleCore
+import CryptoKit
 import Foundation
 import Observation
 
@@ -7,6 +8,19 @@ struct HostTransport: Sendable {
     let send: @Sendable (BridgeRequest, Duration) async throws -> BridgeEnvelope
     let close: @Sendable () async -> Void
     let peerKey: Data?
+}
+
+/// A terminal unconfirmed reply: the length and SHA-256 of its exact UTF-8 text, never
+/// the text itself, so a relaunch can warn before a repeat and show the outcome.
+struct UnconfirmedReply: Codable, Equatable {
+    let count: Int
+    let digest: String
+    let reason: String?
+    let at: Double
+
+    static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 struct MutationAttempt {
@@ -19,15 +33,37 @@ struct MutationAttempt {
     var isSending = true
     var result: JSONValue?
     var error: String?
-    var canRetry: Bool {
+    var retryDeadline: ContinuousClock.Instant {
         let limit: Duration = operation.op == "launch.trust.answer" ? .seconds(4 * 60) : operation.data["transfer"] == nil ? .seconds(9 * 60) : .seconds(20 * 60)
-        return uncertain && result == nil && firstSentAt.duration(to: .now) < limit
+        return firstSentAt.advanced(by: limit)
+    }
+
+    var canRetry: Bool {
+        uncertain && result == nil && ContinuousClock.now < retryDeadline
+    }
+
+    func canDismiss(liveInstance: String?, at now: ContinuousClock.Instant = .now) -> Bool {
+        guard uncertain, ["session.reply", "session.answer", "session.stop", "session.launch"].contains(operation.op) else { return false }
+        // An offline machine may still come back with the same request memory.
+        return result != nil || now >= retryDeadline || (liveInstance != nil && liveInstance != hostInstance)
+    }
+
+    var queuedReplyMessage: String? {
+        guard operation.op == "session.reply", result?["outcome"]?.string == "queued" else { return nil }
+        return result?["reason"]?.string?.hasPrefix("inbox:") == true
+            ? "Queued, delivered to its inbox."
+            : "Queued, will type when the session is ready."
+    }
+
+    var submittedFiles: Set<UUID> {
+        Set(operation.data["attachments"]?.array?.compactMap { $0["id"]?.string.flatMap(UUID.init(uuidString:)) } ?? [])
     }
 
     var uncertain: Bool {
         guard !isSending else { return false }
         let known: Set<String> = switch operation.op {
-        case "session.answer", "session.reply": ["delivered", "stale", "busy", "refused"]
+        case "session.answer": ["delivered", "stale", "busy", "refused"]
+        case "session.reply": ["delivered", "queued", "unconfirmed", "stale", "busy", "refused"]
         case "session.stop": ["ended", "confirm", "stale", "busy", "refused", "failed"]
         case "session.launch": ["started", "failed", "busy", "refused"]
         case "launch.trust.answer": ["started", "declined", "refused"]
@@ -71,6 +107,9 @@ final class HostStore: Identifiable {
     @ObservationIgnored private var provider: @Sendable () async throws -> HostTransport
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored var now: @MainActor () -> ContinuousClock.Instant = { .now }
+    @ObservationIgnored var sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    @ObservationIgnored private var snapshotDeadline = ContinuousClock.now
     @ObservationIgnored private var snapshotTimer: Task<Void, Never>?
     @ObservationIgnored private var transport: HostTransport?
     @ObservationIgnored private var generation = UUID()
@@ -83,11 +122,51 @@ final class HostStore: Identifiable {
     /// duplicate receipt must not erase a newly composed draft with the same text.
     @ObservationIgnored private var cleanedReplyRequests: [String: UUID] = [:]
 
-    init(id: String, name: String, isLocal: Bool, provider: @escaping @Sendable () async throws -> HostTransport) {
+    /// Answers and notification presses replace the session receipt. Keep the repeat
+    /// warning with the composer without retaining a second copy of its text. An
+    /// unconfirmed reply is terminal (#5800): its mark survives a relaunch and is never
+    /// resent; only a later delivered or queued reply to that session clears it.
+    private(set) var unconfirmedReplies: [String: UnconfirmedReply] = [:]
+    @ObservationIgnored private let replyMarks: UserDefaults?
+    private static let markLimit = 64
+
+    private var marksKey: String {
+        "bridge.unconfirmedReplies.\(id)"
+    }
+
+    func repeatsUnconfirmedReply(_ text: String, sessionID: String) -> Bool {
+        guard let prefix = unconfirmedReplies[sessionID], text.utf8.count >= prefix.count else { return false }
+        return UnconfirmedReply.digest(Data(text.utf8.prefix(prefix.count))) == prefix.digest
+    }
+
+    init(id: String, name: String, isLocal: Bool, replyMarks: UserDefaults? = nil,
+         provider: @escaping @Sendable () async throws -> HostTransport)
+    {
         self.id = id
         self.name = name
         self.isLocal = isLocal
+        self.replyMarks = replyMarks
         self.provider = provider
+        if let data = replyMarks?.data(forKey: marksKey),
+           let saved = try? JSONDecoder().decode([String: UnconfirmedReply].self, from: data)
+        {
+            unconfirmedReplies = saved
+        }
+    }
+
+    private func markUnconfirmed(_ sessionID: String, _ mark: UnconfirmedReply?) {
+        unconfirmedReplies[sessionID] = mark
+        while unconfirmedReplies.count > Self.markLimit,
+              let oldest = unconfirmedReplies.min(by: { $0.value.at < $1.value.at })?.key
+        {
+            unconfirmedReplies[oldest] = nil
+        }
+        guard let replyMarks else { return }
+        if unconfirmedReplies.isEmpty {
+            replyMarks.removeObject(forKey: marksKey)
+        } else if let data = try? JSONEncoder().encode(unconfirmedReplies) {
+            replyMarks.set(data, forKey: marksKey)
+        }
     }
 
     var capabilities: Set<String> {
@@ -128,23 +207,44 @@ final class HostStore: Identifiable {
         start()
     }
 
+    /// Keep stop receipts separate so ending a session never loses a reply's retry identity.
+    /// An in-flight action still serializes both slots, even for a notification or another window.
+    func blockedByOtherAction(_ operation: BridgeOperation) -> Bool {
+        guard let id = operation.data["id"]?.string else { return false }
+        switch operation.op {
+        case "session.stop": return attempts["session:\(id)"]?.isSending == true
+        case "session.reply", "session.answer":
+            let stop = attempts["stop:\(id)"]
+            return stop?.isSending == true || stop?.uncertain == true
+        default: return false
+        }
+    }
+
     func perform(_ operation: BridgeOperation, slot: String, consumesReplyDraft: Bool = false) async {
-        guard isLive, readOnlyReason == nil, attempts[slot]?.isSending != true, attempts[slot]?.uncertain != true else { return }
+        if operation.op == "session.stop" {
+            guard let id = operation.data["id"]?.string, slot == "stop:\(id)" else { return }
+        }
+        guard isLive, readOnlyReason == nil, attempts[slot]?.isSending != true, attempts[slot]?.uncertain != true,
+              !blockedByOtherAction(operation) else { return }
         attempts[slot] = MutationAttempt(operation: operation, hostInstance: instance, consumesReplyDraft: consumesReplyDraft)
         await deliver(slot)
     }
 
-    func retry(_ slot: String) async {
+    func retry(_ slot: String, matching receipt: MutationAttempt? = nil) async {
         guard let attempt = attempts[slot], attempt.canRetry, !attempt.isSending,
+              receipt == nil || receipt?.firstSentAt == attempt.firstSentAt, !blockedByOtherAction(attempt.operation),
               attempt.hostInstance == instance, isLive, readOnlyReason == nil else { return }
         attempts[slot]?.isSending = true
         attempts[slot]?.error = nil
         await deliver(slot)
     }
 
-    func clearAttempt(_ slot: String) {
-        guard attempts[slot]?.isSending != true, attempts[slot]?.uncertain != true else { return }
+    func clearAttempt(_ slot: String, matching receipt: MutationAttempt) -> Bool {
+        guard let current = attempts[slot], current.firstSentAt == receipt.firstSentAt,
+              current.operation.requestID == receipt.operation.requestID,
+              current.canDismiss(liveInstance: isLive ? instance : nil) else { return false }
         attempts.removeValue(forKey: slot)
+        return true
     }
 
     func reconcileLaunchTrust(questionID: String, result: JSONValue) {
@@ -165,20 +265,31 @@ final class HostStore: Identifiable {
                                         timeout: timeout, onlyTo: attempt.hostInstance)
             attempts[slot]?.result = result
             if attempt.consumesReplyDraft {
-                cleanDeliveredReplyDraft(attempt.operation, result: result)
+                cleanReplyDraft(attempt, result: result)
             }
             onMutationResult?(attempt.operation, result)
         } catch { attempts[slot]?.error = "Delivery was not confirmed. Check the session before trying again." }
         attempts[slot]?.isSending = false
     }
 
-    private func cleanDeliveredReplyDraft(_ operation: BridgeOperation, result: JSONValue) {
-        guard operation.op == "session.reply", result["outcome"]?.string == "delivered",
+    private func cleanReplyDraft(_ attempt: MutationAttempt, result: JSONValue) {
+        let operation = attempt.operation
+        guard operation.op == "session.reply", let outcome = result["outcome"]?.string,
+              ["delivered", "queued", "unconfirmed"].contains(outcome),
               let request = operation.requestID,
               operation.data["request"]?.string.flatMap(UUID.init(uuidString:)) == request,
-              let sessionID = operation.data["id"]?.string,
-              let sent = operation.data["text"]?.string,
-              cleanedReplyRequests[sessionID] != request else { return }
+              let sessionID = operation.data["id"]?.string else { return }
+        let files = attempt.submittedFiles
+        attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
+        guard let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
+        if outcome == "unconfirmed" {
+            if !sent.isEmpty {
+                markUnconfirmed(sessionID, UnconfirmedReply(count: sent.utf8.count, digest: UnconfirmedReply.digest(Data(sent.utf8)),
+                                                            reason: result["reason"]?.string, at: Date().timeIntervalSince1970))
+            }
+            return
+        }
+        if !sent.isEmpty, unconfirmedReplies[sessionID] != nil { markUnconfirmed(sessionID, nil) }
         cleanedReplyRequests[sessionID] = request
         // Keep everything appended while this request was pending. Compare the exact wire
         // prefix; Swift's canonically equivalent String comparison is too broad here.
@@ -320,19 +431,22 @@ final class HostStore: Identifiable {
                 var state = SessionStore()
                 var initialSnapshot = true
                 try await subscribe(&state, transport: current, generation: token)
-                if capabilities.contains("usage") {
-                    _ = try await send("usage.subscribe", data: ["shared": .bool(capabilities.contains("usage.shared"))], transport: current)
-                    guard token == generation else { await current.close(); return }
-                }
-                if capabilities.contains("update") {
-                    _ = try await send("update.subscribe", transport: current)
-                    guard token == generation else { await current.close(); return }
-                }
                 refreshTask = Task {
+                    var missed = false
                     do {
                         while !Task.isCancelled {
-                            try await Task.sleep(for: .seconds(10))
-                            let refreshed = try await send("hello", transport: current)
+                            try await sleep(.seconds(10))
+                            guard !Task.isCancelled, token == generation, attempt == connectionID else { return }
+                            let refreshed: JSONValue
+                            do {
+                                refreshed = try await send("hello", transport: current)
+                                missed = false
+                            } catch where Self.isRequestTimeout(error) && (!missed || !isLive) {
+                                // A snapshot has its own inactivity limit. Once live, two
+                                // consecutive missed refreshes still detect a silent host.
+                                missed = isLive
+                                continue
+                            }
                             guard token == generation, attempt == connectionID else { return }
                             try checkIdentity(refreshed)
                             hello = refreshed
@@ -348,20 +462,21 @@ final class HostStore: Identifiable {
                 for try await envelope in current.messages {
                     try Task.checkCancellation()
                     guard token == generation, attempt == connectionID else { break }
+                    let previousCount = state.snapshotSessionCount
                     if !state.receive(envelope) {
                         isLive = false
                         status = "Resynchronizing…"
+                        // The old feed can still have responses and events in the stream.
+                        // They must not restore a report if the new subscription times out.
+                        reportRequests.removeAll()
                         try await subscribe(&state, transport: current, generation: token)
-                        if capabilities.contains("usage") {
-                            _ = try await send("usage.subscribe", data: ["shared": .bool(capabilities.contains("usage.shared"))], transport: current)
-                            guard token == generation else { await current.close(); return }
-                        }
-                        if capabilities.contains("update") {
-                            _ = try await send("update.subscribe", transport: current)
-                            guard token == generation else { await current.close(); return }
-                        }
                     } else {
-                        receiveReport(envelope)
+                        if state.snapshotSessionCount > previousCount {
+                            snapshotDeadline = now() + .seconds(15)
+                        }
+                        if !state.waitingForSnapshot {
+                            receiveReport(envelope)
+                        }
                     }
                     if state.isSynchronized {
                         snapshotTimer?.cancel()
@@ -406,7 +521,15 @@ final class HostStore: Identifiable {
         }
     }
 
+    private static func isRequestTimeout(_ error: any Error) -> Bool {
+        #if os(macOS)
+            if case LocalBridge.Failure.timeout = error { return true }
+        #endif
+        return error as? RelayError == .timeout
+    }
+
     private func subscribe(_ state: inout SessionStore, transport: HostTransport, generation token: UUID) async throws {
+        snapshotTimer?.cancel()
         let id = allocate()
         state.expectSubscription(id)
         let response = try await transport.send(.init(id: id, op: "sessions.subscribe"), .seconds(15))
@@ -414,11 +537,29 @@ final class HostStore: Identifiable {
         try Task.checkCancellation()
         guard token == generation else { throw CancellationError() }
         status = "Synchronizing…"
-        snapshotTimer?.cancel()
+        for report in ["usage", "update"] where capabilities.contains(report) {
+            let data = report == "usage" ? ["shared": JSONValue.bool(capabilities.contains("usage.shared"))] : [:]
+            do {
+                _ = try await send("\(report).subscribe", data: data, transport: transport)
+            } catch where Self.isRequestTimeout(error) {
+                guard token == generation else { throw CancellationError() }
+                if report == "usage" { usage = nil } else { update = nil }
+            }
+            guard token == generation else { throw CancellationError() }
+        }
+
+        // The reader can only consume buffered snapshot rows after report setup.
+        // Move one deadline as rows arrive instead of spawning a task per row.
+        snapshotDeadline = now() + .seconds(15)
         snapshotTimer = Task {
-            do { try await Task.sleep(for: .seconds(15)) } catch { return }
-            guard token == generation else { return }
-            await transport.close()
+            while !Task.isCancelled, token == generation {
+                let remaining = now().duration(to: snapshotDeadline)
+                if remaining <= .zero {
+                    await transport.close()
+                    return
+                }
+                do { try await sleep(remaining) } catch { return }
+            }
         }
     }
 }

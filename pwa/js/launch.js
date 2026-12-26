@@ -4,10 +4,14 @@
 // wording, so a launch the machine would refuse is never sent.
 import { readAgent } from './protocol.js';
 import { INVISIBLE } from './answers.js';
+import { BRAND } from './brand.js';
 
 export const LAUNCH = Object.freeze({
   capability: 'sessions.launch',
   options: 'launch.options',
+  // A host offering notice announces each change to what launch.options answers, as the event changed { version } (#7698).
+  notice: 'launch.options.notice',
+  changed: 'launch.options.changed',
   launch: 'session.launch',
 });
 
@@ -15,6 +19,25 @@ export const LAUNCHERS = Object.freeze(['agency', 'copilot', 'claude', 'codex'])
 export const ASK = 'ask';
 export const ALLOW_ALL = 'allowAll';
 export const MAX_PROMPT = 16 * 1024;
+// ui.md 6.15 rule 7: where a machine's folders are approved. No client approves one remotely: a
+// Windows host's in its app's Settings, any other at its terminal.
+export const approveRoute = (name, os) => (os === 'windows'
+  ? `approve a folder at ${name}, in the ${BRAND.name} app's Settings`
+  : `at ${name}, run: agent-bridge-host workspace add <folder>`);
+// ui.md 6.15 rule 8 (#7712): what a refusal is, read from the host's code where it gives one, else
+// its fixed phrasing; anything else is 'other', shown in the host's words. control: the picker named.
+// A workspace refusal names no value; any other always quotes one after the machine's name, which
+// may itself say " for ", so the value is required there, never optional.
+const NOT_OFFERED = /^(agent|profile|model|effort|context) not offered by .*: '([^']*)'(?: for [^;]*)?; it offers/;
+const NO_WORKSPACE = /^(workspace) not offered by [^;]*; it offers/;
+const UNKNOWN = /^Unknown (agent|workspace|profile|model|effort|context) '([^']*)'/;
+export function classifyRefusal(reason, code) {
+  if (code === 'kill-switch' || /^(launching is turned off|agent launch is off)/.test(reason ?? '')) { return { kind: 'off' }; }
+  if (!reason) { return { kind: 'other' }; }
+  if (reason.startsWith('no workspace is approved')) { return { kind: 'noFolder', control: 'workspace' }; }
+  const m = NOT_OFFERED.exec(reason) ?? NO_WORKSPACE.exec(reason) ?? UNKNOWN.exec(reason);
+  return m ? { kind: 'notOffered', control: m[1], value: m[1] === 'workspace' ? null : m[2] || null } : { kind: 'other' };
+}
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
 const MAX_COMMAND_BODY = 2048;
@@ -38,9 +61,11 @@ const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.lengt
 export function checkLaunch(l) {
   if (l.fleetName != null && (l.resume != null || l.transfer != null)) { return 'fleetName is only for a new session'; }
   if (l.agent != null && !LAUNCHERS.includes(l.agent)) { return `unknown agent '${cut(l.agent)}'; this protocol launches ${LAUNCHERS.join(', ')}`; }
-  if (l.headless === true && (l.agent !== 'copilot' || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
-    return 'headless is only for an explicit new copilot session, without oneShot or attachments';
+  if (l.headless === true && (!['copilot', 'codex'].includes(l.agent) || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
+    return 'headless is only for an explicit new copilot or codex session, without oneShot or attachments';
   }
+  // Plan mode is a headless Codex session's alone: only there does the host start the turns.
+  if (l.plan === true && (l.agent !== 'codex' || l.headless !== true)) { return 'plan is only for a headless codex session'; }
   for (const name of ['workspace', 'resume', 'profile', 'model', 'effort', 'context']) {
     const v = l[name];
     if (v == null) { continue; }
@@ -88,6 +113,12 @@ const strings = (v, max = 64) => (Array.isArray(v) ? [...new Set(v.filter((x) =>
 
 // launch.options, as the form uses it. Anything unreadable is left out, never guessed at: a
 // launcher this client does not know cannot be launched from it.
+// launch.options.changed's data, as the host reads it: a version missing or of the wrong type is 0,
+// which no answer names, so it still reads as a change.
+export function readLaunchOptionsChanged(raw) {
+  return { version: Number.isSafeInteger(raw?.version) ? raw.version : 0 };
+}
+
 export function readLaunchOptions(raw) {
   const o = obj(raw) ?? {};
   const agents = (Array.isArray(o.agents) ? o.agents : []).map((a) => {
@@ -105,6 +136,9 @@ export function readLaunchOptions(raw) {
       defaults: { model: str(d.model), effort: str(d.effort), context: str(d.context), profile: str(d.profile) },
       attachments: x.attachments === true,
       needsPrompt: x.needsPrompt === true,
+      // The host would admit a headless launch of it now, and may be asked for Plan mode with one (v1-launch.md).
+      headless: x.headless === true,
+      plan: x.plan === true,
     };
   }).filter(Boolean);
   const workspaces = (Array.isArray(o.workspaces) ? o.workspaces : []).map((w) => {
@@ -130,19 +164,25 @@ export function readLaunchOptions(raw) {
       permissions: d.permissions === ALLOW_ALL ? ALLOW_ALL : ASK,
     },
     busy: str(o.busy),
-    // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick.
-    headless: o.headless === true,
+    // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick. Null when it
+    // does not say, so agents[copilot].headless may; a stated false wins.
+    headless: typeof o.headless === 'boolean' ? o.headless : null,
+    // #8558: with headless, the permissions a headless launch needs (allowAll: a headless session cannot answer permission prompts).
+    headlessPermissions: str(o.headlessPermissions),
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
+    // From a host with launch.options.notice: the answer's version, which its notices name.
+    ...(Number.isSafeInteger(o.version) ? { version: o.version } : {}),
   };
 }
 
-// session.launch's result: { outcome, reason, session, launched, trust }.
+// session.launch's result: { outcome, reason, code, session, launched, trust }.
 export function readLaunchResult(raw) {
   const r = obj(raw) ?? {};
   const l = obj(r.launched);
   return {
     outcome: readLaunchOutcome(r.outcome),
     reason: str(r.reason),
+    code: str(r.code),
     session: str(r.session),
     launched: l ? {
       agent: str(l.agent), workspace: str(l.workspace), resume: str(l.resume), cwd: str(l.cwd), worktree: l.worktree === true, permissions: str(l.permissions),

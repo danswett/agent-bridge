@@ -60,7 +60,13 @@ public sealed record ClaudeForm(IReadOnlyList<ClaudeField> Fields)
 // chosen, or a multi-select's labels in list order joined by ", ". Ambiguous names the
 // multi-selects whose recorded string could also be some other selection, so a match on
 // it proves nothing.
-public sealed record ClaudePlan(KeyPlan Keys, IReadOnlyList<(string Name, string Answer)> Fields, IReadOnlySet<string>? Ambiguous = null);
+public sealed record ClaudePlan(KeyPlan Keys, IReadOnlyList<(string Name, string Answer)> Fields, IReadOnlySet<string>? Ambiguous = null)
+{
+    // The plan's last Enter submits the answer itself: there is no review screen after it, so the Enter that finishes one is
+    // never sent for it (AnswerService.ConfirmClaudeAsync). That Enter is bound to no screen, and with nothing of this answer left
+    // to finish it would go wherever the session's input was by then (#7986 review, P1).
+    public bool SubmitsDirectly { get; init; }
+}
 
 // Turns an answer into the keys Claude Code's AskUserQuestion prompt takes, as
 // agent-ha-bridge drives it (hooks/decision-inject.ps1, Get-BridgeFormPayloads and

@@ -4,6 +4,8 @@ description: >
   network retries and Canonical mirror fallback (download.sh says why). Non-forced
   debs cache hits verify package hashes against live signed indexes before installing offline.
   Jobs then run browser-only `playwright install`, without another apt update. Linux runners only.
+  On GitHub-hosted runners the image's packages.microsoft.com source (microsoft-prod) is moved aside for the download and put back
+  after it: none of Playwright's packages comes from it, and its 403s failed the update (main run 49821222700). Self-hosted runners keep theirs.
   It only RESTORES the archives cache and never writes one: full.yml (main pushes and runs by hand, in the default branch's context) uses only this action;
   ci.yml saves with ../playwright-system-packages-save.
 
@@ -62,6 +64,17 @@ runs:
         PLAYWRIGHT_APT_FORCE_FALLBACK: ${{ inputs.force-apt-fallback }}
         DEBS_CACHE_HIT: ${{ steps.debs.outputs.cache-matched-key != '' }}
         DEBS_CACHE_EXACT_HIT: ${{ steps.debs.outputs.cache-hit }}
+        GITHUB_HOSTED: ${{ runner.environment == 'github-hosted' }}
+      # Moved aside only here, the one step that runs apt (the cache key's index-hash reads only the Ubuntu mirrors), and put back on any exit.
       run: |
+        sources="${PLAYWRIGHT_APT_ETC:-/etc/apt}/sources.list.d" aside="$RUNNER_TEMP/playwright-apt-microsoft-prod" moved=()
+        if [ "$GITHUB_HOSTED" = true ]; then
+          trap 'for f in "${moved[@]}"; do sudo mv -- "$aside/$f" "$sources/$f"; done' EXIT
+          for f in microsoft-prod.list microsoft-prod.sources; do
+            [ -e "$sources/$f" ] || continue
+            mkdir -p "$aside"; sudo mv -- "$sources/$f" "$aside/$f"; moved+=("$f")
+            echo "::notice::moved $sources/$f aside for this download; Playwright's packages are all Ubuntu's"
+          done
+        fi
         read -ra browsers <<< "$BROWSERS"
         bash "$GITHUB_ACTION_PATH/download.sh" "${browsers[@]}"

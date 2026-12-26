@@ -58,7 +58,10 @@ exited: the worker injector kills a failed worker's process tree and hands the g
 its exit (`InjectorWorkerException.Exited`); any other injector exception, or an exit
 that cannot be awaited, refuses stops for the rest of the process. A stop that is
 refused leaves a waiting restart uncancelled; the restart is interrupted only once
-the stop holds the fence. A session stop (`StopService`) may pass a provisional
+the stop holds the fence. A restart whose own fence is refused (a delivery still
+typing or waiting to be confirmed) asks again, four tries 20 s apart with deliveries
+let through in between, and logs `restart waiting` each time; refused every time it
+logs `restart not done` and the host keeps running (#7794). A session stop (`StopService`) may pass a provisional
 exclusion but never a committing or committed one, which answers Busy. It fails
 closed on the same proof: while any failed worker is unproven it never terminates
 or reports ended, and keeps the PID handle (and its own typing fence) until proof.

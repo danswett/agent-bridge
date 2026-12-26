@@ -17,6 +17,10 @@ public interface IHeadlessLauncher
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
 
+    // Why a new headless launch could not begin now (the switch, the account, the inbox side, the launch store's room), read without starting
+    // or persisting anything; null when it could. A defaulted launch goes typed instead (#7634).
+    string? Admits() => null;
+
     // Whether the keeper this launch's row registered still runs (after a host restart, one not yet named may still name its session).
     bool KeeperAlive(Guid key) => false;
 
@@ -25,15 +29,25 @@ public interface IHeadlessLauncher
 
     // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
+    // #8439 part 2: the one launch a keeper refresh suspended, which Suspended leaves out so only the refresh resumes it.
+    HeadlessSuspended? Refreshed(Guid key) => Suspended().FirstOrDefault(s => s.Key == key);
+    // Every session a launch suspended or left failed, on any account's store, read only and giving nothing up (ResumableRetention
+    // protects them). Null when a store could not be read.
+    IReadOnlySet<string>? SuspendedSessions() => Suspended().Select(s => s.Session).ToHashSet(StringComparer.OrdinalIgnoreCase);
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
     // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
     // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
     void GiveUpResume(Guid key, string session, string reason) { }
+    // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
+    // inbox's. Null, or why not (then nothing is kept).
+    string? Adopt(HeadlessSuspended s) => "unsupported";
 }
 
 // A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
-public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth);
+// Effort and context are null when the launch had none (and in a spawn file kept before they were).
+public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth,
+    string? Effort = null, string? Context = null);
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.
@@ -44,6 +58,9 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<string>? Committed { get; init; }
     // The keeper is gone without naming a session: nothing was started, and what the launch prepared is given up.
     public Action? Ended { get; init; }
+    // The launch's effort and context (#8288 row 5): the keeper applies them after its session starts. Null: the runtime's default.
+    public string? Effort { get; init; }
+    public string? Context { get; init; }
     // The keeper process started (pid and start time): the launch's agent credential is bound to it (H2).
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.

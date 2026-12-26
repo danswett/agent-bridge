@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BridgeConnection, PROBE_AFTER_MS, PROBE_TIMEOUT_MS, QUIET_AFTER_MS, REPLACED_GUARD_MS, REPLACED_WORDING } from '../../js/connection.js';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import { BridgeConnection, PROBE_AFTER_MS, PROBE_TIMEOUT_MS, QUIET_AFTER_MS, REGISTRY_BASELINE_MS, REPLACED_GUARD_MS, REPLACED_WORDING } from '../../js/connection.js';
 import { CONNECTION_CHANGED } from '../../js/channels.js';
+import { LIVE_WINDOW_MS } from '../../js/fleet-registry-view.js';
 import { AnswerService } from '../../js/answer-service.js';
 
 const flush = async () => { for (let i = 0; i < 5; i++) { await Promise.resolve(); } };
@@ -20,7 +23,7 @@ function page(extra = {}) {
 }
 
 // refuse(n): an error the nth relay (from 0) is refused with while connecting, if any.
-function connected({ busy = () => false, winExtra = {}, now = undefined, refuse = () => null } = {}) {
+function connected({ busy = () => false, winExtra = {}, now = undefined, refuse = () => null, capabilities = ['registryStreamV1'] } = {}) {
   const { win, show } = page(winExtra);
   const relays = [];
   const makeRelay = () => {
@@ -29,6 +32,9 @@ function connected({ busy = () => false, winExtra = {}, now = undefined, refuse 
       open: false,
       closed: null,
       onClose: null,
+      capabilities,
+      watched: 0,
+      watchRegistry() { return ++this.watched; },
       async connect() { const e = refuse(n); if (e) { throw e; } this.open = true; return this; },
       close(code, reason) { this.open = false; this.closed = { code, reason }; this.onClose?.({ code, reason }); },
     };
@@ -463,3 +469,262 @@ test('an answer on a socket given up for silence goes again once, with its same 
   assert.equal(service.get('h', 's', 'q').outcome, 'delivered');
   conn.stop();
 });
+
+test('the registry is watched once per relay socket and its frames build one snapshot of the account', async () => {
+  const { conn, relays } = connected();
+  await conn.start();
+  assert.equal(relays[0].watched, 1);
+  const events = [];
+  conn.on('registry', () => events.push(1));
+  const machine = 'aaaaaaaaaaaaaaaa';
+  relays[0].onRegistry(registryPart(machine));
+  assert.deepEqual(conn.registry.snapshot(), []);
+  relays[0].onRegistry(registryKnown());
+  assert.equal(conn.registry.snapshot()[0].live, true);
+  relays[0].onRegistry({ t: 'registry-changed', machine, removed: true, generation: '0123456789abcdef', revision: 6 });
+  assert.deepEqual(conn.registry.snapshot(), []);
+  assert.equal(events.length, 2);
+});
+
+const registryPart = (machine, extra = {}, at = new Date().toISOString()) => ({ t: 'registry', id: 1, part: 1, of: 1, generation: '0123456789abcdef', revision: 5, machine, name: 'box', online: true, lastSeen: at, record: { v: 1, machine, epoch: '0123456789abcdef', seq: 1, at, truncated: false, sessions: [] }, ...extra });
+const registryKnown = (extra = {}) => ({ t: 'registry', id: 1, known: [], generation: '0123456789abcdef', revision: 5, ...extra });
+
+test('a change heard while the get reply arrives outlives that snapshot, unless at or below its watermark', async () => {
+  for (const [revision, left] of [[6, 0], [5, 1]]) {
+    const { conn, relays } = connected();
+    await conn.start();
+    relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa', { generation: '0123456789abcdef', revision: 5 }));
+    relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true, generation: '0123456789abcdef', revision });
+    relays[0].onRegistry(registryKnown());
+    relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true, generation: '0123456789abcdef', revision: 5 });
+    assert.equal(conn.registry.snapshot().length, left);
+  }
+});
+
+for (const ending of ['sign-in refused', 'stop']) {
+  test(`after a ${ending} the registry keeps none of the account's machines, not even offline`, async () => {
+    const { conn, relays } = connected();
+    await conn.start();
+    relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+    relays[0].onRegistry(registryKnown());
+    assert.equal(conn.registry.snapshot().length, 1);
+    if (ending === 'stop') { conn.stop(); } else { relays[0].close(4001, 'auth'); }
+    assert.deepEqual(conn.registry.snapshot(), []);
+  });
+}
+
+test('a registry get the relay never answers is asked again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { conn, relays } = connected();
+  await conn.start();
+  assert.equal(relays[0].watched, 1);
+  t.mock.timers.tick(REGISTRY_BASELINE_MS - 1);
+  assert.equal(relays[0].watched, 1);
+  t.mock.timers.tick(1);
+  t.mock.timers.tick(1000);
+  assert.equal(relays[0].watched, 2);
+  relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa', { id: 2 }));
+  relays[0].onRegistry(registryKnown({ id: 2 }));
+  t.mock.timers.tick(10 * REGISTRY_BASELINE_MS);
+  assert.equal(relays[0].watched, 2, 'an answered get sets no deadline');
+});
+
+test('a live record is drawn again, stale, when its minute is up without a frame', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-16T12:00:00Z') });
+  const { conn, relays } = connected();
+  let drawn = 0;
+  conn.on('registry', () => { drawn++; });
+  await conn.start();
+  relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+  relays[0].onRegistry(registryKnown());
+  assert.equal(conn.registry.snapshot()[0].live, true);
+  const before = drawn;
+  t.mock.timers.tick(LIVE_WINDOW_MS);
+  assert.equal(drawn, before);
+  t.mock.timers.tick(1);
+  assert.equal(drawn, before + 1);
+  assert.equal(conn.registry.snapshot()[0].live, false);
+  conn.stop();
+});
+
+test('closed again and again as a slow registry subscriber, the app waits longer each time', async (t) => {
+  t.mock.method(Math, 'random', () => 0.999);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { conn, relays } = connected();
+  await conn.start();
+  const waits = [];
+  for (const code of [1013, 1013, 1013, 1006, 1006]) {
+    relays.at(-1).close(code, 'x');
+    const wait = conn.retryAt - Date.now();
+    waits.push(wait);
+    t.mock.timers.tick(wait + 1);
+    await flush();
+  }
+  assert.ok(waits[0] < 1000 && waits[1] > 1500 && waits[2] > 3000, `${waits}`);
+  assert.ok(waits[4] < 1000, `an ordinary drop after a good connection starts over: ${waits}`);
+});
+
+for (const ending of ['drop', 'stop']) {
+  test(`a slow-down refusal of the registry get is logged and asked again later; any other is logged, and a ${ending} leaves nothing live`, async (t) => {
+    const { conn, relays } = connected();
+    const logs = [];
+    conn.on('log', (line) => logs.push(line));
+    await conn.start();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    relays[0].onRegistry({ t: 'registry', id: 1, error: 'slow-down' });
+    t.mock.timers.tick(1000);
+    relays[0].onRegistry({ t: 'registry', id: 2, error: 'too-large-for-client-update-needed' });
+    t.mock.timers.tick(60_000);
+    assert.equal(relays[0].watched, 2);
+    assert.match(logs.join('\n'), /slow-down[\s\S]*too-large-for-client-update-needed/);
+    conn.stop(); await conn.start();
+    relays[1].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+    relays[1].onRegistry(registryKnown());
+    assert.equal(conn.registry.snapshot()[0].live, true);
+    if (ending === 'stop') {
+      conn.stop();
+      assert.deepEqual(conn.registry.snapshot(), []);
+    } else {
+      relays[1].close(1006, 'gone');
+      assert.equal(conn.registry.snapshot()[0].live, false);
+    }
+    conn.stop();
+  });
+}
+
+for (const buffered of [false, true]) {
+  test(`stream revisions advance in ${buffered ? 'buffered replay' : 'live changes'}; duplicates cannot undo offline, and gaps resync`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { conn, relays } = connected();
+    await conn.start();
+    const r = relays[0], machine = 'aaaaaaaaaaaaaaaa';
+    const online = { ...registryPart(machine), t: 'registry-changed', revision: 6 };
+    r.onRegistry(registryPart(machine));
+    if (!buffered) { r.onRegistry(registryKnown()); }
+    r.onRegistry(online);
+    r.onRegistry({ ...online, revision: 7, online: false, record: null });
+    r.onRegistry(online);
+    if (buffered) { r.onRegistry(registryKnown()); }
+    assert.equal(conn.registry.snapshot()[0].live, false);
+    r.onRegistry({ ...online, revision: 9 });
+    assert.equal(conn.registry.snapshot()[0].live, false);
+    t.mock.timers.tick(1000);
+    assert.equal(r.watched, 2);
+    r.onRegistry(registryPart(machine, { id: 2, revision: 9 }));
+    r.onRegistry(registryKnown({ id: 2, revision: 9 }));
+    assert.equal(conn.registry.snapshot()[0].live, true);
+    conn.stop();
+  });
+}
+
+test('a changed generation invalidates before publication and an old get cannot complete the resync', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { conn, relays } = connected();
+  await conn.start();
+  const r = relays[0], machine = 'aaaaaaaaaaaaaaaa';
+  r.onRegistry(registryPart(machine)); r.onRegistry(registryKnown());
+  r.onRegistry({ ...registryPart(machine), t: 'registry-changed', generation: 'fedcba9876543210', revision: 1 });
+  assert.equal(conn.registry.snapshot()[0].live, false);
+  t.mock.timers.tick(1000);
+  r.onRegistry(registryPart(machine)); r.onRegistry(registryKnown());
+  assert.equal(conn.registry.snapshot()[0].live, false);
+  conn.stop();
+});
+
+for (const extra of [{ of: 2 }, { revision: 4 }, { generation: 'fedcba9876543210' }, { part: 2 }]) {
+  test(`an incomplete or inconsistent baseline (${JSON.stringify(extra)}) is never published`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { conn, relays } = connected();
+    await conn.start();
+    relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa', extra)); relays[0].onRegistry(registryKnown());
+    assert.deepEqual(conn.registry.snapshot(), []);
+    t.mock.timers.tick(1000);
+    assert.equal(relays[0].watched, 2);
+    conn.stop();
+  });
+}
+
+test('an unsupported legacy stream cannot publish an unordered baseline that resurrects a removal', async () => {
+  const { conn, relays } = connected({ capabilities: [] });
+  await conn.start();
+  relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+  relays[0].onRegistry({ t: 'registry-changed', machine: 'aaaaaaaaaaaaaaaa', removed: true });
+  relays[0].onRegistry({ t: 'registry', known: [] });
+  assert.deepEqual(conn.registry.snapshot(), []);
+  assert.equal(relays[0].watched, 0);
+  conn.stop();
+});
+
+test('bootstrap overflow releases pending changes, cancels retries on disconnect, and cannot republish', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { conn, relays } = connected();
+  await conn.start();
+  const r = relays[0], change = { ...registryPart('aaaaaaaaaaaaaaaa'), t: 'registry-changed', revision: 6 };
+  r.onRegistry(change, 2 * 1024 * 1024);
+  r.onRegistry({ ...change, revision: 7 }, 1);
+  r.onRegistry(registryPart('aaaaaaaaaaaaaaaa')); r.onRegistry(registryKnown());
+  assert.deepEqual(conn.registry.snapshot(), []);
+  conn.stop();
+  t.mock.timers.tick(60_000);
+  assert.equal(r.watched, 1);
+});
+
+test('a relay-forced sign-out does not redraw the cleared page from the registry event stop() sends (#8913)', () => {
+  const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
+  const registry = source.match(/^ {2}const undrawRoster = connection\.on\('registry'[^\n]*$/m)[0];
+  const signedOut = source.match(/connection\.on\('signed-out', \(\) => \{[\s\S]*?\n {2}\}\);/)[0];
+  const listeners = new Map(), events = [];
+  const emit = (type) => { for (const fn of [...(listeners.get(type) ?? [])]) { fn(); } };
+  const connection = {
+    on(type, fn) { if (!listeners.has(type)) { listeners.set(type, new Set()); } listeners.get(type).add(fn); return () => listeners.get(type).delete(fn); },
+    stop() { events.push('stop'); emit('registry'); },
+  };
+  const none = { clear() {}, forget() {}, stop() {} };
+  vm.runInNewContext(`${registry}\n${signedOut}`, {
+    connection, $: () => ({}), sentImages: { clear: async () => {} }, setLinked() {}, hosts: none, fleet: none,
+    forgets: none, updates: none, diagnose: none, reading: none, feedbackDialog: { open: false },
+    page: { clear: () => events.push('clear'), drawMachines: () => events.push('draw') },
+    shell: { route: 'machines', rest: [] }, accountStore: { clear: async () => {} }, dropKeptUsage() {},
+    notices: { forget: async () => {} }, showSignIn() {}, console,
+  });
+  emit('registry');
+  assert.deepEqual(events, ['draw'], 'a registry event draws the signed-in page');
+  events.length = 0;
+  emit('signed-out');
+  assert.deepEqual(events, ['clear', 'stop'], 'the retired page is not drawn again');
+  emit('registry');
+  assert.deepEqual(events, ['clear', 'stop']);
+});
+
+for (const frame of ['baseline', 'change']) {
+  test(`sign-out rejects a late registry ${frame} while account cleanup is pending`, async (t) => {
+    const { conn, relays } = connected();
+    t.after(() => conn.stop());
+    await conn.start();
+    const r = relays[0], machine = 'aaaaaaaaaaaaaaaa';
+    r.onRegistry(registryPart(machine));
+    if (frame === 'change') { r.onRegistry(registryKnown()); }
+    let finish, clearing = false;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const elements = { signout: {}, feedback: {} };
+    const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
+    const handler = source.match(/\$\('signout'\)\.onclick = async \(\) => \{[\s\S]*?\n  \};/)[0];
+    vm.runInNewContext(`let earlyLink, followLink;\n${handler}`, {
+      $: (id) => elements[id], connection: conn, sentImages: { clear: async () => {} }, setLinked() {},
+      hosts: { forget() {} }, fleet: { clear: () => conn.registry.applyGet([]) }, page: { clear() {} },
+      reading: { stop() {} }, feedbackDialog: { open: false },
+      accountStore: { clear() { clearing = true; return pending; } },
+      notices: { forget: async () => {} }, dropKeptUsage: async () => {}, setTimeout() {},
+      location: { pathname: '/', replace() {} },
+    });
+    const signingOut = elements.signout.onclick();
+    await flush();
+    assert.equal(clearing, true);
+    if (frame === 'baseline') { r.onRegistry(registryKnown()); }
+    else { r.onRegistry({ ...registryPart(machine), t: 'registry-changed', revision: 6 }); }
+    const rows = conn.registry.snapshot();
+    finish(); await signingOut;
+    assert.deepEqual(rows, []);
+    assert.deepEqual(conn.registry.snapshot(), []);
+  });
+}

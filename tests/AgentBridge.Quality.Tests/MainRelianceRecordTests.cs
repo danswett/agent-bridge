@@ -13,9 +13,11 @@ public class MainRelianceRecordTests
     // passed: the shas of main's passed CI runs, newest first (run ids 1000, 1001, ...). relied: for a passed run's sha, the plan-base record its
     // plan job annotated ("none" or a parent sha; absent = no record). broken: shas whose annotations cannot be read. created: when a passed sha's
     // run was created (absent = before main recorded plan-base). noPlan: shas whose run lists no plan job. passedUnreadable: the passed list fails.
+    // coalesce: AB_CI_COALESCE. parentStarted: what the first parent's run's jobs read answers (its product shards out of the queue; "fail" fails it).
     static async Task<(string Stdout, string[] Commits, int ExitCode, string Stderr)> RunStep(string passedAt, Func<string[], string>? passed = null, string eventName = "push", bool failRevParse = false,
         Func<string[], Dictionary<string, string>>? relied = null, Func<string[], string>? broken = null, string parentRuns = "", int releaseAt = 2, bool parentUnreadable = false,
-        Func<string[], Dictionary<string, string>>? created = null, Func<string[], string>? noPlan = null, bool passedUnreadable = false)
+        Func<string[], Dictionary<string, string>>? created = null, Func<string[], string>? noPlan = null, bool passedUnreadable = false,
+        string coalesce = "", string parentStarted = "")
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var folder = Fixture.ScratchFolder();
@@ -48,6 +50,8 @@ public class MainRelianceRecordTests
             start.Environment["CI_PLAN_TEST_PARENT"] = parentRuns;
             start.Environment["CI_PLAN_TEST_PARENT_FAILS"] = parentUnreadable ? "1" : "";
             start.Environment["CI_PLAN_TEST_PASSED_FAILS"] = passedUnreadable ? "1" : "";
+            start.Environment["CI_PLAN_TEST_PARENT_STARTED"] = parentStarted;
+            start.Environment["COALESCE"] = coalesce;
             start.Environment["EVENT"] = eventName;
             start.Environment["CI_PLAN_TEST_FAIL_REVPARSE"] = failRevParse ? "1" : "0";
             start.Environment["DRAFT"] = "false";
@@ -75,10 +79,16 @@ public class MainRelianceRecordTests
                              $global:LASTEXITCODE = 0
                              if ($args[1] -like '*head_sha=*') {
                                  if ($env:CI_PLAN_TEST_PARENT_FAILS) { $global:LASTEXITCODE = 1; return }
+                                 $parentId = 5000
                                  foreach ($row in ($env:CI_PLAN_TEST_PARENT -split ',' | Where-Object { $_ })) {
                                      $status, $age = $row -split ':'
-                                     "$status`t$([datetime]::UtcNow.AddMinutes(-[int]$age).ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+                                     "$status`t$([datetime]::UtcNow.AddMinutes(-[int]$age).ToString('yyyy-MM-ddTHH:mm:ssZ'))`t$parentId"
+                                     $parentId++
                                  }
+                             }
+                             elseif ($args[1] -match '/actions/runs/(5\d{3})/jobs\?') {
+                                 if ($env:CI_PLAN_TEST_PARENT_STARTED -eq 'fail') { $global:LASTEXITCODE = 1; return }
+                                 if ($env:CI_PLAN_TEST_PARENT_STARTED) { $env:CI_PLAN_TEST_PARENT_STARTED -split "`n" }
                              }
                              elseif ($args[1] -like '*actions/workflows/*') {
                                  if ($env:CI_PLAN_TEST_PASSED_FAILS) { $global:LASTEXITCODE = 1; return }
@@ -199,9 +209,10 @@ public class MainRelianceRecordTests
     // Item A, the shortcut: while the first parent's run is going and the release is that parent, this run tests only its own diff (base = the
     // parent) and records it as relied on. Anything else takes the base it would without the shortcut: a failed parent carries its change on.
     static async Task<(string Base, string Relied)> Shortcut(string parentRuns, int releaseAt = 2, bool parentUnreadable = false,
-        Func<string[], string>? passed = null)
+        Func<string[], string>? passed = null, string coalesce = "", string parentStarted = "")
     {
-        var (stdout, commits, _, _) = await RunStep("", passed ?? (c => $"{c[1]},{c[0]}"), parentRuns: parentRuns, releaseAt: releaseAt, parentUnreadable: parentUnreadable);
+        var (stdout, commits, _, _) = await RunStep("", passed ?? (c => $"{c[1]},{c[0]}"), parentRuns: parentRuns, releaseAt: releaseAt, parentUnreadable: parentUnreadable,
+            coalesce: coalesce, parentStarted: parentStarted);
         var line = stdout.Split('\n').Single(l => l.Contains("::notice title=plan-base::", StringComparison.Ordinal));
         var baseSha = commits.Select((sha, i) => (sha, i)).First(c => line.Contains($"base={c.sha}", StringComparison.Ordinal));
         var relied = line.Contains("relied-parent=none", StringComparison.Ordinal) ? "none"
@@ -229,6 +240,26 @@ public class MainRelianceRecordTests
     [Fact]
     public async Task A_first_parent_that_is_running_again_after_an_earlier_run_is_relied_on()
         => Assert.Equal(("c2", "2"), await Shortcut("completed:90,in_progress:5"));
+
+    // AB_CI_COALESCE (#7673): a later run may cancel a parent whose product shards are all still queued, so the parent is relied on only once one
+    // has left the queue. No shard out, or a jobs read that fails or answers anything but a count, takes the passed base (which covers the
+    // parent's change). Without the flag a running parent is relied on whatever its shards are doing.
+    [Theory]
+    [InlineData("true", "1", "c2", "2")]
+    [InlineData("true", "3", "c2", "2")]
+    [InlineData("true", "0", "c1", "none")]
+    [InlineData("true", "", "c1", "none")]
+    [InlineData("true", "fail", "c1", "none")]
+    [InlineData("true", "1\n2", "c1", "none")]
+    [InlineData("", "0", "c2", "2")]
+    [InlineData("false", "fail", "c2", "2")]
+    public async Task With_coalescing_a_running_parent_is_relied_on_only_once_one_of_its_product_shards_has_started(
+        string coalesce, string started, string expectedBase, string expectedRelied)
+        => Assert.Equal((expectedBase, expectedRelied), await Shortcut("in_progress:10", coalesce: coalesce, parentStarted: started));
+
+    [Fact]
+    public async Task With_coalescing_a_queued_parent_with_its_shards_started_is_still_not_relied_on()
+        => Assert.Equal(("c1", "none"), await Shortcut("queued:3", coalesce: "true", parentStarted: "1"));
 
     [Fact]
     public async Task First_parent_runs_that_cannot_be_read_fall_back_to_the_passed_base()

@@ -2396,7 +2396,19 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await Wait.UntilAsync(() => settings.HostRunning, "the host");
 
         Assert.False(settings.CanChangeAgentMessaging);
-        Assert.Contains("a kill is recorded", settings.AgentMessagingStatus);
+        Assert.Contains("kill record", settings.AgentMessagingStatus);
+    }
+
+    // P1: a config.json problem the host says refuses the switch's write disables it with the reason, never a flip back.
+    [Fact]
+    public async Task A_config_problem_that_refuses_the_switch_disables_it_and_names_why()
+    {
+        host.Status = host.Status with { Settings = new HostSettingsView(true, AgentMessagingScope: "off", AgentMessagingOffBy: "config") };
+        await ConnectedWith(host.Status);
+        await Wait.UntilAsync(() => settings.HostRunning, "the host");
+
+        Assert.False(settings.CanChangeAgentMessaging);
+        Assert.Contains("config.json has a problem", settings.AgentMessagingStatus);
     }
 
     [Theory]
@@ -2944,6 +2956,54 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(host.Sent(HostOps.Settings)[3].GetProperty("remoteFolderTrust").GetBoolean());
     }
 
+    // Install updates beside running sessions: a copy of the app that is not an installation says why and stays off.
+    [Fact]
+    public async Task Slot_installs_switched_on_outside_an_installation_says_why_and_stays_off()
+    {
+        await Connected();
+        await Wait.UntilAsync(() => !settings.Busy, "nothing under way");
+
+        settings.SlotInstalls = true;
+        await Wait.UntilAsync(() => !settings.Busy, "the switch answered");
+
+        Assert.False(settings.SlotInstalls);
+        Assert.Contains("not an installation", settings.Error, StringComparison.Ordinal);
+    }
+
+    // #8860: with slots off the hosts run from current\, where an older host admits only current\AgentBridge.exe. An app
+    // still in a slot restarts onto it; one that cannot says to quit and start it from the Start menu.
+    [Fact]
+    public void Slots_off_moves_an_app_in_a_slot_onto_current_or_says_how()
+    {
+        var moved = new List<string>();
+        Assert.Null(SettingsViewModel.AfterSlotsOff([], null, e => { moved.Add(e); return null; }));
+        Assert.Empty(moved);
+
+        Assert.Null(SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", e => { moved.Add(e); return null; }));
+        Assert.Equal([@"C:\i\current\AgentBridge.exe"], moved);
+
+        var refused = SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", _ => "access denied");
+        Assert.Contains("access denied", refused, StringComparison.Ordinal);
+        Assert.Contains("quit Slipgates and start it from the Start menu", refused, StringComparison.Ordinal);
+        Assert.Contains("Start menu", SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", null), StringComparison.Ordinal);
+
+        var both = SettingsViewModel.AfterSlotsOff(["profile work: no answer"], @"C:\i\current\AgentBridge.exe", _ => "access denied");
+        Assert.Contains("profile work: no answer", both, StringComparison.Ordinal);
+        Assert.Contains("Start menu", both, StringComparison.Ordinal);
+
+        // #8945 (e): this profile's own host still runs from its slot, so the app is not moved: it stays open and says so.
+        moved.Clear();
+        var stayed = SettingsViewModel.AfterSlotsOff(["default: no answer"], @"C:\i\current\AgentBridge.exe", e => { moved.Add(e); return null; }, ownStayed: true);
+        Assert.Empty(moved);
+        Assert.Contains("its host was not restarted", stayed, StringComparison.Ordinal);
+    }
+    // #8886: the app moved onto current\ comes back as it ran, so one started in the background is not brought forward.
+    [Fact]
+    public void Slots_off_restarts_the_app_with_its_profile_and_keeps_it_in_the_background()
+    {
+        Assert.Equal(["--profile", "work", "--background"], SettingsViewModel.SlotsOffRestartArguments("work", background: true));
+        Assert.Equal(["--profile", "default"], SettingsViewModel.SlotsOffRestartArguments("default", background: false));
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {
@@ -3782,7 +3842,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         await page.InstallUpdateAsync(_ => Task.FromResult(true));
 
-        const string refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation";
+        var refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint;
         Assert.Equal((true, true, "Try again", refused), (banner.Shown, banner.Failed, banner.ActionLabel, banner.Message));
         // The banner above Settings says it; Settings doesn't repeat it (Creative, 6677102646),
         // and its Restart to update stays.

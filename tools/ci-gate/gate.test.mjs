@@ -3,16 +3,18 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-const query = workflow.match(/missing=\$\(echo [^\n]*--arg off "\$PR_OFF" '([\s\S]*?)'\)/)?.[1];
-assert.ok(query, 'The shared gate must expose its selected-job query.');
+const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+// The shared gate's own pwsh step, run as written: its run block, dedented.
+const block = workflow.match(/\n( +)- name: Every job the plan selected passed, and none failed\n[\s\S]*?\n\1  run: \|\n((?:\1    [^\n]*\n|\n)+)/);
+assert.ok(block, 'The shared gate must expose its selected-job step.');
+const script = block[2].split('\n').map(line => line.slice(block[1].length + 4)).join('\n');
 
 for (const [selected, result, ordinaryResult, expected] of [
   ['false', 'skipped', 'success', ''],
-  ['true', 'skipped', 'success', 'app-pack (skipped)'],
-  ['true', 'failure', 'success', 'app-pack (failure)'],
+  ['true', 'skipped', 'success', 'selected but did not succeed: app-pack (skipped)'],
+  ['true', 'failure', 'success', 'failed or cancelled: app-pack'],
   ['true', 'success', 'success', ''],
-  ['false', 'skipped', 'skipped', 'light (skipped)'],
+  ['false', 'skipped', 'skipped', 'selected but did not succeed: light (skipped)'],
 ]) {
   test(`whole-ring producer selected=${selected}, result=${result}, ordinary=${ordinaryResult}`, () => {
     const needs = {
@@ -22,11 +24,12 @@ for (const [selected, result, ordinaryResult, expected] of [
       'app-installer': { result: 'skipped' },
       light: { result: ordinaryResult },
     };
-    const actual = spawnSync('jq', ['-r', '--arg', 'off', '', query], {
-      input: JSON.stringify(needs), encoding: 'utf8',
+    const actual = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      env: { ...process.env, NEEDS: JSON.stringify(needs), PR_OFF: '' }, encoding: 'utf8',
     });
     assert.ifError(actual.error);
-    assert.equal(actual.status, 0, actual.stderr);
-    assert.equal(actual.stdout.trim(), expected);
+    assert.equal(actual.status, expected ? 1 : 0, actual.stdout + actual.stderr);
+    const error = actual.stdout.match(/^::error title=quality-gate::(.*)$/m)?.[1] ?? '';
+    assert.equal(error.trim(), expected);
   });
 }

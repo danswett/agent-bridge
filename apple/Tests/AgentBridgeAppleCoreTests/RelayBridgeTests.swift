@@ -225,6 +225,10 @@ private actor MockRelaySocket: RelaySocket {
         try deliver(.data(RelayWire.frame(peerID: hostKey.deviceID, kind: kind, channelID: channelID, body: body)))
     }
 
+    func respond(_ id: Int) throws {
+        try reply(id, channel: #require(channels.values.first))
+    }
+
     private func reply(_ id: Int, channel: HostChannel) throws {
         try envelope(["re": .number(Double(id)), "ok": .bool(true), "result": .object(["request": .number(Double(id))])], channel: channel)
     }
@@ -374,20 +378,51 @@ private actor MockRelaySocket: RelaySocket {
     withExtendedLifetime(events) {}
 }
 
-@Test(.timeLimit(.minutes(1))) func relayRequestTimeoutClosesTheChannelWithoutReplayingTheRequest() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [1, 2, 999])
+func relayRequestTimeoutPreservesConcurrentReadsWithoutReplayingOrPublishingLateReplies(invalidID: Int) async throws {
     let socket = MockRelaySocket(mode: .silent)
     let bridge = await socket.makeBridge()
     let events = try await bridge.connect()
     let channel = try await bridge.open(peerID: socket.hostID())
+    let read = Task { try await channel.request(BridgeRequest(id: 2, op: "session.get")) }
+    try await socket.waitForRequests(1)
     await #expect(throws: RelayError.timeout) {
-        try await channel.request(BridgeRequest(id: 1, op: "session.reply"), timeout: .milliseconds(100))
+        try await channel.request(BridgeRequest(id: 1, op: "session.reply"), timeout: .zero)
     }
-    await #expect(throws: RelayError.disconnected) { try await channel.request(BridgeRequest(id: 2, op: "hello")) }
+    try await socket.waitForRequests(2)
+    await #expect(throws: RelayError.invalidMessage) {
+        try await channel.request(BridgeRequest(id: 1, op: "session.reply"))
+    }
+    try await socket.respond(1)
+    try await socket.respond(2)
+    #expect(try await read.value.re == 2)
+    var iterator = channel.messages.makeAsyncIterator()
+    #expect(try await iterator.next()?.re == 2)
+    #expect(await socket.closeFrames == 0)
+
+    // Duplicate late, duplicate delivered and unsolicited responses remain fatal.
+    try await socket.respond(invalidID)
+    do {
+        _ = try await iterator.next()
+        Issue.record("Invalid response was accepted")
+    } catch RelayError.invalidMessage {}
+    await #expect(throws: RelayError.disconnected) { try await channel.request(BridgeRequest(id: 3, op: "hello")) }
     let next = try await bridge.open(peerID: socket.hostID())
-    #expect(await socket.requestIDs == [1])
+    #expect(await socket.requestIDs == [2, 1])
     await next.disconnect()
     await bridge.disconnect()
     withExtendedLifetime(events) {}
+}
+
+@Test func expiredRequestHistoryIsBoundedAndConsumedOnce() {
+    var expired = ExpiredRequests()
+    for id in 1 ... 257 { expired.record(id) }
+    let evicted = expired.consume(1)
+    let recent = expired.consume(257)
+    let repeated = expired.consume(257)
+    #expect(!evicted)
+    #expect(recent)
+    #expect(!repeated)
 }
 
 @Test(.timeLimit(.minutes(1))) func relayRequestCancellationTearsDownOnlyThatChannel() async throws {

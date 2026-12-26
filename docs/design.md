@@ -593,6 +593,11 @@ grant/token sketch here. They are not implementation of service enrollment or
 permission to bypass the roster. Current launch behavior is documented in
 [host-launch.md](host-launch.md); a session marker is not an agent credential.
 
+**The `agent@session` rows are Phase 2** (owner decision, Dec 8, 2026 21:28 PT,
+[#6382](https://github.com/danswett/agent-bridge/issues/6382)): they apply with `agents.restrictions` `on`.
+In Phase 1, the default, an agent launches and sends to any own-account session as the
+[`agents.restrictions` row in host-config.md](host-config.md) says.
+
 | Principal | Grants (default) |
 |---|---|
 | `user@` desktop app or host device | read, reply, answer, launch, stop, update, forget, transfer |
@@ -887,6 +892,10 @@ anonymous, it carries identifiers, and it is held to its own rules:
   bounded timing and count buckets, and an optional screen outline of locally generated
   structural enums and buckets. Never prompts, answers, commands, code, titles, paths,
   names, screen words or pixels, arbitrary strings, or raw exceptions. Daily caps apply.
+  Automatic crash reports are not this tier: they go to the encrypted feedback store, and
+  since 2026-12-16 (owner decision, #7765) may name the product's own methods an error
+  passed through, by identity only ([crash reports](design/crash-reports.md)). No frame
+  ever enters a diagnostics event.
 * **Identifiers.** The install id is random, created only after opt-in, rotated at least
   every 30 days and on reset or re-consent, never derived from a device or account id, and
   no old-to-new mapping is kept. Each attempt has its own random id, never reused and not

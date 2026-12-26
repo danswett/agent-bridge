@@ -208,6 +208,47 @@ public sealed class FleetListCommandTests
         }
     }
 
+    // #7660 follow-up: FleetHostBuild.Read's online check applies to the CLI too; an offline row's health shows no build or channel/arch.
+    [Fact]
+    public async Task Listing_shows_build_channel_and_arch_only_for_an_online_machine()
+    {
+        foreach (var json in new[] { false, true })
+        {
+            using var output = new StringWriter(); using var error = new StringWriter();
+            var now = DateTimeOffset.UtcNow;
+            object Row(string id, string state) => new
+            {
+                machine = id, state, complete = state == "online",
+                health = new
+                {
+                    hostVersion = new { value = "0.1.10000.0", observedAt = now },
+                    hostChannel = new { value = "release", observedAt = now },
+                    hostArch = new { value = "arm64", observedAt = now },
+                }
+            };
+            Assert.Equal(0, await FleetListCommands.ExecuteAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"],
+                output, error, "fixture-token", (op, _) => Task.FromResult(op switch
+                {
+                    "hello" => Json(new { machine = new { id = A, hostVersion = "0.1.10000.0", dev = false } }),
+                    "fleet.list" => Page([], [Row(A, "online"), Row(B, "offline")]),
+                    _ => Json(new { })
+                }), localMinimum: "0.1.0"));
+            var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+            if (json)
+            {
+                using var on = JsonDocument.Parse(lines[0]); using var off = JsonDocument.Parse(lines[1]);
+                Assert.Equal(("0.1.10000.0", "compatible"), (on.RootElement.GetProperty("hostVersion").GetString(), on.RootElement.GetProperty("buildStatus").GetString()));
+                Assert.Equal("unknown", off.RootElement.GetProperty("buildStatus").GetString());
+                Assert.False(off.RootElement.TryGetProperty("hostVersion", out var v) && v.ValueKind == JsonValueKind.String);
+            }
+            else
+            {
+                Assert.EndsWith("\t0.1.10000.0\tcompatible\tminimum=0.1.10000.0\trelease/arm64", lines[0]);
+                Assert.EndsWith("\toffline\tunknown\tunknown\tminimum=0.1.10000.0", lines[1]);
+            }
+        }
+    }
+
     [Fact]
     public async Task Listing_reports_refusals_and_rejects_bad_flags_before_connecting()
     {

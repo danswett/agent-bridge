@@ -22,6 +22,28 @@ public sealed class SessionsGateTests : IDisposable
         return cmd.ExecuteScalar();
     }
 
+    // #7788: ownership read by path, read-only, for a store Open refuses (another account's, or one it cannot unwrap): it answers the row and
+    // writes nothing: no journal, no WAL frame and no change to the file (a read-only WAL reader still maps a -shm index and leaves an empty
+    // -wal it may not delete); a store from before the gate owns nothing; a schema newer than this build knows and a store that is not there
+    // throw (the caller fails closed).
+    [Fact]
+    public void A_store_is_read_for_a_sessions_row_by_path_read_only_without_opening_it()
+    {
+        using (var s = Open()) { Assert.Null(s.SetOwner("s1", InputOwner.Legacy, InputOwner.Inbox)); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        string[] Beside() => [.. Directory.GetFiles(Path.GetDirectoryName(file)!).Select(f => Path.GetFileName(f)!).Order()];
+        var written = File.GetLastWriteTimeUtc(file);
+        Assert.Equal(["inbox.db"], Beside());
+        Assert.Equal((true, false), (InboxStore.HasSessionRow(file, "s1"), InboxStore.HasSessionRow(file, "s2")));
+        Assert.DoesNotContain(Beside(), f => f.EndsWith("-journal", StringComparison.Ordinal));
+        Assert.Equal((0L, written), (File.Exists(file + "-wal") ? new FileInfo(file + "-wal").Length : 0L, File.GetLastWriteTimeUtc(file)));
+        Sql("PRAGMA user_version=99");
+        Assert.Throws<InvalidDataException>(() => InboxStore.HasSessionRow(file, "s1"));
+        Sql("PRAGMA user_version=4");
+        Assert.False(InboxStore.HasSessionRow(file, "s1"));
+        Assert.Throws<FileNotFoundException>(() => InboxStore.HasSessionRow(Path.Combine(root, "missing.db"), "s1"));
+    }
+
     [Fact]
     public void A_session_without_a_record_is_legacy_and_ownership_moves_only_from_what_was_read_and_survives_a_restart()
     {

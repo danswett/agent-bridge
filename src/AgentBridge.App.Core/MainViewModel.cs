@@ -137,6 +137,26 @@ public sealed partial class MainViewModel : Observable
     };
     public bool HasBanner => bannerRule.Shown;
 
+    // What an action on a session said after its card had gone (CardContext.Notice): Convert to headless ends the
+    // session's console, which removes its card, often before the machine replies. Up until dismissed or replaced.
+    public string? Notice { get; private set; }
+    public Tone NoticeTone { get; private set; }
+    public bool HasNotice => Notice is not null;
+    public void ShowNotice(string text, Tone tone)
+    {
+        (Notice, NoticeTone) = (text, tone);
+        Raise(nameof(NoticeTone));
+        Raise(nameof(Notice));
+        Raise(nameof(HasNotice));
+    }
+    public void DismissNotice()
+    {
+        if (Notice is null) { return; }
+        Notice = null;
+        Raise(nameof(Notice));
+        Raise(nameof(HasNotice));
+    }
+
     // Called when the link or the host's status changes, and every second: a banner's grace and
     // minimum are measured in time, not in changes.
     void SyncBanner()
@@ -304,6 +324,7 @@ public sealed partial class MainViewModel : Observable
     {
         if (machines.Contains(m)) { return; }
         machines.Add(m);
+        m.Cards.Notice = ShowNotice;
         var sessions = m.Host.Sessions;
         Action<Session> upsert = s => OnUpsert(m, s);
         Action<string> removed = id => OnRemoved(m, id);
@@ -361,6 +382,14 @@ public sealed partial class MainViewModel : Observable
         SyncNeedsYou();
         RefreshLabels();
         if (needsYouFilter && now.Current && !was.Current) { Rearrange(); }
+        MachinesUpdated?.Invoke();
+    }
+
+    // The relay's presence renamed a machine (#7700): shown at once wherever it names one whose host has not said hello.
+    internal void Renamed(Machine m)
+    {
+        if (!machines.Contains(m)) { return; }
+        RefreshLabels();
         MachinesUpdated?.Invoke();
     }
 
@@ -603,6 +632,8 @@ public sealed partial class MainViewModel : Observable
                 Hook(card);
                 RefreshLabels();
                 fresh = live;
+                // A session new here may have taken a role's seat from the one before it.
+                if (m.Host.Sessions.Complete) { fleet?.ReadSeatsSoon(); }
             }
             if (known) { if (!Unmoved(m, card!, was!)) { RearrangeSoon(); } }
             else
@@ -635,6 +666,7 @@ public sealed partial class MainViewModel : Observable
         Sessions.Remove(card);
         Order.Ended(m.Key, card.Session);
         Rearrange();
+        fleet?.ReadSeatsSoon();
         m.Toasts?.Remove(id);
         RefreshLabels();
         SyncNeedsYou();
@@ -660,6 +692,7 @@ public sealed partial class MainViewModel : Observable
         focusOpens.RemoveWhere(p => p.Machine == m.Key && !byId.ContainsKey(CardKey(p.Machine, p.Session)) && !launchOpens.Contains(p));
         Order.Synced(m.Key, owner.Where(p => p.Value == m).Select(p => p.Key.Id).ToHashSet(StringComparer.Ordinal));
         Rearrange();
+        fleet?.ReadSeatsSoon();
         RestoreSelection(m);
         RefreshLabels();
         Restale(m);
@@ -685,6 +718,8 @@ public sealed partial class MainViewModel : Observable
         foreach (var o in OfflineMachines) { o.Tick(); }
         SyncBanner();
         if (restarting.Count > 0) { SyncMachineRows(); }
+        // The Fleet page reads the roster while it is shown (F2, #7651).
+        if (fleetShown && ticks % RosterEvery == RosterEvery - 1) { _ = ReadRosterAsync(); }
         if (++ticks % 5 == 0)
         {
             foreach (var c in byId.Values) { c.RefreshTimes(); }

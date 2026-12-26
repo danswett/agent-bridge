@@ -30,7 +30,7 @@ public class RelayMessageAdmissionTests
         var app = RelayApp.Build([], o =>
         {
             o.TokenKey = Convert.ToBase64String(new byte[32]);
-            o.Messages.Enabled = true; o.Messages.Store = store;
+            o.Messages.Enabled = true; o.Messages.Store = store; MessagePolicy.Set(o.Messages);
         }, b => b.Logging.ClearProviders());
         var roster = app.Services.GetRequiredService<DeviceRoster>();
         await roster.AppendAsync("7", new[] { "G", "H", "T" }.Select(l => World.Entry(l).Canonical()).ToArray());

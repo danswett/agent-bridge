@@ -138,7 +138,8 @@ public sealed class RecoveryReportStore : IFeedbackBundleSource
                 var idText = root.GetProperty("bundleId").GetString();
                 var id = BlobFormat.FromBase64Url(idText);
                 if (id is not { Length: 16 } || BlobFormat.Base64Url(id) != idText) { throw new JsonException(); }
-                entries.Add((file, RecoveryFeedback.Restore(buffer[..count], id, root.GetProperty("createdAt").GetDateTimeOffset())));
+                entries.Add((file, RecoveryFeedback.Restore(buffer[..count], id, root.GetProperty("createdAt").GetDateTimeOffset(),
+                    frames: root.GetProperty("recovery").TryGetProperty("Frames", out _))));
             }
             catch (Exception e) when (StorageError(e)) { Signal(RecoveryCustodyOutcome.Unavailable); if (capturing) { throw; } }
             catch (Exception e) when (e is JsonException or InvalidOperationException)

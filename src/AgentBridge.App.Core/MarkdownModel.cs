@@ -71,7 +71,58 @@ public static class MarkdownModel
     public static IReadOnlyList<MdBlock> Parse(string? markdown)
     {
         if (string.IsNullOrEmpty(markdown)) { return []; }
-        return TryRead(markdown, Blocks, out var blocks) ? blocks : [Literal(markdown)];
+        return TryRead(markdown, doc => Blocks(doc), out var blocks) ? blocks : [Literal(markdown)];
+    }
+
+    // A reply read again as it streams in (#7703 P8): text appended below cannot change a top-level
+    // block that another has followed (CommonMark has closed it), so those blocks are kept and only the
+    // text from the one before the last on is read again. That block is read again too, and must read
+    // as it did, since how its first line reads can turn on the block before it (Markdig takes `1)`
+    // after a paragraph as text). A link reference definition reaches back to any earlier link, so
+    // text with one is read whole, as is text that is not the last read with more after it. The
+    // same blocks as Parse, either way.
+    public sealed class Growing
+    {
+        string text = "";
+        IReadOnlyList<MdBlock> blocks = [];
+        // Where the text read again starts (-1: read it all), the blocks drawn from there, and the
+        // kind and length of the block it starts with, to be read as before (none at the start).
+        Tail tail = new([], -1, 0, null);
+
+        sealed record Tail(List<MdBlock> Blocks, int At, int Count, (Type Kind, int Length)? First);
+
+        public IReadOnlyList<MdBlock> Read(string? markdown)
+        {
+            markdown ??= "";
+            if (markdown == text) { return blocks; }
+            var at = tail.At;
+            if (at >= 0 && markdown.StartsWith(text, StringComparison.Ordinal) && !markdown.Contains("]:", StringComparison.Ordinal)
+                && Bounded(markdown) && TryRead(markdown[at..], Top(markdown[at..], tail.First), out var next) && next is not null)
+            {
+                blocks = [.. blocks.Take(blocks.Count - tail.Count), .. next.Blocks];
+                tail = next with { At = at + next.At };
+            }
+            else if (markdown.Length > 0 && TryRead(markdown, Top(markdown, null), out var whole) && whole is not null)
+            {
+                blocks = whole.Blocks;
+                tail = whole;
+            }
+            else { blocks = markdown.Length == 0 ? [] : [Literal(markdown)]; tail = new([], -1, 0, null); }
+            text = markdown;
+            return blocks;
+        }
+
+        // Null when the first block does not read as expected.
+        static Func<MarkdownDocument, Tail?> Top(string source, (Type Kind, int Length)? expected) => doc =>
+        {
+            if (expected is { } e && (doc.Count == 0 || doc[0].GetType() != e.Kind || doc[0].Span.Length != e.Length)) { return null; }
+            var starts = new List<int>();
+            var list = Blocks(doc, starts);
+            if (doc.Count < 2) { return new(list, 0, list.Count, null); }
+            var from = doc[^2];
+            var at = Math.Clamp(from.Span.Start, 0, source.Length);
+            return new(list, at == 0 ? 0 : source.LastIndexOfAny(['\n', '\r'], at - 1) + 1, list.Count - starts[^2], (from.GetType(), from.Span.Length));
+        };
     }
 
     // Where a message's prose starts, as this parser reads it: the source line (0-based) of its first
@@ -264,11 +315,13 @@ public static class MarkdownModel
         return false;
     }
 
-    static List<MdBlock> Blocks(ContainerBlock container)
+    // starts: where each of the container's own blocks begins in the list, for Growing.
+    static List<MdBlock> Blocks(ContainerBlock container, List<int>? starts = null)
     {
         var list = new List<MdBlock>();
         foreach (var block in container)
         {
+            starts?.Add(list.Count);
             switch (block)
             {
                 case HeadingBlock h:

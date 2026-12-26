@@ -32,6 +32,7 @@
         private var openTimeout: Task<Void, Never>?
         private var pending: [Int: CheckedContinuation<BridgeEnvelope, any Error>] = [:]
         private var timeouts: [Int: Task<Void, Never>] = [:]
+        private var expired = ExpiredRequests()
         private var usedIDs: Set<Int> = []
         private var messages: AsyncThrowingStream<BridgeEnvelope, any Error>.Continuation?
         private var buffer = Data()
@@ -92,9 +93,9 @@
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     pending[request.id] = continuation
-                    timeouts[request.id] = Task { [weak self] in
+                    timeouts[request.id] = Task { [weak self, id = request.id] in
                         do { try await Task.sleep(for: timeout) } catch { return }
-                        await self?.finish(Failure.timeout, generation: token)
+                        await self?.expire(id, generation: token)
                     }
                     connection.send(content: frame, completion: .contentProcessed { [weak self] error in
                         if error != nil {
@@ -110,6 +111,13 @@
                 // channel prevents an ambiguous snapshot boundary from leaking through.
                 Task { await self.finish(CancellationError(), generation: token) }
             }
+        }
+
+        private func expire(_ id: Int, generation token: UUID) {
+            guard token == generation, let request = pending.removeValue(forKey: id) else { return }
+            timeouts.removeValue(forKey: id)
+            expired.record(id)
+            request.resume(throwing: Failure.timeout)
         }
 
         public func disconnect() {
@@ -168,8 +176,9 @@
                     let isResponse = envelope.re != nil && envelope.ok != nil && envelope.ev == nil
                     let isEvent = envelope.ev != nil && envelope.seq != nil && envelope.re == nil
                     guard isResponse || isEvent else { throw Failure.invalidMessage }
-                    if isResponse, pending[envelope.re!] == nil {
-                        throw Failure.invalidMessage
+                    if let id = envelope.re, pending[id] == nil {
+                        guard expired.consume(id) else { throw Failure.invalidMessage }
+                        continue
                     }
                     if case .dropped = messages?.yield(envelope) {
                         throw Failure.eventOverflow
@@ -207,6 +216,7 @@
                 continuation.resume(throwing: error)
             }
             pending.removeAll()
+            expired = ExpiredRequests()
             usedIDs.removeAll()
             messages?.finish(throwing: error)
             messages = nil

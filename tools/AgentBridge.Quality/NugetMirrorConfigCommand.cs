@@ -28,9 +28,13 @@ static class NugetMirrorConfigCommand
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
 #endif
 
+    // A refusal names one of these fixed reasons and nothing else: source text and file names can carry secrets.
+    sealed class Refusal(string reason) : ArgumentException(reason) { public string Reason { get; } = reason; }
+
     internal static int Run(IReadOnlyList<string> args, TextWriter output, TextReader? input = null,
         Func<string, string?>? environment = null)
     {
+        var stage = "options";
         try
         {
             if (args.Count == 1 && args[0] is "--help" or "-h")
@@ -46,23 +50,28 @@ static class NugetMirrorConfigCommand
                     i + 1 == args.Count || string.IsNullOrWhiteSpace(args[i + 1]) ||
                     args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !options.TryAdd(name, args[++i]))
-                    throw new ArgumentException();
+                    throw new Refusal("options");
             }
             if (!options.TryGetValue("--out", out var path))
-                throw new ArgumentException();
+                throw new Refusal("options");
             var mode = options.GetValueOrDefault("--mode") ?? "generic";
             if (mode is not ("generic" or "ab-ci"))
-                throw new ArgumentException();
+                throw new Refusal("options");
             var fromEnvironment = options.TryGetValue("--source-env", out var variable);
             if (fromEnvironment && (variable != "AGENT_BRIDGE_NUGET_SOURCE" || options.ContainsKey("--source-file")))
-                throw new ArgumentException();
+                throw new Refusal("options");
+            stage = "input-unreadable";
             Func<string, string?> readEnvironment = environment ?? Environment.GetEnvironmentVariable;
             var source = fromEnvironment ? readEnvironment(variable!) ?? ""
                 : options.TryGetValue("--source-file", out var file) ? File.ReadAllText(file)
                 : (input ?? Console.In).ReadToEnd();
+            // A runner without the variable (or an empty one) is the usual cause on a self-hosted runner: its .env lacks it.
+            if (string.IsNullOrWhiteSpace(source))
+                throw new Refusal(fromEnvironment ? "source-unset" : "source-empty");
+            stage = "source-invalid";
             XmlConvert.VerifyXmlChars(source);
             if (!Uri.TryCreate(source, UriKind.Absolute, out var uri))
-                throw new ArgumentException();
+                throw new Refusal("source-invalid");
             if (mode == "ab-ci")
             {
                 // Uri normalizes away :443; the original authority must also match exactly.
@@ -74,7 +83,7 @@ static class NugetMirrorConfigCommand
                     !uri.Host.Equals(Host, StringComparison.OrdinalIgnoreCase) ||
                     uri.UserInfo.Length != 0 || !uri.Authority.Equals(uri.Host, StringComparison.OrdinalIgnoreCase) ||
                     uri.Query.Length != 0 || uri.Fragment.Length != 0)
-                    throw new ArgumentException();
+                    throw new Refusal("source-not-pinned-mirror");
                 source = uri.AbsoluteUri;
             }
             var root = new XElement("configuration");
@@ -88,7 +97,10 @@ static class NugetMirrorConfigCommand
                         new XAttribute("name", "nuget.org"), new XAttribute("serviceIndex", "https://api.nuget.org/v3/index.json"),
                         Certificates.Select(c => new XElement("certificate", new XAttribute("fingerprint", c),
                             new XAttribute("hashAlgorithm", "SHA256"), new XAttribute("allowUntrustedRoot", "false"))))));
+            stage = "output-unwritable";
             var fullPath = Path.GetFullPath(path);
+            if (File.Exists(fullPath))
+                throw new Refusal("output-exists");
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
             using (var stream = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (var writer = XmlWriter.Create(stream, new XmlWriterSettings { Indent = true, Encoding = new UTF8Encoding(false) }))
@@ -98,8 +110,8 @@ static class NugetMirrorConfigCommand
         }
         catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException or XmlException or NotSupportedException)
         {
-            // Exception messages can contain source text or secret-bearing file names.
-            output.WriteLine("nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.");
+            // Exception messages can contain source text or secret-bearing file names: only a fixed reason is named.
+            output.WriteLine($"nuget-mirror-config: refused ({(e is Refusal r ? r.Reason : stage)}); nothing written.");
             return 2;
         }
     }

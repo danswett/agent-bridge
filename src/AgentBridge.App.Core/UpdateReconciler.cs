@@ -13,9 +13,12 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     readonly string root = Path.GetFullPath(root);
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly Func<int, long, bool> running = running ?? UpdateObserver.Running;
+    // Clearing an intent needs its helper proven gone: a process that cannot be inspected may still run.
+    readonly Func<int, long, bool> helperMayRun = running ?? WriterIntent.Alive;
 
-    // What it found or did: idle, owner-live, published, pointer-changed, no-handoff, mismatch, aborted (abort intent now
-    // durable) or unreadable. Everything but aborted changes nothing; the caller holds and re-probes.
+    // What it found or did: idle, intent-cleared (a lone writer intent whose helper exited), owner-live, published,
+    // pointer-changed, no-handoff, mismatch, aborted (abort intent now durable) or unreadable. Everything but aborted and
+    // intent-cleared changes nothing; the caller holds and re-probes.
     public string Reconcile(WriterIntent.PackageLock held)
     {
         Held(held);
@@ -32,7 +35,15 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
         { return "unreadable"; }
-        if (handoff is null && transaction is null) { return "idle"; }
+        if (handoff is null && transaction is null)
+        {
+            // No handoff began, so an intent whose helper provably exited goes (no-handoff reconciliation): a switch
+            // closed while its helper still ran leaves one, and it would refuse every later update (#7824).
+            var intents = new WriterIntent(root, time);
+            try { if (intents.Read() is { } lone && intents.Clear(held, lone, helperMayRun) is null) { return "intent-cleared"; } }
+            catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { }
+            return "idle";
+        }
         if (transaction is not null && pointer == transaction.Generation) { return "published"; }
         // Only a handoff that is this transaction's own speaks for it; without one nonpublication is not provable.
         if (handoff is null) { return "no-handoff"; }
@@ -90,13 +101,44 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
 
         if (transaction is not null && transactions.Clear(held, transaction) is { } kept) { return kept; }
         if (handoffs.Clear(held, handoff, abortAcknowledged: true) is { } stays) { return stays; }
+        return ClearIntent(held, acknowledgment.Transaction, acknowledgment.Generation, alive);
+    }
+
+    // After a commit (phase-matching health) or a completed recovery, under the lock (#7824): this switch's custody goes
+    // in the order each clear needs. The baseline handoff goes first, while its transaction record still stands as the
+    // takeover. Then the record, and then, once its helper has provably exited, the writer intent. A crash between them
+    // leaves the rest for the next pass (Reconcile clears a lone exited intent). cleared, cleared-intent-held (helper not
+    // yet proven gone), or why the record stayed.
+    public string Close(WriterIntent.PackageLock held, UpdateTransaction.Record expected, Func<int, long, bool>? alive = null)
+    {
+        Held(held);
+        if (UpdateTransaction.Refusal(expected) is { } refused) { return refused; }
+        var transactions = new UpdateTransaction(root, time);
+        var handoffs = new BaselineHandoff(root, time);
+        BaselineHandoff.Record? handoff;
+        try
+        {
+            if (transactions.Read() is not { } now) { return "no-transaction"; }
+            if (now != expected) { return "transaction-changed"; }
+            handoff = handoffs.Read();
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "unreadable"; }
+        if (handoff is not null && handoff.Transaction == expected.Transaction && handoff.Generation == expected.Generation
+            && handoffs.Clear(held, handoff) is { } stays) { return stays; }
+        if (transactions.Clear(held, expected) is { } kept) { return kept; }
+        return ClearIntent(held, expected.Transaction, expected.Generation, alive);
+    }
+
+    // The writer intent for this transaction and generation, once its helper has provably exited and no custody remains.
+    string ClearIntent(WriterIntent.PackageLock held, string transaction, long generation, Func<int, long, bool>? alive)
+    {
         var intents = new WriterIntent(root, time);
         WriterIntent.Record? intent;
         try { intent = intents.Read(); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
         { return "cleared-intent-held"; }
-        if (intent is null || intent.Transaction != acknowledgment.Transaction || intent.Generation != acknowledgment.Generation)
-        { return "cleared"; }
+        if (intent is null || intent.Transaction != transaction || intent.Generation != generation) { return "cleared"; }
         return intents.Clear(held, intent, alive) is null ? "cleared" : "cleared-intent-held";
     }
 
@@ -134,8 +176,40 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         { return "stale-failure"; }
         if (failed is null && time.GetUtcNow() < transaction.UpdateDeadline - rollbackReserve) { return "health-pending"; }
         if (transaction.Generation == long.MaxValue) { return "generation-exhausted"; }
-        transactions.Advance(held, transaction,
-            transaction with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = transaction.Generation + 1 });
+        // The whole update deadline gone before recovery could begin (sleep, power loss, a reboot; #7824): recovery
+        // gets its reserve from now rather than none, and without failure evidence the candidate was never judged.
+        var now = time.GetUtcNow();
+        var late = now >= transaction.UpdateDeadline;
+        transactions.Advance(held, transaction, transaction with
+        {
+            Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = transaction.Generation + 1,
+            RecoveryDeadline = late ? now + rollbackReserve : null, Interrupted = late && failed is null,
+        });
+        return "recovering";
+    }
+
+    // Failed recovery is not the end (section 5 step 7, "Re-probe on startup, owner retry and bounded backoff"; #7824):
+    // under the lock, it returns to recovering at the step it reached, with the reserve again from now, and
+    // ContinueRecovery resumes it. The app stays pinned to the last-healthy slot meanwhile. recovering, or why not
+    // (idle, not-failed-recovery, unreadable).
+    public string RetryRecovery(WriterIntent.PackageLock held, TimeSpan rollbackReserve)
+    {
+        Held(held);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(rollbackReserve, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rollbackReserve, WriterIntent.UpdateBudget);
+        var transactions = new UpdateTransaction(root, time);
+        UpdateTransaction.Record? transaction;
+        try { transaction = transactions.Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "unreadable"; }
+        if (transaction is null) { return "idle"; }
+        if (transaction.Phase != UpdateTransaction.Phase.FailedRecovery) { return "not-failed-recovery"; }
+        var now = time.GetUtcNow();
+        var after = UpdateTransaction.Deadline(transaction);
+        transactions.Advance(held, transaction, transaction with
+        {
+            Phase = UpdateTransaction.Phase.Recovering, Reason = null, RecoveryDeadline = (now > after ? now : after) + rollbackReserve,
+        });
         return "recovering";
     }
 
@@ -146,8 +220,9 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
 
     // Recovery's steps, resumed from the journal under the lock (section 5 step 7): stop the failed pair, publish the
     // previous slot at the rollback generation, start the previous pair, account the failure once. Each completed step is
-    // journaled before the next; a step not yet proven stops here and is retried. Past the inherited update deadline the
-    // record becomes terminal failed recovery. A first switch from legacy rolls back by restoring the legacy layout (no
+    // journaled before the next; a step not yet proven stops here and is retried. Past its deadline (the inherited update
+    // deadline, or the recovery deadline of a late or retried recovery) the record becomes failed recovery, which
+    // RetryRecovery resumes. An interrupted switch's failure is never charged to the release. A first switch from legacy rolls back by restoring the legacy layout (no
     // pointer, a durable generation high-water mark). recovered (every step done), step-pending, failed-recovery, or why
     // nothing changed.
     public string ContinueRecovery(WriterIntent.PackageLock held, RecoveryActions actions)
@@ -165,10 +240,11 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         if (record.Phase == UpdateTransaction.Phase.FailedRecovery) { return "failed-recovery"; }
         if (record.Phase != UpdateTransaction.Phase.Recovering) { return "not-recovering"; }
         var accounted = false;
+        var deadline = UpdateTransaction.Deadline(record);
         string Fail()
         {
             // Account once (keyed by generation, so a replay is a no-op), then persist terminal failure.
-            if (!accounted) { actions.Account(record); }
+            if (!accounted && !record.Interrupted) { actions.Account(record); }
             transactions.Advance(held, record, record with { Phase = UpdateTransaction.Phase.FailedRecovery, Reason = "recovery-deadline-passed" });
             return "failed-recovery";
         }
@@ -189,7 +265,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
             var published = UpdateTransaction.Done(record, UpdateTransaction.RecoveryStep.RollbackPublished);
             if (generation != record.RecoveryGeneration && (published || generation != record.Generation))
             { return generation > record.RecoveryGeneration ? "superseded" : "pointer-changed"; }
-            if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
+            if (time.GetUtcNow() >= deadline) { return Fail(); }
             var step = (UpdateTransaction.RecoveryStep)(record.RecoverySteps + 1);
             bool done;
             var pending = "step-pending";
@@ -215,24 +291,24 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
                         else { done = true; }
                         break;
                     case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
-                    default: actions.Account(record); accounted = done = true; break;
+                    default: if (!record.Interrupted) { actions.Account(record); } accounted = done = true; break;
                 }
             }
-            catch when (time.GetUtcNow() >= record.UpdateDeadline)
+            catch when (time.GetUtcNow() >= deadline)
             {
                 // A step that failed after spending the budget still ends in the durable terminal state.
                 Fail();
                 throw;
             }
             // A step that spent the budget, done or not, ends in the terminal state rather than being journaled.
-            if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
+            if (time.GetUtcNow() >= deadline) { return Fail(); }
             if (!done) { return pending; }
             var next = record with { RecoverySteps = (int)step };
             transactions.Advance(held, record, next);
             record = next;
         }
         // The last journal write can itself cross the deadline: this pass then ends terminal, not recovered.
-        if (accounted && time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
+        if (accounted && time.GetUtcNow() >= deadline) { return Fail(); }
         return "recovered";
     }
 

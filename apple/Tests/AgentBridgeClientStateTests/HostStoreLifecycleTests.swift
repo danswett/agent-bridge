@@ -11,6 +11,8 @@ private actor LifecycleHost {
     let messages = AsyncThrowingStream<BridgeEnvelope, any Error>.makeStream()
     private(set) var requests: [BridgeRequest] = []
     private(set) var closeCount = 0
+    private var paused = false
+    private var silent: Set<String> = []
     private var sequence = 0
     private var revision = 1
     private var heldReply: CheckedContinuation<Void, Never>?
@@ -54,8 +56,27 @@ private actor LifecycleHost {
         }
     }
 
+    func missNext(_ operation: String) {
+        silent.insert(operation)
+    }
+
+    func pauseSnapshot() {
+        paused = true
+    }
+
+    func emitSnapshotEvent(_ name: String, data: [String: JSONValue] = [:]) throws {
+        sequence += 1
+        try messages.continuation.yield(envelope(["ev": .string(name), "seq": .number(Double(sequence)), "data": .object(data)]))
+        // A wire-order marker confirms the preceding event reached the store.
+        revision += 1
+        try reportEvent("usage.update", revision: revision)
+    }
+
     private func send(_ request: BridgeRequest, timeout _: Duration) async throws -> BridgeEnvelope {
         requests.append(request)
+        if silent.remove(request.op) != nil {
+            throw RelayError.timeout
+        }
         let result: JSONValue
         switch request.op {
         case "hello":
@@ -80,7 +101,7 @@ private actor LifecycleHost {
             // The stream can advance before the awaiting caller is scheduled again.
             await withCheckedContinuation { heldUsage = $0 }
         }
-        if request.op == "sessions.subscribe" {
+        if request.op == "sessions.subscribe", !paused {
             sequence += 1
             try messages.continuation.yield(envelope(["ev": .string("session.upsert"), "seq": .number(Double(sequence)), "data": .object([
                 "id": .string("s1"), "title": .string("Revision \(revision)"), "agent": .string("codex"), "status": .string("idle"),
@@ -88,7 +109,7 @@ private actor LifecycleHost {
             sequence += 1
             try messages.continuation.yield(envelope(["ev": .string("sessions.synced"), "seq": .number(Double(sequence)), "data": .object([:])]))
         }
-        if request.op == "update.subscribe" {
+        if request.op == "update.subscribe", !paused {
             // This marker follows both report responses in the shared stream. Seeing it
             // in HostStore proves those envelopes were consumed, regardless of scheduling.
             sequence += 1
@@ -249,4 +270,126 @@ private actor DeferredProvider {
     await fixture.releaseUsage()
     await refreshing.value
     #expect(host.usage?["revision"] == .number(2))
+}
+
+@MainActor @Test(.timeLimit(.minutes(1))) func missedRefreshRecoversButConsecutiveTimeoutsCloseASilentHost() async throws {
+    let fixture = LifecycleHost(instance: "run")
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    let ticks = AsyncStream<Void>.makeStream()
+    var waits = 0
+    host.sleep = { duration in
+        guard duration == .seconds(10) else { return try await Task.sleep(for: duration) }
+        waits += 1
+        for await _ in ticks.stream { return }
+    }
+    defer { host.stop(); ticks.continuation.finish() }
+    host.start()
+    try await awaitLifecycle { host.isLive && waits == 1 }
+    let connection = host.connectionID
+    for (index, missed) in [true, false, true].enumerated() {
+        if missed { await fixture.missNext("hello") }
+        ticks.continuation.yield(())
+        try await awaitLifecycle { waits == index + 2 }
+        #expect(host.isLive)
+        #expect(host.connectionID == connection)
+        #expect(await fixture.closeCount == 0)
+    }
+    await fixture.missNext("hello")
+    ticks.continuation.yield(())
+    try await awaitLifecycle { await fixture.closeCount > 0 }
+}
+
+@MainActor @Test(arguments: ["hello", "sessions.subscribe"])
+func requiredHandshakeTimeoutNeverOffersAWorkingSession(operation: String) async throws {
+    let fixture = LifecycleHost(instance: "run")
+    await fixture.missNext(operation)
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitLifecycle { await fixture.closeCount > 0 }
+    #expect(!host.isLive)
+    #expect(host.sessions.isEmpty)
+    #expect(await fixture.count("usage.subscribe") == 0)
+}
+
+@MainActor @Test func optionalReportTimeoutDoesNotLoseTheSessionFeed() async throws {
+    let fixture = LifecycleHost(instance: "run")
+    await fixture.missNext("usage.subscribe")
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitReportBarrier(host, revision: 1)
+    #expect(host.usage == nil)
+    #expect(host.update?["revision"] == .number(1))
+    #expect(await fixture.closeCount == 0)
+}
+
+@MainActor @Test(.timeLimit(.minutes(1)), arguments: ["empty", "partial", "complete"])
+func snapshotDeadlineTracksOnlyNewRowsAndStillDetectsAStall(snapshot: String) async throws {
+    let fixture = LifecycleHost(instance: "run")
+    await fixture.pauseSnapshot()
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    var instant = ContinuousClock.now
+    var waits: [Duration] = []
+    let ticks = AsyncStream<Void>.makeStream()
+    host.now = { instant }
+    host.sleep = { interval in
+        guard interval != .seconds(10) else { return try await Task.sleep(for: interval) }
+        waits.append(interval)
+        for await _ in ticks.stream { return }
+    }
+    defer { host.stop(); ticks.continuation.finish() }
+    host.start()
+    try await awaitLifecycle { waits == [.seconds(15)] }
+    if snapshot == "empty" {
+        instant += .seconds(15)
+        ticks.continuation.yield(())
+        try await awaitLifecycle { await fixture.closeCount > 0 }
+        #expect(!host.isLive)
+        return
+    }
+    instant += .seconds(12)
+    try await fixture.emitSnapshotEvent("session.upsert", data: ["id": .string("row")])
+    try await awaitLifecycle { host.usage?["revision"] == .number(2) }
+    instant += .seconds(4)
+    ticks.continuation.yield(())
+    try await awaitLifecycle { waits.count == 2 }
+    #expect(waits.last == .seconds(11))
+    #expect(!host.isLive)
+    #expect(await fixture.closeCount == 0)
+
+    instant += .seconds(9)
+    try await fixture.emitSnapshotEvent("session.upsert", data: ["id": .string("row")])
+    try await fixture.emitSnapshotEvent("session.upsert")
+    try await fixture.emitSnapshotEvent("future.event")
+    try await awaitLifecycle { host.usage?["revision"] == .number(5) }
+    if snapshot == "complete" {
+        try await fixture.emitSnapshotEvent("sessions.synced")
+        try await awaitLifecycle { host.isLive }
+        #expect(host.sessions.map(\.id) == ["row"])
+        #expect(await fixture.closeCount == 0)
+    } else {
+        instant += .seconds(2)
+        ticks.continuation.yield(())
+        try await awaitLifecycle { await fixture.closeCount > 0 }
+        #expect(!host.isLive)
+        #expect(host.sessions.isEmpty)
+    }
+}
+
+@MainActor @Test(arguments: ["usage", "update"])
+func sequenceGapDoesNotRestoreStaleReportsAfterATimeout(report: String) async throws {
+    let fixture = LifecycleHost(instance: "run", reportEvents: true)
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitReportBarrier(host, revision: 1)
+    await fixture.missNext(report + ".subscribe")
+    try await fixture.skipEvent()
+    try await awaitLifecycle {
+        let other = report == "usage" ? host.update : host.usage
+        return host.isLive && host.sessions.first?.title == "Revision 2" && other?["revision"] == .number(2)
+    }
+    #expect((report == "usage" ? host.usage : host.update) == nil)
+    #expect(await fixture.closeCount == 0)
 }

@@ -304,12 +304,36 @@ public static class Worktrees
         if (AdminFolder(worktree) is { } admin && File.Exists(Path.Combine(admin, "locked"))) { return (null, null); }
         var token = ReservationPrefix + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         var locked = Git.Run(worktree, ["worktree", "lock", "--reason", token, worktree]);
+        if (locked.Ok) { reservations[token] = 0; }
         return locked.Ok ? (token, null) : (null, $"Cannot protect the worktree while its session starts: {locked.Said}");
+    }
+
+    // #7790: the launches this host process is still starting. A launch's lock is released by the follower that holds its
+    // token in memory, so a host restarted or updated mid-follow left the lock for good: the tree was then retained forever,
+    // still counted, and about ten of them refused every isolated launch in the repository until a person ran
+    // `git worktree unlock`. A launch lock that is none of these and is older than any follow can last was left by an
+    // earlier host, and the reclaimer lets it go; every other protection (a live session, uncommitted or ignored files, a
+    // branch, commits ahead, age) still decides whether the tree is removed.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> reservations = new(StringComparer.Ordinal);
+    // Longer than the longest follow (a folder-trust question, 30 minutes), as LaunchProvenance.FleetReservationLifetime is, so
+    // another profile's host starting a launch in the same repository still holds its own lock.
+    internal static readonly TimeSpan ReservationOutlived = TimeSpan.FromMinutes(40);
+
+    static bool LeftByAnEarlierHost(string lockFile, Func<DateTimeOffset> now)
+    {
+        try
+        {
+            var reason = File.ReadAllText(lockFile).Trim();
+            return reason.StartsWith(ReservationPrefix, StringComparison.Ordinal) && !reservations.ContainsKey(reason)
+                && now().UtcDateTime - File.GetLastWriteTimeUtc(lockFile) >= ReservationOutlived;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     // Unlocks it, only if the lock is still exactly this launch's.
     public static bool Release(string worktree, string token)
     {
+        reservations.TryRemove(token, out _);
         if (!token.StartsWith(ReservationPrefix, StringComparison.Ordinal) || AdminFolder(worktree) is not { } admin) { return false; }
         string reason;
         try { reason = File.ReadAllText(Path.Combine(admin, "locked")).Trim(); }
@@ -385,7 +409,9 @@ public static class Worktrees
         if (usage.InUse(worktree)) { return "a live session is working in it"; }
         if (CommonDir(worktree) is not { } own || !Folders.Same(own, common)) { return "which repository it belongs to is uncertain"; }
         if (AdminFolder(worktree) is not { } admin) { return "its git administration folder cannot be found"; }
-        if (File.Exists(Path.Combine(admin, "locked"))) { return "it is locked (a launch still starting, or someone's lock)"; }
+        var lockFile = Path.Combine(admin, "locked");
+        if (File.Exists(lockFile) && !(LeftByAnEarlierHost(lockFile, now) && Git.Run(worktree, ["worktree", "unlock", worktree]).Ok))
+        { return "it is locked (a launch still starting, or someone's lock)"; }
         return Unfinished(worktree, baseRef, idleHours, now);
     }
 

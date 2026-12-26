@@ -155,15 +155,14 @@ public sealed class InjectorArchitectureTests
     [Fact]
     public void Stop_cannot_replace_its_fixed_exit_keys_with_message_text()
     {
-        // Stop currently submits a fixed /exit command, not a message body or caller-supplied plan.
+        // Stop and its exit to headless submit a fixed /exit command, not a message body or caller-supplied plan.
         var exit = (KeyPlan)typeof(StopService).GetField("ExitKeys", Declared)!.GetValue(null)!;
         var send = Assert.Single(exit.Sends);
         Assert.Equal("/exit", send.Text);
         Assert.Equal(SubmitKey.Enter, send.Submit);
         var calls = TypesWithin(typeof(StopService)).SelectMany(InjectionCalls).ToArray();
-        Assert.Single(calls);
-        Assert.Equal("EndProcessAsync", calls[0].Method);
-        Assert.Equal(PlanInjection, calls[0].Target);
+        Assert.Equal(StopExits, calls.Select(call => call.Method).Order());
+        Assert.All(calls, call => Assert.Equal(PlanInjection, call.Target));
         Assert.Empty(PlanSources(TypesWithin(typeof(StopService))));
     }
 
@@ -209,7 +208,8 @@ public sealed class InjectorArchitectureTests
                             !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name == "ExitKeys" ||
                             field.FieldType == typeof(KeyPlan) && field.DeclaringType!.Name.StartsWith('<'),
                         MethodBase planMember when planMember.DeclaringType == typeof(KeyPlan) =>
-                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or nameof(KeyPlan.Pinned) ||
+                            // Proceed and Final are fences (the exit to headless re-checks its screen at the key); neither can change a send.
+                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or "set_Final" or nameof(KeyPlan.Pinned) ||
                             // The fence re-asks ownership inside the typing slot: it chains onto the plan's own fences, never its sends.
                             method.DeclaringType == typeof(InboxOwnedConsoleFence) && method.Name == nameof(IConsoleInjector.InjectAsync) &&
                                 planMember.Name is "<Clone>$" or "get_Proceed" or "set_Proceed" or "get_Final" or "set_Final",
@@ -226,6 +226,8 @@ public sealed class InjectorArchitectureTests
             }
     }
 
+    static readonly string[] StopExits = ["EndProcessAsync", "ExitToHeadlessAsync"];
+
     static bool LegacyOwner(Call call, string caller) =>
         call.Owner.Assembly == typeof(IConsoleInjector).Assembly && call.Owner.FullName == caller;
 
@@ -238,7 +240,7 @@ public sealed class InjectorArchitectureTests
                 call.Owner.FullName == "AgentBridge.Host.Delivery.CopilotDoorbellComposer") { continue; }
             if (call.Target == PlanInjection &&
                 (Wrappers.Contains(call.Owner) && call.Method == nameof(IConsoleInjector.InjectAsync) ||
-                 call.Owner == typeof(StopService) && call.Method == "EndProcessAsync")) { continue; }
+                 call.Owner == typeof(StopService) && StopExits.Contains(call.Method))) { continue; }
             yield return call.ToString();
         }
     }

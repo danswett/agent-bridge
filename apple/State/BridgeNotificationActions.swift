@@ -119,6 +119,7 @@ struct BridgeNoticeActionRegistry {
 @MainActor
 enum BridgeNotificationDelivery {
     static func perform(_ request: BridgeNoticeActionRequest, host: HostStore, scope: String,
+                        onInterruptedRead: @MainActor () -> Void = {},
                         isCurrentContext: @MainActor () -> Bool) async -> String
     {
         let notSent = "Not sent. Review the current session before sending."
@@ -129,21 +130,33 @@ enum BridgeNotificationDelivery {
               let current = host.sessions.first(where: { $0.id == request.notice.sessionID }) else { return notSent }
         do {
             _ = try BridgeNotificationActions.operation(request, current: current, scope: scope, capabilities: host.capabilities, isLive: host.isLive)
-            let raw = try await host.call("session.get", data: ["id": .string(request.notice.sessionID)], onlyOn: connection)
-            guard isCurrentContext(), host.connectionID == connection, host.isLive, host.readOnlyReason == nil,
+            // Losing the read is recoverable by hand. After perform starts, delivery
+            // might have succeeded even if the connection drops before the receipt.
+            guard let raw = try? await host.call("session.get", data: ["id": .string(request.notice.sessionID)], onlyOn: connection),
+                  host.connectionID == connection, host.isLive
+            else {
+                onInterruptedRead()
+                return "Not sent. Could not check the session. Review your response before sending it in the app."
+            }
+            guard isCurrentContext(), host.readOnlyReason == nil,
                   let fresh = BridgeSession(json: raw), let latest = host.sessions.first(where: { $0.id == request.notice.sessionID }),
                   host.attempts[slot]?.isSending != true, host.attempts[slot]?.uncertain != true else { return notSent }
             _ = try BridgeNotificationActions.operation(request, current: latest, scope: scope, capabilities: host.capabilities, isLive: host.isLive)
             let operation = try BridgeNotificationActions.operation(request, current: fresh, scope: scope, capabilities: host.capabilities, isLive: host.isLive)
+            guard !host.blockedByOtherAction(operation) else { return notSent }
             await host.perform(operation, slot: slot)
-            guard isCurrentContext(), let attempt = host.attempts[slot], attempt.operation.requestID == operation.requestID else { return notSent }
-            guard let outcome = attempt.result?["outcome"]?.string else { return "Delivery was not confirmed. Check the session before trying again." }
+            guard isCurrentContext(), let attempt = host.attempts[slot], attempt.operation.requestID == operation.requestID,
+                  let outcome = attempt.result?["outcome"]?.string
+            else {
+                return "Delivery was not confirmed. Check the session before trying again."
+            }
             // #967's words (#995): the conversation shows whether it went, never the machine (#696).
             let unconfirmed = operation.op == "session.reply"
                 ? "Sent, but not confirmed. Check the conversation before sending it again."
                 : "Sent, but not confirmed. Check the conversation."
             switch outcome {
             case "delivered": return "Delivered."
+            case "queued": return attempt.queuedReplyMessage ?? unconfirmed
             case "unconfirmed": return unconfirmed
             case "stale": return "Not sent. The question changed. Review the session."
             case "busy", "refused": return "Not sent. The machine did not accept this action. Review the session."

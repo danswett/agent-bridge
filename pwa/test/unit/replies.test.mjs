@@ -152,6 +152,56 @@ test('a reply shows how far the machine has got with it, where the machine says'
   conn.client.last().progress({ stage: 'typed', working: true });
   assert.equal(service.get('h1', 's1').stage, 'queued');
 });
+
+test('a queued reply is asked about again with the same request and words, one ask at a time, until the host says more', async () => {
+  const { conn, service, submit } = setup();
+  submit();
+  conn.client.last().resolve({ outcome: 'queued', reason: null });
+  await flush();
+  const asked = service.recheck('h1', 's1');
+  service.recheck('h1', 's1');
+  assert.equal(conn.client.calls.length, 2);
+  assert.deepEqual(conn.client.last().data, { id: 's1', request: 'r1', text: 'carry on' });
+  conn.client.last().resolve({ outcome: 'queued', reason: null });
+  assert.equal(await asked, false);
+  for (const settle of [(c) => c.resolve({ outcome: 'busy' }), (c) => c.reject(new HostError('session.reply', 'timed out'))]) {
+    const again = service.recheck('h1', 's1');
+    settle(conn.client.last());
+    assert.equal(await again, false);
+    assert.equal(service.get('h1', 's1').outcome, 'queued');
+  }
+  const last = service.recheck('h1', 's1');
+  conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  assert.equal(await last, true);
+  assert.equal(service.get('h1', 's1').outcome, 'delivered');
+  assert.equal(service.get('h1', 's1').request, 'r1');
+  const before = conn.client.calls.length;
+  await service.recheck('h1', 's1');
+  assert.equal(conn.client.calls.length, before, 'delivered is not asked about');
+});
+
+test('an inbox queued reply, one queued on a channel since gone, or one past an hour is never asked about again', async () => {
+  let now = 1_000;
+  const conn = { client: fakeClient(), hostId: 'h1' };
+  const service = new ReplyService({ current: () => ({ client: conn.client, hostId: 'h1' }), uuid: () => 'r1', now: () => now });
+  service.submit({ hostId: 'h1', sessionId: 's1', text: 'go' });
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  // Checked before awaiting: an ask that went out would never be answered here.
+  void service.recheck('h1', 's1');
+  assert.equal(conn.client.calls.length, 1);
+  service.submit({ hostId: 'h1', sessionId: 's2', text: 'go' });
+  conn.client.last().resolve({ outcome: 'queued', reason: null });
+  await flush();
+  const first = conn.client;
+  conn.client = fakeClient();
+  void service.recheck('h1', 's2');
+  assert.equal(conn.client.calls.length, 0);
+  conn.client = first;
+  now += 60 * 60 * 1000 + 1;
+  void service.recheck('h1', 's2');
+  assert.equal(first.calls.length, 2);
+});
 // ---- HostClient ----
 
 test('the client sends session.reply, waits longer for it than for anything else, and reads an unknown outcome as unconfirmed', async () => {
@@ -178,6 +228,23 @@ test('a queued host reply reaches the service without becoming unconfirmed or a 
   assert.equal(service.get('h1', 's1').state, 'done');
   assert.equal(service.get('h1', 's1').stage, null);
   assert.equal(service.get('h1', 's1').request, entry.request);
+  // Queued is not final (#7843 G20): a reconnect asks the host again about the same request, never a new one.
+  service.ready();
+  await flush();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].data.request, entry.request);
+});
+
+test('an inbox queued reply is final, so a reconnect does not ask about it again', async () => {
+  const sent = [];
+  const t = { send(m) { sent.push(m); return Promise.resolve(); }, close() {}, onmessage: null, onclose: null };
+  const client = new HostClient(t);
+  const service = new ReplyService({ current: () => ({ client, hostId: 'h1' }), uuid: () => REQUEST });
+  service.submit({ hostId: 'h1', sessionId: 's1', text: 'carry on' });
+  await flush();
+  t.onmessage({ re: sent[0].id, ok: true, result: { outcome: 'queued', reason: 'inbox:queued' } });
+  await flush();
+  assert.equal(service.get('h1', 's1').outcome, 'queued');
   service.ready();
   await flush();
   assert.equal(sent.length, 1);

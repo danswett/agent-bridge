@@ -128,7 +128,8 @@ public sealed class UsageSharingTests : IAsyncLifetime
         var channel = await OpenAsync(vm, desk.Device);
 
         var hello = Result(await channel.RequestAsync(Ops.Hello, new { })).Deserialize<HelloResult>(ProtocolJson.Options)!;
-        Assert.Equal([UsageProtocol.Capability, UsageProtocol.SharedCapability], hello.Capabilities);
+        // A pinned host also reads this host's load (read_machine_load, m232), so it is offered that too.
+        Assert.Equal([UsageProtocol.Capability, UsageProtocol.SharedCapability, Capabilities.Load], hello.Capabilities);
         Assert.Single(Report(await channel.RequestAsync(UsageProtocol.Get, new { })).Agents);
         foreach (var op in new[] { Ops.SessionsList, UsageProtocol.Subscribe })
         {

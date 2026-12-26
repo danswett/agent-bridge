@@ -9,11 +9,11 @@ namespace AgentBridge.Host;
 public static class LocalApi
 {
     // Management ops that only read.
-    static readonly HashSet<string> Reads = [HostOps.Status, HostOps.Subscribe];
+    static readonly HashSet<string> Reads = [HostOps.Status, HostOps.Subscribe, HostOps.RosterStats];
 
     // Session ops that act as the person.
     static readonly HashSet<string> Acts =
-        [Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard, LaunchProtocol.Launch];
+        [Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Pauses.Op, Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard, LaunchProtocol.Launch];
 
     // What an agent's hello offers: reading only.
     static readonly HashSet<string> AgentCapabilities = [Capabilities.SessionsRead, UsageProtocol.Capability];
@@ -22,17 +22,17 @@ public static class LocalApi
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
-        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null, KeeperSessionOp? keeperSession = null,
-        HostMeter? meter = null) =>
+        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null, KeeperSessionOp? keeperSession = null, KeeperAttentionOp? keeperAttention = null, KeeperQuestionOp? keeperQuestion = null,
+        HostMeter? meter = null, MachineLoadReads? loadReads = null, KeeperChannels? keeperTurns = null, TurnCancelOp? turnCancel = null, Func<JsonElement, object>? clearEnded = null) =>
                 Handler(sessions, control, callers, log, authorization, credentials,
-                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, meter);
+                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, keeperAttention, keeperQuestion, meter, loadReads, keeperTurns, turnCancel, clearEnded);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
         Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers,
-        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, HostMeter? meter) => async (channel, op, data) =>
+        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, KeeperAttentionOp? keeperAttention, KeeperQuestionOp? keeperQuestion, HostMeter? meter, MachineLoadReads? loadReads, KeeperChannels? keeperTurns, TurnCancelOp? turnCancel, Func<JsonElement, object>? clearEnded) => async (channel, op, data) =>
     {
         try
         {
@@ -76,6 +76,10 @@ public static class LocalApi
             if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any()) { throw new ArgumentException($"{op} takes {{}}"); }
             return meter?.Snapshot() ?? throw new InvalidOperationException($"refused: {op} isn't available on this host");
         }
+        // read_machine_load (owner, m232): a machine's load for any same-user pipe caller, agents included; another machine's only over
+        // the end-to-end channel (MachineLoadReads). A script credential is refused it above, as every op it was not given.
+        if (op == MachineLoadReads.Op)
+        { return loadReads is null ? throw new InvalidOperationException($"refused: {op} isn't available on this host") : await loadReads.ReadAsync(data); }
         if (op == FleetRoleLaunchSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
@@ -127,11 +131,20 @@ public static class LocalApi
             { throw Refuse(op, caller, "only the local app may read or change workspace fleet workers", log); }
             return control.WorkspaceFleetWorkers(data);
         }
-        if (op is SessionWindows.Show or SessionInput.Clear)
+        if (op is SessionWindows.Show or SessionInput.Clear or SessionHeadless.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
-            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.Of(channel) is not null)
-            { throw Refuse(op, caller, op == SessionInput.Clear ? "clearing an input box is for the person in the app" : "showing a session window is for the person in the app", log); }
+            // Convert to headless also from the person's own terminal (agent-bridge-host fleet headless), as session.stop is.
+            if (channel is not LocalChannel || credentials?.Of(channel) is not null
+                || !(caller.Kind == CallerKind.App || op == SessionHeadless.Op && caller.Kind == CallerKind.HostCli))
+            {
+                throw Refuse(op, caller, op switch
+                {
+                    SessionInput.Clear => "clearing an input box is for the person in the app",
+                    SessionHeadless.Op => "converting a session to headless is for the person in the app",
+                    _ => "showing a session window is for the person in the app",
+                }, log);
+            }
         }
         if (op == HostOps.WorkspaceAdd)
         {
@@ -166,6 +179,16 @@ public static class LocalApi
                     () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector())));
             if (sessions.FleetFlags is not { } flags || !person) { throw Refuse(op, caller, "person-only: only the person in the app or at the host command line may set the fleet flags", log); }
             return flags.Handle(data);
+        }
+        // #8568 item 4: clearing ended sessions' inbox rows is the person's, from their own terminal (agent-bridge-host inbox clear-ended),
+        // gated as fleet headless and session.stop: a local, uncredentialed host CLI that is not inside an agent. Not PersonInvocation, which
+        // needs a desktop-shell parent and so refuses the person's terminal; the CLI also refuses an agent and needs a typed confirmation.
+        if (op == HostInbox.ClearEndedOp)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (clearEnded is null || channel is not LocalChannel || credentials?.IsCredentialed(channel) == true || caller.Kind != CallerKind.HostCli)
+            { throw Refuse(op, caller, "person-only: clearing ended sessions' inbox rows is for the person at the host command line", log); }
+            return clearEnded(data);
         }
         // The person's inbox commands (#5868) take the same gate; `inbox` stays null until the mailbox is activated (#5865).
         if (op is "priority.issue" or "priority.revoke" or MailboxPersonCommands.Op)
@@ -282,6 +305,31 @@ public static class LocalApi
             {
                 if (keeperSession is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.session isn't available on this host"); }
                 return keeperSession.Handle(channel, data);
+            }
+            if (op == KeeperAttentionOp.Op)
+            {
+                if (keeperAttention is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.attention isn't available on this host"); }
+                return keeperAttention.Handle(channel, data);
+            }
+            if (op == KeeperQuestionOp.Op)
+            {
+                if (keeperQuestion is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.question isn't available on this host"); }
+                return keeperQuestion.Handle(channel, data);
+            }
+            if (op == AgentBridge.Inbox.Keeper.KeeperTurnReport.Op)
+            {
+                if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.turn isn't available on this host"); }
+                return keeperTurns.Report(channel, data, DateTimeOffset.UtcNow);
+            }
+            // The person's app, or a live lead session's own credential; never a worker, a script or the CLI.
+            if (op == TurnCancelOp.Op)
+            {
+                if (turnCancel is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: turn.cancel isn't available on this host"); }
+                var canceller = callers.Classify(channel, fresh: true);
+                if (canceller.Kind == CallerKind.App) { return turnCancel.Handle(null, data, DateTimeOffset.UtcNow); }
+                if (canceller.Kind == CallerKind.Agent && credentials?.Of(channel) is { Kind: "session" } lead && credentials.IsLive(lead) && sessions.IsLead(lead))
+                { return turnCancel.Handle(lead.Session, data, DateTimeOffset.UtcNow); }
+                throw Refuse(op, canceller, "cancelling another session's turn is for the person or a lead", log);
             }
             if (op == InboxReadOps.Register)
             { return InboxReadOps.HandleRegister(mailbox, channel, data, mailbox is null ? null : credentials?.Of(channel) is { Kind: "session" } held ? held.Session : null, log); }
@@ -445,9 +493,10 @@ public static class LocalApi
         if (Acts.Contains(op) && callers.Classify(channel, fresh: op == Ops.SessionReply) is { Kind: CallerKind.Agent } agent)
         {
             const string why = "answering, replying, ending and launching sessions are for the person, from the app or a phone";
-            if (op is LaunchProtocol.Launch or Ops.SessionStop && credentials?.Of(channel) is { } credential)
+            if (op is LaunchProtocol.Launch or Ops.SessionStop or Pauses.Op && credentials?.Of(channel) is { } credential)
             {
-                AuditRefusal(credentials, credential, op, data, audit, why, refusals);
+                // A pause is a stop to the audit log, as when it is taken (StopAudit).
+                AuditRefusal(credentials, credential, op == Pauses.Op ? Ops.SessionStop : op, data, audit, why, refusals);
             }
             throw Refuse(op, agent, why, log);
         }
@@ -472,7 +521,7 @@ public static class LocalApi
         // A whole past conversation of every session, words the person pasted into other sessions
         // included, is more than an agent reading the latest exchange needs, until agents have a
         // principal of their own (design §5.5, #45; docs/protocol/v1-history.md).
-        if (op == HistoryProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
+        if (op is HistoryProtocol.Op or ThumbnailProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
         {
             throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
         }
@@ -487,10 +536,12 @@ public static class LocalApi
         ReplyIntent ReplyIntentNow() => replyCaller is (CallerKind.App or CallerKind.HostCli)
             && !channel.Closed.IsCompleted && credentials?.Of(channel) is null
             && callers.Classify(channel, fresh: true).Kind == replyCaller ? ReplyIntent.Steer : ReplyIntent.Unknown;
+        // #7699: a host with a mailbox tells an inbox reader when to register, so the reader need not poll.
+        string[] Signals() => mailbox is not null && channel is LocalChannel ? [InboxReadOps.SignalCapability] : [];
         // Shaped inside the service, so hello.changed compares what this caller is told (#651).
         return await sessions.HandleAsync(channel, op, data, hello => callers.Classify(channel).Kind switch
         {
-            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability)
+            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability)
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
@@ -499,11 +550,17 @@ public static class LocalApi
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
-                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : []] },
-            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability))] },
-        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
+                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : [], .. Signals()] },
+            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability)), .. Signals()] },
+        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
-            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);
+            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,
+            // A pipe that ever said hello with a credential is never the person's, even once it expired or was revoked (#8477 review).
+            untracedAnswer: op == Ops.SessionAnswer && channel is LocalChannel
+                ? () => credentials?.IsCredentialed(channel) == true || callers.Classify(channel, fresh: true).Kind == CallerKind.Other : null,
+            // question.input: the person in the app or host command line only, never an agent, a credential or an untraced caller.
+            // IsCredentialed, not Of: a credential that expired or was revoked never makes its pipe the person's (#8481 review).
+            personNow: () => channel is LocalChannel && credentials?.IsCredentialed(channel) != true && callers.Classify(channel).Kind is CallerKind.App or CallerKind.HostCli);
     };
 
     internal sealed class RefusalAudits(TimeProvider time)

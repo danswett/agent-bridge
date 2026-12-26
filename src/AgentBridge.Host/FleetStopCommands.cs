@@ -19,6 +19,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     Func<int, GrantProcessObservation>? inspect = null, AgentAuditLog? stopAudit = null, Action<string>? log = null)
 {
     public const string Op = "fleet.end";
+    // Owner, Dec 13 (Phase 1 is grantless): an end by launch record whose --target is another host of this account is sent there (G10).
+    internal Func<string?, bool>? IsRemote { get; init; }
+    internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
         EndWhenIdleRequest(requests, session, launchedBy) is not null;
@@ -26,8 +29,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     // null otherwise or unreadable.
     internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
         Latest(requests, session, launchedBy) is { EndWhenIdle: true } r ? r.Id : null;
+    // A reviewer launched with endWhenIdle stated false is kept (Chief S55, Dec 19): the reviewer idle end is only for one left unsaid or true.
     internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
-        Latest(requests, session, launchedBy) is { DisplayRole: "reviewer" } r ? r.Id : null;
+        Latest(requests, session, launchedBy) is { DisplayRole: "reviewer", EndWhenIdle: not false } r ? r.Id : null;
     // The session's record: one launched under it, or (reaper, Dec 15) one whose launch answered unconfirmed and so recorded no session, when
     // launchedBy proves that very launch started this session (its launch record binds the session's process, as the host's idle end checks).
     static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy)
@@ -59,7 +63,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     static string Short(string? id) => id is null ? "-" : id.Length > 8 ? id[..8] : id;
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
-    readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
+    readonly GrantStore store = new(folder, key, new(folder) { LockTiming = stopAudit?.LockTiming }, new([], [], [], [], [], [], [], []));
     readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -70,7 +74,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         HandleCoreAsync(new(credentials.PrincipalOf(caller), caller.Chain, "local", caller, null), data, readTarget);
     // G10 (docs/design/fleet-grants.md, "Remote targets"): a stop from another host of this account, with the subject the grant names. Same
     // grant gate, counters, audit and stopper as a local stop; the credential-liveness check belongs to the source host, which attested it.
-    // A remote stop always names a grant: ending on the host's own launch record alone is local-only.
+    // Phase 1 (owner, Dec 15): a remote stop with no grant ends by this host's record under the same rule as a local agent's end.
     internal Task<FleetStopReceipt> HandleRemoteAsync(GrantSubject subject, JsonElement data) =>
         HandleCoreAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], "relay", null, subject), data);
     // A refusal after the envelope verified is the peer device's own refused use: one refused audit row through the same function and hourly
@@ -104,11 +108,13 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         // The check behind a "policy" refusal, a fixed word for the host log: the wire keeps the one code older clients know.
         string? why = null;
         string Policy(string check) { why = check; return "policy"; }
+        // #9129: the same for "scope", which a peer that does not know the finer codes must still receive.
+        string Scope(string check) { why = check; return "scope"; }
         FleetStopReceipt Noted(FleetStopReceipt receipt, string? session)
         {
             if (receipt.Outcome != "ended")
             {
-                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason == "policy" && why is not null ? $" ({why})" : "")}");
+                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason is "policy" or "scope" && why is not null ? $" ({why})" : "")}");
             }
             return receipt;
         }
@@ -141,8 +147,17 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || input.Force is not null && (input.Force != true || input.Grant != Guid.Empty)
                 || input.Grant == Guid.Empty && !FleetSessionId.IsCanonical(input.Session)
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
-                    && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+                    && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                // The stop journal reads a refusal naming its own request as its target as unbound (SessionReaperStopIntents).
+                || input.Request.ToString("N").StartsWith(input.Session.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
             { input = null; return Refused("bad-argument"); }
+            // Owner (Dec 15): another host of this account is sent the end, signed by this host for its caller; the target's own rule (the
+            // same as here: any session, only a working one needs force), switches and audit then decide.
+            if (caller.Credential is { } sender && RemoteEnd is { } remoteEnd && IsRemote?.Invoke(input.Target) == true)
+            {
+                if (input.Grant != Guid.Empty) { return Refused("scope"); }
+                return await remoteEnd(sender, input);
+            }
             if (!ownsLeases)
             {
                 requestLease = await FleetEndGates.RequestAsync(folder, input.Request);
@@ -161,7 +176,6 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 why = caller.Remote is not null ? "remote-caller" : caller.Credential is { } dead && !credentials.IsLive(dead) ? "caller-credential" : "caller-scope";
                 throw;
             }
-            if (caller.Remote is not null && byRecord) { return Refused("scope"); }
             string? Machine()
             {
                 var (settings, problem) = HostSettings.Load(folder);
@@ -171,7 +185,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
-            var (rows, complete) = GateAuditProjection.Load(folder);
+            var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
             if (!complete) { return Refused("audit-unavailable"); }
             // The request id is bound by its durable intent row, so a restart (an empty in-memory memory) never
             // dispatches it again, and a retry after the stop ended returns what was recorded instead of
@@ -251,8 +265,12 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
-                if (found is null || target is not null && target != found || source.Held is not null
-                    || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || !FleetGrantLaunch.Local(input.Target, device)) { return "scope"; }
+                // #9129: a discovery hold (an unrecognised process somewhere on this machine) refuses only a target the host cannot place;
+                // one whose process the host knows is ended as a person's end is, StopService checking its process again before dispatch.
+                if (found is null) { return Scope(source.Held is not null ? "discovery-held" : "no-process"); }
+                if (target is not null && target != found) { return Scope("process-changed"); }
+                if (string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
+                if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
                 return input.Force != true && (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null)) is { Status: SessionStatus.Working } busy && !StopService.Recoverable(busy)
@@ -352,7 +370,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 (pid, at) => Dispatch(pid, at, false), principal: principal, onReplay: () => replayed = true,
-                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery);
+                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery, byRecord: byRecord);
             var uncertainRecovery = recovery && intent is not null && result.Outcome != StopOutcome.Ended;
             var reason = uncertainRecovery ? denial == "audit-unavailable" ? denial : "still-running"
                 : denial ?? (result.Outcome == StopOutcome.Confirm || result.Reason == StopService.ComposerRefusal ? "person-required"

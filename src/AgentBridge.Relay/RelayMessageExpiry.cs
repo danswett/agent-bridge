@@ -11,6 +11,16 @@ public sealed partial class RelayMessageQueue
     readonly TimeSpan? retention = receiptRetention is { } duration && duration <= TimeSpan.Zero
         ? throw new ArgumentOutOfRangeException(nameof(receiptRetention)) : receiptRetention;
 
+    // An elapsed receipt's tombstone, once its request is this old, is deleted: the id is free again. Only with a retention, since
+    // nothing becomes a tombstone without one.
+    readonly TimeSpan? bindingLifetime = requestBindingLifetime switch
+    {
+        null => null,
+        { } d when d <= TimeSpan.Zero => throw new ArgumentOutOfRangeException(nameof(requestBindingLifetime)),
+        { } d when receiptRetention is null => throw new ArgumentException("A request binding lifetime needs a receipt retention.", nameof(requestBindingLifetime)),
+        { } d => d,
+    };
+
     static TimeSpan? ValidateTtl(TimeSpan? value) => value is { } duration && duration <= TimeSpan.Zero
         ? throw new ArgumentOutOfRangeException(nameof(messageTtl))
         : value;
@@ -27,7 +37,7 @@ public sealed partial class RelayMessageQueue
         for (var attempt = 0; attempt < 4; attempt++)
         {
             var snapshot = await ReadDocumentAsync(name, account, ct);
-            if (ttl is null && retention is null) { return snapshot; }
+            if (ttl is null && retention is null && bindingLifetime is null) { return snapshot; }
             var now = clock.GetUtcNow();
             var changed = false;
             for (var i = 0; i < snapshot.Document.Entries.Count; i++)
@@ -44,6 +54,9 @@ public sealed partial class RelayMessageQueue
                 else { continue; }
                 changed = true;
             }
+            // Its receipt already elapsed: the binding goes too, freeing its entry and its bytes (#7847).
+            if (bindingLifetime is { } life && snapshot.Document.Entries.RemoveAll(e => e.State == ExpiredRetention && now - e.AcceptedAt >= life) > 0)
+            { changed = true; }
             if (!changed) { return snapshot; }
             var bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot.Document);
             if (bytes.Length > MaxDocumentBytes) { throw new InvalidDataException(); }

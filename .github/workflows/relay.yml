@@ -6,13 +6,16 @@ name: Relay deploy
 # Manual rollback remains a workflow_dispatch to a digest production ran before (infra/rollback-target.sh).
 # No long-lived Azure secret is stored anywhere: every job that touches Azure signs in with GitHub
 # OIDC, and each environment has its own principal with rights over its own app only.
-# Infra itself (infra/) is applied by a person with infra/deploy.ps1; see docs/relay-deploy.md.
+# Infra itself (infra/) is applied by infra-deploy.yml (staging on merge, production by hand with approval), and by a person
+# with infra/deploy.ps1 for what that doesn't cover; see docs/relay-deploy.md.
 on:
   push:
     branches: [main]
     paths:
       - 'src/AgentBridge.Relay/**'
       - 'src/AgentBridge.Transport/**'
+      - 'src/AgentBridge.Protocol/**'
+      - 'src/AgentBridge.Roster/**'
       - 'tools/AgentBridge.RelaySmoke/**'
       - 'infra/**'
       - 'nuget.config'
@@ -25,6 +28,8 @@ on:
     paths:
       - 'src/AgentBridge.Relay/**'
       - 'src/AgentBridge.Transport/**'
+      - 'src/AgentBridge.Protocol/**'
+      - 'src/AgentBridge.Roster/**'
       - 'tools/AgentBridge.RelaySmoke/**'
       - 'infra/**'
       - 'nuget.config'
@@ -71,6 +76,8 @@ jobs:
           persist-credentials: false
       - name: A rollback goes only to an image production ran before
         run: bash infra/test-rollback-target.sh
+      - name: infra-deploy.yml applies only the target's own resources, behind its what-if
+        run: bash infra/test-ci-apply.sh
       - name: Production's relay gets its Application Insights connection string from infra
         run: |
           az bicep install
@@ -112,7 +119,7 @@ jobs:
           if [ -z "$running" ] || ! git cat-file -e "$running^{commit}" 2> /dev/null; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "Production's version is unknown here; deploying $GITHUB_SHA."; exit 0
           fi
-          if git diff --quiet "$running" "$GITHUB_SHA" -- src/AgentBridge.Relay src/AgentBridge.Transport \
+          if git diff --quiet "$running" "$GITHUB_SHA" -- src/AgentBridge.Relay src/AgentBridge.Transport src/AgentBridge.Protocol src/AgentBridge.Roster \
             tools/AgentBridge.RelaySmoke infra nuget.config .github/workflows/relay.yml; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"; echo "No relay change since production's $running."
           else

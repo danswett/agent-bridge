@@ -57,11 +57,7 @@ public static class RetiredConnector
     static bool Write(string path, JsonObject root)
     {
         var temp = Path.Combine(Path.GetDirectoryName(path)!, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllText(temp, root.ToJsonString(ConfigCommands.Pretty) + Environment.NewLine);
-            File.Move(temp, path, overwrite: true);
-        }
+        try { DurableText.Replace(temp, path, root.ToJsonString(ConfigCommands.Pretty) + Environment.NewLine); }
         finally { File.Delete(temp); }
         return true;
     }

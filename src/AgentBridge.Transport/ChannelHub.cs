@@ -77,8 +77,11 @@ public sealed class ChannelHub
         this.name = name;
         this.kind = kind;
         PeerAllowed = peerAllowed;
+        relay.PresenceChanged += present => DropAbsent(present);
+        // Presence as it stands, once listening, so the first replacement is seen as one; a change heard meanwhile is newer and is
+        // kept. Before any frame can make a channel.
+        lock (presenceGate) { foreach (var p in relay.Presence) { peerSince.TryAdd(p.Id, p.Since); } }
         relay.OnData = OnDataAsync;
-        relay.PresenceChanged += DropAbsent;
         // The relay could not deliver a frame because the peer has no connection. A peer's
         // channels never outlive its connection (a reconnect makes a new hub), so none of
         // them can carry anything again.
@@ -95,6 +98,20 @@ public sealed class ChannelHub
         {
             foreach (var ch in channels.Values) { Forget(ch, new IOException("relay connection ended")); }
         }, TaskScheduler.Default);
+    }
+
+    // Each peer's relay connection as this hub last took presence to say (its since), changed only with presenceGate held, so a
+    // channel registered at the same time cannot miss a replacement (#7826).
+    readonly Dictionary<string, DateTimeOffset> peerSince = new(StringComparer.Ordinal);
+    readonly object presenceGate = new();
+
+    void Register(SecureChannel ch)
+    {
+        lock (presenceGate)
+        {
+            ch.PeerSince = peerSince.TryGetValue(ch.PeerId, out var since) ? since : null;
+            channels[(ch.PeerId, ch.Id)] = ch;
+        }
     }
 
     internal void Forget(SecureChannel ch, Exception e)
@@ -133,17 +150,42 @@ public sealed class ChannelHub
         }
     }
 
-    void DropAbsent(IReadOnlyList<PresenceEntry> present)
+    // present: a presence change, which this hub's view takes; null: look again at the view as it stands (the grace re-check below),
+    // never rolling it back to a snapshot older than a change heard since.
+    void DropAbsent(IReadOnlyList<PresenceEntry>? present)
     {
-        var online = present.Select(p => p.Id).ToHashSet();
         var settled = Environment.TickCount64 - (long)PresenceGrace.TotalMilliseconds;
         var spared = false;
-        foreach (var (k, ch) in channels)
+        var ended = new List<(SecureChannel Channel, string Why)>();
+        // Under the gate with Register, so a channel is never recorded against a connection this pass has already replaced; ended
+        // outside it, since ending runs whatever waited on the channel.
+        lock (presenceGate)
         {
-            if (online.Contains(k.Peer)) { continue; }
-            if (ch.CreatedAt < settled) { Forget(ch, new IOException("peer left")); }
-            else { spared = true; }
+            var since = present is null ? new Dictionary<string, DateTimeOffset>(peerSince, StringComparer.Ordinal)
+                : present.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First().Since, StringComparer.Ordinal);
+            if (present is not null)
+            {
+                foreach (var gone in peerSince.Keys.Where(p => !since.ContainsKey(p)).ToList()) { peerSince.Remove(gone); }
+                foreach (var (peer, at) in since) { peerSince[peer] = at; }
+            }
+            foreach (var (k, ch) in channels)
+            {
+                if (since.TryGetValue(k.Peer, out var now))
+                {
+                    // The peer reconnected and its new connection replaced the old in its slot (#7826): it never left presence,
+                    // but a channel made with the old one (open, or in a handshake whose frames may still come from it) cannot
+                    // carry anything to the new one. Ended, so a request fails now and a subscription or an opening tries again,
+                    // rather than waiting on nothing; one opened in the moment of the replacement may end needlessly and is
+                    // opened again. One made before this hub saw the peer at all takes what presence says now.
+                    if (ch.PeerSince is { } was && was != now) { ended.Add((ch, "peer reconnected")); }
+                    else { ch.PeerSince = now; }
+                    continue;
+                }
+                if (ch.CreatedAt < settled) { ended.Add((ch, "peer left")); }
+                else { spared = true; }
+            }
         }
+        foreach (var (ch, why) in ended) { Forget(ch, new IOException(why)); }
         // A spared channel's peer may really have gone, and presence only says so again on
         // its next change, which could be never: a phone that drops within the grace of
         // opening a channel would leave it (and a host's subscription on it) running until
@@ -153,7 +195,7 @@ public sealed class ChannelHub
         {
             _ = Task.Delay(PresenceGrace + TimeSpan.FromMilliseconds(50)).ContinueWith(_ =>
             {
-                if (!relay.Completion.IsCompleted) { DropAbsent(relay.Presence); }
+                if (!relay.Completion.IsCompleted) { DropAbsent(null); }
             }, TaskScheduler.Default);
         }
     }
@@ -228,7 +270,7 @@ public sealed class ChannelHub
     {
         var id = NewId();
         var ch = NewChannel(peerId, id, true);
-        channels[(peerId, id)] = ch;
+        Register(ch);
         try
         {
             await SendAsync(ch, ChannelKind.Msg1, ch.Handshake.WriteMessage([]));
@@ -254,7 +296,7 @@ public sealed class ChannelHub
             // Omitted rather than null, as a request without data is sent.
             if (JsonNode.Parse(ch.EarlyData!) is { } data) { asked["data"] = data; }
         }
-        channels[(peerId, id)] = ch;
+        Register(ch);
         try
         {
             var first = Intro(false, asked);
@@ -299,6 +341,14 @@ public sealed class ChannelHub
         return payload;
     }, ct);
 
+    static byte[] CloseFrame(ulong id)
+    {
+        var payload = new byte[Wire.ChannelHeader];
+        payload[0] = (byte)ChannelKind.Close;
+        BinaryPrimitives.WriteUInt64BigEndian(payload.AsSpan(1, 8), id);
+        return payload;
+    }
+
     async Task OnDataAsync(string from, byte[] payload)
     {
         if (payload.Length < Wire.ChannelHeader) { return; }
@@ -314,7 +364,7 @@ public sealed class ChannelHub
                     PruneHandshakes();
                     if (channels.Count >= MaxChannels) { return; }
                     ch = NewChannel(from, id, false);
-                    channels[(from, id)] = ch;
+                    Register(ch);
                     ch.Handshake.ReadMessage(body);
                     await SendAsync(ch, ChannelKind.Msg2, ch.Handshake.WriteMessage(Intro(true)));
                     break;
@@ -332,7 +382,7 @@ public sealed class ChannelHub
                     PruneHandshakes();
                     if (channels.Count >= MaxChannels) { return; }
                     ch = new SecureChannel(this, from, id, false, new IKHandshake(false, key, Prologue(id, from, relay.DeviceId)), Math.Max(1, EventBufferCapacity));
-                    channels[(from, id)] = ch;
+                    Register(ch);
                     var opening = ReadIntro(ch, ch.Handshake.ReadMessage(body));
                     // Off the receive path: an early answer runs the handler. Nothing else can
                     // arrive on this channel until the reply has gone, since only it lets the
@@ -356,6 +406,13 @@ public sealed class ChannelHub
                     break;
                 case ChannelKind.Close when ch is not null:
                     Forget(ch, new IOException("peer closed the channel"));
+                    break;
+                case ChannelKind.Transport or ChannelKind.Msg2 or ChannelKind.Msg3 or ChannelKind.IkMsg2 when ch is null:
+                    // A frame on a channel this hub does not hold (one made with a connection this device has since replaced, such as
+                    // an old opening the peer answered late, or one it ended): said at once, so the peer ends it rather than keeping
+                    // it (#7826). Only an opening makes a channel, and a Close for an unknown channel is ignored, so this never echoes.
+                    try { await relay.SendAsync(from, () => CloseFrame(id), default); }
+                    catch (Exception) { }
                     break;
             }
         }

@@ -32,4 +32,19 @@ public sealed partial class SlotPreparationTests
         }
         finally { held.ForEach(file => file.Dispose()); }
     }
+
+    // #7820: an apply admitted before slots were turned off publishes no slot over that.
+    [WindowsFact("the install lock is a Windows file-sharing lock")]
+    public void Activation_publishes_no_slot_once_slots_are_turned_off()
+    {
+        MigrationLegacy();
+        var package = MigrationPackage("first");
+        var migration = Migration();
+        Assert.Null(SlotActivation.Set(Root, false, () => null));
+
+        Assert.Throws<InvalidOperationException>(() => migration.Activate(package.File, Version, package.Digest));
+
+        Assert.Null(new SlotPointer(Root).Generation());
+        Assert.False(File.Exists(Path.Combine(Root, "stable-entry.json")));
+    }
 }

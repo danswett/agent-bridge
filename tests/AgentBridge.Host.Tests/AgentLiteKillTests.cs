@@ -302,10 +302,15 @@ public sealed class AgentLiteKillTests : IDisposable
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         b.Delivering = async () => { entered.SetResult(); await finish.Task; };
         var send = a.Send();
+        Task<LiteAck>? delivering = null;
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // The delivery itself, not the receipt lookup that follows the timeout.
+            delivering = a.Receiving;
             a.Clock.Advance(TimeSpan.FromMinutes(2));
+            // The receipt lookups that follow are on the same clock: it is advanced through them, and an in-flight answer stays uncertain.
+            for (var i = 0; i < 100 && !send.IsCompleted; i++) { await Task.Delay(20); a.Clock.Advance(TimeSpan.FromSeconds(5)); }
             var result = await send.WaitAsync(TimeSpan.FromSeconds(2));
             Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.TimedOut), (result.Kind, result.Code));
             Assert.True(a.Mode.On);
@@ -313,7 +318,7 @@ public sealed class AgentLiteKillTests : IDisposable
         finally
         {
             finish.TrySetResult();
-            Assert.Equal("delivered", (await a.Receiving!).Status);
+            Assert.Equal("delivered", (await delivering!).Status);
             await send.WaitAsync(TimeSpan.FromSeconds(5));
         }
     }
@@ -639,8 +644,12 @@ public sealed class AgentLiteKillTests : IDisposable
         // G9: fleet.launch is a host role's op only (never a person's or service's), served from a SecureChannel by the same channel rule.
         var authorization = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "RemoteAuthorization.cs"));
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteLaunch\.Op"));
-        Assert.Contains("FleetRemoteLaunch.Op];", authorization);
-        Assert.Contains("FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed)", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs")));
+        // #7172: fleet.end from another host is a host role's op the same way, served from a SecureChannel only.
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteEnd\.Op"));
+        Assert.Contains("FleetRemoteLaunch.Op, FleetRemoteEnd.Op];", authorization);
+        var service = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs"));
+        Assert.Contains("FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed)", service);
+        Assert.Contains("case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:", service);
     }
 
     [Fact]

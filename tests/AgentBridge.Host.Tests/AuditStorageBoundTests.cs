@@ -143,6 +143,27 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         Assert.True(Directory.GetFiles(Audit, "agents-*.jsonl").Sum(file => new FileInfo(file).Length) <= budget);
     }
 
+    [Theory]
+    [InlineData("[{\"name\":\"notes.txt\"},{\"name\":\"shot.png\",\"size\":34,\"sha256\":\"abc\"}]", true)]
+    [InlineData("[{\"name\":\"notes.txt\",\"path\":\"x\"}]", false)]
+    [InlineData("[\"notes.txt\"]", false)]
+    public void An_aged_day_with_files_rows_retires_and_only_their_known_shape_counts(string files, bool retires)
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(64000);
+        Assert.True(writer.Append(push));
+        var old = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        // Model a newer host's agent.send row (#8059) that this host must still read, so a rollback keeps retiring days.
+        PublishRow(row => row["files"] = JsonNode.Parse(files));
+        clock.Advance(TimeSpan.FromDays(1)); Assert.True(writer.Append(push));
+        clock.Advance(TimeSpan.FromDays(34)); Assert.True(writer.Append(push));
+        var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(file => new FileInfo(file).Length) + 100;
+        writer = Writer(budget);
+        clock.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(retires, writer.Append(push));
+        Assert.Equal(!retires, File.Exists(old));
+    }
+
     [Fact]
     public void Unknown_prior_day_actions_are_preserved_under_quota_pressure()
     {

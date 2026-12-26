@@ -348,6 +348,67 @@ public sealed class UpdateReconcilerTests : IDisposable
         Assert.Equal(recovering, TransactionNow);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_switch_cut_off_past_its_whole_deadline_recovers_with_its_reserve_and_uncharged(bool candidateFailed)
+    {
+        var pending = Published();
+        // Slept, lost power or rebooted through the whole update deadline (#7824).
+        time.Advance(WriterIntent.UpdateBudget + TimeSpan.FromHours(1));
+
+        Assert.Equal("recovering", BeginRecovery(candidateFailed));
+
+        Assert.Equal(pending with
+        {
+            Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = 4, RecoveryDeadline = time.GetUtcNow() + Reserve,
+            Interrupted = !candidateFailed,
+        }, TransactionNow);
+    }
+
+    string Close(bool helperGone = true) => Locked(held =>
+        new UpdateReconciler(root, time).Close(held, TransactionNow!, (_, _) => !helperGone));
+
+    [Fact]
+    public void Closing_a_committed_switch_clears_its_handoff_record_and_exited_helpers_intent()
+    {
+        Published();
+
+        Assert.Equal("cleared", Close());
+
+        Assert.Equal((null, null), (HandoffNow, TransactionNow));
+        Assert.False(File.Exists(IntentFile));
+    }
+
+    [Fact]
+    public void A_helper_still_running_at_close_keeps_its_intent_until_reconciliation_proves_it_gone()
+    {
+        Published();
+
+        Assert.Equal("cleared-intent-held", Close(helperGone: false));
+
+        Assert.Equal((null, null), (HandoffNow, TransactionNow));
+        Assert.True(File.Exists(IntentFile));
+        Assert.Equal("idle", Reconcile());
+        helperRunning = false;
+        Assert.Equal("intent-cleared", Reconcile());
+        Assert.False(File.Exists(IntentFile));
+    }
+
+    [Fact]
+    public void An_unfinished_recovery_is_not_closed_and_keeps_its_handoff()
+    {
+        Published();
+        Assert.Equal("recovering", BeginRecovery(true));
+        var handoff = HandoffNow;
+
+        Assert.Equal("recovery-incomplete", Close());
+
+        Assert.Equal(handoff, HandoffNow);
+        Assert.Equal(UpdateTransaction.Phase.Recovering, TransactionNow!.Phase);
+        Assert.True(File.Exists(IntentFile));
+    }
+
     [Fact]
     public void A_healthy_candidate_inside_its_deadline_keeps_pending_health()
     {

@@ -15,6 +15,9 @@ public static class FleetLaunchCommands
     // An ungranted launch the host answered unconfirmed (or whose answer was lost) is followed by its request id for this long: a watch never
     // launches, and a late registration (a host just restarted, a headless keeper warming up) settles the record as started (Chief, Dec 15).
     internal static readonly TimeSpan FollowWait = TimeSpan.FromSeconds(90);
+    // #7799: how long a launch its target still calls starting is followed, in FollowWait rounds: the target's 10-minute start queue,
+    // then its fetch (60 s), worktree (5 min), trust (120 s) and registration (60 s) waits, with margin.
+    internal static readonly TimeSpan StartingFollow = TimeSpan.FromMinutes(20);
     sealed record Remaining(int Hour, int Day, int Live);
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Permissions = null,
@@ -23,7 +26,9 @@ public static class FleetLaunchCommands
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null,
         // #7524: "pending" on a started launch whose audit proof the target could not read; the launch is not refused or uncertain.
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null,
+        // A bad-argument refusal's offending JSON field or flag, when one is known (launch P0, #7463).
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Field = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -31,8 +36,8 @@ public static class FleetLaunchCommands
     }
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
-        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
-        "caller-ended", "workspace", "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed",
+        "person-required", "audit-unavailable", "policy", "settings", "account", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
+        "caller-ended", "workspace", LaunchService.WorkspaceUnknownCode, "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed", LaunchService.StartingCode,
         LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
@@ -50,6 +55,8 @@ public static class FleetLaunchCommands
         var sent = false;
         TimeSpan? wait = null;
         IClientChannel? channel = null;
+        // #9072: --help (or -h) right after the command prints the usage, exits 0 and sends nothing.
+        if (args.Count > 2 && args[2] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         try
         {
             var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput, root);
@@ -116,19 +123,35 @@ public static class FleetLaunchCommands
                     // Without --wait an ungranted launch is followed for FollowWait; a granted one's record is read as it is now. Each has
                     // its own reply budget from then.
                     var until = wait is not null ? deadline : ungranted ? time.GetUtcNow() + FollowWait : time.GetUtcNow();
+                    var following = time.GetUtcNow() + StartingFollow;
                     var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = until };
-                    var watching = ungranted ? exchange(WatchOp, selected)
-                        : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline = until });
-                    var status = await LaunchWatch.UntilAsync(watching, until + (wait is null
-                        ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : LaunchWatch.ReplyMargin), time);
+                    JsonElement status;
+                    while (true)
+                    {
+                        var watching = ungranted ? exchange(WatchOp, selected)
+                            : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline = until });
+                        status = await LaunchWatch.UntilAsync(watching, until + (wait is null
+                            ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : LaunchWatch.ReplyMargin), time);
+                        // #7799: a launch the target says is still starting is followed again (a watch never launches), up to StartingFollow.
+                        if (!ungranted || wait is not null || time.GetUtcNow() >= following
+                            || ReadReceipt(status)?.Reason != LaunchService.StartingCode) { break; }
+                        // A round answered before its deadline (a target clock ahead of this one) waits it out, so the follow never spins.
+                        var early = until - time.GetUtcNow();
+                        if (early > TimeSpan.Zero) { await Task.Delay(early, time); }
+                        until = time.GetUtcNow() + FollowWait;
+                        selected = selected with { WatchUntil = until };
+                    }
                     // Keep the first receipt's machine and placement; a refusal with no reason code is the launch's recorded (terminal) outcome.
                     var placed = view.PlacementReason;
                     (view, exit) = ungranted ? Received(selected, status) : Watched(launch, view, status);
                     if (ungranted) { view = view with { PlacementReason = view.PlacementReason ?? placed }; }
                     if (ungranted && (view.Outcome == "unconfirmed" || (view.Outcome == "refused" && ReadReceipt(status)?.Reason is not null)))
                     { view = view with { Outcome = wait is null ? "unconfirmed" : "pending", Uncertain = true }; exit = 7; }
-                    if (lost && exit == 7) { view = view with { Outcome = wait is null ? "unconfirmed" : "pending", Reason = "unconfirmed", Uncertain = true }; }
+                    if (lost && exit == 7) { view = view with { Outcome = wait is null ? "unconfirmed" : "pending",
+                        Reason = view.Reason == LaunchService.StartingCode ? view.Reason : "unconfirmed", Uncertain = true }; }
                     else if (ungranted && view.Outcome == "failed") { exit = 9; }
+                    if (exit == 7 && view.Reason == LaunchService.StartingCode)
+                    { error.WriteLine("fleet launch: still starting on the target; send the same request id again to follow it, never a new one"); }
                 }
                 else if (wait is not null && view.Outcome == "failed") { exit = 9; }
                 stage = "complete";
@@ -139,13 +162,15 @@ public static class FleetLaunchCommands
         {
             error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}");
             if (e is ArgumentRefused) { error.WriteLine("fleet launch: " + e.Message); }
+            var field = (e as FleetLaunchDenied)?.Field ?? (e as ArgumentRefused)?.Field;
+            if (stage == "arguments" && field is not null) { error.WriteLine($"fleet launch: bad field {field}"); }
             if (stage != "complete")
             {
                 var invalid = stage == "arguments" && e is JsonException or ArgumentException or FleetLaunchDenied;
                 var caller = !sent && (e is LocalRefusedException || stage == AgentProtocol.Hello && e is HostErrorException);
                 exit = sent ? 7 : invalid ? 2 : caller ? 4 : 6;
                 view = view with { Outcome = sent ? wait is null ? "unconfirmed" : "pending" : invalid || caller ? "refused" : "failed",
-                    Reason = invalid ? "bad-argument" : caller ? "person-required" : "unavailable", Uncertain = sent };
+                    Reason = invalid ? "bad-argument" : caller ? "person-required" : "unavailable", Uncertain = sent, Field = invalid ? field : null };
             }
         }
         finally
@@ -157,12 +182,28 @@ public static class FleetLaunchCommands
         return exit;
     }
 
-    sealed class ArgumentRefused(string why) : ArgumentException(why);
+    // A refusal before any send that names its argument; fleet end (#9072) uses it too.
+    internal sealed class ArgumentRefused(string why, string? field = null) : ArgumentException(why)
+    {
+        public string? Field { get; } = field;
+    }
+
+    internal const string Usage = "usage: fleet launch [--grant <uuid>] --request <uuid>"
+        + " (--name <name> --workspace <name|path> | --resume <session id> [--name <name>]) --agent <id>"
+        + " [--target <node id>] [--replaces <session id>] [--role <class>] [--model <id>] [--effort <level>]"
+        + " [--context <tier>] [--permissions <mode>] [--launch-profile <name>] [--display-role <role>] [--claim <text>]"
+        + " [--prompt <text> | --prompt-file <path|->] [--isolated] [--end-when-idle] [--headless | --typed] [--wait [seconds]]"
+        + " [--profile <name>]\n   or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]";
 
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
         Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
     {
-        void Invalid() => throw new FleetLaunchDenied("bad-argument");
+        // A known hyphenated flag is named by its trusted field name, since the refusal keeps only plain names; unknown flags stay sanitized.
+        void Invalid(string? field = null) => throw new FleetLaunchDenied("bad-argument", field: field switch
+        {
+            "--prompt-file" => "promptFile", "--launch-profile" => "launchProfile", "--display-role" => "displayRole",
+            "--end-when-idle" => "endWhenIdle", _ => field,
+        });
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var values = new Dictionary<string, object?> { ["version"] = 1 };
@@ -174,35 +215,37 @@ public static class FleetLaunchCommands
         for (var i = 2; i < args.Count; i++)
         {
             var flag = args[i];
-            if (!seen.Add(flag)) { Invalid(); }
+            if (!seen.Add(flag)) { Invalid(flag); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
-            if (flag == "--headless") { values.Add("headless", true); continue; }
+            if (flag == "--headless") { if (!values.TryAdd("headless", true)) { Invalid("headless"); } continue; }
+            // Headless is the default where the host can take it (owner, Dec 15); --typed opts out.
+            if (flag == "--typed") { if (!values.TryAdd("headless", false)) { Invalid("headless"); } continue; }
             if (flag == "--wait")
             {
                 var seconds = 600;
                 if (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 {
                     if (!int.TryParse(args[++i], System.Globalization.NumberStyles.None,
-                        System.Globalization.CultureInfo.InvariantCulture, out seconds) || seconds <= 0) { Invalid(); }
+                        System.Globalization.CultureInfo.InvariantCulture, out seconds) || seconds <= 0) { Invalid(flag); }
                 }
                 wait = TimeSpan.FromSeconds(seconds);
                 continue;
             }
-            if (i + 1 >= args.Count) { Invalid(); }
+            if (i + 1 >= args.Count) { Invalid(flag); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
             else if (flag == "--role") { role = value; }
-            else if (flag == "--json") { if (value.Length == 0) { Invalid(); } file = value; }
+            else if (flag == "--json") { if (value.Length == 0 || value.Contains('\0')) { Invalid(flag); } file = value; }
             else if (flag == "--prompt-file")
             {
-                if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
+                if (value.Length == 0 || value.Contains('\0')) { Invalid(flag); }
                 promptFile = value;
             }
-            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume"
+            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume" or "--replaces"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
-            else { Invalid(); }
+            else { Invalid(flag); }
         }
         if (file is null)
         {
@@ -211,26 +254,25 @@ public static class FleetLaunchCommands
             // --resume (owner, Dec 15) reopens a stored session in its own folder: no --workspace, and --name is optional (never a fleet name).
             if (values.GetValueOrDefault("resume") is string resumed)
             {
-                if (values.ContainsKey("workspace")) { throw new ArgumentRefused("--resume reopens the session in its own folder; leave out --workspace"); }
+                if (values.ContainsKey("workspace")) { throw new ArgumentRefused("--resume reopens the session in its own folder; leave out --workspace", "resume"); }
                 values["workspace"] = "";
                 values.TryAdd("name", "resume " + resumed);
             }
-            if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
-        }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
-            || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
+            if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}", "--" + missing); }
+        }
+        if (!Identity.IsValidProfile(profile)) { Invalid("--profile"); }
+        if (file is not null && (values.Count != 1 || promptFile is not null || role is not null)) { Invalid("--json"); }
+        if (promptFile is not null && values.ContainsKey("prompt")) { Invalid("--prompt"); }
         FleetRoleLaunch? roleLaunch = null;
         if (role is not null)
         {
             string? Given(string key) => values.GetValueOrDefault(key) as string;
             var (settings, problem) = FleetRoleCatalog.ForLaunch(Path.Combine(root, profile), role, Given("agent"), Given("model"),
                 Given("effort"), Given("context"), Given("displayRole"));
-            if (settings is null) { throw new ArgumentRefused(problem!); }
+            if (settings is null) { throw new ArgumentRefused(problem!, "--role"); }
             (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
             roleLaunch = settings;
         }
-        // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
-        if (values.ContainsKey("headless") && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
-        { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null
@@ -244,7 +286,7 @@ public static class FleetLaunchCommands
             var count = await reader.ReadBlockAsync(buffer.AsMemory());
             var start = count > 0 && buffer[0] == '\ufeff' ? 1 : 0;
             var prompt = new string(buffer, start, count - start);
-            if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
+            if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid("--prompt-file"); }
             values.Add("prompt", prompt);
         }
         if (roleLaunch?.Brief is { Length: > 0 })
@@ -262,17 +304,37 @@ public static class FleetLaunchCommands
             {
                 var buffer = new char[LaunchProtocol.MaxRequest + 1];
                 var count = await reader.ReadBlockAsync(buffer.AsMemory());
-                if (count > LaunchProtocol.MaxRequest) { Invalid(); }
-                using var document = JsonDocument.Parse(new string(buffer, 0, count));
-                data = document.RootElement.Clone();
+                if (count > LaunchProtocol.MaxRequest) { Invalid("--json"); }
+                JsonDocument document;
+                try { document = JsonDocument.Parse(new string(buffer, 0, count)); }
+                catch (JsonException) { throw new FleetLaunchDenied("bad-argument", field: "--json"); }
+                using (document) { data = Defaulted(document.RootElement); }
             }
             finally { if (file != "-") { reader.Dispose(); } }
         }
         var launch = FleetGrantLaunch.Parse(data);
         if (launch.Target is { } target && !(target == "auto" || target.Length == 32 && target.All(char.IsAsciiHexDigit)
             || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
-                && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid(); }
+                && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid("target"); }
         return (launch, profile, wait);
+    }
+
+    // A --json launch takes the same defaults as flags (launch P0, #7463): no "version" is 1 and no "grant" is the all-zero (grantless) grant.
+    // Every member is copied as written, duplicates included, so Parse still refuses them by name.
+    static JsonElement Defaulted(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("version", out _) && root.TryGetProperty("grant", out _)) { return root.Clone(); }
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            if (!root.TryGetProperty("version", out _)) { writer.WriteNumber("version", 1); }
+            if (!root.TryGetProperty("grant", out _)) { writer.WriteString("grant", Guid.Empty.ToString("D")); }
+            foreach (var member in root.EnumerateObject()) { member.WriteTo(writer); }
+            writer.WriteEndObject();
+        }
+        using var document = JsonDocument.Parse(buffer.ToArray());
+        return document.RootElement.Clone();
     }
 
     static (View View, int Exit) Watched(FleetLaunchInput input, View view, JsonElement data)

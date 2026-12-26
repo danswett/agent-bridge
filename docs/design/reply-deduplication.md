@@ -178,7 +178,11 @@ Initialization or marker-write failure refuses before typing.
 2. The same live key and hashes return the stored state without delivery. The same
    key with different hashes returns `requestReused`; a released or expired key may
    be acquired again with a fresh generation. Full or unavailable storage refuses
-   before typing; it never falls back to memory.
+   before typing; it never falls back to memory. A file another process holds for a
+   moment is opened again for a bounded wait (the marker's atomic replace too), and a
+   profile lock that cannot be taken holds only that call: neither has read or written
+   anything, so neither latches the ledger (#7789). A failure inside a transaction
+   that outlasts the wait still holds every later transaction until the host restarts.
 3. `Complete(key, generation, outcome)` appends `delivered` or `unconfirmed` only if
    the active generation still matches. Repeating the same completion is
    idempotent and returns its persisted outcome. A later read-only confirmation may
@@ -279,7 +283,7 @@ The Lite refusal/fallback table is part of the protocol contract:
 | Receiver result | Sender behavior |
 |---|---|
 | `status=delivered` (code null) | `LiteKind.Delivered`; success, no fallback. |
-| `status=unconfirmed` (`deliveryUnconfirmed`), or `timeout`, `mode switched off` while waiting, `channel lost` or an unreadable acknowledgement (keys may already have gone) | `LiteKind.Unconfirmed`; no HA fallback and no resend over any transport, since a resend could deliver it twice. Meant to be reported from the host's memory-only status store, which the sender would pull by request id (**planned**: the store is #3926, still open, and the lookup op `agent.receipt` of the receipt-lookup design, #3875, is not built, so today the sender's last word is `unconfirmed`; after a host restart the lookup would answer unknown, reported as unconfirmed) ([message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)). |
+| `status=unconfirmed` (`deliveryUnconfirmed`), or `timeout`, `mode switched off` while waiting, `channel lost` or an unreadable acknowledgement (keys may already have gone) | `LiteKind.Unconfirmed`; no HA fallback and no resend over any transport, since a resend could deliver it twice. Reported from the host's memory-only receipt records, which the sender pulls by request id through `agent.receipt` (built, #8954; CLI `agent-bridge-host send status --request <id>`, #6861); after a host restart the lookup answers unknown, reported as unconfirmed ([message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)). |
 | `off` or `undeliverable` (nothing was sent) | Fall back once over HA with the exact same request ID. |
 | `refused: busy` or `refused: notReplyTarget` (nothing was typed: Lite refuses before any key goes, which is the proof until the planned `KeyDisposition.NoKeysSent` of this design is built; then the fallback requires it) | Fall back once over HA with the same request ID. Never after a queued or unconfirmed result. |
 | `refused: rate`, `requestReused`, `claimUnavailable`, `noSuchSession`, `ambiguousSession`, `sessionResolutionIncomplete`, `composerNotEmpty`, `queueHeld`, `statusFull`, `deliveryFailed` with no keys, `notSameAccount`, `notPeer`, `lite-sender`, `lite-add`, `lite-target`, `replay`, `malformed`, local `badRequest`, `badMachine`, `badSession`, `badText`, `textTooLong`, `auditUnwritable`, `credential`, `no-sign-key`, or any `EnvelopeException.Code` | Final refusal; do not fall back. |

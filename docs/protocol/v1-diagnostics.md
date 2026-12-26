@@ -58,6 +58,7 @@ Result: a `DiagnosticsSnapshot`, written in camelCase with enum names in camelCa
 | `holds` | `readOnly` is one of `none`, `configReadOnly`, `configProblem`, `agentHaBridge` or `other`. `discoveryHeld` lists the agent kinds whose sessions are being held. Reason text stays on the machine. Whether agent-ha-bridge is running comes from the last check something else made (a hello, the hello watch every 10 seconds, or an action). A read never makes a check of its own and never waits on one. With no check in the last 30 seconds, and no read-only setting, `readOnly` is `null` with `readOnlyMissing: "notStarted"`, never `none`. When the last check could not tell, it is `null` with `readOnlyMissing: "failed"`, never `agentHaBridge` |
 | `readiness` | `checkedAt`, and up to 8 `agents`. Each has an `id` (`copilot`, `claude`, `codex` or `other`), a validated `version`, the states of `installation`, `versionCheck`, `hooks`, `authentication` and `activation`, and `lastHookHandledAt`. `omitted` counts any agents beyond 8. Labels, folders, executables and details are never included |
 | `journal` | See below |
+| `roster` | Optional; absent from an older host and until the roster's figures are bound. The roster's own figures since `since` (host start), which the roster itself never carries (it carries the band word only): `reads` and `readMisses`, `listCalls`, `listFailed` and `listSlow`, `findCalls`, `refused` (launch refusals the roster caused), `published`, each with its p95 in milliseconds (`readP95Ms`, `listP95Ms`, `findP95Ms`, `publishP95Ms`), and `machines`, `online` and `staleMaxS` (seconds) from the roster as last published. Every member is sent; a figure with nothing measured, or no roster yet, is `null`. Counts only: miss causes, find outcomes and refusal causes are summed, and no machine, session or account is included |
 
 `host.pathState` is optional (absent on older hosts): `clear`, `overflow`,
 `unavailable` or `unknown`. It reports the startup PATH check, not a new environment
@@ -173,6 +174,12 @@ The same file holds `UpdateStep` records from the app's updater (#737 S5), one f
 
 Each has its duration. A wait (for quiet, a usage probe, a delivery or the host's status) is not a step and adds nothing.
 The journal never records the feed, a path or an exception's message.
+It also holds one `SignInEnded` record (family `SignIn`, #7608) for each device-flow sign-in the app saw its host run:
+`Ok` when it signed in; `Unavailable` when the relay did not answer; `Refused` with the relay's HTTP status as the code
+when it answered with an error, or with no code when the device flow was refused (GitHub's or the relay's answer to the code);
+`TimedOut` when the code ran out; `Cancelled` when the person cancelled or the host's 20 minutes ran out; `Failed` for
+anything else. The host classifies the failure (`signIn.failure` and `signIn.httpStatus` on its status); the journal never
+records the code, the account, the relay or the error's text.
 Send feedback carries that file's records instead, in the bundle's `diagnostics` item ([feedback-bundle.md](../feedback-bundle.md)).
 
 ## Bounds

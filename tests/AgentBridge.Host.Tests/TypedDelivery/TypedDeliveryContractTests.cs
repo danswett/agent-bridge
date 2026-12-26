@@ -177,6 +177,36 @@ public sealed class TypedDeliveryContractTests
         Assert.False(end.MeetsContract, $"now meets the full contract; move it from Red to Meets: {end}");
     }
 
+    // Fable's strand causes 2 and 3 (#8003 cursor): with the worker's cursor, a suggestion in an adopted Claude box is read
+    // empty (the caret is on the box's first cell) and delivered; a lone space the trim hid is read as typed and kept, so the
+    // agent message is never typed after it. Without a cursor both keep main's reading, strand included.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_Claude_cursor_tells_a_suggestion_from_typed_words(bool cursor)
+    {
+        var hint = await DeliverAsync(AgentKind.Claude, ComposerFault.AdoptedDimSuggestion, setup: c => c.ReportsCursor = cursor);
+        hint.AssertFloor();
+        Assert.Equal(cursor, hint.MeetsContract);
+
+        var space = await DeliverAsync(AgentKind.Claude, ComposerFault.None, setup: c => { c.ReportsCursor = cursor; c.Draft(" "); });
+        space.AssertFloor();
+        Assert.Equal(cursor, space.NothingTyped);
+        // Main's strand: typed after the space, the message is left in the box unrecorded.
+        Assert.Equal(cursor, space.Box == " ");
+        Assert.Equal(cursor, !space.Box.Contains("[ab:", StringComparison.Ordinal));
+    }
+
+    // #8328 review (P1): a person's one-row draft with the caret moved Home puts the cursor where an empty box's sits. Words that
+    // are not Claude's own hint are still the person's: nothing is typed into them, and the draft is left as it was.
+    [Fact]
+    public async Task A_Claude_draft_with_the_caret_at_Home_is_never_typed_into()
+    {
+        var draft = await DeliverAsync(AgentKind.Claude, ComposerFault.None,
+            setup: c => { c.ReportsCursor = true; c.CaretHome = true; c.Draft("private draft"); });
+        draft.AssertFloor();
+        Assert.True(draft.NothingTyped);
+        Assert.Equal("private draft", draft.Box);
+    }
+
     // #5895: damaged mailbox history refuses a typed agent message by name before anything is typed, queued or latched,
     // and owner words still deliver. Main refused both as a journal failure that latched the lane uncertain.
     [Theory]
@@ -207,6 +237,17 @@ public sealed class TypedDeliveryContractTests
     {
         var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, setup: c => c.Lag = 3);
         Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
+    }
+
+    // Every lane handoff opens with its [ab:from=...|id=...] header, one word longer than a row. CLI 1.0.127's plain box cuts it one
+    // cell short of the rule's columns; main read that as not the reply's words, sent no Enter and parked the lane composer-unverified.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_header_longer_than_a_row_is_submitted_as_the_box_cuts_it(bool frame)
+    {
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, frame: frame);
+        Assert.True(end.MeetsContract && end.Recorded && !end.Results.Contains(','), end.ToString());
     }
 
     [Fact]
@@ -257,7 +298,7 @@ public sealed class TypedDeliveryContractTests
     [Fact]
     public async Task A_recovery_look_at_a_half_drawn_box_keeps_ownership()
     {
-        var reads = 2; var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 3);
+        var reads = 2; var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 4, between: AgentBridge.Host.Delivery.ReplyService.SettleTime);
         Assert.True(end.MeetsContract && end.Recorded, end.ToString());
     }
 
@@ -536,7 +577,7 @@ public sealed class TypedDeliveryContractTests
     // Parked is the public lane error the PWA badges, separate from session status (#6566).
     // Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
-        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
+        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null, string? Reason = null)
     {
         // What main meets everywhere: nothing is reported delivered that the agent did not record, a person's text is never
         // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed.
@@ -560,8 +601,46 @@ public sealed class TypedDeliveryContractTests
             ? Delivered : NothingTyped || Parked;
     }
 
+    // #6814: the lane's authority lost as the worker attaches for the submit, after the words went and with the composer rows
+    // unchanged. Main asked the fence only before the attach, so the Enter went and the agent recorded the send.
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task Authority_lost_at_the_workers_attach_stops_the_next_chunk_and_leaves_the_send_unconfirmed(AgentKind agent)
+    {
+        var current = true;
+        var end = await DeliverAsync(agent, ComposerFault.None, current: () => current,
+            setup: c => c.Attaching = send => { if (send.Submit != SubmitKey.None && c.HostTyped.Length > 0) { current = false; } });
+        end.AssertFloor();
+        Assert.True(end is { Typed: true, Recorded: false, State: DeliveryOfferState.Unconfirmed }, end.ToString());
+    }
+
+    // #6814 (Copilot review): lost as the worker attaches for the first text chunk, or for a later one, the chunk is not
+    // typed and no submit key goes; Proceed, asked before the attach, still passed. Codex types its words as one chunk.
+    // Lost part way, the reason says what went and never "nothing was typed".
+    [Theory]
+    [InlineData(AgentKind.Claude, true)]
+    [InlineData(AgentKind.Codex, true)]
+    [InlineData(AgentKind.Claude, false)]
+    public async Task Authority_lost_at_the_attach_for_a_text_chunk_types_no_more_and_sends_no_submit(AgentKind agent, bool first)
+    {
+        var (current, hooked, typedBefore) = (true, false, (string?)null);
+        ComposerConsole? console = null;
+        var end = await DeliverAsync(agent, ComposerFault.None, current: () => current, setup: c => (console = c).Attaching = send =>
+        {
+            if (hooked || send.Text.Length == 0 || (c.HostTyped.Length == 0) != first) { return; }
+            (current, hooked, typedBefore) = (false, true, c.HostTyped);
+        });
+        end.AssertFloor();
+        Assert.True(hooked, end.ToString());
+        Assert.Equal(typedBefore, console!.HostTyped);
+        Assert.Empty(console.Submits);
+        Assert.False(end.Recorded, end.ToString());
+        if (first) { Assert.False(end.Typed, end.ToString()); }
+        else { Assert.True(end is { Typed: true, State: DeliveryOfferState.Unconfirmed }, end.ToString()); Assert.True(end.Reason is { } why && !why.Contains("nothing was typed") && why.Contains("no longer proves the reserved text"), end.Reason); }
+    }
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null, Func<bool>? current = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -571,6 +650,7 @@ public sealed class TypedDeliveryContractTests
         // A session the host started has the environment LaunchService gives it; one it did not start has the person's own.
         var environment = fault == ComposerFault.AdoptedDimSuggestion ? null
             : AgentEnvironment.For(fixture.CopilotHome, fixture.ClaudeHome, fixture.CodexHome, claudeConfigDirExplicit: null);
+        if (!frame) { environment = new Dictionary<string, string?>(environment ?? new Dictionary<string, string?>()) { ["COPILOT_PROMPT_FRAME"] = "0" }; }
         var console = new ComposerConsole(agent, transcript, fault, environment);
         setup?.Invoke(console);
         var gate = new DeliveryGate();
@@ -602,14 +682,17 @@ public sealed class TypedDeliveryContractTests
             results.Add((await scheduler.DeliverNextAsync(id)).ToString());
         }
         await screens.RefreshAsync(id);
-        var offered = scheduler.Offer(request, id, sender, body, () => true);
+        var offered = scheduler.Offer(request, id, sender, body, current ?? (() => true));
         // Only a damaged history may refuse at the offer; every other case must be admitted as pending.
         if (history is null || offered.State != DeliveryOfferState.Refused)
         {
             Assert.Equal(DeliveryOfferState.Pending, offered.State);
             await Pass();
             for (var pass = 1; pass < passes; pass++)
-            { console.Settle(); settled?.Invoke(console); if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); } }
+            {
+            if (between is { } wait) { await Task.Delay(wait, clock); }
+            console.Settle(); settled?.Invoke(console); if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+        }
         }
         await source.RefreshAsync();
         var shown = source.Get(id);
@@ -621,7 +704,7 @@ public sealed class TypedDeliveryContractTests
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
-            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code);
+            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code, Reason: queried.Reason);
     }
 
     [Fact]

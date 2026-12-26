@@ -76,3 +76,44 @@ private func noticeSession(id: String = "s", status: String = "waiting", questio
     #expect(!notice.body.contains("\n"))
     #expect(notice.title == "/private/workspace")
 }
+
+@Test func notificationReconnectSuppressesOnlyPostedQuestionsOnTheirOwnMachineAndSession() throws {
+    var history = BridgeNotificationPlanner.History()
+    let sessions = try [noticeSession(id: "first"), noticeSession(id: "second")]
+    let initial = history.plan(machineID: "m", machineName: "Mac", after: sessions, initialSnapshot: true)
+    let posted = try #require(initial.notices.first { $0.sessionID == "first" })
+    history.didPost(posted)
+    history.disconnect(machineID: "m")
+    #expect(history.sessions["m"] == nil)
+
+    let other = history.plan(machineID: "other", machineName: "Mac", after: sessions, initialSnapshot: true)
+    #expect(other.notices.count == 2)
+    let restored = history.plan(machineID: "m", machineName: "Mac", after: sessions, initialSnapshot: true)
+    #expect(restored.waitingCount == 2)
+    #expect(restored.notices.map(\.sessionID) == ["second"])
+    history.disconnect(machineID: "m")
+    let changed = try noticeSession(id: "first", question: "next")
+    let replacement = history.plan(machineID: "m", machineName: "Mac", after: [changed], initialSnapshot: true)
+    #expect(replacement.notices.map(\.questionID) == ["next"])
+}
+
+@Test func notificationQuestionsCanAlertAgainAfterResolutionRemovalOrAccountChange() throws {
+    let session = try noticeSession()
+    for reset in ["resolved", "removed", "forgotten", "roster", "account"] {
+        var history = BridgeNotificationPlanner.History()
+        let initial = history.plan(machineID: "m", machineName: "Mac", after: [session])
+        try history.didPost(#require(initial.notices.first))
+        history.disconnect(machineID: "m")
+        switch reset {
+        case "resolved":
+            let resolved = try noticeSession(status: "working", question: nil)
+            _ = history.plan(machineID: "m", machineName: "Mac", after: [resolved], initialSnapshot: true)
+        case "removed": _ = history.plan(machineID: "m", machineName: "Mac", after: [], initialSnapshot: true)
+        case "forgotten": history.clear(machineID: "m")
+        case "roster": history.retainMachines(["another"])
+        default: history = BridgeNotificationPlanner.History()
+        }
+        let restored = history.plan(machineID: "m", machineName: "Mac", after: [session], initialSnapshot: true)
+        #expect(restored.notices.count == 1)
+    }
+}

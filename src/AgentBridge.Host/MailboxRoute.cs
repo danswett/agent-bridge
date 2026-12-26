@@ -99,9 +99,14 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
                 Restore();
                 Save();
             }
+            // #7699: outside the lock, since the registrations' lock is taken before this one.
+            Settled?.Invoke();
         };
         lock (gate) { Restore(); Save(); }
     }
+
+    // Raised once each source change has been applied to the proofs.
+    internal event Action? Settled;
 
     public IReadOnlyCollection<DoorbellTarget> Proven { get { lock (gate) { return [.. proof.Values.Select(p => p.Target)]; } } }
 
@@ -195,9 +200,12 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
 
 internal static class MailboxRouting
 {
-    // messageDelivery.mailbox covers Copilot CLI sessions only; any other mode string is off.
+    // The agents whose sessions the mailbox serves: Copilot CLI, and Claude Code through its reader (PR3 slice B, Chief S54). Codex stays typed.
+    internal static bool Rings(AgentKind agent) => agent is AgentKind.Copilot or AgentKind.Claude;
+
+    // messageDelivery.mailbox covers the sessions of the agents that ring; any other mode string is off.
     internal static bool Covers(string mode, AgentKind agent, bool fleetLaunched) =>
-        agent == AgentKind.Copilot && mode switch
+        Rings(agent) && mode switch
         {
             MessageDeliverySettings.All => true,
             MessageDeliverySettings.Fleet => fleetLaunched,

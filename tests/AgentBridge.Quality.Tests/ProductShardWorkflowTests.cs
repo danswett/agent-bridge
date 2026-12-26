@@ -21,6 +21,33 @@ public sealed class ProductShardWorkflowTests
         }
     }
 
+    // The guards run first wherever the plan puts them (no shard number), right after the build, and the main steps exclude what they ran.
+    [Fact]
+    public void Guard_classes_run_first_by_plan_membership_and_the_main_steps_exclude_them()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var steps = ((YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["product"]["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        int Index(string name) => steps.FindIndex(s => s.Children.TryGetValue("name", out var n) && n.ToString() == name);
+        var first = steps[Index("Guard classes first, where this shard runs them")];
+        Assert.Equal("first-classes", first["id"].ToString());
+        Assert.DoesNotContain("shard", first["if"].ToString(), StringComparison.Ordinal);
+        var command = first["run"].ToString();
+        Assert.Contains("product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" @plan --filter \"$env:TEST_FILTER\" --first-classes QuarantineTests,InjectorArchitectureTests", command, StringComparison.Ordinal);
+        Assert.Contains("'--of', '4', '--plan', 'quality/test-shards.json'", command, StringComparison.Ordinal);
+        Assert.Contains("'--of', '9', '--plan', 'quality/test-shards-windows.json'", command, StringComparison.Ordinal);
+        Assert.True(steps.FindIndex(s => s.Children.TryGetValue("run", out var r) && r.ToString().StartsWith("dotnet build AgentBridge.slnx", StringComparison.Ordinal)) < steps.IndexOf(first));
+        foreach (var name in new[] { "dotnet test, with coverage and per-test times", "Windows product tests retry only failed cases once" })
+        {
+            var main = steps[Index(name)];
+            Assert.True(Index(name) > steps.IndexOf(first));
+            // #7946 Ho9ya: a guard's failure lets the rest run, but never through a cancellation.
+            Assert.StartsWith("(success() || (!cancelled() && steps.first-classes.outcome == 'failure')) && ", main["if"].ToString(), StringComparison.Ordinal);
+            Assert.Equal("${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}", main["env"]["TEST_FILTER"].ToString());
+        }
+    }
+
     // Each OS's matrix legs, its --of and its plan's shard count agree: Windows back on four shards, or a plan of another size, fails here and not as a CI run.
     [Theory]
     [InlineData("ubuntu-latest", "dotnet test, with coverage and per-test times", 4)]
@@ -43,24 +70,38 @@ public sealed class ProductShardWorkflowTests
         Assert.Equal(expected, of);
         Assert.Equal(of, plan.Shards);
         Assert.Equal(of, CiPlan.ProductShards(os));
-        Assert.Equal(Enumerable.Range(1, of), legs);
+        Assert.Equal(Enumerable.Range(1, of), legs.Order());
     }
 
+    // While a release of main is in flight (plan's release output), AB_CI_PR_RELEASE_MAX_PARALLEL (unset 3) replaces the PR cap.
     [Theory]
     [InlineData("pull_request", null, 7)]
     [InlineData("pull_request", "4", 4)]
     [InlineData("push", null, 13)]
     [InlineData("push", "4", 13)]
     [InlineData("workflow_dispatch", null, 13)]
-    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, string? prCap, int expected)
+    [InlineData("pull_request", null, 3, "true")]
+    [InlineData("pull_request", "4", 3, "true")]
+    [InlineData("pull_request", "4", 2, "true", "2")]
+    [InlineData("pull_request", "4", 4, "false", "2")]
+    [InlineData("pull_request", "4", 4, "", "2")]
+    [InlineData("push", null, 13, "true", "2")]
+    [InlineData("pull_request", "4", 13, null, null, "fixes-main")]
+    [InlineData("pull_request", "4", 13, "true", "2", "fixes-main")]
+    [InlineData("pull_request", "4", 13, "true", "2", "hold,fixes-main")]
+    [InlineData("pull_request", "4", 4, null, null, "hold")]
+    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, string? prCap, int expected,
+        string? release = null, string? releaseCap = null, string? labels = null)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var yaml = new YamlStream();
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
         var strategy = (YamlMappingNode)((YamlMappingNode)jobs["product"])["strategy"];
-        var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal);
-        Assert.Equal(expected, Assert.IsType<int>(MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName, ["vars.AB_CI_PR_MAX_PARALLEL"] = prCap })));
+        var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal)
+            .Replace("github.event.pull_request.labels.*.name", "pr_labels", StringComparison.Ordinal);
+        Assert.Equal(expected, Assert.IsType<int>(MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName, ["vars.AB_CI_PR_MAX_PARALLEL"] = prCap,
+            ["needs.plan.outputs.release"] = release, ["vars.AB_CI_PR_RELEASE_MAX_PARALLEL"] = releaseCap, ["pr_labels"] = labels })));
         Assert.Equal("false", strategy["fail-fast"].ToString());
     }
 
@@ -86,7 +127,9 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
-    [InlineData("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]", "shard: [1, 2, 3, 4, 5, 6]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]", "shard: [5, 6, 7, 8, 9, 1]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]\n        os: ${{ fromJSON(needs.plan.outputs.product-os) }}", "os: ${{ fromJSON(needs.plan.outputs.product-os) }}\n        shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]")]
     [InlineData("- { os: ubuntu-latest, shard: 9 }", "- { os: ubuntu-latest, shard: 4 }")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]

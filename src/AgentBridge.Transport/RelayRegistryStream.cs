@@ -12,6 +12,7 @@ internal sealed class RelayRegistryStream
     readonly Func<CancellationToken, Task<IReadOnlyList<JsonElement>>> read;
     readonly Action<string> failed;
     readonly bool retryOnFailure;
+    readonly Func<TimeSpan, CancellationToken, Task> wait;
     readonly object lifecycle = new();
     bool started, stopped;
     Task completion = Task.CompletedTask;
@@ -22,8 +23,10 @@ internal sealed class RelayRegistryStream
     public event Action? Changed;
 
     public RelayRegistryStream(Func<CancellationToken, Task> subscribe,
-        Func<CancellationToken, Task<IReadOnlyList<JsonElement>>> read, Action<string> failed, bool retryOnFailure = false)
+        Func<CancellationToken, Task<IReadOnlyList<JsonElement>>> read, Action<string> failed, bool retryOnFailure = false,
+        Func<TimeSpan, CancellationToken, Task>? wait = null)
     {
+        this.wait = wait ?? Task.Delay;
         this.subscribe = subscribe; this.read = read; this.failed = failed;
         this.retryOnFailure = retryOnFailure;
         cache.ResyncNeeded += () => resync.Writer.TryWrite(true);
@@ -41,13 +44,23 @@ internal sealed class RelayRegistryStream
         }
     }
 
+    // #7835: the stream was started again once, a second after it failed, and never after that. A second failure at any point
+    // in a connection's life (a registry read timing out, a baseline interrupted twice) left this host refusing every registry
+    // read as unavailable until its relay connection happened to drop, which can be days. It is started again for as long as
+    // the connection lives, waiting longer each time; one run still fails explicitly rather than fetching forever.
     async Task RunWithRetryAsync()
     {
-        await RunAsync();
-        if (!retryOnFailure || stop.IsCancellationRequested) { return; }
-        try { await Task.Delay(TimeSpan.FromSeconds(1), stop.Token); await RunAsync(); }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        for (var failures = 1; ; failures++)
+        {
+            await RunAsync();
+            if (!retryOnFailure || stop.IsCancellationRequested) { return; }
+            try { await wait(Backoff(failures), stop.Token); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+        }
     }
+
+    // 1 s, doubling, at most 5 minutes between starts.
+    internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 1 << Math.Min(failures - 1, 9)));
 
     public void ApplyChanged(JsonElement frame)
     {

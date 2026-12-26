@@ -59,7 +59,7 @@ a designated Engineering writer and normal PRs, never direct-main agent edits. [
 is adopted policy, but has **NO ROLLOUT BEFORE MAIN-GREEN IS DONE**.
 
 1. Prepare unpublished work from fresh `origin/main`; it may rebase, with affected validation repeated. Never rebase or force-push a published head: refresh it with a plain main-merge or child commit.
-2. Send scope, exact head and verification to Quality; Quality opens the PR and edits its body.
+2. Send scope, exact head and verification to Quality; Quality opens the PR and edits its body. From Dec 18, 2026 (00:00 PT) the body needs a `Design:` line naming the governing doc under `docs/design/` or `docs/protocol/`, an issue, or `no change, <reason>` ([quality/README.md](quality/README.md), design line).
 3. Copilot and Codex reviews are optional extras: do not request them, wait for them, or depend on them. Wait for green CI on the final head and the independent-review receipts (rules 4 and 5); the receipts are the gate. If a bot does leave comments, fix the substantive ones or reply with a reasoned disposition. Threads left only by the Copilot or Codex bots can be resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>` once the receipts are on the head ([docs/contributor-workflow.md](docs/contributor-workflow.md#resolving-bot-only-threads)).
 4. **Merge policy; reader enforcement is partial.** The evaluator now requires both distinct-family receipts on a sensitive head and never counts Copilot as a family (#2677), but it checks only the poster, state and named model family; green does not prove the manual checks below.
    **Before arming or permitting merge, Quality MUST manually verify** authorized posters and that each reader posted its own receipt and status (owner decision 2026-11-21, option A; Quality spot-checks, it no longer posts them); actual approved model/effort (or approved retained continuity); successful receipts backed by linked CLEAN review verdicts explicitly naming the PR's current full head SHA; reviewer independence/non-authorship; and completed required whole/security reads. Ordinary PRs need one required independent receipt (new single reads: `gpt-6.1-sol`); sensitive/two-family heads need BOTH independent, distinct-family receipts. Copilot NEVER counts. Missing proof holds the PR.
@@ -77,7 +77,8 @@ is adopted policy, but has **NO ROLLOUT BEFORE MAIN-GREEN IS DONE**.
 Delegated work: when a coordinating session hands work to delegates, each delegate
 prepares one slice and reports its exact head and verification to Quality.
 **Quality alone opens PRs, edits bodies, gates and arms**, including the `fixes-main`
-label; GitHub merges on required checks. Delegation transfers none of that authority.
+label; GitHub merges on required checks. Exception: @welshofer and his agents open and
+edit their own PRs (see Collaborators below). Delegation transfers none of that authority.
 The [current role reference](docs/status.md#running-work) identifies the accepted
 owner and handoff evidence while the #170 index cutover is incomplete. Implementation owners submit exact-head
 readiness on their PR and yield the merge slot; a ready packet is not a merge grant.
@@ -139,6 +140,19 @@ statuses, reruns and arming on this repository with the same `danswett` account,
 per-command process-only token from the `gh` keyring (owner decision, Nov 15, 2026, no
 expiry); other writes (issue creation and edits, public pulses) use the Fleet App token
 (mint, post, revoke). Never print, persist or share either credential.
+
+**Collaborators.** A collaborator's agents use the collaborator's own GitHub identity
+and login; the `danswett` and Fleet App credential rules above are for fleet sessions.
+An open issue assigned to the collaborator counts as its accepted scope. Quality
+reviews their PRs from GitHub comments, under the same exact-head receipt rules.
+Nothing else is relaxed.
+
+**@welshofer standing approval** (owner decision, Dec 20, 2026). @welshofer and his
+agents have standing accepted scope for all of agent-bridge: they need no scope issue,
+acceptance comment or Quality push go. They push their own branches and open and edit
+their own PRs. Merging still goes through the merge rule (`quality/merge-rule.yml`):
+required checks, independent review receipts at the exact head and the size caps.
+Quality still arms. The safety, secrets and live-system rules above still apply.
 
 To have gitleaks check each commit for secrets before it is made, run `pre-commit install` once per clone (needs [pre-commit](https://pre-commit.com); see `.pre-commit-config.yaml`).
 

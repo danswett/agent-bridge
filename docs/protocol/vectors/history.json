@@ -28,6 +28,13 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "limit": 50
           }
+        },
+        {
+          "name": "the-newest-page-with-its-replies",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "replies": true
+          }
         }
       ],
       "refused": [
@@ -1737,6 +1744,103 @@
           }
         },
         {
+          "name": "the-newest-page-with-its-replies",
+          "json": {
+            "turns": [
+              {
+                "id": "Zp1Lr0aH2cQ8sV3n",
+                "at": "2026-10-28T04:25:43.182Z",
+                "prompt": {
+                  "text": "[Scheduled prompt #4] Check CI and report.",
+                  "from": "schedule",
+                  "label": "4"
+                },
+                "parts": [
+                  {
+                    "id": "Zp1Lr0aH2cQ8sV3n.0",
+                    "kind": "response",
+                    "at": "2026-10-28T04:25:43.182Z",
+                    "text": "All **47** tests pass."
+                  }
+                ]
+              }
+            ],
+            "start": {
+              "at": "2026-10-28T04:22:43.182Z"
+            },
+            "replyCount": 1,
+            "lastReply": "cmVwbHk",
+            "lastReplyTurn": "Zp1Lr0aH2cQ8sV3n"
+          }
+        },
+        {
+          "name": "a-recorded-reply-the-page-does-not-show",
+          "json": {
+            "turns": [
+              {
+                "id": "Zp1Lr0aH2cQ8sV3n",
+                "at": "2026-10-28T04:25:43.182Z",
+                "prompt": {
+                  "text": "[Scheduled prompt #4] Check CI and report.",
+                  "from": "schedule",
+                  "label": "4"
+                },
+                "parts": [
+                  {
+                    "id": "Zp1Lr0aH2cQ8sV3n.0",
+                    "kind": "response",
+                    "at": "2026-10-28T04:25:43.182Z",
+                    "text": "All **47** tests pass."
+                  }
+                ]
+              }
+            ],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 7,
+            "lastReply": "cmVwbHk"
+          }
+        },
+        {
+          "name": "a-reply-count-that-is-not-a-number",
+          "json": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": "3"
+          },
+          "reads": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA"
+          }
+        },
+        {
+          "name": "a-last-reply-turn-that-is-not-text",
+          "json": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3,
+            "lastReplyTurn": 4
+          },
+          "reads": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3
+          }
+        },
+        {
+          "name": "a-last-reply-that-is-not-text",
+          "json": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3,
+            "lastReply": 5
+          },
+          "reads": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3
+          }
+        },
+        {
           "name": "partial",
           "json": {
             "turns": [
@@ -2294,6 +2398,96 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "ThumbnailRequest": {
+      "direction": "client",
+      "check": "ThumbnailProtocol.Check",
+      "valid": [
+        {
+          "name": "a-sent-image",
+          "json": {
+            "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "ref": "@C:\\Users\\a\\AppData\\Local\\AgentBridge\\attachments\\0123456789abcdef0123456789abcdef-shot.png"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "a-ref-without-at",
+          "json": {
+            "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "ref": "C:\\Users\\a\\AppData\\Local\\AgentBridge\\attachments\\0123456789abcdef0123456789abcdef-shot.png"
+          },
+          "refusedBy": "ThumbnailProtocol.Check",
+          "reason": "ref is an @ reference of at most 1024 bytes"
+        },
+        {
+          "name": "a-ref-over-1024-bytes",
+          "json": {
+            "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "ref": "@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "refusedBy": "ThumbnailProtocol.Check",
+          "reason": "ref is an @ reference of at most 1024 bytes"
+        },
+        {
+          "name": "missing-session",
+          "json": {
+            "ref": "@C:\\Users\\a\\AppData\\Local\\AgentBridge\\attachments\\0123456789abcdef0123456789abcdef-shot.png"
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "missing-ref",
+          "json": {
+            "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-session",
+          "json": {
+            "session": 42,
+            "ref": "@C:\\Users\\a\\AppData\\Local\\AgentBridge\\attachments\\0123456789abcdef0123456789abcdef-shot.png"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "ThumbnailResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "a-picture",
+          "json": {
+            "width": 1920,
+            "height": 1080,
+            "type": "image/png",
+            "data": "iVBORw0KGgo="
+          }
+        },
+        {
+          "name": "an-outcome",
+          "json": {
+            "outcome": "not-found"
+          }
+        },
+        {
+          "name": "wrong-type-type",
+          "json": {
+            "width": 1920,
+            "height": 1080,
+            "type": 42,
+            "data": "iVBORw0KGgo="
+          },
+          "reads": {
+            "width": 1920,
+            "height": 1080,
+            "data": "iVBORw0KGgo="
+          }
+        }
+      ],
+      "refused": []
     }
   },
   "knownDifferences": []

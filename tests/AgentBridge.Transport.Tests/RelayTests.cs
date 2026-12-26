@@ -34,10 +34,11 @@ public class RelayTests
     {
         await using var relay = await TestRelay.StartAsync();
 
-        var e = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var e = await Assert.ThrowsAsync<SignInRefusedException>(() =>
             SignIn.DeviceFlowAsync(relay.Http, relay.Url, (code, _) => relay.GitHub.Deny(code)));
 
         Assert.Contains("access_denied", e.Message);
+        Assert.Equal("access_denied", e.Error);
     }
 
     [Fact]

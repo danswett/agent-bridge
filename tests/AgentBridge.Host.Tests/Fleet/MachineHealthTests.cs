@@ -70,6 +70,51 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(61)));
     }
 
+    // The roster's own performance rides health as a band word only (owner, Dec 15): never a count, percentile or cause.
+    [Theory]
+    [InlineData("""{"value":"ok","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"degraded","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"poor","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"good","observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":3,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":"ok","reads":120,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":120,"readMiss":3,"refused":1,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    public void Roster_stats_ride_health_as_a_band_word_only(string stats, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$"""{"rosterStats":{{stats}}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.NotNull(health!.RosterStats);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+        var again = MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options));
+        Assert.Equal(health.RosterStats, again!.RosterStats);
+    }
+
+    // The health band (ui.md §6.6.1): a fixed word and the measurement state with its time, never a figure; stale or unavailable is
+    // always not-measured, and only an unavailable reading has no measuredAt.
+    [Theory]
+    [InlineData("""{"load":{"value":"tight","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"full","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"healthy","state":"fresh","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"busy","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"full","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z","cpu":97}}""", false)]
+    public void The_health_band_rides_health_as_a_word_and_a_state_never_a_figure(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(health!.Load!.State == "unavailable", health.Load.MeasuredAt is null);
+        Assert.Equal(health, MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options)));
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");
@@ -100,8 +145,46 @@ public sealed class MachineHealthTests
 
     JsonElement Frame(JsonElement? record = null, bool online = true) =>
         JsonSerializer.SerializeToElement(new { machine = world.Id("H"), online, record = record ?? sent });
-    MachineHealth? Listed(RelayFleetRoster reader, JsonElement frame) =>
-        Assert.Single(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0].Machines).Health;
+    MachineHealth? Listed(RelayFleetRoster reader, JsonElement frame) => Machine(reader, frame).Health;
+    FleetListMachine Machine(RelayFleetRoster reader, JsonElement frame) =>
+        Assert.Single(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0].Machines);
+
+    // #6219: a machine that went offline or stopped reporting keeps its last signed version and update state as lastKnown, each with
+    // when it was observed; it is never current health, and an unverified or future record says nothing.
+    [Fact]
+    public async Task An_offline_or_silent_machine_shows_its_last_known_version_and_update_state()
+    {
+        updates.Report(app, new UpdateReport(new UpdateState { CheckedAt = Start }));
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        var at = time.GetUtcNow();
+        var version = sent.GetProperty("health").GetProperty("hostVersion").GetProperty("value").GetString()!;
+        var reader = new RelayFleetRoster(() => roster, time);
+        var live = Machine(reader, Frame());
+        Assert.NotNull(live.Health);
+        Assert.Null(live.LastKnown);
+
+        var offline = Machine(reader, Frame(online: false));
+        Assert.Null(offline.Health);
+        Assert.Equal(new FleetLastKnown(new(version, at), new("current", at)), offline.LastKnown);
+        var json = JsonSerializer.Serialize(offline, AgentBridge.Protocol.ProtocolJson.Options);
+        Assert.Contains("\"lastKnown\":{\"hostVersion\":{\"value\":\"" + version + "\"", json);
+        Assert.DoesNotContain("\"health\"", json);
+
+        time.Advance(TimeSpan.FromHours(2));
+        var silent = Machine(reader, Frame());
+        Assert.Null(silent.Health);
+        Assert.Equal(at, silent.LastKnown!.UpdateState!.ObservedAt);
+
+        Assert.Null(Machine(new(time: time), Frame(online: false)).LastKnown);
+        var tampered = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        tampered["health"]!["hostVersion"]!["value"] = "9.9.9";
+        Assert.Null(Machine(new(() => roster, time), Frame(JsonSerializer.SerializeToElement(tampered), online: false)).LastKnown);
+        var future = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        future["health"]!["hostVersion"]!["observedAt"] = time.GetUtcNow().AddSeconds(61).ToString("O");
+        future["health"]!["updateState"]!["observedAt"] = time.GetUtcNow().AddSeconds(61).ToString("O");
+        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(future), World.Keys("H").Sign.Sign);
+        Assert.Null(Machine(new(() => roster, time), Frame(signed, online: false)).LastKnown);
+    }
 
     [Fact]
     public async Task A_403_raises_signed_roster_attention_until_a_real_successful_pass()
