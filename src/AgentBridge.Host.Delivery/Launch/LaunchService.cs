@@ -1980,7 +1980,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             return adoptHolder is not null && notAdopted == adoptHolder ? Refused(HeldPrefix + adoptHolder) : refused;
         }
         var launched = new LaunchedWith { Agent = "copilot", Resume = id, Cwd = kept.Directory, Model = kept.Model, Permissions = kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask };
-        string? failed = "its reopen stopped";
+        // #10078 review: null until it returns. A resume that throws leaves the row suspended, so its record stays unfinished too and the
+        // next host start resumes it fenced; abandoned, that start would take the unfenced update resume and could start a second keeper.
+        string? failed = null;
         try
         {
             // A holder after the adoption leaves the new launch suspended (keepHeld), not given up as resume-failed.
