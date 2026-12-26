@@ -926,7 +926,7 @@ When the session was omitted and the bound session refuses typed input (it runs 
 into it), the reply also carries `wait`, that session's id (#9085 S3f): `{ "text": "", "wait": "<id>" }`. A named session
 or a refusal never carries it. `send` then prints, after any unread line,
 ``send: typed [ab:inbox] lines cannot reach this session; run `agent-bridge-host inbox wait --session-id <id>` for its mail``
-on stderr; stdout and the exit code are unchanged.
+on stderr, adding `--profile <name>` when `send` used a non-default profile; stdout and the exit code are unchanged.
 
 `agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
 `inbox.unread` every 2 seconds. Once readable mail is unread it prints that line to stdout and exits 0; the agent then runs the

@@ -156,7 +156,7 @@ public static class SendCommands
             // #9085 S3f: the caller's own session refuses typed input (elevated), so no [ab:inbox] line is ever typed into it.
             if (reply.TryGetProperty("wait", out var wait) && wait.ValueKind == JsonValueKind.String && wait.GetString() is { } id
                 && id.Length is > 0 and <= 64 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
-            { error.WriteLine($"send: typed [ab:inbox] lines cannot reach this session; run `agent-bridge-host inbox wait --session-id {id}` for its mail"); }
+            { error.WriteLine($"send: typed [ab:inbox] lines cannot reach this session; run `agent-bridge-host inbox wait --session-id {id}{(profile == "default" ? "" : " --profile " + profile)}` for its mail"); }
         }
         catch (Exception) { }
     }

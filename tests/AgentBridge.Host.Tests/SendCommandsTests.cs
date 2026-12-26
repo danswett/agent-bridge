@@ -127,6 +127,7 @@ public sealed class SendCommandsTests
     [InlineData("normal")]
     [InlineData("refused")]
     [InlineData("bad-id")]
+    [InlineData("wait-profile")]
     public async Task Cli_names_inbox_wait_on_stderr_only_when_the_callers_own_session_refuses_typed_input(string unread)
     {
         const string id = "0f8e2c1a3b4d4e5f";
@@ -136,7 +137,7 @@ public sealed class SendCommandsTests
         async Task<(int Exit, string Out, string Err)> Run(Func<Task<JsonElement>> ask)
         {
             using var output = new StringWriter(); using var error = new StringWriter();
-            var exit = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (_, _) =>
+            var exit = await SendCommands.RunAsync(unread == "wait-profile" ? [.. Normal, "--profile", "other"] : Normal, "unused", output, error, "fixture-only", (_, _) =>
                 Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("queued", null, request), ProtocolJson.Options)),
                 busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry"), unread: ask);
             return (exit, output.ToString(), error.ToString());
@@ -145,7 +146,7 @@ public sealed class SendCommandsTests
         var got = await Run(() => Task.FromResult(unread switch
         {
             "wait-text" => JsonSerializer.SerializeToElement(new { text = line, wait = id }),
-            "wait-empty" => JsonSerializer.SerializeToElement(new { text = "", wait = id }),
+            "wait-empty" or "wait-profile" => JsonSerializer.SerializeToElement(new { text = "", wait = id }),
             "normal" => JsonSerializer.SerializeToElement(new { text = "" }),
             "refused" => JsonSerializer.SerializeToElement(new { refused = "session-mismatch", wait = id }),
             _ => JsonSerializer.SerializeToElement(new { text = "", wait = "0f8e2c1a 3b4d`n" }),
@@ -155,6 +156,7 @@ public sealed class SendCommandsTests
         {
             "wait-text" => line + Environment.NewLine + hint + Environment.NewLine,
             "wait-empty" => hint + Environment.NewLine,
+            "wait-profile" => hint.Replace(id + "`", id + " --profile other`") + Environment.NewLine,
             _ => "",
         }, got.Err);
     }
