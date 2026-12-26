@@ -2083,10 +2083,13 @@ public sealed class FleetTests : IAsyncLifetime
         // Holds every answer about sources until it completes: machines slow to answer.
         public TaskCompletionSource? HoldSources { get; set; }
         public int Asked;
+        // How many of those asked fresh, not answered from what machines said before.
+        public int AskedFresh;
 
-        public async Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct)
+        public async Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct, bool fresh = true)
         {
             Interlocked.Increment(ref Asked);
+            if (fresh) { Interlocked.Increment(ref AskedFresh); }
             if (HoldSources is { } hold) { await hold.Task; }
             // As RelayFleetLink: nothing to ask the machines through while the relay is not up.
             return State != FleetState.Connected ? [] : [.. Sources.Where(s => s.HostId != target)];
@@ -2309,6 +2312,56 @@ public sealed class RelayFleetLinkTests
         var read = JsonSerializer.Deserialize<CommandBody>(body, ProtocolJson.Options)!;
         Assert.Equal(("user", link.DeviceId, laptop.Id, session.Id, server.Id), (read.Principal.Kind, read.Principal.Device, read.Target.Machine, read.Target.Session, read.To));
         Assert.Equal(300, read.ExpiresAt - read.IssuedAt);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Machines_coming_and_going_ask_only_a_new_machine_what_it_hands_on_and_a_fresh_ask_asks_each_again()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(7, "octo");
+        var session = new ResumableSession { Id = "0f3c4d5e-6a7b-4c8d-9e0f-a1b2c3d4e5f6", Agent = AgentKind.Copilot, Launcher = "copilot", Title = "Fix the flaky test" };
+        var asks = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        async Task<Device> HostAsync(string name)
+        {
+            var d = await relay.ConnectAsync(token, name, "host");
+            d.Hub.JsonOptions = ProtocolJson.Options;
+            d.Hub.Handler = (_, op, _) =>
+            {
+                if (op == LaunchProtocol.Options) { asks.AddOrUpdate(name, 1, (_, n) => n + 1); }
+                return Task.FromResult<object?>(op switch
+                {
+                    Ops.Hello => new HelloResult(1, new MachineInfo(d.Id, name, "windows", "0.1.0"), [LaunchProtocol.Capability, TransferProtocol.ServeCapability]),
+                    LaunchProtocol.Options => new LaunchOptions { Resumable = [session with { Title = name }], Defaults = new LaunchDefaults { Permissions = LaunchProtocol.Ask } },
+                    _ => null,
+                });
+            };
+            return d;
+        }
+        await using var laptop = await HostAsync("Laptop");
+        await using var server = await HostAsync("Build server");
+        var old = await HostAsync("Old PC");
+        await using var link = new RelayFleetLink(_ => Task.FromResult<RelayAccount?>(new RelayAccount(relay.Url.ToString(), token, "7", "octo")), P256KeyPair.Generate(), Product.DeviceName("Test PC"));
+        link.Start();
+        await Wait.UntilAsync(() => link.State == FleetState.Connected && link.Hosts.Count == 3, "the machines in presence", Patience);
+        string Listed(IReadOnlyList<TransferSource> got) => string.Join(",", got.Select(s => s.MachineName).Order(StringComparer.Ordinal));
+        string Asked() => string.Join(",", asks.OrderBy(a => a.Key, StringComparer.Ordinal).Select(a => $"{a.Key}={a.Value}"));
+
+        Assert.Equal("Laptop,Old PC", Listed(await link.TransferSourcesAsync(server.Id, default, fresh: false)));
+        Assert.Equal("Laptop=1,Old PC=1", Asked());
+
+        // One leaving and another coming asks only the one that came (#7697); the list is as before, with it.
+        await old.DisposeAsync();
+        await Wait.UntilAsync(() => link.Hosts.Count == 2, "the old PC gone", Patience);
+        Assert.Equal("Laptop", Listed(await link.TransferSourcesAsync(server.Id, default, fresh: false)));
+        await using var added = await HostAsync("New PC");
+        await Wait.UntilAsync(() => link.Hosts.Count == 3, "the new PC in presence", Patience);
+        Assert.Equal("Laptop,New PC", Listed(await link.TransferSourcesAsync(server.Id, default, fresh: false)));
+        Assert.Equal("Laptop=1,New PC=1,Old PC=1", Asked());
+
+        // The page opening asks each again: a short channel hears no notice of a change.
+        Assert.Equal("Laptop,New PC", Listed(await link.TransferSourcesAsync(server.Id, default)));
+        Assert.Equal("Laptop=2,New PC=2,Old PC=1", Asked());
     }
 
     [Fact]
