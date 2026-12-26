@@ -118,6 +118,16 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
 
     public bool IsIdle(Guid request) { lock (gate) { try { return File.Exists(FileOf(request)) && File.Exists(IdleOf(request)); } catch (Exception e) when (Unavailable(e)) { return false; } } }
 
+    // When the item was last marked idle (its marker's write time), or null when it is not marked: LiteSenderResend's back-off after a restart.
+    public DateTimeOffset? IdleSince(Guid request)
+    {
+        lock (gate)
+        {
+            try { return File.Exists(IdleOf(request)) ? new DateTimeOffset(File.GetLastWriteTimeUtc(IdleOf(request)), TimeSpan.Zero) : null; }
+            catch (Exception e) when (Unavailable(e)) { return null; }
+        }
+    }
+
     // Readable items marked idle: held, and no attempt of theirs may have left. Only marked items are read (decrypted).
     public LiteCustodyItem[] Resendable()
     {

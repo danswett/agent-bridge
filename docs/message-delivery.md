@@ -445,8 +445,8 @@ first sealed with (this host, the sender session, its credential tag), same text
 when custody took it. The custodial link re-checks, under the lock every attempt takes, that the item is still
 held and idle, so a stale resend is refused (`resendStale`) and never recreates released custody. The answer
 settles or keeps the item as for a first send, except a resend refused before delivery (#6854): `rate` or
-`off` leaves it idle, and that loop tries it again after 3 minutes (past the receiver's rate window and replay
-memory). Any other refusal made before delivery (`lite-target`, `lite-sender`, `lite-add`, `malformed`) releases
+`off` leaves it idle, and that loop tries it again 3 minutes after the refusal (past the receiver's rate window and replay
+memory; after a host restart, 3 minutes after its idle marker was written). Any other refusal made before delivery (`lite-target`, `lite-sender`, `lite-add`, `malformed`) releases
 it, and the host log records the refusal and its code, so the item is never stranded. A script's item, or one held before items carried their principal
 (which still accepts its unchanged retry), is never resent.
 
