@@ -712,6 +712,7 @@ async Task<int> ServeAsync(HostHandover handover)
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
         { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
+    headless.HoldAttachedFirstPrompt = (launch, prompt, peer, refs) => inboxDelivery.Hold(launch, prompt, peer, refs);
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
         ? DateTimeOffset.UtcNow - at : null;
