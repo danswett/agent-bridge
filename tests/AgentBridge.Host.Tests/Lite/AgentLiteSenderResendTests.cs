@@ -262,6 +262,27 @@ public partial class AgentLiteSenderTests
         Assert.Empty(custody.Held);
     }
 
+    // #6854: the refusal code comes from the peer, so the log line names it only when it is a plain token; anything else (a newline, a
+    // forged log line, an overlong value) is logged as "other" and never reaches the log verbatim.
+    [Theory]
+    [InlineData("rate\nlite resend 00000000-0000-0000-0000-000000000000 to forged: Delivered", "other")]
+    [InlineData("rate\u001b[2J", "other")]
+    [InlineData(LiteReceiver.Rate, LiteReceiver.Rate)]
+    public async Task A_refused_resends_logged_code_is_never_the_peers_raw_text(string code, string logged)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var lines = new List<string>();
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(), lines.Add);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("refused", code, request.ToString("D"), 0));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+        var line = Assert.Single(lines);
+        Assert.EndsWith($"({logged})", line);
+        Assert.DoesNotContain('\n', line);
+        Assert.DoesNotContain('\u001b', line);
+    }
+
     // #6854: the back-off runs from the refusal, not the start of the round, so a slow earlier send never brings the retry inside the
     // receiver's replay memory.
     [Fact]

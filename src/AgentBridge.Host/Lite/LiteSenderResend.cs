@@ -36,10 +36,14 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             if (await sender.ResendAsync(item, ct).ConfigureAwait(false) is not { } outcome || outcome.Code == CustodialLiteLink.Stale) { continue; }
             sent++;
             if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = clock.GetUtcNow() + RefusedBackOff; } // from the refusal, not the round's start
-            log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + code + ")" : "")}");
+            log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + Loggable(code) + ")" : "")}");
         }
         return sent;
     }
+
+    // The code is the peer's text: log it only when it is a short plain token, so a peer cannot forge or corrupt a log line.
+    static string Loggable(string code) =>
+        code.Length is > 0 and <= 40 && code.All(c => char.IsAsciiLetterOrDigit(c) || c is ':' or '_' or '.' or '-') ? code : "other";
 
     public async Task RunAsync(TimeSpan every, TimeProvider time, CancellationToken ct)
     {
