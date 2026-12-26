@@ -44,15 +44,24 @@ public static class RosterRoleMetadata
 
     static int Text(string s) => 2 + Encoding.UTF8.GetByteCount(s) + s.Sum(c => c is '"' or '\\' or '\b' or '\f' or '\n' or '\r' or '\t' ? 1 : c < ' ' ? 5 : 0);
 
-    // The launch group alone (#4972 R4a), from the host's committed launch record. The record is re-read for each publish, which
-    // revalidates it, so the observation carries the publish time; a bound record never changes, so its revision is fixed.
-    public static JsonElement? Launch(Guid request, string launcherKind, string observedAt)
+    // The launch (#4972 R4a) and assignment (R4b) groups, from the host's committed records; null with neither. A launch record is
+    // re-read for each publish, which revalidates it, so the observation carries the publish time; a bound record never changes,
+    // so its revision is fixed. Assignment names who wrote it and its store revision; no provider is observed yet, so it is unknown.
+    public static JsonElement? Session((Guid Request, string LauncherKind)? launch, (string Source, long Revision)? assignment, string observedAt)
     {
-        var envelope = new JsonObject
+        var o = new JsonArray();
+        var envelope = new JsonObject { ["o"] = o };
+        if (launch is { } l)
         {
-            ["o"] = new JsonArray(new JsonArray(1, observedAt, "host-observed", "untrusted", "known")),
-            ["launch"] = new JsonArray(0, new JsonObject { ["requestId"] = request.ToString("D"), ["launcherKind"] = launcherKind }),
-        };
+            o.Add(new JsonArray(1, observedAt, "host-observed", "untrusted", "known"));
+            envelope["launch"] = new JsonArray(o.Count - 1, new JsonObject { ["requestId"] = l.Request.ToString("D"), ["launcherKind"] = l.LauncherKind });
+        }
+        if (assignment is { } a)
+        {
+            o.Add(new JsonArray(a.Revision, observedAt, a.Source, "untrusted", "unknown"));
+            envelope["assignment"] = new JsonArray(o.Count - 1, null);
+        }
+        if (o.Count == 0) { return null; }
         using var doc = JsonDocument.Parse(envelope.ToJsonString());
         return Read(doc.RootElement, named: false);
     }
