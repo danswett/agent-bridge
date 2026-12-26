@@ -125,7 +125,7 @@ public sealed class McpServerTests
         var replies = await RunAsync(With(null), List, Call(2, "list_agent_sessions"), Call(3, "read_attribution_status"));
         Assert.Equal(["read_attribution_status"], Names(replies[0]));
         Assert.True((bool?)replies[1]["result"]!["isError"]);
-        Assert.Equal("""{"attributed":false,"reason":"host-unavailable"}""", (string?)replies[2]["result"]!["content"]![0]!["text"]);
+        Assert.Equal("""{"attributed":false,"reason":"host-unavailable"}""", JsonNode.Parse((string)replies[2]["result"]!["content"]![0]!["text"]!)!.ToJsonString());
     }
 
     [Fact]
@@ -783,8 +783,8 @@ public sealed class McpServerTests
             await send.WriteLineAsync(List);
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
-        Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], await Listed()); }
+        Assert.Equal(["read_attribution_status"], await Listed());
+        await using (Serve()) { Assert.Equal(["read_attribution_status", "send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }

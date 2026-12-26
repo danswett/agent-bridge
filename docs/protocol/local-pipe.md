@@ -517,10 +517,11 @@ holding a lock in another session's folder must not lend the caller that session
 The MCP server (`agent-bridge-host mcp`) with no `AGENT_BRIDGE_TOKEN` sends this hello when the host advertises it. A
 refusal leaves it unattributed as before. On `pending` it serves the unattributed tools, asks again on the same connection
 as told (at most 60 times), and once attributed sends `notifications/tools/list_changed` (it declares `tools.listChanged`).
-While unattributed it also lists `read_attribution_status` (no arguments, no pipe call), answering `{ "attributed": false,
-"reason": ... }` with one fixed code: `pending`, a refusal code above (`outside-session`, `ancestry-unreadable`,
-`ancestry-ambiguous`, `revoked`, `store-unavailable`, `audit-unavailable`), `refused` for any other refusal, `not-offered`
-when the host does not advertise the hello, or `unknown`. No message text, path or secret is passed on (#7429).
+It always lists `read_attribution_status` (no arguments, no pipe call; listed even with no host, then alone). Attributed, it
+answers `{ "attributed": true }`; otherwise `{ "attributed": false, "reason": ... }` with one fixed code: `pending`,
+`host-unavailable` (no host connection), a refusal code above (`outside-session`, `ancestry-unreadable`, `ancestry-ambiguous`,
+`revoked`, `store-unavailable`, `audit-unavailable`), `refused` for any other refusal, `not-offered` when the host does not
+advertise the hello, or `unknown`. No message text, path or secret is passed on (#7429; Eng ruling in its issue comment 8080451703).
 
 ### Renewing: `agent.renew`
 
