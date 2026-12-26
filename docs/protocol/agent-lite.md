@@ -233,7 +233,9 @@ readiness and keeps waiting. Their host-held path reserves
 the journal before keys and never retries Enter. Codex's prepared native key is
 Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
 An enqueue-only Claude receipt is not strict after-turn delivery and settles
-unconfirmed, never authorizing another handoff.
+unconfirmed, never authorizing another handoff. The lane then watches Claude's transcript,
+read-only and keyless, for the take of that prompt's own request id, and only that take records it
+delivered (#6258); with no take it stays unconfirmed.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
 Only this lane `queued` adds the optional `durable: true` (#6809), which lets the sending host
 release its sender custody; busy Claude's memory-only `queued` and older receivers omit it.

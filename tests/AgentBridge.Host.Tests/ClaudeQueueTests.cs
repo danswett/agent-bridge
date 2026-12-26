@@ -95,6 +95,39 @@ public sealed class ClaudeQueueTests : IDisposable
         Assert.False(ClaudeQueue.Taken(path, 0, Req));
     }
 
+    // #6258: the lane's watch on a relay prompt Claude queued: its own enqueue row and another request's take are not its take.
+    [Fact]
+    public void The_take_probe_of_a_queued_relay_prompt_is_true_only_once_its_own_request_is_taken()
+    {
+        Append(QueuedTaken(Req));
+        var at = ClaudeQueue.Mark(path);
+        Append(Enqueue(Req));
+        var probe = ClaudeQueue.TakeProbe(path, at, Frame(Req));
+        Assert.NotNull(probe);
+        Assert.Null(probe!());      // the earlier take is before the enqueue; the enqueue row is not a take
+        Append(QueuedTaken("22222222-2222-2222-2222-222222222222"));
+        Assert.Null(probe());
+        Append(QueuedTaken(Req));
+        Assert.True(probe());
+        File.Delete(path);
+        Assert.True(probe());       // a take once seen stays seen
+        Assert.Null(ClaudeQueue.TakeProbe(path, 0, "please look at x"));   // no relay frame: no request id to watch for
+    }
+
+    // #9778: a backlog summary in the header must not hide the request from the take probe.
+    [Fact]
+    public void The_take_probe_matches_a_relay_prompt_whose_header_carries_a_backlog_summary()
+    {
+        var framed = $"[Slipgates · from an agent on SENDER · session sess-9 · request {Req} · send time not given · q=0 Quality 0, Review 1 replaced · not typed by your user] please look at x";
+        var at = ClaudeQueue.Mark(path);
+        Append(Line(new { type = "queue-operation", operation = "enqueue", content = framed }));
+        var probe = ClaudeQueue.TakeProbe(path, at, framed);
+        Assert.NotNull(probe);
+        Assert.Null(probe!());
+        Append(Line(new { type = "user", promptSource = "queued", message = new { role = "user", content = framed } }));
+        Assert.True(probe());
+    }
+
     // D2b-2c: the slot a host restart forgot. A relay prompt enqueued since the Claude process started and not taken since still holds it.
     static string EnqueueAt(string request, string at) => Line(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = Frame(request) });
     static readonly DateTimeOffset Since = DateTimeOffset.Parse("2026-11-23T10:00:00Z");

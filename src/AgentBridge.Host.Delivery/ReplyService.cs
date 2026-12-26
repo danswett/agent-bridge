@@ -1476,7 +1476,12 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 {
                     timeline.Confirmed();
                     // Confirmed by an enqueue row: accepted into the agent's queue, not yet taken (docs/message-delivery.md, #3856).
-                    return new ReplyResult(AnswerOutcome.Delivered) { Stage = prompt.Queued ? ReplyStage.Queued : null };
+                    // Recorded watches for its take by the same request id, the lane's only way to call it delivered (#6258).
+                    return new ReplyResult(AnswerOutcome.Delivered)
+                    {
+                        Stage = prompt.Queued ? ReplyStage.Queued : null,
+                        Recorded = prompt.Queued ? ClaudeQueue.TakeProbe(transcript, prompt.Offset, prompt.Text) : null,
+                    };
                 }
                 // Codex records its images with the prompt: missing then is missing for good.
                 if (agent == AgentKind.Codex) { return Unconfirmed("Codex recorded the reply but did not attach every image to it"); }

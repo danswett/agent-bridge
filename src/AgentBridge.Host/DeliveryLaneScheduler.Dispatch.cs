@@ -647,6 +647,17 @@ internal sealed partial class DeliveryLaneScheduler
                     { Why = result.Reason, Pending = result.ResumeHandoff is null ? [] : unconfirmed.Select(h => h.Id).ToArray() };
                     pending = result.ResumeHandoff is not null;
                 }
+            // #6258: a send the agent queued natively is accepted, not taken. Its own read-only probe watches, keyless and with no hold
+            // on the lane, for the take of the same request id; only that take upgrades it to delivered (no take: it stays unconfirmed).
+            if (result.ResumeHandoff is null && !typedUnconfirmed && result.Outcome == AnswerOutcome.Delivered && result.Stage == ReplyStage.Queued
+                && result.Recorded is { } taken && !journal.Uncertain)
+                lock (sync)
+                {
+                    var since = time.GetUtcNow();
+                    var sent = handedOff.Where(member => unconfirmed.Contains(member.Header)).Select(member => (member.Header, member.Item.Body)).ToArray();
+                    watched.Add((session, new(Taking(taken), sent, new(QueuedUntaken, since, since, 0, false)), since + WatchFor));
+                    if (watched.Count > MaxLingering) { watched.RemoveAt(0); }
+                }
             // #8537 review: a send the host may still take back out and offer again is not "not retried" yet.
             foreach (var header in unconfirmed)
             {
