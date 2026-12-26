@@ -1708,7 +1708,7 @@ is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
 `session.window.show`, and on the pipe also the person's own terminal
 (`agent-bridge-host fleet headless <session> [--profile <name>]`; JSON result, exit 0
 converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refuses unless headless launches are on, launching is on
-(`kill-switch`), Home Assistant's reply path is ready when it is on (`reply-path-not-ready`), the session's
+(`kill-switch`), the session's
 folder is known, the account check passes, and the session is idle and ready with nothing
 asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
 as a launch and resumes it headless in the same folder with the same model. Allow all
