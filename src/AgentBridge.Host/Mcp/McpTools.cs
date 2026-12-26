@@ -170,6 +170,9 @@ public static class McpTools
         {
             answer["reason"] = reason;
             if (FleetEndCommands.Hint(reason) is { } next) { answer["next"] = next; }
+            // end is listed for any session.launch scope (#10155), but the host only accepts it at read+reply+launch (#10240).
+            else if (reason == "policy" && host is IMcpConnection c && !c.Has("sessions.launch"))
+            { answer["next"] = "ending sessions needs read+reply+launch: adopt this session with 'agents adopt <session> --scope read+reply+launch'"; }
         }
         return answer;
     }
