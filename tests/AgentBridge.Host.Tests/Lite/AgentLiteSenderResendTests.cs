@@ -294,12 +294,14 @@ public partial class AgentLiteSenderTests
         Assert.Equal(notices[0], notices[1]);
     }
 
-    // #6854: the refusal code comes from the peer, so the log line names it only when it is a plain token; anything else (a newline, a
-    // forged log line, an overlong value) is logged as "other" and never reaches the log verbatim.
+    // #6854: the refusal code comes from the peer, so the log line names it only when it is one of the host's known refusal codes; anything
+    // else (a newline, a forged log line, a plain but unknown token that may carry private text) is logged as "other".
     [Theory]
     [InlineData("rate\nlite resend 00000000-0000-0000-0000-000000000000 to forged: Delivered", "other")]
     [InlineData("rate\u001b[2J", "other")]
+    [InlineData("private_token_123", "other")]
     [InlineData(LiteReceiver.Rate, LiteReceiver.Rate)]
+    [InlineData(LiteCodes.QueueHeld, LiteCodes.QueueHeld)]
     public async Task A_refused_resends_logged_code_is_never_the_peers_raw_text(string code, string logged)
     {
         using var rig = new Rig();

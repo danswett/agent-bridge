@@ -79,9 +79,22 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
         });
     }
 
-    // The code is the peer's text: log it only when it is a short plain token, so a peer cannot forge or corrupt a log line.
-    static string Loggable(string code) =>
-        code.Length is > 0 and <= 40 && code.All(c => char.IsAsciiLetterOrDigit(c) || c is ':' or '_' or '.' or '-') ? code : "other";
+    // The code is the peer's text: log it only when it is one of this host's known refusal codes, so a peer cannot forge a log line or leak private text.
+    static readonly HashSet<string> KnownCodes = new(StringComparer.Ordinal)
+    {
+        LiteReceiver.Off, LiteReceiver.NotSameAccount, LiteReceiver.NotPeer, LiteReceiver.Replay, LiteReceiver.Busy,
+        LiteReceiver.Malformed, LiteReceiver.Rate, LiteReceiver.Sender, LiteReceiver.AddMismatch, LiteReceiver.Target,
+        LiteReceiver.DeliveryFailed,
+        LiteCodes.NotReplyTarget, LiteCodes.Busy, LiteCodes.LaneStopped, LiteCodes.ComposerNotEmpty, LiteCodes.NoSuchSession,
+        LiteCodes.SessionResolutionIncomplete, LiteCodes.QueueHeld, LiteCodes.StatusFull,
+        LiteSendLimits.Code,
+        LiteSenderOutbox.Reused, LiteSenderOutbox.Full, LiteSenderOutbox.Unwritable,
+        LiteAttachments.Unsupported, LiteAttachments.Failed,
+        AgentLiteSender.BadMachine, AgentLiteSender.NoSuchMachine,
+        RelayMessageEvidence.Malformed, RelayMessageEvidence.NotPinned, RelayMessageEvidence.Binding,
+    };
+
+    static string Loggable(string code) => KnownCodes.Contains(code) ? code : "other";
 
     public async Task RunAsync(TimeSpan every, TimeProvider time, CancellationToken ct)
     {
