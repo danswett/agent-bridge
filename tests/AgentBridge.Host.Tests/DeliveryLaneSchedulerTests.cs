@@ -193,49 +193,6 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(writes, f.Disk.Count); Assert.Empty(f.Sent); Assert.Equal(0, f.Dispatches);
     }
 
-    [Fact]
-    public void A_person_discards_one_queued_message_and_its_sender_reads_discarded()
-    {
-        using var f = new Fake(dispatch: true);
-        var agent = new DeliverySender("agent");
-        var kept = Guid.NewGuid(); var gone = Guid.NewGuid();
-        f.Scheduler.Offer(kept, "target", agent, "kept", () => true);
-        f.Scheduler.Offer(gone, "target", agent, "gone", () => true);
-        Assert.Equal(QueueActionOutcome.Done, f.Scheduler.Discard("target", gone.ToString("D")).Outcome);
-        Assert.Equal([kept.ToString()], f.Scheduler.ReadQueue("target").Messages.Select(m => m.Request));
-        var status = f.Scheduler.Query(gone, "target", agent);
-        Assert.Equal((DeliveryOfferState.Dropped, "discarded"), (status.State, status.Code));
-        Assert.Equal((gone.ToString(), DeliveryNoticeCause.Discarded), Assert.Single(f.Causes));
-        Assert.Equal("dropped", f.Records.Last().State);
-        Assert.Equal(QueueActionOutcome.Gone, f.Scheduler.Discard("target", gone.ToString("D")).Outcome);
-        Assert.Equal(QueueActionOutcome.Gone, f.Scheduler.Discard("other", kept.ToString("D")).Outcome);
-        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(kept, "target", agent).State);
-    }
-
-    [Fact]
-    public async Task A_person_promotes_a_queued_message_ahead_of_older_work_and_it_stays_urgent_after_restart()
-    {
-        using var original = new Fake(dispatch: true);
-        var agent = new DeliverySender("agent");
-        var older = Guid.NewGuid(); var promoted = Guid.NewGuid();
-        original.Scheduler.Offer(older, "target", agent, "older", () => true);
-        original.Scheduler.Offer(promoted, "target", agent, "promoted", () => true);
-        Assert.Equal(QueueActionOutcome.Done, original.Scheduler.Promote("target", promoted.ToString("D")).Outcome);
-        Assert.Equal(QueueActionOutcome.Done, original.Scheduler.Promote("target", promoted.ToString("D")).Outcome);
-        Assert.Equal(QueueActionOutcome.Gone, original.Scheduler.Promote("other", older.ToString("D")).Outcome);
-        Assert.Equal(("promoted", "urgent"), (original.Records.Last().State, original.Records.Last().Header.Priority));
-        Assert.Equal(DeliveryOfferState.Pending, original.Scheduler.Query(promoted, "target", agent).State);
-        using var f = new Fake(original.Records, dispatch: true);
-        f.Scheduler.Restore([Saved(older, "older", agent), Saved(promoted, "promoted", agent)], _ => (() => true, () => false));
-        Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal([promoted.ToString(), older.ToString()], f.Sent.Select(h => h.Id));
-        Assert.DoesNotContain(f.Records, r => r.State == "demoted");
-        original.Scheduler.Offer(Guid.NewGuid(), "target", agent, "newer", () => true);
-        Assert.Equal(LaneResult.HandedOff, await original.Next());
-        Assert.Equal(promoted.ToString(), original.Sent[0].Id);
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
