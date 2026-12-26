@@ -359,7 +359,10 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         public readonly List<string> Asked = [];
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken ct) { lock (Asked) { Asked.Add("user-level"); } return Task.FromResult(LaunchAccount.Allowed("fake-pat-user")); }
+        public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken ct) { lock (Asked) { Asked.Add(name); } return Task.FromResult(LaunchAccount.Allowed(token)); }
     }
+
+    sealed class Tokens : AgentBridge.Host.Core.Usage.ICredentialStore { public string? Read(string target) => target == "AgentBridge/agent-token/work" ? "fake-work-pat" : null; }
 
     sealed class ResumingSuspended(HeadlessSuspended suspended) : IHeadlessLauncher
     {
@@ -376,42 +379,45 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         Tokens = [new AgentToken("work", "copilot", null)],
         Agents = new Dictionary<string, AgentConfig>(c.Agents)
-        { ["copilot"] = c.Agent("copilot") with { Account = source == "login" ? AgentAccount.StoredLogin : new(false, "nope") } },
+        { ["copilot"] = c.Agent("copilot") with { Account = source == "login" ? AgentAccount.StoredLogin : new(false, source == "named" ? "work" : "nope") } },
     });
 
-    // A `login` source makes no check and clears every token override in the child.
-    static void AssertLogin(IReadOnlyDictionary<string, string?> environment, AgentAccounts accounts)
+    // A named token hands the child its value, checked `checks` times; a `login` source clears every token override in the child.
+    static void AssertAccount(string source, IReadOnlyDictionary<string, string?> environment, AgentAccounts accounts, int checks = 1)
     {
-        Assert.Empty(accounts.Asked);
+        Assert.Equal(Enumerable.Repeat("work", source == "named" ? checks : 0), accounts.Asked);
+        if (source == "named") { Assert.Equal("fake-work-pat", environment["COPILOT_GITHUB_TOKEN"]); return; }
         foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
     }
 
     [Theory]
+    [InlineData("named")]
     [InlineData("login")]
     [InlineData("unlisted")]
     public async Task A_headless_launch_starts_under_copilots_configured_account(string source)
     {
         var taken = new Taken();
         var accounts = new AgentAccounts();
-        var result = await Launcher(CopilotAccount(source), headless: taken, account: accounts).LaunchAsync(Request(), "phone");
+        var result = await Launcher(CopilotAccount(source), headless: taken, account: accounts, tokenStore: new Tokens()).LaunchAsync(Request(), "phone");
         if (source == "unlisted")
         {
             Assert.Contains("not a token listed for copilot", result.Reason);
             Assert.Equal((LaunchOutcome.Refused, 0, 0), (result.Outcome, taken.Seen.Count, accounts.Asked.Count));
             return;
         }
-        AssertLogin(Assert.Single(taken.Seen).Environment, accounts);
+        AssertAccount(source, Assert.Single(taken.Seen).Environment, accounts);
         Assert.Empty(starter.Specs);
     }
 
     [Theory]
+    [InlineData("named")]
     [InlineData("login")]
     [InlineData("unlisted")]
     public void A_headless_session_resumed_after_an_update_starts_under_copilots_configured_account(string source)
     {
         var resuming = new ResumingSuspended(new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", false, 1));
         var accounts = new AgentAccounts();
-        Launcher(CopilotAccount(source), headless: resuming, account: accounts).ResumeSuspended(CancellationToken.None);
+        Launcher(CopilotAccount(source), headless: resuming, account: accounts, tokenStore: new Tokens()).ResumeSuspended(CancellationToken.None);
         Assert.True(SpinWait.SpinUntil(() => { lock (resuming.Resumed) lock (resuming.GivenUp) { return resuming.Resumed.Count + resuming.GivenUp.Count > 0; } }, TimeSpan.FromSeconds(10)));
         if (source == "unlisted")
         {
@@ -419,10 +425,11 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Assert.Equal((0, 0), (resuming.Resumed.Count, accounts.Asked.Count));
             return;
         }
-        AssertLogin(Assert.Single(resuming.Resumed).Environment, accounts);
+        AssertAccount(source, Assert.Single(resuming.Resumed).Environment, accounts);
     }
 
     [Theory]
+    [InlineData("named")]
     [InlineData("login")]
     [InlineData("unlisted")]
     public async Task A_typed_session_converted_to_headless_resumes_under_copilots_configured_account(string kind)
@@ -436,7 +443,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var converting = new Converting();
         var accounts = new AgentAccounts();
         var exits = 0;
-        var result = await Launcher(CopilotAccount(kind), headless: converting, headlessOn: () => true, account: accounts)
+        var result = await Launcher(CopilotAccount(kind), headless: converting, headlessOn: () => true, account: accounts, tokenStore: new Tokens())
             .ToHeadlessAsync(Typed, allowAll: true, (key, adopt) =>
             {
                 exits++;
@@ -450,7 +457,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             return;
         }
         Assert.Null(result);
-        AssertLogin(Assert.Single(converting.Resumed).Start.Environment, accounts);
+        // Checked before /exit and again at the resume, both under the configured source.
+        AssertAccount(kind, Assert.Single(converting.Resumed).Start.Environment, accounts, checks: 2);
     }
 
     sealed class Hold : IDisposable { public bool Disposed; public void Dispose() => Disposed = true; }
