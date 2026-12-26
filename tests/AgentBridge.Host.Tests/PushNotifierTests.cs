@@ -1447,6 +1447,23 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(Received());
     }
 
+    // A queued digest is refreshed against the device's current filters: a still-true notice the device stopped wanting is dropped.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_when_the_device_stops_wanting_its_still_current_notice()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters(pins: [b.Id]));
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        Subscribe(Phone, notify: Filters());
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {
