@@ -9,8 +9,9 @@ public class IdleDiscoveryTests
 {
     const string Id = "88888888-8888-4888-8888-888888888888";
 
+    // #7705 (B9): while settled, each discovery nothing woke doubles the wait from 15 s to a 1 min cap, and never runs sooner.
     [Fact]
-    public async Task Empty_source_does_not_repeat_one_second_discovery_between_recovery_deadlines()
+    public async Task Empty_source_backs_off_settled_discovery_to_a_minute_and_never_repeats_sooner()
     {
         using var f = new Fixture();
         var time = new CountingClock();
@@ -22,17 +23,41 @@ public class IdleDiscoveryTests
         Assert.True(startup > 0);
         Assert.Equal(TimeSpan.FromSeconds(15), await time.NextTimer());
 
-        for (var pass = 0; pass < 2; pass++)
+        var waits = new[] { 15, 30, 60, 60, 60 };
+        for (var pass = 0; pass < waits.Length - 1; pass++)
         {
-            time.Advance(TimeSpan.FromSeconds(14));
+            time.Advance(TimeSpan.FromSeconds(waits[pass] - 1));
             Assert.Equal(startup * (pass + 1), Volatile.Read(ref queries));
             Assert.Equal(pass, time.Callbacks);
             time.Advance(TimeSpan.FromSeconds(1));
             // The next timer is armed only after reconciliation has finished.
-            Assert.Equal(TimeSpan.FromSeconds(15), await time.NextTimer());
+            Assert.Equal(TimeSpan.FromSeconds(waits[pass + 1]), await time.NextTimer());
             Assert.Equal(startup * (pass + 2), Volatile.Read(ref queries));
         }
-        Assert.Equal(2, time.Callbacks);
+        Assert.Equal(waits.Length - 1, time.Callbacks);
+    }
+
+    // Any wake starts the settled wait again at 15 s once its activity has passed (Eng m116).
+    [Fact]
+    public async Task A_wake_resets_the_settled_back_off_to_fifteen_seconds()
+    {
+        using var f = new Fixture();
+        var time = new CountingClock();
+        await using var source = Source(f, time);
+        await source.StartAsync();
+        foreach (var wait in new[] { 15, 30, 60 })
+        {
+            Assert.Equal(TimeSpan.FromSeconds(wait), await time.NextTimer());
+            time.Advance(TimeSpan.FromSeconds(wait));
+        }
+        Assert.Equal(TimeSpan.FromSeconds(60), await time.NextTimer());
+
+        Signal(source, f.CopilotSession(Id, 100));
+        var spent = TimeSpan.Zero;
+        var next = await time.NextTimer();
+        for (; next <= TimeSpan.FromSeconds(1); next = await time.NextTimer()) { time.Advance(next); spent += next; }
+        Assert.True(spent >= TimeSpan.FromSeconds(30), $"{spent}");
+        Assert.InRange(next, TimeSpan.FromSeconds(13), TimeSpan.FromSeconds(15));
     }
 
     [Fact]
@@ -90,7 +115,7 @@ public class IdleDiscoveryTests
         Assert.Equal(0, time.Callbacks);
         time.UtcOffset = TimeSpan.FromDays(-2);
         time.Advance(TimeSpan.FromSeconds(1));
-        Assert.Equal(TimeSpan.FromSeconds(15), await time.NextTimer());
+        Assert.Equal(TimeSpan.FromSeconds(30), await time.NextTimer());
         Assert.Equal(startup * 2, Volatile.Read(ref queries));
         Assert.Equal(1, time.Callbacks);
     }
@@ -109,6 +134,27 @@ public class IdleDiscoveryTests
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(TimeSpan.FromSeconds(15), await time.NextTimer());
         Assert.Null(source.Held);
+    }
+
+    // PR #10112 review: an explicit refresh is a wake too (E1 plan), so it starts the settled wait again at 15 s.
+    [Fact]
+    public async Task An_explicit_refresh_resets_the_settled_back_off()
+    {
+        using var f = new Fixture();
+        var time = new CountingClock();
+        await using var source = Source(f, time);
+        await source.StartAsync();
+        foreach (var wait in new[] { 15, 30, 60 })
+        {
+            Assert.Equal(TimeSpan.FromSeconds(wait), await time.NextTimer());
+            time.Advance(TimeSpan.FromSeconds(wait));
+        }
+        Assert.Equal(TimeSpan.FromSeconds(60), await time.NextTimer());
+        time.Advance(TimeSpan.FromSeconds(10));
+
+        await source.RefreshAsync();
+
+        Assert.Equal(TimeSpan.FromSeconds(15), await time.NextTimer());
     }
 
     [Theory]
@@ -268,6 +314,52 @@ public class IdleDiscoveryTests
         Assert.Single(exits.Asked);
     }
 
+    // #7705 gap (b): a process exit or a watcher Error resets the settled backoff from 60 s and discovers at once.
+    [Theory]
+    [InlineData("exit")]
+    [InlineData("watcher error")]
+    public async Task An_exit_or_watcher_error_resets_the_settled_back_off(string wake)
+    {
+        using var f = new Fixture();
+        var (source, time, watch, queries) = await Settled(f);
+        await using var _ = source;
+        foreach (var wait in new[] { 15, 30 })
+        {
+            Assert.Equal(TimeSpan.FromSeconds(wait), await time.NextTimer());
+            time.Advance(TimeSpan.FromSeconds(wait));
+        }
+        Assert.Equal(TimeSpan.FromSeconds(60), await time.NextTimer());
+        var passes = Volatile.Read(ref queries.Value);
+        if (wake == "exit") { watch.Fire(); } else { WatcherError(source); }
+        var next = await time.NextTimer();
+        while (next <= TimeSpan.FromSeconds(1))
+        {
+            time.Advance(next);
+            next = await time.NextTimer();
+        }
+        Assert.True(next <= TimeSpan.FromSeconds(15), $"next settled reconcile in {next}");
+        Assert.True(Volatile.Read(ref queries.Value) > passes);
+    }
+
+    sealed class Count { public int Value; }
+
+    static async Task<(SessionSource, CountingClock, Watch, Count)> Settled(Fixture f)
+    {
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 3600), Copilot.TurnStart(3600), Copilot.TurnEnd(3601));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var exits = new ExitWatches();
+        var queries = new Count();
+        f.Processes.Queried = _ => Interlocked.Increment(ref queries.Value);
+        var time = new CountingClock();
+        var source = Source(f, time, watchExit: exits.Watch);
+        await source.StartAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(Id)!.Status);
+        return (source, time, Assert.Single(exits.Asked).Handle, queries);
+    }
+
+    static void WatcherError(SessionSource source) =>
+        typeof(SessionSource).GetMethod("OnWatcherError", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(source, [source, new ErrorEventArgs(new InternalBufferOverflowException())]);
     sealed class ExitWatches
     {
         public bool Refuse { get; init; }

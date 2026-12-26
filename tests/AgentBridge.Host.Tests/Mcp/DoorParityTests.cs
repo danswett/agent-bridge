@@ -23,13 +23,16 @@ public sealed partial class DoorParityTests
         ["send_to_agent_session"] = new("send", "SendCommands.cs", new()
         {
             ["machine"] = "--machine", ["session_id"] = "--session-id", ["role"] = "--role", ["text"] = "--text", ["priority"] = "--priority",
-            ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach",
+            ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach", ["request_id"] = "--request-id",
+            ["reply_to"] = "--reply-to", ["role_id"] = "--role-id",
         }),
+        ["read_send_receipt"] = new("send status", "SendStatusCommands.cs", new() { ["request"] = "--request" }),
         ["launch_agent_session"] = new("fleet", "FleetLaunchCommands.cs", new()
         {
             ["machine"] = "--target", ["resume"] = "--resume", ["replaces"] = "--replaces", ["name"] = "--name", ["prompt"] = "--prompt",
             ["request"] = "--request", ["agent"] = "--agent", ["workspace"] = "--workspace", ["profile"] = "--launch-profile", ["model"] = "--model",
             ["effort"] = "--effort", ["context"] = "--context", ["role"] = "--role", ["headless"] = "--headless", ["permissions"] = "--permissions",
+            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role",
         }),
         ["read_launch_result"] = new("launches status", "LaunchStatusCommands.cs", new() { ["machine"] = null, ["request"] = "--request" }),
         ["get_launch_options"] = new("fleet options", "FleetOptionsCommands.cs", new() { ["machine"] = "--target" }),
@@ -45,9 +48,11 @@ public sealed partial class DoorParityTests
         {
             ["sessionId"] = "--session-id", ["name"] = "--name", ["machine"] = "--machine", ["displayRole"] = null, ["state"] = null,
             ["include"] = null, ["fresh"] = null, ["roleClass"] = "--role-class", ["subject"] = "--subject",
+            ["roleId"] = "--role-id",
         }),
         ["resume_agent_session"] = new("fleet resume", "AgentDoorCommands.cs", new() { ["version"] = null, ["request"] = "--request", ["session"] = "--session" }),
         ["wait_for_launch"] = new("launches watch", "AgentDoorCommands.cs", new() { ["request"] = "--request", ["deadline"] = "--deadline" }),
+        ["cancel_turn"] = new(null, null, new() { ["session_id"] = null, ["request_id"] = null }),
     };
 
     // CLI verbs an agent may run that have no MCP tool. Person-only verbs (fleet flags, fleet headless, reply, history) are out of scope.
@@ -56,7 +61,11 @@ public sealed partial class DoorParityTests
     // Every CLI flag that is about the CLI itself, not the op.
     static readonly HashSet<string> CliPlumbing = ["--json", "--profile", "--help"];
 
-    const int Ceiling = 47;
+    // Tools with no CLI verb by the owner's ruling, not gaps: turn.cancel is for the app or a live lead, "never a worker, a script or the
+    // CLI" (owner decision 2, Dec 16, inbox-contract.md; #9034). A verb here would widen that authority.
+    static readonly HashSet<string> NoCliByDesign = ["cancel_turn"];
+
+    const int Ceiling = 43;
     static readonly HashSet<string> Gaps =
     [
         "read_machine_load:no-cli",
@@ -76,15 +85,11 @@ public sealed partial class DoorParityTests
         "agents claim-seat:no-mcp",
         "watch:no-mcp",
         "meter:no-mcp",
-        "SendCommands.cs --reply-to:no-mcp",
-        "SendCommands.cs --request-id:no-mcp",
         "SendCommands.cs --session:no-mcp",
         "SendCommands.cs --text-file:no-mcp",
         "SendCommands.cs --topic:no-mcp",
         "SendCommands.cs --urgent:no-mcp",
         "FleetLaunchCommands.cs --claim:no-mcp",
-        "FleetLaunchCommands.cs --display-role:no-mcp",
-        "FleetLaunchCommands.cs --end-when-idle:no-mcp",
         "FleetLaunchCommands.cs --grant:no-mcp",
         "FleetLaunchCommands.cs --isolated:no-mcp",
         "FleetLaunchCommands.cs --prompt-file:no-mcp",
@@ -206,7 +211,7 @@ public sealed partial class DoorParityTests
         {
             var schema = tools[name];
             if (!schema.SetEquals(door.Args.Keys)) { problems.Add($"{name} schema [{string.Join(",", schema.Order())}] != Doors args [{string.Join(",", door.Args.Keys.Order())}]"); }
-            if (door.Cli is null) { found.Add($"{name}:no-cli"); continue; }
+            if (door.Cli is null) { if (!NoCliByDesign.Contains(name)) { found.Add($"{name}:no-cli"); } continue; }
             if (!Routed(door.Cli, program, Source(door.File!))) { problems.Add($"{name}: Program.cs does not dispatch '{door.Cli}'"); }
             var have = flags(door.File!);
             var used = mapped.TryGetValue(door.File!, out var u) ? u : mapped[door.File!] = [];
@@ -228,6 +233,7 @@ public sealed partial class DoorParityTests
         }
         foreach (var gap in found.Except(Gaps)) { problems.Add($"new gap {gap}: give it the other door, or (only with #6088's owner) list it"); }
         foreach (var gap in Gaps.Except(found)) { problems.Add($"closed gap {gap}: remove it from Gaps and lower Ceiling"); }
+        foreach (var name in NoCliByDesign.Where(n => !doors.TryGetValue(n, out var d) || d.Cli is not null)) { problems.Add($"{name} is listed as no-CLI by design but its Doors row has a CLI verb or is gone"); }
         return (problems, found);
     }
 

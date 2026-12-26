@@ -29,6 +29,10 @@ public sealed class ClaudeClient(IAcpLines lines)
     // control_cancel_request: the runtime withdrew a request of its own (its turn was interrupted). It must never be answered afterwards.
     public event Action<string>? Withdrawn;
     public event Action<ClaudeToolResult>? ToolResult;
+    // #8493: every JSON line the runtime writes is activity, which keeps an open turn from faulting turn-silent: the session the line names
+    // (null if none) and the tool calls it starts (an assistant tool_use block) and finishes (a tool_result block), since a long tool writes
+    // nothing while it runs. Raised before the line's own event.
+    public event Action<ClaudeActivity>? Activity;
     public event Action? Closed;
     public Task RunAsync() => Task.Run(async () =>
     {
@@ -45,6 +49,7 @@ public sealed class ClaudeClient(IAcpLines lines)
                 catch (JsonException) { continue; }
                 using var parsed = doc;
                 var m = doc.RootElement;
+                Activity?.Invoke(new(Text(m, "session_id"), Blocks(m, "assistant", "tool_use", "id"), Blocks(m, "user", "tool_result", "tool_use_id")));
                 switch (Text(m, "type"))
                 {
                     // The runtime also echoes our own control_response lines back; their request ids are never pending, so they fall through.
@@ -107,7 +112,10 @@ public sealed class ClaudeClient(IAcpLines lines)
     // JSON writer; the id is encoded here, so nothing reaches the line unescaped. still: asked once this write holds the line,
     // immediately before it is written; false and nothing is written (the answer is false). An answer can wait here behind another
     // write, and the request it answers may be withdrawn meanwhile.
+    // The response is spliced into the line as it is, so one that holds a line break is refused before anything is written: JSON may
+    // carry a raw CR or LF between tokens (what the runtime wrote goes back as written), and that would be two lines on this wire.
     public Task<bool> RespondAsync(string requestId, string response, CancellationToken ct, Func<bool>? still = null) =>
+        response.AsSpan().IndexOfAny('\r', '\n') >= 0 ? throw new ArgumentException("claude: a response is one line", nameof(response)) :
         WriteAsync($"{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{JsonEncodedText.Encode(requestId)}\",\"response\":{response}}}}}", ct, still);
     async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null)
     {
@@ -126,6 +134,10 @@ public sealed class ClaudeClient(IAcpLines lines)
     // A capability list is an array of strings; anything else names nothing.
     static IReadOnlyList<string> Names(JsonElement e) => e.ValueKind == JsonValueKind.Array ? [.. e.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!)] : [];
     static JsonElement Kept(JsonElement e) => e.ValueKind == JsonValueKind.Undefined ? default : e.Clone();
+    // The ids a line of that type names in its message.content blocks of that kind: tool calls started (assistant tool_use) or finished (user tool_result).
+    static IReadOnlyList<string> Blocks(JsonElement m, string type, string kind, string id) =>
+        Text(m, "type") == type && Prop(Prop(m, "message"), "content") is { ValueKind: JsonValueKind.Array } content
+            ? [.. content.EnumerateArray().Where(b => Text(b, "type") == kind).Select(b => Text(b, id)).OfType<string>()] : [];
 }
 // command_lifecycle: the state ("queued", "started", "completed", "cancelled") of the message written under that uuid.
 public sealed record ClaudeLifecycle(string Uuid, string State, string? SessionId);
@@ -138,6 +150,7 @@ public sealed record ClaudeControlRequest(string RequestId, string? Subtype, Jso
 // What the runtime decided about one tool call, from a tool result's tool_result_meta: Decision is "accept" or "reject"; Source says who
 // decided ("user_temporary" and "user_reject" for an answer of ours, "config" for the owner's own rules).
 public sealed record ClaudeToolResult(string ToolUseId, string Decision, string? Source, string? SessionId);
+public sealed record ClaudeActivity(string? SessionId, IReadOnlyList<string> Started, IReadOnlyList<string> Finished);
 public sealed record ClaudeInitialize(string Subtype, string? Hooks);
 // {"subtype":"interrupt"}: ends the turn that is running. Its answer's still_queued lists the messages left waiting, which then run.
 public sealed record ClaudeInterrupt(string Subtype);

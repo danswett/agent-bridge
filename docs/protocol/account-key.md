@@ -259,7 +259,8 @@ Wraps use section 4's format at kind `keywrap`, id = recipient id, with
 and manifest hash = `SHA-256(F("agent-bridge account p1 manifest v1", account, epoch, commitment))`,
 which covers only the immutable fields, so a holders/pending edit needs no rewrap.
 In both, `dh` is the raw 65-byte point, `account` its UTF-8 digits, and `epoch` and
-`commitment` their raw 16 and 32 bytes. Reference: `pwa/js/account-keyring.js`.
+`commitment` their raw 16 and 32 bytes. Reference: `pwa/js/account-keyring.js`; the Windows
+port is `src/AgentBridge.App.Core/AccountKeyring.cs`, tested against rows the PWA wrote.
 Order records use section 3's record key with kind `order`, id `p1`, sealed per
 order-records.md §2; the writer is the device id, and counters persist with the key.
 
@@ -273,7 +274,8 @@ order-records.md §2; the writer is the device id, and counters persist with the
 3. Every holder, on each pull, wraps to each valid pending entry, puts that wrap, and then
    moves the id from `pending` to `holders` by CAS. A refused entry is dropped from `pending`.
 4. A pending device reads `keywrap/<its id>`, unwraps it with its identity key, checks the
-   commitment against the manifest, stores the key, and starts syncing.
+   commitment against the manifest, stores the key, and starts syncing. If it is still listed
+   as pending, it moves itself to `holders` by CAS, within the cap, retrying on a later pull.
 
 **Storage.** `K_epoch` and the counters live in this device's IndexedDB, never in
 localStorage, logs or any host channel. Turning sync off deletes this device's copy and
