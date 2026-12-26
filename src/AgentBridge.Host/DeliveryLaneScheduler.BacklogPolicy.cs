@@ -76,7 +76,8 @@ internal sealed partial class DeliveryLaneScheduler
 
     // #4891: the person moves one waiting message to the urgent lane, typed next at the next safe point. Durable: a restart
     // keeps it urgent, and no grant check demotes it. One being handed off now, or gone, is not moved; one already urgent is done.
-    internal QueueActionResult Promote(string session, string request)
+    // Deliver now (`through`) moves the named message and every waiting one queued before it, in lane order; later arrivals wait.
+    internal QueueActionResult Promote(string session, string request, bool through = false)
     {
         lock (sync)
         {
@@ -86,16 +87,21 @@ internal sealed partial class DeliveryLaneScheduler
             { return new(QueueActionOutcome.Gone, "the message is no longer waiting"); }
             if (inFlight.Contains((session, id))) { return new(QueueActionOutcome.Refused, "the message is being delivered now"); }
             if (lanes.Urgent.Contains(item)) { return new(QueueActionOutcome.Done); }
-            var moved = item with { Header = item.Header with { Priority = "urgent" }, PersonUrgent = true };
-            try { Record(session, moved.Header, moved.Body, DeliveryState.Promoted, Promoted); }
-            catch (Exception x) when (x is not MailboxDamagedException) { return new(QueueActionOutcome.Failed, "the host could not record the promotion"); }
-            lanes.Queueable.Remove(item);
-            lanes.Urgent.Add(moved);
+            var batch = through ? lanes.Queueable.TakeWhile(i => i != item).Append(item).Where(i => !inFlight.Contains((session, i.Header.Id))).ToArray() : [item];
+            foreach (var each in batch)
+            {
+                var moved = each with { Header = each.Header with { Priority = "urgent" }, PersonUrgent = true };
+                try { Record(session, moved.Header, moved.Body, DeliveryState.Promoted, through ? DeliveredNow : Promoted); }
+                catch (Exception x) when (x is not MailboxDamagedException) { return new(QueueActionOutcome.Failed, "the host could not record the promotion"); }
+                lanes.Queueable.Remove(each);
+                lanes.Urgent.Add(moved);
+            }
             return new(QueueActionOutcome.Done);
         }
     }
 
     internal const string Promoted = "promoted by the person";
+    internal const string DeliveredNow = "delivered now by the person";
 
     void Drop(string session, Item item, string reason, DeliveryNoticeCause cause, List<LaneNotice> notices)
     {

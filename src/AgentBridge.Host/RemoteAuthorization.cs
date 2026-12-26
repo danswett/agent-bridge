@@ -182,7 +182,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     HelloResult DiagnosticsFor(SecureChannel channel, HelloResult hello) => hello with
     {
-        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability or MailboxPersonCommands.Op) || IsPinnedPerson(channel))],
+        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability or SessionQueueActions.DeliverCapability or MailboxPersonCommands.Op) || IsPinnedPerson(channel))],
         Machine = hello.Machine with
         {
             DiagnosticsReason = hello.Machine.DiagnosticsReason is null ? null

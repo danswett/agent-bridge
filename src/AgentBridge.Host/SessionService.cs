@@ -1058,7 +1058,7 @@ public sealed class SessionService
         if (stops?.Available == true && Paused is not null) { offered.Add(Pauses.Capability); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
-        if (QueueAction is not null) { offered.Add(SessionQueueActions.DiscardCapability); offered.Add(SessionQueueActions.PromoteCapability); }
+        if (QueueAction is not null) { offered.Add(SessionQueueActions.DiscardCapability); offered.Add(SessionQueueActions.PromoteCapability); offered.Add(SessionQueueActions.DeliverCapability); }
         if (ToHeadless is not null) { offered.Add(SessionHeadless.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
@@ -1135,14 +1135,14 @@ public sealed class SessionService
         };
     }
 
-    // #4891: a person's discard or promotion, audited before the lane sees it; an unwritable audit refuses it. The reason stays in the audit.
+    // #4891: a person's discard, promotion or deliver-now, audited before the lane sees it; an unwritable audit refuses it. The reason stays in the audit.
     QueueActionResult ActOnQueue(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
     {
         if (data.ValueKind != JsonValueKind.Object || data.Deserialize<QueueActionRequest>(ProtocolJson.Options) is not
-            { Id: { Length: > 0 and <= 256 } id, Request: { } request, Action: SessionQueueActions.Discard or SessionQueueActions.Promote, Reason: var reason } parsed
+            { Id: { Length: > 0 and <= 256 } id, Request: { } request, Action: SessionQueueActions.Discard or SessionQueueActions.Promote or SessionQueueActions.Deliver, Reason: var reason } parsed
             || !Guid.TryParseExact(request, "D", out var key) || reason?.Length > AgentAuditLog.MaxReason
             || parsed.Action == SessionQueueActions.Discard && string.IsNullOrWhiteSpace(reason))
-        { throw new ArgumentException("session.queue.action needs a session id, a request UUID and action \"discard\" with a reason or \"promote\""); }
+        { throw new ArgumentException("session.queue.action needs a session id, a request UUID and action \"discard\" with a reason, \"promote\" or \"deliver\""); }
         var action = parsed.Action;
         if (QueueAction is null) { return new(QueueActionOutcome.Refused, "this host cannot act on queued messages"); }
         if (source.Get(id) is null) { return new(QueueActionOutcome.Refused, "no such session"); }
