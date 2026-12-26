@@ -82,15 +82,16 @@ public static class Transfers
 
     // One machine asked, over a short channel of its own, what it hands on: null when it does
     // not (no sessions.transfer.serve), has nothing resumable this app can launch, or does not
-    // answer (asleep, offline, older). As collectRemote in the PWA.
-    public static async Task<TransferSource?> AskAsync(IClientChannel ch, string hostId, string presenceName, TimeSpan optionsTimeout, CancellationToken ct)
+    // answer (asleep, offline, older). As collectRemote in the PWA. One that serves but whose channel
+    // proved no key cannot be signed for, so counts as not answering (#7708).
+    public static async Task<TransferSource?> AskAsync(IClientChannel ch, byte[]? key, string hostId, string presenceName, TimeSpan optionsTimeout, CancellationToken ct)
     {
-        if (ch is not RelayClientChannel { Channel.PeerStatic: { } key }) { return null; }
         var hello = await ch.HelloAsync(ct);
         if (!hello.Capabilities.Contains(TransferProtocol.ServeCapability)) { return null; }
+        if (key is null) { throw new IOException("its key was not proved"); }
         var options = await ch.ReadAsync<LaunchOptions>(LaunchProtocol.Options, null, optionsTimeout, ct);
         var resumable = options.Resumable.Where(r => LaunchProtocol.Agents.Contains(r.Launcher)).ToList() ?? [];
         if (resumable.Count == 0) { return null; }
-        return new TransferSource(hostId, hello.Machine.Name is { Length: > 0 } n ? n : presenceName, [.. key], resumable);
+        return new TransferSource(hostId, hello.Machine.Name is { Length: > 0 } n ? n : presenceName, key, resumable);
     }
 }

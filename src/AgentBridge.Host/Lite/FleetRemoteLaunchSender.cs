@@ -70,7 +70,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             var cause = new System.Runtime.CompilerServices.StrongBox<string?>();
             var attempted = time.GetTimestamp();
             var (receipt, sent) = await AttemptAsync(caller, input, pin, ct, cause);
-            Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            AgentPipeLaunch.Write(Log, string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} attempt={k} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} {(cause.Value is { } why ? "cause=" + why : "reason=" + (receipt.Reason ?? "none"))} ms={(long)time.GetElapsedTime(attempted).TotalMilliseconds}"));
             var refused = time.GetUtcNow();
             pin ??= sent;
@@ -97,7 +97,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             if (audit is not null)
             {
                 try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-                catch (InvalidOperationException) { Log?.Invoke($"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
+                catch (InvalidOperationException) { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
             }
             return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason), null);
         }
@@ -156,7 +156,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 }
             }
             if (unread is not null)
-            { Log?.Invoke($"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
+            { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }
@@ -217,7 +217,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
     // `stillChief` re-reads this host's Chief role: an attestation (ChiefOverride) is sealed only if the caller is still the Chief after signing.
     // `restrictionsOff` re-reads this host's agents.restrictions, as a local by-record end does (FleetStopCommands): with restrictions on
-    // (or unread, null) only a depth-0, non-adopted launch-scoped caller may send one, checked before signing and again before sending.
+    // (or unread, null) only a depth-0 launch-scoped caller may send one, checked before signing and again before sending; with them off it
+    // still needs read+reply+launch (adopted included), never read or read+reply (#10240).
     public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, Func<bool>? stillChief, CancellationToken ct,
         Func<bool>? restrictionsOff = null)
     {
@@ -238,7 +239,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var account = link.Account;
         var device = Resolve(input.Target);
         if (string.IsNullOrEmpty(account) || device is null) { return Refuse("target-offline"); }
-        if (device == link.Self || input.Grant != Guid.Empty) { return Refuse("policy"); }
+        if (device == link.Self || input.Grant != Guid.Empty || caller.Scope != AgentProtocol.ScopeReadReplyLaunch) { return Refuse("policy"); }
         GrantSubject subject;
         try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }

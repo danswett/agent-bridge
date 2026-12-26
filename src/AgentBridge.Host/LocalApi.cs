@@ -131,16 +131,18 @@ public static class LocalApi
             { throw Refuse(op, caller, "only the local app may read or change workspace fleet workers", log); }
             return control.WorkspaceFleetWorkers(data);
         }
-        if (op is SessionWindows.Show or SessionInput.Clear or SessionHeadless.Op)
+        if (op is SessionWindows.Show or SessionInput.Clear or SessionHeadless.Op or SessionQueueActions.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
             // Convert to headless also from the person's own terminal (agent-bridge-host fleet headless), as session.stop is.
-            if (channel is not LocalChannel || credentials?.Of(channel) is not null
+            // IsCredentialed, not Of: an expired or revoked credential never makes its pipe the person's (#10090 review).
+            if (channel is not LocalChannel || credentials?.IsCredentialed(channel) == true
                 || !(caller.Kind == CallerKind.App || op == SessionHeadless.Op && caller.Kind == CallerKind.HostCli))
             {
                 throw Refuse(op, caller, op switch
                 {
                     SessionInput.Clear => "clearing an input box is for the person in the app",
+                    SessionQueueActions.Op => "acting on a queued message is for the person in the app",
                     SessionHeadless.Op => "converting a session to headless is for the person in the app",
                     _ => "showing a session window is for the person in the app",
                 }, log);
@@ -320,6 +322,11 @@ public static class LocalApi
             {
                 if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.turn isn't available on this host"); }
                 return keeperTurns.Report(channel, data, DateTimeOffset.UtcNow);
+            }
+            if (op == AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Op)
+            {
+                if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.end-result isn't available on this host"); }
+                return keeperTurns.EndResult(channel, data);
             }
             // The person's app, or a live lead session's own credential; never a worker, a script or the CLI.
             if (op == TurnCancelOp.Op)
@@ -543,8 +550,8 @@ public static class LocalApi
         // Shaped inside the service, so hello.changed compares what this caller is told (#651).
         return await sessions.HandleAsync(channel, op, data, hello => callers.Classify(channel).Kind switch
         {
-            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability)
-                || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
+            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability or SessionQueueActions.DeliverCapability)
+                || channel is LocalChannel && credentials?.IsCredentialed(channel) != true), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
                 .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability } : [],
@@ -553,8 +560,8 @@ public static class LocalApi
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : [], .. Signals()] },
-            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability)), .. Signals()] },
-        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
+            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability or SessionQueueActions.DeliverCapability)), .. Signals()] },
+        }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op or SessionQueueActions.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,
             // A pipe that ever said hello with a credential is never the person's, even once it expired or was revoked (#8477 review).

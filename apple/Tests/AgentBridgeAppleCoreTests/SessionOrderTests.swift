@@ -324,6 +324,20 @@ func aFailedLoadNeverOverwritesTheSavedOrderOnceStorageRecovers(change: String) 
     }
 }
 
+// #10192: a roamed adoption whose time Int64 cannot hold must not trap at startup.
+// NaN cannot be stored as JSON; the isFinite guard covers it alongside these.
+@Test func aRoamedAdoptionWithAnUnusableTimeLoadsWithoutCrashing() {
+    let store = MemoryStore()
+    store.values[SessionOrder.storageKey] = #"""
+    {"order":["local\na","local\nb","local\nc"],
+     "adopted":{"local\na":{"role":"r","at":1e100},"local\nb":{"role":"r","at":-1e300},
+                "local\nc":{"role":"r","at":5}}}
+    """#
+    let order = SessionOrder(storage: store)
+    #expect(order.usable)
+    #expect(ids(order.arrange([entry("a", 1), entry("b", 2), entry("c", 3)]).sessions) == ["a", "b", "c"])
+}
+
 @Test func aRecordWithFieldsItDoesNotKnowKeepsItsPinsAndOrderOnReload() {
     let store = MemoryStore()
     store.values[SessionOrder.storageKey] =

@@ -122,8 +122,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData(AgentProtocol.ScopeRead, 0, "person-launch", "read+reply+launch")]
     [InlineData(AgentProtocol.ScopeReadReply, 0, "person-launch", "read+reply+launch")]
     [InlineData(AgentProtocol.ScopeReadReplyLaunch, 1, "person-launch", "agent-started")]
-    [InlineData(AgentProtocol.ScopeReadReplyLaunch, 0, AgentCredentials.AdoptedLaunch, "adopted")]
-    public async Task A_caller_without_scope_at_depth_or_adopted_is_refused_audited_and_launches_nothing(string scope, int depth, string launch, string reason)
+    public async Task A_caller_without_scope_or_at_depth_is_refused_audited_and_launches_nothing(string scope, int depth, string launch, string reason)
     {
         var pipe = Open(scope: scope, depth: depth, launch: launch);
 
@@ -1020,13 +1019,6 @@ public sealed class AgentPipeLaunchTests : IDisposable
             JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call",
                 @params = new { name = "read_launch_result", arguments = new { request } } }),
         };
-        if (scope != AgentProtocol.ScopeReadReplyLaunch)
-        {
-            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 3, method = "tools/call",
-                @params = new { name = "end_agent_session", arguments = new { session_id = parent } } }));
-            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 4, method = "tools/call",
-                @params = new { name = "resume_agent_session", arguments = new { version = 1, request, session = parent } } }));
-        }
         using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", lines) + "\n"));
         using var output = new MemoryStream();
         await new McpServer(() => Task.FromResult<IMcpConnection?>(connection)).RunAsync(input, output);
@@ -1036,11 +1028,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Contains("launch_agent_session", names);
         Assert.Contains("read_launch_result", names);
         foreach (var name in new[] { "end_agent_session", "resume_agent_session", "wait_for_launch" })
-        { Assert.Equal(scope == AgentProtocol.ScopeReadReplyLaunch, names.Contains(name)); }
-        if (scope != AgentProtocol.ScopeReadReplyLaunch)
-        {
-            Assert.All(replies.Skip(3), reply => Assert.True((bool?)reply["result"]!["isError"]));
-        }
+        { Assert.Contains(name, names); }
+        // Exposure only: the end policy for lower scopes is FleetStopTests.A_lower_scope_caller_cannot_end_another_session_by_record.
         var result = replies[1]["result"]!;
         Assert.Null(result["isError"]);
         var answer = result["structuredContent"]!;
@@ -1048,7 +1037,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(refusal, (string?)answer["reason"]);
         Assert.Equal(refusal is null, (bool?)answer["registered"]);
         Assert.True(JsonNode.DeepEquals(answer, replies[2]["result"]!["structuredContent"]));
-        var sent = Assert.Single(calls);
+        Assert.Equal(new[] { LaunchProtocol.Launch }, calls.Select(c => c.Op));
+        var sent = calls[0];
         Assert.Equal(LaunchProtocol.Launch, sent.Op);
         Assert.Equal(Guid.Empty.ToString("D"), sent.Data.GetProperty("grant").GetString());
         Assert.Equal(refusal is null ? 1 : 0, launcher.Launches);
@@ -3013,6 +3003,51 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal("scope", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(subject: other))).Reason);
         using (new BlockedAuditFile(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single()))
         { Assert.Equal("audit-unavailable", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(subject: other))).Reason); }
+        Assert.Equal(0, launcher.Launches);
+    }
+
+    // #8426: a failed log write never changes a refusal whose audit row could not be written; the line goes through the guarded Write.
+    [Theory]
+    [InlineData("local")]
+    [InlineData("remote")]
+    [InlineData("sender")]
+    public async Task A_throwing_log_sink_never_escapes_a_refusal_that_could_not_be_audited(string route)
+    {
+        using var key = P256KeyPair.Generate();
+        var broken = false;
+        Action<string> log = _ => { if (broken) { throw new IOException("log sink"); } };
+        string Rows() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single();
+        if (route == "local")
+        {
+            var source = new FleetPublisherTests.Source();
+            var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+            pipe.Launch.Log = log;
+            RegistrationEvidence(pipe, source);
+            JsonElement Unapproved() => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty,
+                "SG Builder unapproved", "repos", "claude", Permissions: "ask"), ProtocolJson.Options);
+            Assert.Equal(LaunchService.WorkspaceUnknownCode, (await GrantedLaunch(pipe, Unapproved())).Reason);
+            using var blocked = new BlockedAuditFile(Rows());
+            broken = true;
+            Assert.Equal(LaunchService.WorkspaceUnknownCode, (await GrantedLaunch(pipe, Unapproved())).Reason);
+        }
+        else if (route == "remote")
+        {
+            var r = OpenRemote(key, log: log);
+            var other = FleetActionEnvelope.SubjectDigest("123", r.Channel.PeerId, Guid.NewGuid().ToString("D"), "AQEBAQEBAQEBAQEBAQEBAQ", 4242, 1);
+            Assert.Equal("scope", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(subject: other))).Reason);
+            using var blocked = new BlockedAuditFile(Rows());
+            broken = true;
+            Assert.Equal("audit-unavailable", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(subject: other))).Reason);
+        }
+        else
+        {
+            var s = OpenSender(key, mode: new Mode(false), audited: true, log: log);
+            await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
+            using var blocked = new BlockedAuditFile(Rows());
+            broken = true;
+            var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
+            Assert.Equal((LaunchOutcome.Refused, "kill-switch", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        }
         Assert.Equal(0, launcher.Launches);
     }
 
