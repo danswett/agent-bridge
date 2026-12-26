@@ -62,6 +62,7 @@ public sealed class ObserverHosts(string root, string profileFolder, string prof
         };
         foreach (var arg in new[] { "serve", "--profile", profile }) { info.ArgumentList.Add(arg); }
         info.Environment[HostLauncherContract.StableEntryVariable] = "switch";
+        HostEnvironment.Scrub(info.Environment);
         return info;
     }
 
