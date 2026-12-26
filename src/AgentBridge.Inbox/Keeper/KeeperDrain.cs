@@ -149,14 +149,16 @@ public sealed class KeeperDrain : IDisposable
     // The keeper's timer: a drain every interval until cancelled, beside the host's wakes. A failed pass (the store under backpressure, say) is
     // retried at the next tick: its claims are already durable or reconciling, so a retry resends nothing. #7218 F1: a tick never waits for the
     // last one, whose pass may wait long on an admission (ACP holds a prompt until the running turn ends); a tick that finds a pass running
-    // persists progress instead. Every tick still running is joined before this returns.
+    // persists progress instead. Every tick still running is joined before this returns. Cancellation always ends it with an
+    // OperationCanceledException, including one that lands between a delay and the next tick (#9018).
     public async Task RunAsync(TimeSpan interval, CancellationToken ct, Action<Exception>? failed = null)
     {
         var ticks = new List<Task>();
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (true)
             {
+                ct.ThrowIfCancellationRequested();
                 ticks.RemoveAll(tick => tick.IsCompleted);
                 ticks.Add(Tick(ct, failed));
                 await Task.Delay(interval, ct);
