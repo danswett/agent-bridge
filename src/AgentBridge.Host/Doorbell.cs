@@ -28,8 +28,21 @@ internal static class Doorbell
         return text.Length <= MaxLength && Parse(text) is { } back && back with { Session = p.Session } == p && FleetSessionId.Names(back.Session, p.Session) ? text : null;
     }
 
+    // #10113: a console too narrow for that line was never rung, so a typed session stayed deaf while idle. Where it does not fit, this
+    // shorter line rings instead: the same tag, count and short id, no range, and a read with no --through serves all unread mail.
+    static readonly Regex CompactShape = new(@"\A\[ab:inbox r=(0|[1-9][0-9]?) n=([1-9][0-9]{0,2}) run: agent-bridge-host inbox read --session-id ([0-9a-f]{16})\]\z",
+        RegexOptions.CultureInvariant);
+    internal static string? Compact(DoorbellPointer p) => FleetSessionId.Short(p.Session) is { } id &&
+        string.Create(CultureInfo.InvariantCulture, $"[ab:inbox r={p.Tag} n={p.N} run: agent-bridge-host inbox read --session-id {id}]") is var text &&
+        CompactShape.IsMatch(text) ? text : null;
+
+    // Every text a ring of this pointer may have been typed as, by this host or an earlier one.
+    internal static string[] Forms(DoorbellPointer p) => new[] { Format(p), Format(p, full: true), Compact(p) }.OfType<string>().ToArray();
+
+    // A compact line parses with no range (First and Last 0).
     internal static DoorbellPointer? Parse(string text)
     {
+        if (CompactShape.Match(text) is { Success: true } c) { return new(int.Parse(c.Groups[1].ValueSpan, CultureInfo.InvariantCulture), int.Parse(c.Groups[2].ValueSpan, CultureInfo.InvariantCulture), 0, 0, c.Groups[3].Value); }
         if (Shape.Match(text) is not { Success: true } m) { return null; }
         long N(int g) => long.Parse(m.Groups[g].ValueSpan, CultureInfo.InvariantCulture);
         return N(3) <= N(4) ? new((int)N(1), (int)N(2), N(3), N(4), m.Groups[5].Value) : null;
@@ -143,8 +156,19 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             {
                 // #6412: a pointer wider than the composer's one row is named and logged (once per pointer), not a silent not-current.
                 if (composer.Fits(target.Session, text) != false) { return "not-current"; }
-                if (!(narrow.TryGetValue(target.Session, out var logged) && logged == text)) { narrow[target.Session] = text; log($"doorbell refused: reason=width length={text.Length}"); }
-                return "doorbell-width";
+                // #10113: the compact line rings where it fits, judged exactly as the full one.
+                if (Doorbell.Compact(pointer) is { } compact && composer.Fits(target.Session, compact) != false)
+                {
+                    if (!composer.CanType(target.Session, compact)) { return "not-current"; }
+                    text = compact;
+                }
+                else
+                {
+                    if (!(narrow.TryGetValue(target.Session, out var logged) && logged == text)) { narrow[target.Session] = text; log($"doorbell refused: reason=width length={text.Length}"); }
+                    // #6669 slice 1: kept, so the sender, inbox show and expiry can say this mail was accepted but never rung.
+                    journal.Unrung(target.Session, pointer.First, pointer.Last);
+                    return "doorbell-width";
+                }
             }
             if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
@@ -197,7 +221,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var now = time.GetUtcNow();
             var ring = journal.Rings(target.Session).Where(r =>
                 (r.Pending || r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
-                SessionProcess.SameStart(r.StartedAt, target.StartedAt) && position > r.Position && (Text(target.Session, r) == consumed || Text(target.Session, r, full: true) == consumed))
+                SessionProcess.SameStart(r.StartedAt, target.StartedAt) && position > r.Position && Doorbell.Forms(Pointer(target.Session, r)).Contains(consumed))
                 .OrderByDescending(r => r.Pending).FirstOrDefault(); // a reused tag (NextTag) settles the live ring, not a stale retired one
             if (ring is null) { return false; }
             journal.CloseRing(target.Session, ring, "ring-settled");
@@ -255,7 +279,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                     {
                         var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), (bool?)null); lastKey[ring.Id] = DateTimeOffset.MaxValue;
                         Func<bool> fence = () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain && !InboxOwns(target.Session);
-                        var words = Text(target.Session, ring)!;
+                        var words = Words(target.Session, ring)!;
                         try { if ((keyed = reenter ? composer.ReenterOwn(target.Session, words, fence, recovered ? (ring.Pid, ring.StartedAt) : null) : composer.SubmitOwnPrefix(target.Session, words, fence)) == true) { submitted[ring.Id] = 0; } }
                         // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent. A refused re-entry
                         // still counts against its bound; a recovered ring stays keyless, its tries spaced by the bound from the refusal.
@@ -286,9 +310,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                 try
                 {
                     Func<bool> fence = () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain && !InboxOwns(target.Session);
-                    foreach (var full in new[] { false, true })
+                    foreach (var words in Doorbell.Forms(Pointer(target.Session, ring)))
                     {
-                        if (Text(target.Session, ring, full) is not { } words) { continue; }
                         lastKey[ring.Id] = DateTimeOffset.MaxValue;
                         try { wiped = composer.ClearOwn(target.Session, words, fence, (ring.Pid, ring.StartedAt)); }
                         catch (Exception) { wiped = null; }
@@ -309,7 +332,12 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         }
     }
 
-    static string? Text(string session, DoorbellRing r, bool full = false) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session), full);
+    static DoorbellPointer Pointer(string session, DoorbellRing r) => new(r.Tag, r.N, r.First, r.Last, session);
+
+    // #10113: the journal does not keep which line a ring was typed as, so it is chosen again by the rule that chose it: the compact
+    // line where the full one does not fit. Words the box no longer holds exactly get no key.
+    string? Words(string session, DoorbellRing r) => Doorbell.Format(Pointer(session, r)) is { } text && composer.Fits(session, text) == false
+        && Doorbell.Compact(Pointer(session, r)) is { } compact ? compact : Doorbell.Format(Pointer(session, r));
 
     // The bound on a parked ring (Chief S54, Dec 14: it was 3, 10, then 30 minutes, and an idle lead sat 38 minutes behind it). Flat,
     // and longer than lane-clear's 120 s window, so unknown evidence never retires a ring inside it (#5968, #6191); a ring still being

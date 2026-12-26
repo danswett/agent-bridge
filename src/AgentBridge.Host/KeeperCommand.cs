@@ -83,7 +83,8 @@ public static class KeeperCommand
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: host!.Forms)
                     {
                         NegotiateWithin = NegotiateWithin, Options = new(launch.Model, launch.Effort, launch.Mode, launch.Context),
-                        Log = refusal => error.WriteLine($"keeper: launch option not applied: {refusal}"),
+                        AllowAll = launch.Permissions == AcpPermissions.AllowAll,
+                        Log = line => error.WriteLine(line.StartsWith("acp:", StringComparison.Ordinal) ? $"keeper: {line}" : $"keeper: launch option not applied: {line}"),
                         // #8288 row 16: the session's turns, kept beside its store for the host's session.history.
                         Transcript = new KeeperTranscript(Path.Combine(host!.Store, KeeperTranscript.Folder)),
                     };
@@ -107,10 +108,13 @@ public static class KeeperCommand
                     _ = KeeperWatch.RunAsync(() => Behind(adapter.Running, Backlog), () => DateTimeOffset.UtcNow, error.WriteLine,
                         KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
                     // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1), with the oldest op
-                    // waiting and since when (#8600).
+                    // waiting and since when (#8600), and the session's context use once the runtime says both its parts (N10b, #9758).
                     _ = KeeperTurnReport.RunAsync(() => Behind(adapter.TurnReport, Backlog),
+                        () => adapter.Usage is { Used: { } used, Size: { } size } u ? new KeeperUsage(used, size, u.LastCall, u.Total) : null,
+                        // N2b (#8288 row 2): and the session's slash commands, once the runtime lists them.
+                        () => KeeperTurnReport.Commands(adapter.Commands),
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, KeeperEndIfBetween.Ends), ct: c), "reported"),
+                        async (t, u, l, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released. #9337: only once
                     // the session is named and its drain owned (the drain's start), since a rearm may send a prompt at once.
