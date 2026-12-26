@@ -248,6 +248,22 @@ test('a row adopted before another machine lists the same session id gets its ow
   }
 });
 
+test('past 300 live holders, a reload keeps every live holder\'s backup, so the oldest still gets its own pin back', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  const live = Array.from({ length: 301 }, (_, i) => entry(`x${i}`, 1));
+  o.arrange(live);
+  o.setPinned(orderKey('h1', 'x0'), true);
+  o.setHolders(new Map(live.map((e, i) => [e.session.id, role(i)])));
+  o.arrange(live);
+
+  const reloaded = new SessionOrder({ storage });
+  reloaded.setHolders(new Map());
+  reloaded.arrange(live);
+  assert.equal(reloaded.isPinned(orderKey('h1', 'x0')), true);
+});
+
 test('a live holder\'s own pin and group survive another role cycling through 300 successors, and ended ones are forgotten', () => {
   const storage = new MemoryStorage();
   const o = new SessionOrder({ storage });
@@ -326,4 +342,50 @@ test('vacant roles\' rows are bounded too: the oldest go first, so the record ne
   assert.equal(roles.length, 100);
   assert.equal(roles[0], roleKey(role(449)), 'the newest stays');
   assert.equal(roles.includes(roleKey(role(349))), false, 'the oldest go');
+});
+
+test('a grouped vacant role that goes past the bound leaves its group too, so group records stay bounded', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const g = o.createGroup('Builders');
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  for (let i = 0; i < 150; i++) {
+    o.setHolders(new Map([[`x${i}`, role(i)]]));
+    o.arrange([entry(`x${i}`, 1)]);
+    o.setGroup(orderKey('h1', `x${i}`), g);
+  }
+  o.arrange([]);
+  const saved = JSON.parse(storage.getItem('agent-bridge.app.order'));
+  assert.equal(Object.keys(saved.groupListed).filter((k) => k.startsWith('role\n')).length, 100);
+  assert.equal(o.groupFor(roleKey(role(0))), null, 'an evicted role leaves its group');
+  assert.equal(o.groupFor(roleKey(role(149))), g, 'a kept role stays in it');
+});
+
+test('a vacant role that goes past the bound forgets what was seen on its row, so seen turns stay bounded too', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  for (let i = 0; i < 150; i++) {
+    o.setHolders(new Map([[`x${i}`, role(i)]]));
+    o.arrange([entry(`x${i}`, 1)]);
+    o.markSeen(roleKey(role(i)), `t${i}`);
+  }
+  o.arrange([]);
+  const seen = JSON.parse(storage.getItem('agent-bridge.app.order')).seenTurns;
+  assert.equal(seen[roleKey(role(0))], undefined, 'an evicted role\'s seen turn goes');
+  assert.equal(seen[roleKey(role(149))], 't149', 'a kept role\'s stays');
+});
+
+test('seats read while a grab holds off arranging change nothing until the list is arranged, so a pinned row moved meanwhile keeps its pin', () => {
+  const other = '33333333-3333-4333-8333-333333333333';
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  o.arrange([entry(PRED, 1), entry(SUCC, 2)]);
+  o.setPinned(orderKey('h1', PRED), true);
+  o.setPinned(orderKey('h1', SUCC), true);
+  o.arrange([entry(PRED, 1), entry(SUCC, 2)]);
+  o.setHolders(holdersFrom([seat(PRED), seat(SUCC, other)], ACCT));
+  o.move(orderKey('h1', PRED), 1);
+  const r = ids(o.arrange([entry(PRED, 1), entry(SUCC, 2)]));
+  assert.deepEqual(r.pinned, [SUCC, PRED]);
+  assert.equal(o.isPinned(orderKey('h1', PRED)), true);
 });

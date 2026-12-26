@@ -84,8 +84,7 @@ private final class GroupStore: SessionOrderStorage {
         try order.setGroup(gKey(id), group)
     }
     _ = order.arrange(list)
-    #expect(order.canMove(gKey("a"), by: 1) && !order.canMove(gKey("b"), by: 1))
-    #expect(!order.canMove(gKey("c"), by: -1))
+    #expect(order.canMove(gKey("a"), by: 1) && !order.canMove(gKey("a"), by: -1))
     #expect(!order.place(gKey("c"), near: gKey("a")))
     #expect(order.move(gKey("d"), by: 1))
     #expect(shown(order.arrange(list).sessions) == ["a", "b", "c", "e", "d"])
@@ -114,6 +113,37 @@ private final class GroupStore: SessionOrderStorage {
     #expect(member["value"] is NSNull && member["counter"] as? Int == 102)
     #expect(group["deviceTag"] as? String == member["deviceTag"] as? String)
     #expect(records["groups"]?["blank"] == nil)
+}
+
+@Test func editsAreRefusedOnceACounterReachesTheRecordBound() {
+    let store = GroupStore()
+    let text = #"""
+    {"sort":"yours","pinned":[],"order":[],"groupRecords":{
+    "groups":{"g":{"value":"G","counter":9007199254740991,"deviceTag":"01"}},
+    "membership":{"n":{"value":"g","counter":4,"deviceTag":"01"}}}}
+    """#
+    store.values[SessionOrder.storageKey] = text
+    let order = SessionOrder(storage: store)
+    let kept = store.kept
+    #expect(order.groups == [SessionGroup(id: "g", name: "G")])
+    #expect(throws: SessionGroupError.counterExhausted) { try order.createGroup("New") }
+    #expect(throws: SessionGroupError.counterExhausted) { try order.renameGroup("g", to: "H") }
+    #expect(throws: SessionGroupError.counterExhausted) { try order.setGroup("n", nil) }
+    #expect(throws: SessionGroupError.counterExhausted) { try order.deleteGroup("g") }
+    #expect(order.groups == [SessionGroup(id: "g", name: "G")] && order.groupOf("n") == "g")
+    #expect(store.kept == kept)
+}
+
+@Test func groupOrderFollowsTheTextWhenItsJsonIsSpaced() {
+    let store = GroupStore()
+    store.values[SessionOrder.storageKey] = #"""
+    {"sort":"yours","pinned":[],"order":[],"groupRecords":{ "groups" : {
+      "zz" : {"value":"Zed","counter":2,"deviceTag":"01"},
+      "aa"
+        : {"value":"Ay","counter":1,"deviceTag":"01"} }, "membership" : {} } }
+    """#
+    let order = SessionOrder(storage: store)
+    #expect(order.groups.map(\.id) == ["zz", "aa"])
 }
 
 @Test func deletingAGroupLiftsItsRowsAndLeavesADatedTombstone() throws {

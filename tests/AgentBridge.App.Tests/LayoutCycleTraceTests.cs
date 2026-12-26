@@ -104,4 +104,36 @@ public sealed class LayoutCycleTraceTests
         var flushes = Enumerable.Range(0, 15 * 60).Count(s => pace.Due(start.AddMinutes(1).AddSeconds(s + 1)));
         Assert.Equal(15, flushes);
     }
+
+    // #8466 review: the summary goes to app.log and so into feedback. It keeps only what WinUI's tracer is known to write
+    // (countdowns, class names, x:Name identifiers, instance pointers and numeric layout values); anything else is withheld.
+    [Fact]
+    public void Summary_keeps_only_known_trace_shapes_and_withholds_text()
+    {
+        var trace = new LayoutCycleTrace(Pid);
+        trace.Add(Pid, "[LayoutCycleTracing] Layout Iteration Countdown: 3. Launching Arrange Pass.");
+        trace.Add(Pid, Element("SetValue(Margin=1,2,3,4.5)", 3, "Microsoft.UI.Xaml.Controls.Border", "Card", "0x0000020A1B2C3D40"));
+        trace.Add(Pid, Element("Arrange(0.000000,12.500000 866.400000x20.000000)", 3, "Microsoft.UI.Xaml.Controls.Border", "Card", "0x0000020A1B2C3D40"));
+        trace.Add(Pid, Element("SetValue(Width=inf)", 3, "Microsoft.UI.Xaml.Controls.Border", "Card", "0x0000020A1B2C3D40"));
+        trace.Add(Pid, Element("SetValue(Text=secret reply text)", 3, "Microsoft.UI.Xaml.Controls.TextBlock", "Body", "0x10"));
+        trace.Add(Pid, Element("Measure(10x20)", 3, "Microsoft.UI.Xaml.Controls.TextBlock", "dan@contoso.com", "0x11"));
+        trace.Add(Pid, Element("Measure(10x20)", 3, "Evil <class> C:\\Users\\dan", "Box", "0x12"));
+        trace.Add(Pid, Element("Measure(10x20)", 3, "Microsoft.UI.Xaml.Controls.Grid", "Box", "pointer at C:\\Users\\dan"));
+        trace.Add(Pid, "[LayoutCycleTracing] \"Measure(1x2)\",\"Path: C:\\Users\\dan\\notes.txt\",\"ClassName: Microsoft.UI.Xaml.Controls.Grid\",\"Instance: 0x13\",\"TypeIndex: 3\"");
+        trace.Add(Pid, "[LayoutCycleTracing] the user typed hunter2 here");
+
+        var text = string.Join("\n", trace.Drain());
+
+        foreach (var leaked in new[] { "secret", "contoso", "Evil", "Users", "notes.txt", "hunter2", "pointer" })
+        {
+            Assert.DoesNotContain(leaked, text, StringComparison.Ordinal);
+        }
+        Assert.Contains("SetValue(Margin=1,2,3,4.5)", text, StringComparison.Ordinal);
+        Assert.Contains("Arrange(0.000000,12.500000 866.400000x20.000000)", text, StringComparison.Ordinal);
+        Assert.Contains("SetValue(Width=inf)", text, StringComparison.Ordinal);
+        Assert.Contains("Launching Arrange Pass.", text, StringComparison.Ordinal);
+        Assert.Contains("'Card' 0x0000020A1B2C3D40", text, StringComparison.Ordinal);
+        Assert.Contains("(name withheld)", text, StringComparison.Ordinal);
+        Assert.Contains("6 withheld", text.Split('\n')[0], StringComparison.Ordinal);
+    }
 }

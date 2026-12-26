@@ -56,7 +56,8 @@ public sealed class LiteLaunchLog : ILiteLaunches
             Prune();
             if (process(session) is not { Id: > 0, StartedAt: not null } bound || with.Permissions is not (LaunchProtocol.Ask or LaunchProtocol.AllowAll))
             { log("lite launch record: launch has no verified process or permission mode; not a reply target"); return; }
-            if (entries.TryGetValue(session, out var previous) && previous.Process != bound)
+            // #8939: the same process re-read within StartSlack replaces its own record; only a different process is retained.
+            if (entries.TryGetValue(session, out var previous) && !bound.Is(previous.Process.Id, previous.Process.StartedAt?.UtcTicks))
             {
                 // A host-resume of the old ID must not replace another live process's lineage.
                 string retained;
@@ -79,7 +80,8 @@ public sealed class LiteLaunchLog : ILiteLaunches
             if (process(session) is not { Id: > 0, StartedAt: not null } bound) { return null; }
             // /resume changes the discovered session ID, not the launched process. Keep the
             // authenticated launch ID for exact owner grants; never infer a new launch.
-            var matches = entries.Where(e => e.Value.Process == bound).Take(2).ToArray();
+            // #8939: the persisted grant meets the live process across a restart, so its start matches within StartSlack.
+            var matches = entries.Where(e => bound.Is(e.Value.Process.Id, e.Value.Process.StartedAt?.UtcTicks)).Take(2).ToArray();
             return matches.Length == 1 ? new(matches[0].Value.LaunchSession ?? matches[0].Key, matches[0].Value.Permissions, bound) : null;
         }
     }

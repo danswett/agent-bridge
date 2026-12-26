@@ -105,6 +105,7 @@ export function readUpdateState(raw) {
     installer: s.installer === true,
     unavailable: str(s.unavailable),
     available: str(s.available),
+    skipped: str(s.skipped),
     notes: str(s.notes),
     checkedAt: str(s.checkedAt),
     checkSource: ['cdn', 'github'].includes(s.checkSource) ? s.checkSource : null,
@@ -284,6 +285,10 @@ export function updateLine(s, now = Date.now()) {
       // No check has finished there yet (automatic updates off, or the first one failed): nothing
       // newer found is not the same as nothing newer.
       if (!s.checkedAt) { return `Running ${s.current ?? 'an unknown release'}; not checked for updates yet.`; }
+      // A newer pre-release it passed over is not "up to date" (#8409).
+      if (s.skipped) {
+        return `Running ${s.current ?? 'an unknown release'}; ${s.skipped} is a pre-release, which this machine does not take while Include pre-releases is off. Checked ${ago(s.checkedAt, now)}.`;
+      }
       return `Up to date: ${s.current ?? 'unknown'}, checked ${ago(s.checkedAt, now)}.`;
   }
 }

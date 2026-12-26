@@ -576,11 +576,11 @@ test('the inspector can be hidden at three panes, Tools then a tab, and it stays
   await openDemo(page);
   const v = await open(page, CLAUDE);
   const toggle = v.locator('.inspector-button');
-  await expect(toggle).toHaveAccessibleName('Hide inspector');
+  await expect(toggle).toHaveAccessibleName('Hide the inspector');
   await toggle.click();
   await expect(v.locator('.inspector')).toBeHidden();
   await expect(v.getByRole('tab', { name: 'Tools' })).toBeVisible();
-  await expect(toggle).toHaveAccessibleName('Show inspector');
+  await expect(toggle).toHaveAccessibleName('Show the inspector');
   const conversation = await box(v.locator('.conversation'));
   const pane = await box(page.locator('#session-pane'));
   expect(Math.abs(conversation.width - pane.width)).toBeLessThan(1);
@@ -592,6 +592,32 @@ test('the inspector can be hidden at three panes, Tools then a tab, and it stays
   await view(page, CLAUDE).locator('.inspector-button').click();
   await expect(view(page, CLAUDE).locator('.inspector')).toBeVisible();
   await expect(view(page, CLAUDE).locator('.view-tabs')).toBeHidden();
+});
+
+// #1247: at three panes one header control opens and closes the right pane, as the Windows app's
+// does, named for what it does and saying whether the pane is open. Details is in the pane, so no
+// second header button stands for it; below three panes Details keeps its own pressed button.
+test('at three panes one header control shows and hides the inspector, and no Details button beside it', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openDemo(page);
+  const v = await open(page, CLAUDE);
+  const toggle = v.locator('.inspector-button');
+  await expect(v.locator('.session-header .details-button')).toBeHidden();
+  await expect(toggle).toHaveAccessibleName('Hide the inspector');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toHaveAttribute('aria-controls', await v.locator('.inspector').getAttribute('id'));
+  await toggle.click();
+  await expect(v.locator('.inspector')).toBeHidden();
+  await expect(toggle).toHaveAccessibleName('Show the inspector');
+  await expect(toggle).toHaveAttribute('title', 'Show the inspector');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(v.locator('.session-header .details-button')).toBeHidden();
+  await toggle.click();
+  await expect(v.locator('.details')).toBeVisible();
+
+  await page.setViewportSize({ width: 900, height: 900 });
+  await expect(toggle).toBeHidden();
+  await expect(v.locator('.session-header .details-button')).toBeVisible();
 });
 
 test('a row is two lines: the title, then the status and the repository, never the model, SHA, counts or pid', async ({ page }) => {
@@ -924,7 +950,7 @@ test.describe('the session pane after #221\'s review', () => {
     await expect(row(page, 'demo-delegates').locator('.row-age')).toHaveText('just now');
   });
 
-  for (const [width, how] of [[1440, 'the inspector'], [900, 'the Details button'], [390, 'the More menu']]) {
+  for (const [width, how] of [[900, 'the Details button'], [390, 'the More menu']]) {
     test(`Details opened from ${how} at ${width} px puts focus on its heading, never in the question`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
       await openDemo(page);
