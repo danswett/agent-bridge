@@ -303,8 +303,23 @@ public sealed partial class QuestionViewModel : Observable
         && (Fields.Count == 0 || (Fields.Count == 1 && Fields[0].Type == FieldType.Text));
     // Files on their way to the machine, before the answer itself: Send waits for them.
     // A file still being read or made smaller holds Send too, so the answer never goes without it.
-    public bool Uploading => preparing > 0 || (InFlight && Attachments.Count > 0);
+    public bool Uploading => Preparing || (InFlight && Attachments.Count > 0);
+    bool Preparing => preparing > 0 || ingesting > 0;
     int preparing;
+    // A picker batch, held across its files: between two of them nothing is preparing, and a Send
+    // there would go with only the first (as ReplyViewModel.Ingesting).
+    int ingesting;
+    public IDisposable Ingesting()
+    {
+        ingesting++;
+        RaiseControls();
+        return new Ingest(this);
+    }
+    sealed class Ingest(QuestionViewModel q) : IDisposable
+    {
+        bool done;
+        public void Dispose() { if (!done) { done = true; q.ingesting--; q.RaiseControls(); } }
+    }
     // The files the last Send offered, for Resend and for the new-id rule.
     List<ReplyAttachment>? offered;
 
@@ -446,7 +461,8 @@ public sealed partial class QuestionViewModel : Observable
 
     // A tap question has no Send until Other is opened.
     public bool ShowSend => !Tap || OtherOpen;
-    public bool ShowResend => !detached && current() && deliveries.Get(Key) is { State: DeliveryState.Failed } e && e.Request != earlier && !ExpiredUnsent(e);
+    // Not while a file is being prepared: Try again would go with the old files, without it.
+    public bool ShowResend => !detached && current() && !Preparing && deliveries.Get(Key) is { State: DeliveryState.Failed } e && e.Request != earlier && !ExpiredUnsent(e);
     // The answer is on its way (ui.md §5.3, Send and Answer): the button that sent it shows a
     // progress ring, which stops with the request.
     public bool InFlight => deliveries.Get(Key)?.State is DeliveryState.Sending or DeliveryState.Waiting;
@@ -507,7 +523,7 @@ public sealed partial class QuestionViewModel : Observable
 
     public void Send()
     {
-        if (!Answerable || !CanAnswer || preparing > 0) { return; }
+        if (!Answerable || !CanAnswer || Preparing) { return; }
         var (answer, problem, field) = Build();
         if (problem is null)
         {

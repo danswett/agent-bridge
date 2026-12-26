@@ -404,6 +404,7 @@ public sealed class QuestionView : StackPanel
 
     async Task PickAsync()
     {
+        using var ingesting = vm.Ingesting();
         try
         {
             var picker = new Windows.Storage.Pickers.FileOpenPicker();

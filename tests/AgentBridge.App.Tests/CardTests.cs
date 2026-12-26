@@ -1945,6 +1945,46 @@ public sealed class CardTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Try_again_waits_while_a_picture_for_the_failed_answer_is_made_smaller()
+    {
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("the host failed"));
+        var shrinker = new HeldShrinker();
+        var q = new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")
+        { Host = connection, Shrinker = shrinker };
+        q.FreeText = "look";
+        q.Send();
+        await Wait.UntilAsync(() => q.ShowResend, "the failure");
+        var adding = q.AddAsync("big.png", "image/png", new byte[AttachmentLimits.Bytes + 1]);
+        Assert.False(q.ShowResend);
+        q.Resend();
+        Assert.Single(host.Sent(Ops.SessionAnswer));
+        shrinker.Result.SetResult([1, 2]);
+        await adding;
+    }
+
+    [Fact]
+    public async Task A_picker_batch_holds_Send_between_its_files()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        q.FreeText = "both";
+        using (q.Ingesting())
+        {
+            await q.AddAsync("a.txt", "text/plain", [1]);
+            Assert.True(q.Uploading);
+            q.Send();
+            Assert.Empty(host.Sent(Ops.SessionAnswer));
+            await q.AddAsync("b.txt", "text/plain", [2]);
+        }
+        Assert.False(q.Uploading);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer with both");
+        Assert.Equal(2, host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").GetArrayLength());
+    }
+
+    [Fact]
     public void The_paperclip_shows_only_for_free_text_to_a_host_that_takes_files_with_an_answer()
     {
         Assert.False(Attaching(Make.Free(), attach: false).ShowAttach);
