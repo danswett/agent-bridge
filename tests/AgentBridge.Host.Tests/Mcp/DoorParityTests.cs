@@ -24,7 +24,7 @@ public sealed partial class DoorParityTests
         {
             ["machine"] = "--machine", ["session_id"] = "--session-id", ["role"] = "--role", ["text"] = "--text", ["priority"] = "--priority",
             ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach", ["request_id"] = "--request-id",
-            ["reply_to"] = "--reply-to",
+            ["reply_to"] = "--reply-to", ["role_id"] = "--role-id",
         }),
         ["read_send_receipt"] = new("send status", "SendStatusCommands.cs", new() { ["request"] = "--request" }),
         ["launch_agent_session"] = new("fleet", "FleetLaunchCommands.cs", new()
@@ -48,6 +48,7 @@ public sealed partial class DoorParityTests
         {
             ["sessionId"] = "--session-id", ["name"] = "--name", ["machine"] = "--machine", ["displayRole"] = null, ["state"] = null,
             ["include"] = null, ["fresh"] = null, ["roleClass"] = "--role-class", ["subject"] = "--subject",
+            ["roleId"] = "--role-id",
         }),
         ["resume_agent_session"] = new("fleet resume", "AgentDoorCommands.cs", new() { ["version"] = null, ["request"] = "--request", ["session"] = "--session" }),
         ["wait_for_launch"] = new("launches watch", "AgentDoorCommands.cs", new() { ["request"] = "--request", ["deadline"] = "--deadline" }),

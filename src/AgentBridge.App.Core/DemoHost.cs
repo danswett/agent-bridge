@@ -241,12 +241,14 @@ public sealed partial class DemoHost : IAsyncDisposable
             new { machine = RemoteId, node = "demo-remote-claude", state = "working", name = "Nightly build", model = "claude-sonnet-4.5" },
             new { machine = RemoteId, node = "demo-remote-codex", state = "idle", name = "Flaky test triage", model = "gpt-5" },
         ];
+        object Health(string version, string update) =>
+            new { hostVersion = new { value = version, observedAt = now }, updateState = new { value = update, observedAt = now } };
         return new
         {
             machines = new object[]
             {
-                new { machine = MachineId, state = "online", machineName = MachineName, complete = true },
-                new { machine = RemoteId, state = "online", machineName = "Build server", complete = true },
+                new { machine = MachineId, state = "online", machineName = MachineName, complete = true, health = Health("0.1.14200", "current") },
+                new { machine = RemoteId, state = "online", machineName = "Build server", complete = true, health = Health("0.1.14100", "pending") },
                 new { machine = "demo-spare", state = "online", machineName = "Spare desktop", complete = true },
                 new { machine = "d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f", state = "offline", machineName = "Travel laptop", complete = false, lastSeen = now.AddDays(-3) },
             },
@@ -472,6 +474,8 @@ public sealed partial class DemoHost : IAsyncDisposable
     public string NextUserCode { get; set; } = "WDJB-MJHT";
     // A host whose discovery is held holds a resume back (#1064): set, resumes come back busy with this reason.
     public string? ResumeHeldReason { get; set; }
+    // The self-test's Launch gallery (#7717): the next launch gets this outcome, not the demo's own, so each is drawn from a real request.
+    public LaunchResult? NextLaunch { get; set; }
     public string NextVerificationUri { get; set; } = "https://github.com/login/device";
     internal TimeProvider Time { get; set; } = TimeProvider.System;
     // How long the next code lives, and how long the next start's result takes (its code comes first).
@@ -715,6 +719,7 @@ public sealed partial class DemoHost : IAsyncDisposable
         lock (gate)
         {
             if (launches.TryGetValue(r.Request, out var again)) { return again; }
+            if (NextLaunch is { } next) { NextLaunch = null; return launches[r.Request] = next; }
             var choices = LaunchChoices();
             if (LaunchProtocol.Check(r) is { } problem) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, problem); }
             if (r.Resume is not null && ResumeHeldReason is { } held) { return new LaunchResult(LaunchOutcome.Busy, $"Held: session discovery is waiting on {held}, so whether that session is still running cannot be told yet. Try again in a minute or two."); }

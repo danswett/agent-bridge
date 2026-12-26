@@ -11,7 +11,7 @@ This is the canonical comparison of WSL2 and nested Hyper-V for existing Windows
 capacity. It replaces the unmerged, closed
 [previous proposal](https://github.com/danswett/agent-bridge/pull/4072)
 at `0db89486e0f55c863e933359aa1ab226eb0a1aed`; no lost text is imported.
-That proposal reported VM6/VM7 as `Standard_D32s_v5` and recommended
+That proposal reported two build VMs as `Standard_D32s_v5` and recommended
 12 vCPU / 24 GB / three runners per host. Those are historical observations and
 unapproved sizing, not fresh eligibility or spare-capacity proof.
 
@@ -49,7 +49,7 @@ product shards, signing, publishing and privileged jobs stay hosted initially.
 | Linux containers / WSL1 | Containers need a Linux kernel and do not remove the underlying virtualization or shared-kernel risk; WSL1 is not a matching Linux-kernel browser environment. | Not a substitute for the proposed isolation boundary. |
 
 Recommend qualifying **one nested guest, one job at a time, on one eligible host**
-before considering a second host. The former VM6/VM7 placement is a candidate
+before considering a second host. The former build-VM placement is a candidate
 set only: current fleet eligibility, live readiness and resource admission win.
 No host is a permanent pool home; a lost host must reduce capacity, not stop CI.
 

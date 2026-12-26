@@ -76,25 +76,29 @@ public sealed class KeeperMainTests
         Assert.Equal(options, KeeperArguments.Parse([.. options.ToArguments(), "--agent", "copilot"]));
     }
 
-    public static TheoryData<string[]> NotALaunch => new()
+    // Each row leads with its own short name: xunit cuts an array after 5 items, and rows sharing a display name can't be retried (#9820).
+    public static TheoryData<string, string[]> NotALaunch => new()
     {
-        new[] { "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" },                                       // no request
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd },                               // no permissions
-        new[] { "--request", "not-a-guid", "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", "relative", "--permissions", "ask" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "yolo" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--permissions", "allowAll" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--allow-all" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--model" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--effort", " " },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--mode", "" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--context", "default", "--context", "default" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--resume", "sess_1" },
+        { "no-request", new[] { "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" } },
+        { "no-permissions", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd } },
+        { "request-not-a-guid", new[] { "--request", "not-a-guid", "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" } },
+        { "relative-cwd", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", "relative", "--permissions", "ask" } },
+        { "unknown-permissions", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "yolo" } },
+        { "permissions-twice", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--permissions", "allowAll" } },
+        { "allow-all-flag", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--allow-all" } },
+        { "model-without-value", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--model" } },
+        { "blank-effort", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--effort", " " } },
+        { "empty-mode", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--mode", "" } },
+        { "context-twice", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--context", "default", "--context", "default" } },
+        { "resume-not-a-guid", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--resume", "sess_1" } },
     };
 
     [Theory, MemberData(nameof(NotALaunch))]
-    public void Anything_else_on_the_command_line_is_refused(string[] args) =>
+    public void Anything_else_on_the_command_line_is_refused(string why, string[] args)
+    {
+        _ = why;
         Assert.Equal("keeper:bad-arguments", Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+    }
 
     // X4: a keeper for Codex. A Copilot keeper's command line is exactly what it was before there was a choice.
     [Fact]
@@ -124,21 +128,25 @@ public sealed class KeeperMainTests
     static string[] Codex(string permissions, params string[] more) =>
         ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", permissions, "--agent", "codex", .. more];
 
-    public static TheoryData<string, string[]> NotACodexLaunch => new()
+    public static TheoryData<string, string, string[]> NotACodexLaunch => new()
     {
         // Nothing answers Codex's approval requests yet, so a Codex keeper that would ask is refused by name, not left to hang.
-        { KeeperArguments.CodexNeedsAllowAll, Codex("ask") },
-        { KeeperArguments.CodexNeedsAllowAll, Codex("ask", "--mode", "plan") },
-        { KeeperArguments.CodexResumeUnsupported, Codex("allowAll", "--resume", "6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e12") },
-        { "keeper:bad-arguments", Codex("allowAll", "--mode", "default") },
-        { "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
-        { "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
+        { "ask", KeeperArguments.CodexNeedsAllowAll, Codex("ask") },
+        { "ask-in-plan-mode", KeeperArguments.CodexNeedsAllowAll, Codex("ask", "--mode", "plan") },
+        { "resume", KeeperArguments.CodexResumeUnsupported, Codex("allowAll", "--resume", "6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e12") },
+        { "default-mode", "keeper:bad-arguments", Codex("allowAll", "--mode", "default") },
+        { "mode-twice", "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
+        { "agent-twice", "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
+        { "unknown-agent", "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "gemini"] },
+        { "claude-mode", "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "ask", "--agent", "claude", "--mode", "plan"] },
     };
 
     [Theory, MemberData(nameof(NotACodexLaunch))]
-    public void A_Codex_launch_that_cannot_be_served_is_refused_by_name(string why, string[] args) =>
-        Assert.Equal(why, Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+    public void A_Codex_launch_that_cannot_be_served_is_refused_by_name(string why, string refusal, string[] args)
+    {
+        _ = why;
+        Assert.Equal(refusal, Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+    }
 
     [Fact]
     public async Task A_Codex_keeper_starts_codex_app_server_with_nothing_of_Copilots_on_it()
