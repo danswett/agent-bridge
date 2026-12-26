@@ -39,6 +39,8 @@ public sealed record LaunchConfig
     // stop launching and resuming, and retention is not worth that.
     public IReadOnlyList<string> RetentionWarnings { get; init; } = [];
     public IReadOnlyDictionary<string, AgentConfig> Agents { get; init; } = new Dictionary<string, AgentConfig>();
+    // launch.tokens (docs/design/agent-accounts.md): the machine's named tokens, names only.
+    public IReadOnlyList<AgentToken> Tokens { get; init; } = [];
     // Moving ended sessions between this account's machines (docs/host-transfer.md).
     public TransferConfig Transfer { get; init; } = TransferConfig.Default;
     // Whether a person may answer a launched agent's folder-trust question from one of their
@@ -128,6 +130,7 @@ public sealed record LaunchConfig
             }
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
+            if (Get(l, "tokens") is { } tokens) { config = config with { Tokens = ReadTokens(tokens) }; }
             if (Get(l, "copilotAuth") is { } cau)
             {
                 config = config with { CopilotAuth = Text(cau, "launch.copilotAuth") switch
@@ -256,7 +259,47 @@ public sealed record LaunchConfig
         if (Get(a, "efforts") is { } efforts) { config = config with { Efforts = Strings(efforts, $"{at}.efforts") }; }
         if (Get(a, "contexts") is { } contexts) { config = config with { Contexts = Strings(contexts, $"{at}.contexts") }; }
         if (Get(a, "extraArgs") is { } extra) { config = config with { ExtraArgs = Strings(extra, $"{at}.extraArgs", unique: false) }; }
+        if (Get(a, "account") is { } account) { config = config with { Account = ReadAccount(account, $"{at}.account") }; }
         return config;
+    }
+
+    // `{ "source": "login" }` or `{ "source": "token", "name": "<name>" }`, exactly those members.
+    static AgentAccount ReadAccount(JsonElement a, string at)
+    {
+        if (a.ValueKind != JsonValueKind.Object) { throw new FormatException($"{at} is not an object"); }
+        var members = a.EnumerateObject().Select(p => p.Name).ToList();
+        // A member written twice is refused, never settled by whichever one the parser keeps (Copilot review, #7183).
+        if (members.Count != members.Distinct(StringComparer.Ordinal).Count()) { throw new FormatException($"{at} names a member twice"); }
+        var source = Get(a, "source") is { } s ? Text(s, $"{at}.source") : null;
+        if (source == "login" && members.All(m => m == "source")) { return AgentAccount.StoredLogin; }
+        if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Name(n, $"{at}.name") is { } name)
+        {
+            return AgentToken.IsName(name) ? new(false, name) : throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)");
+        }
+        throw new FormatException($"{at} is not {{\"source\":\"login\"}} or {{\"source\":\"token\",\"name\":\"<name>\"}}");
+    }
+
+    // launch.tokens: names, agents and expected logins only; a value never appears here.
+    static IReadOnlyList<AgentToken> ReadTokens(JsonElement t)
+    {
+        if (t.ValueKind != JsonValueKind.Array) { throw new FormatException("launch.tokens is not a list"); }
+        var tokens = new List<AgentToken>();
+        foreach (var e in t.EnumerateArray())
+        {
+            var at = $"launch.tokens[{tokens.Count}]";
+            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note"))
+                || e.EnumerateObject().GroupBy(p => p.Name, StringComparer.Ordinal).Any(g => g.Count() > 1))
+            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note, each at most once"); }
+            var name = Get(e, "name") is { } n ? Name(n, $"{at}.name") : null;
+            if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)"); }
+            // Windows credential targets ignore case, so `work` and `Work` would be one secret.
+            if (tokens.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))) { throw new FormatException($"launch.tokens names '{name}' twice"); }
+            var agent = Get(e, "agent") is { } g ? Text(g, $"{at}.agent") : null;
+            if (agent is null || !LaunchProtocol.Agents.Contains(agent)) { throw new FormatException($"{at}.agent is not one of {string.Join(", ", LaunchProtocol.Agents)}"); }
+            tokens.Add(new(name!, agent, Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null)
+            { Note = Get(e, "note") is { } note ? Text(note, $"{at}.note") : null });
+        }
+        return tokens;
     }
 
     // Absent and null are the same thing, as on the wire.
@@ -276,6 +319,10 @@ public sealed record LaunchConfig
         var s = v.GetString()!.Trim();
         return s.Length == 0 ? null : s;
     }
+
+    // Names are read as written: a padded name is refused, not trimmed into another secret's name.
+    static string Name(JsonElement v, string at) =>
+        v.ValueKind == JsonValueKind.String ? v.GetString()! : throw new FormatException($"{at} is not a string");
 
     static double Number(JsonElement v, string at, double min, double max, bool whole = false)
     {
@@ -336,4 +383,27 @@ public sealed record AgentConfig
     public IReadOnlyList<string> Efforts { get; init; } = [];
     public IReadOnlyList<string> Contexts { get; init; } = [];
     public IReadOnlyList<string> ExtraArgs { get; init; } = [];
+    // launch.agents.<id>.account (docs/design/agent-accounts.md): null keeps today's behaviour (Copilot: the user-level
+    // COPILOT_GITHUB_TOKEN, offered for migration; others: their own sign-in).
+    public AgentAccount? Account { get; init; }
+}
+
+// Where an agent's account comes from: its own stored login, or one named token from launch.tokens. Names only: a token's
+// value lives in the OS credential store and never in settings.
+public sealed record AgentAccount(bool Login, string? Token)
+{
+    public static readonly AgentAccount StoredLogin = new(true, null);
+}
+
+// One named token (launch.tokens): which agent it is for and, optionally, the login it must belong to. No value.
+public sealed record AgentToken(string Name, string Agent, string? ExpectedLogin)
+{
+    // A person's own label for it; never a value.
+    public string? Note { get; init; }
+
+    // The credential-store target for a name, as an opaque key (Eng ruling Q1): built only from a validated name, never parsed.
+    public string Target => "AgentBridge/agent-token/" + Name;
+
+    public static bool IsName(string? name) => name is { Length: >= 1 and <= 64 } && char.IsAsciiLetterOrDigit(name[0])
+        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
 }
