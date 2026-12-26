@@ -17,9 +17,12 @@ internal sealed class LaneCompositionRelayHandoff(LaneComposition lane) : IRelay
         var relay = durable with { Relay = true };
         var (current, revoked) = recovery(relay);
         var admit = (lane.RelayAdmission ?? recovery)(relay).Current;
+        // #10188: the sender's revocation is sticky once seen, so a later false cannot re-authorize inherited mail.
+        var senderRevoked = false;
+        bool SenderRevoked() => senderRevoked || (senderRevoked = message.Revoked?.Invoke() == true);
         return lane.Offer(message.Request, message.Target, message.Sender, message.Body,
             () => message.Current() && current(),
-            revoked: () => message.Revoked?.Invoke() == true || revoked(), durable: relay, verifiedPrincipal: message.VerifiedPrincipal,
-            admissionCurrent: () => message.Current() && admit(), trust: () => message.Current() && message.Revoked?.Invoke() != true);
+            revoked: () => SenderRevoked() || revoked(), durable: relay, verifiedPrincipal: message.VerifiedPrincipal,
+            admissionCurrent: () => message.Current() && admit(), trust: () => !SenderRevoked() && message.Current());
     }
 }
