@@ -153,6 +153,21 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
+  test('keys typed past three quarters of the limit show its size, and Send still sends (#2736)', async ({ page }) => {
+    await openDemo(page, '&attach=0');
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('a'.repeat(12287));
+    await expect(reply.locator('.bytes')).toHaveText('');
+    await input.pressSequentially('bc');
+    await expect(reply.locator('.bytes')).toHaveText('12.0 KiB of 16 KiB');
+    await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(reply.getByRole('button', { name: 'Send' })).toBeEnabled();
+    await input.press('Backspace');
+    await input.press('Backspace');
+    await expect(reply.locator('.bytes')).toHaveText('');
+  });
+
   for (const event of ['visibilitychange', 'pagehide']) {
     test(`${event} blurs the composer without losing its draft or refocusing on return`, async ({ page }) => {
       await openDemo(page);

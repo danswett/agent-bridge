@@ -17,7 +17,7 @@
 import { h, icon } from './dom.js';
 import { designIcon } from './glyph.js';
 import { utf8Bytes } from '../answers.js';
-import { LongReply, ReplyLimits, checkReply, longReply, replyRequest } from '../replies.js';
+import { LongReply, ReplyLimits, checkReply, draftBytes, longReply, replyRequest } from '../replies.js';
 import { AttachmentLimits, describeSize, prepareAttachment } from '../attachments.js';
 import { CANCELLED } from '../reply-service.js';
 import { replyReturnSends, replyReturnHint } from './reply-return.js';
@@ -42,6 +42,12 @@ const GROW_MAX = 164;
 
 // After busy, Send comes back after this long, as for an answer.
 export const REPLY_BUSY_PAUSE_MS = 2000;
+
+// Whether a box last measured holding `before` can keep its height for `after` without measuring
+// again: only words added at its end, which can make it taller but never shorter (#2736).
+export function fitStands(before, after) {
+  return before !== null && after.startsWith(before);
+}
 
 // The outcome lines that outlive their cause end when it does (ui.md §7), by what ends them: the
 // pause after busy, the next edit of the box, the next turn of the session. A reply that may have
@@ -132,6 +138,8 @@ export class ReplyBox {
   #longFile = null;
   #composing = false;
   #claiming = false;
+  // The words the box last had its height measured for, or null (#2736).
+  #fitted = null;
   #session = null;
   // The busy outcome whose pause has been started, so a re-render does not start another.
   #busyFor = null;
@@ -249,13 +257,16 @@ export class ReplyBox {
   fit() {
     const t = this.els.input;
     const iphone = installedPhone(t.ownerDocument.documentElement);
+    this.#fitted = null;
     if (!this.#phone?.matches && !iphone) {
       t.style.removeProperty('height');
       t.style.removeProperty('min-height');
       t.style.removeProperty('overflow-y');
+      this.#fitted = t.value;
       return;
     }
     if (!t.getClientRects().length) { return; }
+    this.#fitted = t.value;
     const top = t.scrollTop;
     // No least height at all while measuring, so the words alone decide (not the stylesheet's three lines).
     t.style.minHeight = '0px';
@@ -324,7 +335,7 @@ export class ReplyBox {
       // The receipt's room is kept from Send until the box is typed in again (ui.md §6.5).
       this.#end('edit');
       if (!e.status.textContent) { e.status.classList.remove('room'); }
-      this.#sync();
+      this.#sync(true);
     };
     e.input.onkeydown = (ev) => {
       if (this.#composing || ev.isComposing || ev.keyCode === 229) { return; }
@@ -424,15 +435,21 @@ export class ReplyBox {
 
   #pending(entry = this.entry) { return this.#claiming || (!!entry && (entry.state === 'sending' || entry.state === 'waiting')); }
 
-  #sync() {
+  // `typed`: from a keystroke, which alone may leave the box unmeasured (#2736).
+  #sync(typed = false) {
     const e = this.els;
     const text = e.input.value;
-    const n = utf8Bytes(text);
-    const over = n > ReplyLimits.text;
-    e.bytes.textContent = over && this.#attach ? `${kib(n)}: goes whole as an attached ${LongReply.name}` : n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
+    // Bytes counted only once the draft could be near the notice: a keystroke in a short draft encodes nothing.
+    const n = draftBytes(text, ReplyLimits.text * 0.75);
+    const over = n !== null && n > ReplyLimits.text;
+    const words = over && this.#attach ? `${kib(n)}: goes whole as an attached ${LongReply.name}` : n !== null && n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
+    const hintHidden = !/[\r\n\u2028\u2029]/.test(text);
+    // The notice and hint share the slot with the box: either changing changes the room it has.
+    const roomStands = e.bytes.textContent === words && e.hint.hidden === hintHidden;
+    if (!roomStands) { e.bytes.textContent = words; }
     e.bytes.classList.toggle('over', over && !this.#attach);
     if (over && !this.#attach) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
-    e.hint.hidden = !/[\r\n\u2028\u2029]/.test(text);
+    e.hint.hidden = hintHidden;
     const held = this.#held();
     const pending = this.#pending();
     const linked = e.toQuestion === e.toQuestion.ownerDocument.activeElement;
@@ -478,7 +495,13 @@ export class ReplyBox {
     if (!off && (pending || this.#busyTimer || this.#hold.updating)) { e.send.setAttribute('aria-disabled', 'true'); } else { e.send.removeAttribute('aria-disabled'); }
     if (!this.#hold.updating) { e.updating.hidden = true; e.updating.textContent = ''; }
     e.resend.disabled = !!this.#offline;
-    this.fit();
+    // A keystroke that only added words to a phone's measured box, with the box still holding them
+    // (or already scrolling at its tallest), leaves its height as it is: no zero-height measure, so
+    // no layout of the page. Off a phone fit() only clears styles, which costs nothing.
+    const t = e.input;
+    const holds = typed && roomStands && t.style.height !== '' && fitStands(this.#fitted, text)
+      && (t.style.overflowY === 'auto' || t.scrollHeight <= t.clientHeight);
+    if (!holds) { this.fit(); } else { this.#fitted = text; }
     this.#onChange?.();
   }
 
