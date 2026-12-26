@@ -6547,6 +6547,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             Assert.Equal(kind == "auto" ? HostStopRequest.AutoTurnWait : HostStopRequest.PersonTurnWait,
                 TimeSpan.Parse(wait, System.Globalization.CultureInfo.InvariantCulture));
         }
+        // #8396: only a person's install (the press or Restart to update) asks the host to wait past turns.
+        Assert.Equal(kind is "press" or "local", stop.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True);
         if (kind == "now") { Assert.Equal([Press], Departed()); }
         else { Assert.Empty(Departed()); }
     }

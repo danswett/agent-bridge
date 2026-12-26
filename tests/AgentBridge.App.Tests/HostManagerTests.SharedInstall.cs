@@ -118,6 +118,9 @@ public sealed partial class HostManagerTests
             data.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
         Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(host.Sent(HostOps.Stop))));
         Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(other.Sent(HostOps.Stop))));
+        static bool Over(System.Text.Json.JsonElement data) => data.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True;
+        Assert.Equal(person, Over(Assert.Single(host.Sent(HostOps.Stop))));
+        Assert.Equal(person, Over(Assert.Single(other.Sent(HostOps.Stop))));
     }
 
     [Fact]
