@@ -113,6 +113,8 @@ public sealed class UpdateService
     public Func<string?>? OfferedReadOnly { get; init; }
     internal Func<CancellationToken, Task<HaltPolicySnapshot>> ReadHaltPolicy { get; init; } =
         _ => Task.FromResult(new HaltPolicySnapshot(null, null, false));
+    // #8418: tells the person's other devices once when a switch to a new release didn't take.
+    public UpdateSwitchNotice? SwitchNotice { get; init; }
     // Raised when the asks change, so the host's status (which the app follows) is sent again.
     public event Action? AsksChanged;
 
@@ -295,6 +297,7 @@ public sealed class UpdateService
     public object Report(IProtocolChannel channel, UpdateReport report)
     {
         var took = false;
+        UpdateState observed;
         lock (gate)
         {
             if (app != channel)
@@ -340,7 +343,9 @@ public sealed class UpdateService
                 this.taken[request] = time.GetUtcNow();
             }
             version++;
+            observed = reported;
         }
+        SwitchNotice?.Observe(observed);
         if (took) { AsksChanged?.Invoke(); }
         Push();
         return new { ok = true };
