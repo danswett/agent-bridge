@@ -165,7 +165,11 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   const stopped = { state: 'unavailable', reason: 'stopped', sync: null };
   let got;
   try {
+    // The stop mark is read before this start joins the floor queue and checked under the lock, so a stop
+    // in another window that takes the lock while an earlier floor op here delays this start wins (#9559 review).
+    const baseline = await marked(floors);
     mark = await exclusive(floors, account, () => marked(floors));
+    if (mark !== baseline) { return stopped; }
     got = await new Keyring({ records: relay, identity, account, store }).pull();
   } catch { return await overtaken().catch(() => true) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
   if (await overtaken()) { return stopped; }
