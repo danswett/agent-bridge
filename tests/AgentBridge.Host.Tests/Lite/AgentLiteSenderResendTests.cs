@@ -235,6 +235,98 @@ public partial class AgentLiteSenderTests
         Assert.Equal(0, await resend.RunOnceAsync(default));
     }
 
+    // #6854: a resend the receiver refuses before delivery is never stranded silently. A refusal that may pass (rate, off) leaves the item
+    // idle for a later round, after a back-off; a lasting one (the session ended, the sender not allowed) releases it, answered undeliverable.
+    [Theory]
+    [InlineData(LiteReceiver.Rate, true)]
+    [InlineData(LiteReceiver.Off, true)]
+    [InlineData(LiteReceiver.Target, false)]
+    [InlineData(LiteReceiver.Sender, false)]
+    public async Task A_resend_refused_before_delivery_is_resent_later_or_released_never_kept_silently(string code, bool again)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var sender = Custodial(rig, custody);
+        var resend = new LiteSenderResend(sender, () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(), time: clock);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("refused", code, request.ToString("D"), 0));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+        Assert.Equal((again, again), (custody.Held.ContainsKey(request), custody.Idled.Contains(request)));
+        if (!again) { return; }
+        var opened = rig.Link.Opened;
+        Assert.Equal((0, opened), (await resend.RunOnceAsync(default), rig.Link.Opened)); // backing off: not sent again at once
+        clock.Advance(LiteSenderResend.RefusedBackOff);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+        Assert.Empty(custody.Held);
+    }
+
+    // #6854: the refusal code comes from the peer, so the log line names it only when it is one of the host's known refusal codes; anything
+    // else (a newline, a forged log line, a plain but unknown token that may carry private text) is logged as "other".
+    [Theory]
+    [InlineData("rate\nlite resend 00000000-0000-0000-0000-000000000000 to forged: Delivered", "other")]
+    [InlineData("rate\u001b[2J", "other")]
+    [InlineData("private_token_123", "other")]
+    [InlineData(LiteReceiver.Rate, LiteReceiver.Rate)]
+    [InlineData(LiteCodes.QueueHeld, LiteCodes.QueueHeld)]
+    public async Task A_refused_resends_logged_code_is_never_the_peers_raw_text(string code, string logged)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var lines = new List<string>();
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(), lines.Add);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("refused", code, request.ToString("D"), 0));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+        var line = Assert.Single(lines);
+        Assert.EndsWith($"({logged})", line);
+        Assert.DoesNotContain('\n', line);
+        Assert.DoesNotContain('\u001b', line);
+    }
+
+    // #6854: the back-off runs from the refusal, not the start of the round, so a slow earlier send never brings the retry inside the
+    // receiver's replay memory.
+    [Fact]
+    public async Task A_refused_resends_back_off_runs_from_the_refusal_not_the_rounds_start()
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(), time: clock);
+        var slow = TimeSpan.FromSeconds(40);
+        rig.Link.Reply = (_, _) => { clock.Advance(slow); return Task.FromResult(new LiteAck("refused", LiteReceiver.Rate, request.ToString("D"), 0)); };
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+        clock.Advance(LiteSenderResend.RefusedBackOff - slow);
+        var opened = rig.Link.Opened;
+        Assert.Equal((0, opened), (await resend.RunOnceAsync(default), rig.Link.Opened));
+        clock.Advance(slow);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+    }
+
+    // #6854: the back-off is not kept across a restart, but the idle marker's time is: an item marked within the back-off waits out the
+    // rest of it, and one marked longer ago (held while its host was away) goes at once.
+    [Theory]
+    [InlineData(60, false)]
+    [InlineData(600, true)]
+    public async Task After_a_restart_an_item_marked_idle_within_the_back_off_waits_out_the_rest(int markedSecondsAgo, bool atOnce)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var marked = clock.GetUtcNow() - TimeSpan.FromSeconds(markedSecondsAgo);
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(),
+            time: clock, idleSince: _ => marked);
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0));
+        Assert.Equal(atOnce ? 1 : 0, await resend.RunOnceAsync(default));
+        if (atOnce) { return; }
+        clock.Advance(LiteSenderResend.RefusedBackOff - TimeSpan.FromSeconds(markedSecondsAgo));
+        Assert.Equal(1, await resend.RunOnceAsync(default));
+    }
+
     // A snapshot that went stale (an agent attempt in flight, or the item since released) is refused under the attempt lock, not sent.
     [Fact]
     public async Task A_stale_resend_neither_joins_an_attempt_in_flight_nor_recreates_released_custody()
@@ -279,9 +371,11 @@ public partial class AgentLiteSenderTests
             var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "words", "normal", null, null, DateTimeOffset.UnixEpoch, "c", "agent");
             outbox.Idle(item.Request); // nothing held: nothing marked
             Assert.True(outbox.Hold(item));
-            Assert.Equal((false, 0), (outbox.IsIdle(item.Request), outbox.Resendable().Length));
+            Assert.Equal((false, 0, null), (outbox.IsIdle(item.Request), outbox.Resendable().Length, outbox.IdleSince(item.Request)));
+            var before = DateTimeOffset.UtcNow.AddSeconds(-2); // file times are coarse
             outbox.Idle(item.Request);
             Assert.Equal((true, item), (outbox.IsIdle(item.Request), Assert.Single(outbox.Resendable())));
+            Assert.InRange(outbox.IdleSince(item.Request)!.Value, before, DateTimeOffset.UtcNow.AddSeconds(2)); // #6854: the marker's time
             outbox.Attempting(item.Request);
             Assert.Equal((false, 0), (outbox.IsIdle(item.Request), outbox.Resendable().Length));
             outbox.Idle(item.Request);
