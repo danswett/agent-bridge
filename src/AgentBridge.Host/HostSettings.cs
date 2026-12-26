@@ -234,7 +234,7 @@ public sealed record HostSettings(bool RemoteApproval)
     // anyway would read a setting meant as off as on.
     static HostSettings Off => Default with
     {
-        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
+        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false, Unread = true }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
         AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
@@ -291,7 +291,9 @@ public sealed record HostSettings(bool RemoteApproval)
                     return (Off, $"{path} is version {v}, written by a newer {Product.Name} than this host (version {Version}); remote approval of permission prompts, launching, notifications and agent usage are off, and the host is read-only, until the host is updated");
                 }
             }
-            var (launch, launchProblems) = LaunchConfig.Read(root.TryGetProperty("launch", out var l) ? l : null);
+            var (launch, launchProblems) = root.EnumerateObject().Count(p => p.Name == "launch") > 1
+                ? (LaunchConfig.Default with { Enabled = false, Unread = true }, (IReadOnlyList<string>)["config.json names launch twice" + LaunchConfig.SectionOff])
+                : LaunchConfig.Read(root.TryGetProperty("launch", out var l) ? l : null);
             var (homeAssistant, homeAssistantProblems) = HaSettings.Read(root.TryGetProperty("homeAssistant", out var h) ? h : null);
             var (usage, usageProblems) = UsageSettings.Read(root.TryGetProperty("usage", out var u) ? u : null);
             var (devBox, devBoxProblems) = DevBoxSettings.Read(root.TryGetProperty("devBox", out var d) ? d : null);

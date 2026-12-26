@@ -402,7 +402,7 @@ owner's own message, so a client may label that sender verified; absent for ever
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
 at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
 recovered previews use the first 160 UTF-8 bytes of the saved normalized body.
-Urgent entries use delivery precedence, then queueable FIFO.
+Entries are listed in lane order: urgent entries by delivery precedence, then the queueable lane in its delivery order. This is the order a deliver action follows.
 At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
 pending count. Send optional `queueCursor` from `next` to continue; `truncated`
 means more entries follow. Cursors are opaque and bound to the session and pending
@@ -417,7 +417,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-No actions or push updates are offered.
+`session.queue.action` (`sessions.queue.discard`/`promote`/`deliver`, for the person in the app only) takes `{id, request, action, reason?}` and returns `{outcome: done|gone|refused|failed, reason?}`. `discard` removes one entry. `promote` moves one entry to the urgent lane. `deliver` promotes the named entry and every entry listed before it (the cutoff), in listed order. `done` means promoted, not delivered: delivery follows on the lane as usual. Agents get `refused`. No push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.
@@ -824,7 +824,7 @@ with `reason` present for anything but `delivered`, `stage` only on `unconfirmed
 | `unconfirmed` | The host typed it, or may have done so before stopping, but could not confirm the agent recorded it. It never retries on its own; the client says to check the conversation | Yes or unknown |
 | `stale` | The session is no longer asking that question: answered at the machine or by another device, or gone | No |
 | `busy` | Another answer or a reply to this session is being delivered | No |
-| `refused` | The host will not type it: an invalid answer, a question the client should not answer remotely (`truncated` or `answerAtMachine`), a prompt the host has already typed an answer into once, an elevated or otherwise unreachable session, an agent or platform without delivery, or agent-ha-bridge active for this user | No |
+| `refused` | The host will not type it: an invalid answer, a question the client should not answer remotely (`truncated`, unless the answer's `whole` matches the whole question from [`session.question`](#sessionquestion), or `answerAtMachine`), a prompt the host has already typed an answer into once, an elevated or otherwise unreachable session, an agent or platform without delivery, or agent-ha-bridge active for this user | No |
 
 A client treats an outcome it doesn't know as `unconfirmed`, never as `delivered`. A question
 still visible after its prompt was claimed is listed `answerAtMachine`, not answerable remotely.
@@ -946,7 +946,7 @@ A Copilot permission prompt's `message` carries in full what it would allow: the
 the path or paths, the file and its diff (or, without one, its whole new contents; an edit
 showing neither is `answerAtMachine`), the URL, or the tool with its arguments, and the
 intention Copilot gave. One too large to send whole is `truncated`, and refused like any
-truncated question. The intention, and an MCP tool's title or a custom tool's description, are
+truncated question (but see [`session.question`](#sessionquestion)). The intention, and an MCP tool's title or a custom tool's description, are
 the agent's own words, sent as literal text (#212): every character that would start Markdown
 (code, emphasis, a link, an image or an address made a link, raw HTML, an entity, a table, a
 heading, quote, list or rule at a line's start) is backslash-escaped and a line's leading
@@ -1097,7 +1097,7 @@ A host takes it only:
   a Codex approval `<DecisionId>#<digest>`, never the bare `DecisionId`, #958), `request` the answer's own,
   `target.shown` equal to `escaped.shown` and to the digest of the message the host would send
   now, computed again, and a lifetime of at most 5 minutes;
-* while `escaped.approve` is `confirm`, and never for a `truncated` question.
+* while `escaped.approve` is `confirm`, and never for a `truncated` question, except that a question the listing cut to fit its budget is answered as the whole one when the answer's `whole` matches it ([`session.question`](#sessionquestion)): both checks, when the answer arrives and at its turn to type, are of that whole question.
 
 It checks all of this when the answer arrives and again once the answer's turn to type has come,
 so a device removed from the list, or a confirmation past its lifetime, meanwhile stops it before
@@ -1113,7 +1113,8 @@ missing or wrong is `refused` with the reason, nothing typed: an older client's 
 goes from it.
 
 A budget that has to cut the message keeps `escaped` with it: the marks still inside, `shown`
-of what is now sent, and the question `truncated`, which is never confirmed.
+of what is now sent, and the question `truncated`, which is never confirmed unless the answer's
+`whole` names the whole question fetched with [`session.question`](#sessionquestion).
 
 ### `session.reply`
 
@@ -1259,7 +1260,8 @@ accepting loss of outer ASCII spaces only; the foundation's host-only path requi
 Replay binds the original sender, session, signed wire request and person-pin generation, not
 per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
 foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
-are wired; PWA/app presentation follows separately.
+are wired; the Mac, iPhone and iPad app presents it (#865: the box, then a sheet naming what is deleted
+and sent, signed only when the shown box's digest is the host's); the PWA follows separately.
 
 A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
@@ -2836,7 +2838,7 @@ What an agent is waiting for. The forms from all three agents map onto this one 
 | `input` | string? | **Sensitive.** For an `approval`, the call it would run, as the agent wrote it (a command line, a file edit), at most 8 KiB. Additive: absent on older hosts and on every question no host fills it for yet. Only the person on their own surfaces gets it: the app and the host CLI on the machine without an agent credential, and the person's own app, PWA or phone over the relay. Home Assistant, notifications and logs never do; the host strips it, and printing a question shows only its length. Agents, credentialed or untraced callers, another host or the fleet tools and agents on it, and a service device never get it. It is never written to disk (no session store, snapshot, journal, diagnostics, crash or feedback report, or debug dump), so after a restart it is absent: a client says the input is not available, and the approval still waits for the person. A client that cannot show all of it offers no Approve. A non-string `input` drops the question (strict). When the budget cuts `message` it drops `input` too and sets `truncated`; so does a client that reads one over 8 KiB |
 | `fields` | Field[] | In order. Empty for a plain message |
 | `askedAt` | time | |
-| `truncated` | bool? | The host had to cut `message` (and drop `input`) or drop `fields` to fit the budget. A client shows what it has and says to answer at the machine |
+| `truncated` | bool? | The host had to cut `message` (and drop `input`) or drop `fields` to fit the budget. A client shows what it has and says to answer at the machine, or, when the host offers `sessions.question`, fetches it whole with [`session.question`](#sessionquestion) and answers it naming its `digest` as `whole` |
 | `answerAtMachine` | bool? | No host can answer this prompt from another device: a Copilot permission request of a kind no host drives (or any, on a host without `sessions.approve`), a Claude permission prompt, a Codex approval seen only in its rollout or already typed into once, or a Copilot permission request listed while others wait that the host cannot tell from them on the session's screen ([Copilot permission prompts](#copilot-permission-prompts)). That last can clear under the same `id` once it can be told apart, so a client reads the flag afresh on every update rather than once per question. It still has its fields, so a client can say what it asks, but a client shows no controls for it, says to answer it at the machine ("Waiting on you · answer at the machine", ui.md §2.2), and a `session.answer` for it is `refused` |
 | `answerAtMachineReason` | string? | Optional, display-only reason, not an answering capability. `"shape"` accompanies `answerAtMachine: true` only for a Copilot `ask_user` with no fields after reading its schema, or with a present, non-null `choices` (the legacy format, including an empty list or blank string beside a valid schema). PWA and Windows cards then show "Answer at the machine · *machine*" followed by "This kind of question can only be answered at the machine.", both in Needs you's text colour and accessible reading order, without a live region. Absent, malformed or unknown reasons keep the client's existing single line; clients never infer a reason from fields. Read afresh on every update, even with the same question `id`. Row status, attention, HA wording, `otherUnavailable`, delivery refusals and answer guards are unchanged |
 | `escaped` | object? | An approval the host showed any character of as an escape: `shown`, `marks` and `approve` ([Escaped approvals](#escaped-approvals)). Approve on it takes the escaped-command confirmation; Deny does not. Neither goes when it is also `answerAtMachine`, as one listed while other Copilot permissions wait usually is ([Copilot permission prompts](#copilot-permission-prompts), #690). Absent when nothing was escaped |
