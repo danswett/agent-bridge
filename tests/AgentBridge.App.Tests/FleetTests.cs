@@ -2270,7 +2270,10 @@ public sealed class RelayFleetLinkTests
 
         Assert.Equal((laptop.Id, "Laptop", "Fix the flaky test"), (source.HostId, source.MachineName, Assert.Single(source.Resumable).Title));
         Assert.Equal(laptop.Key.Public, source.Key);
-        var command = link.SignTransfer(source, session.Id, server.Id);
+        // Another machine's key named as the laptop's, or none, is never signed for (#7708).
+        Assert.Null(link.SignTransfer(source with { Key = server.Key.Public }, session.Id, server.Id));
+        Assert.Null(link.SignTransfer(source with { Key = [] }, session.Id, server.Id));
+        var command = link.SignTransfer(source, session.Id, server.Id)!;
         var body = BlobFormat.FromBase64Url(command.Body)!;
         // Checked as the laptop checks it: the MAC from its own key and the app's.
         var expected = HMACSHA256.HashData(CommandMac.Key(laptop.Key, me.Public, Wire.DeviceId(me.Public), laptop.Id), body);

@@ -233,7 +233,8 @@ internal sealed partial class DeliveryLaneScheduler
                 // #8822); expired mail keeps it.
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked"
                     : mailed == DeliveryOfferState.Queued && TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses
-                    : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow" : "";
+                    : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow"
+                    : mailed == DeliveryOfferState.Queued ? UnrungReceipt(target) : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
             var found = journal.Find(request, target);
@@ -409,13 +410,23 @@ internal sealed partial class DeliveryLaneScheduler
             // takes the scheduler lock. `paste` runs under the mailbox lock before the ring record and again right before paste; #5968:
             // before Enter the composer itself proves a fresh read holds exactly its own text, so `enter` never screens Empty or authority.
             // A parked result stays visible through RingParked.
+            var rang = "";
             try
             {
-                return mail.Ring(doorbell, () => Fenced(() => screen(session) is { Idle: true, Empty: true } && mail.Authorized(session) &&
-                    mail.Owed(session, rung: true) == doorbell), () => Fenced(() => mail.Owed(session, rung: true) == doorbell)) == "rung"
-                    ? LaneResult.HandedOff : LaneResult.Waiting;
+                rang = mail.Ring(doorbell, () => Fenced(() => screen(session) is { Idle: true, Empty: true } && mail.Authorized(session) &&
+                    mail.Owed(session, rung: true) == doorbell), () => Fenced(() => mail.Owed(session, rung: true) == doorbell));
+                return rang == "rung" ? LaneResult.HandedOff : LaneResult.Waiting;
             }
-            finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
+            finally
+            {
+                lock (sync)
+                {
+                    dispatching.Remove(session);
+                    // #10113: a pointer too wide for the box is said and flagged like any other unrung mail; a ring ends it.
+                    if (rang == "doorbell-width") { NoteUnrung(session, mail, rang, busy: false); } else if (rang == "rung") { unrung.Remove(session); }
+                    LatchJournalUncertainty();
+                }
+            }
         }
         if (Mailbox is not null && ProbeReady(session, admission is not null && !cancellation.IsCancellationRequested) is { } probe &&
             ProbeNow(session, probe.Target, probe.Fresh, Fenced) is { } probed) { return probed; }
