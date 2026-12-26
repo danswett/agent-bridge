@@ -49,14 +49,42 @@ internal sealed partial class DeliveryLaneScheduler
         Drop(session, old, "superseded", DeliveryNoticeCause.Superseded, notices);
     }
 
+    internal const string Discarded = "discarded";
+
+    // #4891: the person discards one message still waiting in a lane. One being handed off now, or gone, is not discarded;
+    // its sender reads Dropped with code "discarded" and a notice, never the person's reason, which stays in the audit.
+    internal QueueActionResult Discard(string session, string request)
+    {
+        List<LaneNotice> notices = [];
+        try
+        {
+            lock (sync)
+            {
+                if (uncertain) { return new(QueueActionOutcome.Refused, "the delivery journal is uncertain; check at the machine"); }
+                var id = Guid.TryParseExact(request, "D", out var uuid) ? uuid.ToString("D") : request;
+                if (!sessions.TryGetValue(session, out var lanes) || lanes.Urgent.Concat(lanes.Queueable).FirstOrDefault(i => i.Header.Id == id) is not { } item)
+                { return new(QueueActionOutcome.Gone, "the message is no longer waiting"); }
+                if (inFlight.Contains((session, id))) { return new(QueueActionOutcome.Refused, "the message is being delivered now"); }
+                using var fence = BeginFence?.Invoke();
+                try { Drop(session, item, Discarded, DeliveryNoticeCause.Discarded, notices); }
+                // Damaged mailbox history refuses this route without latching the journal uncertain (#10090 review).
+                catch (MailboxDamagedException) { return new(QueueActionOutcome.Refused, "damaged mailbox history refuses this message; check at the machine"); }
+                catch (Exception) { return new(QueueActionOutcome.Failed, "the host could not record the discard"); }
+                return new(QueueActionOutcome.Done);
+            }
+        }
+        finally { foreach (var n in notices) { notice(n); } }
+    }
+
     void Drop(string session, Item item, string reason, DeliveryNoticeCause cause, List<LaneNotice> notices)
     {
         Record(session, item.Header, item.Body, DeliveryState.Dropped, reason);
         RemoveItem(session, item.Header.Id); fences.Remove((session, item.Header.Id));
         if (Guid.TryParse(item.Header.Id, out var uuid)) { recoverable.Remove(uuid); RemovePayload(uuid); }
+        // The person's own discard is no news for the target, so its typed summary does not count it.
         var key = (session, item.Header.From);
         var (ttl, replaced) = drops.GetValueOrDefault(key);
-        drops[key] = cause == DeliveryNoticeCause.Expired ? (ttl + 1, replaced) : (ttl, replaced + 1);
+        if (cause != DeliveryNoticeCause.Discarded) { drops[key] = cause == DeliveryNoticeCause.Expired ? (ttl + 1, replaced) : (ttl, replaced + 1); }
         notices.Add(new(session, item.Header, $"Target {session}: dropped id={item.Header.Id} reason={reason}.", cause));
     }
 
