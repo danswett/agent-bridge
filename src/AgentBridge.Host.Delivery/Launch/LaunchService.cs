@@ -582,7 +582,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         bool watched;
         lock (versionGate) { (watched, h) = (watching, watching && held is { } x && x.Version == before ? x : null); }
         var mark = watched ? await MarkAsync() : null;
-        var scan = h is { } k && k.Mark == mark && OwnersUnmoved(k.Scan, budget.Token) ? k.Scan : null;
+        var scan = h is { } k && k.Mark == mark && await OwnersUnmovedAsync(k.Scan, budget.Token) ? k.Scan : null;
+        if (scan is not null) { scan = await ProfilesRereadAsync(scan); }
         var resolved = scan is null
             ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
             : await FinishAsync(scan, CancellationToken.None, budget.Token);
@@ -611,10 +612,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (locator.Find(l, Config.Agent(l.Id)) is { } exe) { executables[l.Id] = exe; }
             mark.Append(l.Id).Append('=').Append(executables.GetValueOrDefault(l.Id)).Append('\n');
         }
-        foreach (var w in Config.Workspaces) { mark.Append(w.Label).Append('|').Append(w.Path).Append('|').Append(w.Isolate).Append('\n'); }
+        foreach (var w in Config.Workspaces)
+        {
+            var physical = Folders.Physical(w.Path);
+            mark.Append(w.Label).Append('|').Append(w.Path).Append('|').Append(w.Isolate).Append('|').Append(physical).Append('|').Append(physical is not null && options.IsSystemDirectory(physical)).Append('\n');
+        }
         if (Config.ResumeCount > 0)
         {
-            foreach (var e in await CandidatesAsync(executables, CancellationToken.None)) { mark.Append(e).Append('\n'); }
+            // Round-trip times: a record's ToString drops the fraction of a second.
+            foreach (var e in await CandidatesAsync(executables, CancellationToken.None))
+            {
+                mark.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+            }
         }
         return mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString();
     }
@@ -636,6 +645,46 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
         }
         return null;
+    }
+
+    // Agency's profiles are cached by its catalog, not marked: a held scan takes them again at each ask.
+    async Task<Scan> ProfilesRereadAsync(Scan scan)
+    {
+        var agents = new List<LaunchAgent>(scan.Agents.Count);
+        foreach (var a in scan.Agents)
+        {
+            if (Launchers.Find(a.Id) is { TakesProfile: true } && scan.Executables.TryGetValue(a.Id, out var exe))
+            {
+                var (profiles, profile) = await ProfilesAsync(exe, CancellationToken.None);
+                agents.Add(a with { Profiles = profiles, Defaults = (a.Defaults ?? new LaunchTuning()) with { Profile = profile } });
+            }
+            else { agents.Add(a); }
+        }
+        return scan with { Agents = agents };
+    }
+
+    // The recheck runs off the caller so a read that blocks cannot hold the reply past its budget; one stuck recheck is waited on
+    // again by the next ask of the same scan, and any other scan reads in full rather than start a second.
+    (Task<bool> Task, Scan Scan)? ownersCheck;
+
+    async Task<bool> OwnersUnmovedAsync(Scan scan, CancellationToken budget)
+    {
+        Task<bool> check;
+        lock (versionGate)
+        {
+            if (ownersCheck is { Task.IsCompleted: false } running)
+            {
+                if (!ReferenceEquals(running.Scan, scan)) { return false; }
+                check = running.Task;
+            }
+            else
+            {
+                check = Task.Run(() => OwnersUnmoved(scan, budget), CancellationToken.None);
+                ownersCheck = (check, scan);
+            }
+        }
+        try { return await check.WaitAsync(budget); }
+        catch (OperationCanceledException) { return false; }
     }
 
     // The input ownership of each session the held read checked, read again; a read that fails or does not finish counts as moved.
@@ -675,8 +724,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
 
-    // #7698 S3: hello announces LaunchProtocol.Notice.
-    public bool Notices => true;
+    // Sent but not advertised (#10056 review): a resumable store's change and an input no event marks move the options with no notice.
+    public bool Notices => false;
 
     public void Watched(int count)
     {
@@ -797,7 +846,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (versionGate)
         {
-            if (change.Kind == SessionChangeKind.Removed) { return models.Remove(change.Id); }
+            // Any session that ends can leave the resumable list, including one live before this service was built.
+            if (change.Kind == SessionChangeKind.Removed) { models.Remove(change.Id); return true; }
             var model = change.Session?.Model;
             if (models.TryGetValue(change.Id, out var was) && was == model) { return false; }
             models[change.Id] = model;

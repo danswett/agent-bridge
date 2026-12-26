@@ -86,11 +86,11 @@ A host with `launch.options.notice` ([#7698](https://github.com/danswett/agent-b
 it increases with each change within one host run, and a host restart may start it again, so a client reads any other value as a change.
 On each change it sends the event `launch.options.changed` `{ "version": <int> }` on the channel that serves `launch.options`, only to one
 whose hello asked for changes (as `hello.changed`); nothing travels on another connection. The host announces the capability once every
-input is followed; a client without it keeps asking as below. While any channel watches, the host keeps its last read of agents,
+input is followed (not yet: a resumable store's change is not told); a client without it keeps asking as below. While any channel watches, the host keeps its last read of agents,
 workspaces and sessions and answers from it until a change is found, reading again only what changes without notice (busy, folder
-trust, headless, agent launch); asks at the same moment share one read. What has no event of its own (an agent put on or taken off
+trust, headless, agent launch, Agency's profiles); asks at the same moment share one read. What has no event of its own (an agent put on or taken off
 PATH, git approval, input ownership) the host finds when `launch.options` is next asked, never on a timer: each ask compares what
-those depend on (where each agent is found, the workspaces configured, the resumable sessions found, where git is and when it last
+those depend on (where each agent is found, the workspaces configured and whether each folder is there, the resumable sessions found, where git is and when it last
 changed, and the input ownership of the sessions it checked) with the
 kept read and reads in full when any moved. A write to its config.json (workspaces, switches) is read a second after it while any
 channel watches. Such a change is told when it is found. A read that fails or leaves sessions out changes nothing.

@@ -234,12 +234,14 @@ public sealed partial class LaunchFlowTests
     public async Task While_watched_a_resumable_session_updated_within_the_same_second_is_found()
     {
         var at = new DateTimeOffset(DateTimeOffset.UtcNow.AddHours(-1).Ticks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, TimeSpan.Zero);
-        Resumable(Newest, app, "Newest", at.AddMilliseconds(100));
+        var yaml = Path.Combine(Directory.CreateDirectory(Path.Combine(f.CopilotHome, "session-state", Newest)).FullName, "workspace.yaml");
+        void Write(DateTimeOffset u) => File.WriteAllText(yaml, $"id: {Newest}\ncwd: '{app}'\nsummary: Newest\nupdated_at: {u.UtcDateTime:yyyy-MM-ddTHH:mm:ss.fffZ}\n");
+        Write(at.AddMilliseconds(100));
         var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow));
         launcher.Watched(1);
         await launcher.OptionsAsync();
 
-        Resumable(Newest, app, "Newest", at.AddMilliseconds(600));
+        Write(at.AddMilliseconds(600));
 
         await WaitAsync(async () => (await launcher.OptionsAsync()).Resumable.Single(r => r.Id == Newest).UpdatedAt == at.AddMilliseconds(600));
     }
