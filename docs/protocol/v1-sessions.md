@@ -802,12 +802,13 @@ answer as above, then claims and stages the files exactly as a reply's, and appe
 person's words: a line break, then `Attached: <path>`, the staged file's full path. That text is what the host types, so the
 answer is checked again with the lines in it. Line breaks are typed as spaces, so in a one-line box the lines follow the words
 on one line. The words go in the question's one free-text place: `text` for a question with no fields, or the value of the
-form's only `text` field, which must be given as a string. Any other question (an approval, a form with no `text` field or
+form's only `text` field, a string when given. Words may be left out: files alone are named by their lines. Any other question (an approval, a form with no `text` field or
 with more than one) is `refused` with "files go only with a written answer, and this question has no one box to write in;
 send them with a reply", and its files stay held for a reply. A file another device sent, or one already sent, is `refused`
-as for a reply. Files are used up only by a `delivered` or `unconfirmed` answer; any other outcome leaves them for another
-try. A repeat under the same `request` with the same files types the same text and claims nothing again; with other files it
-is `refused`. A host from before this ignores `attachments` and types the answer without the files, so a client sends them
+as for a reply. Files are used up only by a `delivered`, `unconfirmed` or `queued` answer; any other outcome leaves them for another
+try. A repeat under the same `request` from the same device, for the same session, question and files types the same text and
+claims nothing again, waiting for the first when it is still going; anything else under that `request` is `refused`. An answer
+naming `whole` has its files checked against the whole question that digest names. A host from before this ignores `attachments` and types the answer without the files, so a client sends them
 only to a host that offers `sessions.answer.attach`, and a host without an attachment store refuses an answer that has them.
 
 Result: `{ "outcome": "<outcome>", "reason": "<text>", "stage": "<stage>", "code": "<code>" }`,
