@@ -13,6 +13,9 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
     public Action? StopHeld { get; set; }
     public Action? StopAborted { get; set; }
 
+    // How long an update's stop waits for the fence; tests shorten it.
+    internal TimeSpan UpdateFence { get; init; } = Local.HostStopRequest.ReplacementFence;
+
     // A hook that fails never refuses or delays the stop; the pump is also disposed when the host exits.
     void BeginPumpStop()
     {
@@ -61,7 +64,8 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
-    async Task<IDisposable?> FenceAsync(CancellationTokenSource interrupt, TimeSpan? wait, CancellationToken cancellation)
+    // giveBack (an update's holds, #8974) is disposed before the stop's ownership is released when the fence is not taken.
+    async Task<IDisposable?> FenceAsync(CancellationTokenSource interrupt, TimeSpan? wait, CancellationToken cancellation, IDisposable? giveBack = null)
     {
         try
         {
@@ -76,15 +80,17 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
                 BeginPumpStop();
                 return new StopLease(this, lease);
             }
-            log("the host was not stopped: a delivery or typing is still in progress");
-            Release();
-            return null;
         }
         catch
         {
-            Release();
+            GiveBackThenRelease(giveBack);
             throw;
         }
+        // Outside the try (#8979 review): a give-back that throws here must not give back and let go a second time;
+        // in a finally, so a log that throws still gives back and lets go.
+        try { log("the host was not stopped: a delivery or typing is still in progress"); }
+        finally { GiveBackThenRelease(giveBack); }
+        return null;
     }
 
     // An update's stop (#8864): a person's press first holds the headless sessions as their turns end (holdTurns, throwing past its bound),
@@ -97,15 +103,33 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         IDisposable? taken;
         try { taken = holdTurns is null ? null : await holdTurns(cancellation); }
         catch { Release(); throw; }
-        // Disposed on every path: a no-op once the suspension has taken the holds (TurnHold.Take), otherwise they are given back.
-        using var held = taken;
-        var fence = await FenceAsync(interrupt, Local.HostStopRequest.ReplacementFence, cancellation);
-        if (fence is null || suspend is null) { return fence; }
+        // The holds are given back on every path before the stop is (#8974), so no restart or other stop takes the host meanwhile;
+        // a no-op once the suspension has taken them (TurnHold.Take).
+        var fence = await FenceAsync(interrupt, UpdateFence, cancellation, taken);
+        if (fence is null) { return null; }
+        // #8979 review: a hold or suspension whose disposal throws still lets the fence (and the suspension) go, then rethrows.
+        void Close() { try { taken?.Dispose(); } finally { fence.Dispose(); } }
+        if (suspend is null) { GiveBack(fence); return fence; }
         IDisposable? suspended;
-        try { suspended = await suspend(held, cancellation); }
-        catch { fence.Dispose(); throw; }
-        if (suspended is null) { fence.Dispose(); return null; }
-        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+        try { suspended = await suspend(taken, cancellation); }
+        catch { Close(); throw; }
+        if (suspended is null) { Close(); return null; }
+        var lease = new Released(() => { try { suspended.Dispose(); } finally { fence.Dispose(); } });
+        GiveBack(lease);
+        return lease;
+
+        // Gives the holds back once the stop goes on; if that throws, the lease is let go before rethrowing.
+        void GiveBack(IDisposable lease)
+        {
+            try { taken?.Dispose(); }
+            catch { lease.Dispose(); throw; }
+        }
+    }
+
+    void GiveBackThenRelease(IDisposable? giveBack)
+    {
+        try { giveBack?.Dispose(); }
+        finally { Release(); }
     }
 
     void Release(bool abortPump = false)

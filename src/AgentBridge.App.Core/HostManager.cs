@@ -369,17 +369,29 @@ public sealed partial class HostManager
         var ownStayed = false;
         foreach (var owner in ProfileManagers())
         {
+            var stopped = false;
             try
             {
-                // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported.
-                if (!await owner.AnswersAsync(ct)) { continue; }
-                await owner.RestartAsync(ct);
+                // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported. One that is
+                // there but does not answer (#8974) was not restarted either, unlike one confirmed gone.
+                if (!await owner.AnswersAsync(ct))
+                {
+                    // Skipped only when confirmed gone: a host or launcher that could not be looked for may still run from its slot.
+                    switch (await owner.PresenceAsync())
+                    {
+                        case false: continue;
+                        case null: throw new TimeoutException("its host did not answer and could not be confirmed gone");
+                    }
+                    throw new TimeoutException("its host is running but did not answer");
+                }
+                await owner.RestartAsync(() => stopped = true, ct);
                 restarted++;
             }
             catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
             {
                 notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
-                ownStayed |= owner == this;
+                // Only a host whose stop did not go through still runs from its slot: one stopped whose replacement failed does not.
+                ownStayed |= owner == this && !stopped;
                 Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
             }
         }
@@ -1258,9 +1270,17 @@ public sealed partial class HostManager
     // look is bounded on its own, so a cancelled stop is reported promptly (#420's review).
     // Unknown is gone, keeping the marker, which at worst spares a launcher's restart the person
     // can still make.
-    async Task<bool> StillThereAsync()
+    async Task<bool> StillThereAsync() => await PresenceAsync() == true;
+
+    // The same looks, three ways: true when the host or its launcher is there, false only when every look confirmed it gone
+    // (its pipe not served), null when any look could not be made (#8979 review).
+    async Task<bool?> PresenceAsync()
     {
-        if (Looks(() => tasks.Exists(TaskName) && tasks.IsRunning(TaskName)) || Looks(() => CurrentLauncher() is not null)) { return true; }
+        // ObserveRunning, not IsRunning: an unknown task state or a failed lookup is a look not made, never a task confirmed ended.
+        var task = Tries(() => tasks.ObserveRunning(TaskName));
+        var launcher = Tries(() => CurrentLauncher() is not null);
+        if (task == true || launcher == true) { return true; }
+        var unknown = task is null || launcher is null;
         using var bound = new CancellationTokenSource(StopTimeout, Time);
         try
         {
@@ -1268,13 +1288,17 @@ public sealed partial class HostManager
             return true;
         }
         catch (LocalRefusedException) { return true; }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+        catch (HostNotRunningException) { return unknown ? null : false; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return null; }
     }
 
-    static bool Looks(Func<bool> look)
+    static bool Looks(Func<bool> look) => Tries(look) ?? false;
+
+    // A look's answer, or null when it could not be made.
+    static bool? Tries(Func<bool> look)
     {
         try { return look(); }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return null; }
     }
 
     // Through the host's pipe, as above, once its usage probes are done (#238). Whether it reached a
@@ -1426,16 +1450,22 @@ public sealed partial class HostManager
 
     // Restarting is stopping first, so a refused stop starts nothing either. One refusal is not left at that (#8338): an
     // older host that does not take this app for its own, after a slot switch, is moved through its sign-in task.
-    public async Task RestartAsync(CancellationToken ct = default)
+    public Task RestartAsync(CancellationToken ct = default) => RestartAsync(null, ct);
+
+    // stopped: told once the old host is gone (stopped, or handed over), before its replacement starts (#8974).
+    internal async Task RestartAsync(Action? stopped, CancellationToken ct)
     {
         try { await StopAsync(ct); }
         catch (HostRefusedException e) when (RefusedTheCaller(e.Message))
         {
             var (outcome, detail) = await HandOverAsync(e.Message, ct: ct);
-            if (outcome == SlotHandover.Done) { return; }
+            if (outcome == SlotHandover.Done) { stopped?.Invoke(); return; }
+            // HostDown: the old host is gone though none started in its place, so the caller is told it stopped (7Hkjeb).
+            if (outcome == SlotHandover.HostDown) { stopped?.Invoke(); }
             if (outcome is SlotHandover.NeedsYou or SlotHandover.HostDown) { throw new HostRefusedException(detail); }
             throw;
         }
+        stopped?.Invoke();
         await StartAsync(ct);
     }
 
