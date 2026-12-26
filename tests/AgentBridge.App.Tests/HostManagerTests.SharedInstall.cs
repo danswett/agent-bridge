@@ -181,6 +181,22 @@ public sealed partial class HostManagerTests
         Assert.False(File.Exists(Path.Combine(manager.Layout.ProfileFolder, "host.update.json")));
     }
 
+    // #9044: another profile's host refusing for sessions in a turn names them, as this profile's own refusal does.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_participant_refusing_for_sessions_in_a_turn_names_them()
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        other.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(2, HostStopRequest.PersonTurnWait), ["s1", "s2"]));
+        processes.OnStart = () => host.Start();
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+
+        var refused = await Assert.ThrowsAsync<HostRefusedException>(() => m.StopAndApplyAsync(() => { }, () => { }, waitForFiles: false));
+
+        Assert.Equal(["s1", "s2"], refused.InTurn);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_participant_unreachable_at_the_hand_over_but_still_running_keeps_the_update_back()
