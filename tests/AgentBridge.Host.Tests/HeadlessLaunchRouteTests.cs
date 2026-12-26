@@ -519,6 +519,24 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(2, reopening.Resumed.Count);
     }
 
+    // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes
+    // nothing (an unfenced resume of a held reopen could start a second keeper); each stays suspended for the next start.
+    [Fact]
+    public async Task A_suspended_launch_is_not_resumed_while_launch_provenance_is_unreadable()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f) { Rows = [kept] };
+        var records = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(records)!);
+        File.WriteAllText(records, "{ not json");
+        var later = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session),
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        later.ResumeSuspended(CancellationToken.None);
+        await WaitForLogAsync("stay suspended");
+        Assert.Empty(reopening.Resumed);
+        Assert.Empty(reopening.GivenUp);
+    }
+
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
     {

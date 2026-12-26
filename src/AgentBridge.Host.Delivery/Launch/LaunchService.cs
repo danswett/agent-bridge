@@ -1754,7 +1754,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             IReadOnlySet<Guid> reopened;
             try { reopened = provenance.UnfinishedHeadless().ToHashSet(); }
-            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { reopened = new HashSet<Guid>(); }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                // #10078 review: unreadable records cannot tell a held reopen (fenced) from an update's suspension, and an unfenced resume of
+                // a held reopen could start a second keeper, so none is resumed.
+                log("headless: launch records are unreadable; suspended headless launches stay suspended until the next host start");
+                return;
+            }
             foreach (var s in headless.Suspended())
             {
                 try
