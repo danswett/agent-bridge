@@ -50,6 +50,9 @@ public sealed partial class LaunchViewModel : Observable
     // launch.options can take a minute on a slow machine: Agency's profiles are two commands of up
     // to 20 s each, and listing resumable sessions another 20 s.
     static readonly TimeSpan OptionsTimeout = TimeSpan.FromSeconds(90);
+    // How long a machine has to answer for the sessions it hands on when what its link holds is not fresh: past it, it counts as
+    // one that did not answer, on the page's clock (MainViewModel.Time; Eng R7b, #7708).
+    public static readonly TimeSpan SourcesDeadline = TimeSpan.FromSeconds(15);
 
     readonly MainViewModel main;
     readonly IUiDispatcher ui;
@@ -97,6 +100,8 @@ public sealed partial class LaunchViewModel : Observable
     // they have been asked yet, since a session picked from one before is kept until they answer.
     IReadOnlyList<TransferSource> sources = [];
     bool sourcesKnown;
+    // Each notice from another machine's catalog, which asks again.
+    int sourceNotices;
     // Discovery's bookkeeping: each run is numbered and only the latest one's answer is taken (an
     // answer from before an account switch never is); what it asked with (SourcesKey); and whether
     // one is on its way, so a change meanwhile asks again once it is back rather than twice at once.
@@ -136,6 +141,8 @@ public sealed partial class LaunchViewModel : Observable
         }
         var now = main.Fleet?.CurrentLoopback;
         if (now == watchedLoopback) { return; }
+        if (watchedLoopback is { } before) { before.Host.LaunchOptionsCache.Changed -= OnSourceNotice; }
+        if (now is not null) { now.Host.LaunchOptionsCache.Changed += OnSourceNotice; }
         if (watchedLoopback is { } was)
         {
             // Dropped (another account): the local machine stays in AllMachines, so its leaving is
@@ -182,10 +189,24 @@ public sealed partial class LaunchViewModel : Observable
     }
 
     // What discovery depends on: the account and the relay's state, the machine's own link (for this
-    // one, its loopback's), whether it takes sessions from others now, and the hosts online, this
-    // machine's among them (a source for any other).
+    // one, its loopback's), whether it takes sessions from others now, the hosts online, this
+    // machine's among them (a source for any other), each other machine's link and their notices.
     string SourcesKey(Machine m) =>
-        $"{main.Fleet?.Account}|{main.Fleet?.State}|{(m.IsLocal ? watchedLoopback : m)?.Host.State}|{TakesTransfers(m)}|{main.Fleet?.Presence}";
+        $"{main.Fleet?.Account}|{main.Fleet?.State}|{(m.IsLocal ? watchedLoopback : m)?.Host.State}|{TakesTransfers(m)}|{main.Fleet?.Presence}" +
+        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}"))}|{watchedLoopback?.Host.State}|{sourceNotices}";
+
+    // Another machine's catalog changed (a session ended there), or its events gapped: what it hands on is read again.
+    void OnSourceNotice() => ui.Post(() => { sourceNotices++; Rediscover(); });
+
+    // The machines a session may be brought to m from (#7708): every other machine of the account, and this one, through its loopback
+    // (as a transfer to this one goes), when m is another. One offline, or this one unlisted by the relay, goes in away.
+    List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m, List<(string HostId, string Name)> away)
+    {
+        List<(string, Machine)> list = [];
+        foreach (var o in main.AllMachines.Where(o => !o.IsLocal && o != m)) { if (o.Offline) { away.Add((o.Key, o.Name)); } else { list.Add((o.Key, o)); } }
+        if (!m.IsLocal && main.LocalMachineId is { } id) { if (f.Presence.Split(',').Contains(id) && f.Loopback() is { } lb) { list.Add((id, lb)); } else { away.Add((id, main.Local.Name)); } }
+        return list;
+    }
 
     // Asks again when that has changed since it last asked: a page opened while the relay was
     // still connecting, or this machine's loopback connecting after discovery stopped waiting,
@@ -340,6 +361,8 @@ public sealed partial class LaunchViewModel : Observable
             : ResumeIncompleteNotice;
     [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
     private static partial System.Text.RegularExpressions.Regex BareTypeName();
+    // On the UI thread: no ask under way, and the last one was asked with everything as it is now (tests).
+    internal bool SourcesSettled => !sourcesBusy && machine is { } m && sourcesAsked == SourcesKey(m);
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
@@ -400,9 +423,11 @@ public sealed partial class LaunchViewModel : Observable
             void Watch(Delivery d) => OnDelivery(m, d);
             watching[m] = Watch;
             m.Deliveries.Changed += Watch;
+            if (!m.IsLocal) { m.Host.LaunchOptionsCache.Changed += OnSourceNotice; }
         }
         foreach (var (m, watch) in watching.Where(p => !main.AllMachines.Contains(p.Key)).ToList())
         {
+            m.Host.LaunchOptionsCache.Changed -= OnSourceNotice;
             // An outcome already in, whose notice is still on its way, is handled before letting go.
             // One still on its way leaves with the machine (one that comes back is a new one, with no
             // memory of it), and the session may have started.
@@ -588,12 +613,14 @@ public sealed partial class LaunchViewModel : Observable
         var start = new TaskCompletionSource();
         ui.Post(() => { run = ++sourcesRun; sourcesBusy = true; key = SourcesKey(m); start.SetResult(); });
         await start.Task;
-        IReadOnlyList<TransferSource> got = [];
+        var got = new TransferSources([], []);
         // Only an answer asked with everything up is an answer: one while the relay or the machine
         // (for this one, its loopback) is down says nothing about what there is, and taking it would
         // drop a session picked to bring over; it is asked again once they are back.
         var definitive = false;
-        if (main.Fleet is { } f && DeviceOf(m) is { } target)
+        List<(string, Machine)> from = [];
+        List<(string, string)> away = [];
+        if (main.Fleet is { } f && DeviceOf(m) is not null)
         {
             if (m.IsLocal)
             {
@@ -611,9 +638,18 @@ public sealed partial class LaunchViewModel : Observable
             {
                 key = SourcesKey(m);
                 definitive = f.State == FleetState.Connected && (m.IsLocal ? watchedLoopback : m)?.Host.State == LinkState.Connected;
+                from = SourcesFor(f, m, away);
                 takes.SetResult(TakesTransfers(m));
             });
-            if (await takes.Task) { got = await f.TransferSourcesAsync(target, CancellationToken.None); }
+            // What has answered is offered as it comes, before the slowest machine has (Copilot review, #8837): added to what the page
+            // already offers, never in place of it, as one still being asked may hold a session picked. The last answer replaces it.
+            void Partly(IReadOnlyList<TransferSource> so) => ui.Post(() =>
+            {
+                if (run != sourcesRun || load != loads || m != machine || !definitive || SourcesKey(m) != key) { return; }
+                sources = [.. so, .. sources.Where(s => so.All(x => x.HostId != s.HostId))];
+                if (options is not null) { Draw(); }
+            });
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time, Partly); }
         }
         ui.Post(() =>
         {
@@ -626,7 +662,7 @@ public sealed partial class LaunchViewModel : Observable
             // meanwhile leaves an empty or partial answer, which would drop a session picked.
             if (definitive && SourcesKey(m) == key)
             {
-                sources = got;
+                sources = got.Found;
                 sourcesKnown = true;
                 if (options is not null) { Draw(); }
             }
@@ -707,7 +743,9 @@ public sealed partial class LaunchViewModel : Observable
             else
             {
                 if (fresh && Prefs is not null) { fresh = false; SeedMachine(machine); }
-                var away = sources.SelectMany(s => s.Resumable.Select(r => new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))).ToList();
+                // Newest first, whichever machine they are on (#7708).
+                var away = sources.SelectMany(s => s.Resumable.Select(r => (r.UpdatedAt, Choice: new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))))
+                    .OrderByDescending(p => p.UpdatedAt).Select(p => p.Choice).ToList();
                 // The options can answer before the other machines do: a session picked from one
                 // on an earlier visit stays picked until they have, rather than becoming "New
                 // session" (and launching one).

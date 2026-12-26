@@ -1,7 +1,9 @@
 using System.Text.Json;
+using System.Threading.Channels;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -1573,6 +1575,8 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
 {
     readonly FakeHost localHost = new();
     readonly FakeHost remoteHost = new();
+    // A third machine, which launches nothing here but hands its sessions on (#7708).
+    readonly FakeHost laptopHost = new();
     readonly LockedDispatcher ui = new();
     // The other machine's deliveries' notices, which a test can hold as a busy UI thread would.
     readonly HoldingDispatcher remoteUi = new();
@@ -1598,12 +1602,18 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         }
         remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("remote-id", "Build server", "linux", "0.1.0"),
             [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, TransferProtocol.Capability]));
+        laptopHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead, TransferProtocol.ServeCapability]));
+        laptopHost.On(LaunchProtocol.Options, _ => LaptopOptions());
         localHost.Start();
         remoteHost.Start();
+        laptopHost.Start();
         link.Endpoints["remote-id"] = remoteHost.Endpoint;
+        link.Endpoints[LaptopId] = laptopHost.Endpoint;
+        link.Endpoints["host-id"] = localHost.Endpoint;
+        link.Always.Add(("host-id", "Test PC"));
         local = localHost.Connect(ui);
         await Wait.UntilAsync(() => local.State == LinkState.Connected, "this machine's host");
-        main = new MainViewModel(Build(Machine.LocalKey, local), new UsageViewModel());
+        main = new MainViewModel(Build(Machine.LocalKey, local), new UsageViewModel()) { Time = clock };
         fleet = new Fleet(link, main, ui, h => Build(h.Id, new HostConnection(ct => link.OpenAsync(h.Id, ct), ui) { RetryDelay = TimeSpan.FromMilliseconds(100) }, remoteUi), clock);
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
     }
@@ -1617,6 +1627,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await local.DisposeAsync();
         await localHost.DisposeAsync();
         await remoteHost.DisposeAsync();
+        await laptopHost.DisposeAsync();
     }
 
     [Fact]
@@ -1834,15 +1845,109 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     const string Brought = "0f3c4d5e-6a7b-4c8d-9e0f-a1b2c3d4e5f6";
     const string LaptopId = "3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d";
 
-    static TransferSource Laptop() => new(LaptopId, "Laptop", new byte[65],
-        [new ResumableSession { Id = Brought, Agent = AgentKind.Claude, Launcher = "claude", Title = "Fix the flaky test" }]);
+    // The laptop online, from now on, as one more machine of the account: it launches nothing, but hands its sessions on.
+    void Laptop()
+    {
+        link.Always.Add((LaptopId, "Laptop"));
+        link.Set(link.State, [.. link.Hosts.Select(h => (h.Id, h.Name))]);
+    }
+
+    static LaunchOptions LaptopOptions(params ResumableSession[] sessions) => new()
+    {
+        Resumable = sessions.Length > 0 ? sessions : [new ResumableSession { Id = Brought, Agent = AgentKind.Claude, Launcher = "claude", Title = "Fix the flaky test" }],
+        Defaults = new LaunchDefaults { Permissions = LaunchProtocol.Ask },
+    };
+
+    // The laptop's catalog held until released: a machine slow to answer.
+    TaskCompletionSource Hold()
+    {
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        laptopHost.OnAsync(LaunchProtocol.Options, async _ => { await FakeHost.Until(hold.Task); return LaptopOptions(); });
+        return hold;
+    }
+
+    async Task LaptopOnlineAsync()
+    {
+        Laptop();
+        await Wait.UntilAsync(() => main.MachineOf(LaptopId)?.Host.State == LinkState.Connected, "the laptop's link");
+    }
+
+    [Fact]
+    public async Task Sessions_on_another_machine_come_newest_first_over_the_link_already_kept_to_it_with_no_channel_opened_to_look()
+    {
+        laptopHost.On(LaunchProtocol.Options, _ => LaptopOptions(
+            new ResumableSession { Id = Brought, Agent = AgentKind.Claude, Launcher = "claude", Title = "Older", UpdatedAt = Make.T0 },
+            new ResumableSession { Id = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", Agent = AgentKind.Claude, Launcher = "claude", Title = "Newer", UpdatedAt = Make.T0.AddHours(1) }));
+        await LaptopOnlineAsync();
+        var opened = link.OpenedTo(LaptopId);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+
+        await Wait.UntilAsync(() => launch.Resumes.Count(r => r.Value.StartsWith('@')) == 2, "the laptop's sessions offered");
+        Assert.Equal(["Newer \u00b7 on Laptop", "Older \u00b7 on Laptop"], launch.Resumes.Where(r => r.Value.StartsWith('@')).Select(r => r.Label));
+        Assert.Equal(opened, link.OpenedTo(LaptopId));
+    }
+
+    [Fact]
+    public async Task A_machine_whose_link_does_not_say_it_serves_is_asked_over_a_short_channel()
+    {
+        var serves = false;
+        laptopHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"),
+            serves ? [Capabilities.SessionsRead, TransferProtocol.ServeCapability] : [Capabilities.SessionsRead]));
+        await LaptopOnlineAsync();
+        serves = true;
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+    }
+
+    // Copilot review (#8837): what has answered is offered while a slower machine is still being asked.
+    [Fact]
+    public async Task Sessions_one_machine_has_answered_are_offered_before_a_slower_one_answers()
+    {
+        var hold = Hold();
+        await LaptopOnlineAsync();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Workspaces = [new LaunchWorkspace { Label = "here", Path = "/here" }],
+            Resumable = [new ResumableSession { Id = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a", Agent = AgentKind.Claude, Launcher = "claude", Title = "Here" }],
+            Defaults = new LaunchDefaults { Agent = "claude", Workspace = "here", Permissions = LaunchProtocol.Ask },
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith("@") && r.Label.StartsWith("Here \u00b7 on ")), "this machine's session offered");
+        hold.SetResult();
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered too");
+    }
+
+    // Copilot review (#8837): the last asks finishing between the check and the wait (here, while progress is told) never leave
+    // Task.WhenAny an empty set to throw on.
+    [Fact]
+    public async Task Asks_that_all_finish_while_progress_is_told_end_the_wait()
+    {
+        var last = new TaskCompletionSource();
+        Task[] asks = [Task.CompletedTask, last.Task];
+        var told = 0;
+        await Transfers.SettleAsync(asks, () => { told++; last.TrySetResult(); }).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, told);
+    }
 
     // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
     [Fact]
     public async Task A_machine_asked_over_a_short_channel_that_does_not_serve_offers_nothing_even_with_no_key()
     {
-        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead]));
-        await using var ch = await LocalClient.ConnectAsync(remoteHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+        laptopHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead]));
+        await using var ch = await LocalClient.ConnectAsync(laptopHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
 
         Assert.Null(await Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
     }
@@ -1860,7 +1965,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task A_session_from_a_third_machine_is_brought_to_another_with_a_command_signed_for_the_machine_it_is_on()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         remoteHost.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Started)
         {
             Session = "there-new",
@@ -1894,7 +1999,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task A_session_brought_to_this_machine_goes_to_its_host_through_the_relay_never_the_pipe()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         link.Endpoints["host-id"] = localHost.Endpoint;
         localHost.Capabilities.Add(TransferProtocol.Capability);
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
@@ -1914,7 +2019,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task A_transfer_to_this_machine_still_on_its_way_when_the_account_changes_is_unconfirmed_not_left_waiting()
     {
         var gate = new TaskCompletionSource();
-        link.Sources.Add(Laptop());
+        Laptop();
         link.Endpoints["host-id"] = localHost.Endpoint;
         localHost.Capabilities.Add(TransferProtocol.Capability);
         localHost.OnAsync(LaunchProtocol.Launch, async _ => { await FakeHost.Until(gate.Task); return new LaunchResult(LaunchOutcome.Started) { Session = "here-new" }; });
@@ -1935,7 +2040,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task A_session_picked_from_another_machine_stays_picked_when_its_machine_answers_after_the_choices()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
@@ -1943,7 +2048,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
         ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "here", "this machine's choices");
-        link.HoldSources = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = Hold();
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.ShowForm && launch.Workspace?.Value == "there", "the choices, before the other machines answer");
@@ -1952,7 +2057,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal("Not launched: the session picked on another machine is still being looked for; try again in a moment.", launch.Problem);
         Assert.Empty(remoteHost.Sent(LaunchProtocol.Launch));
 
-        link.HoldSources.SetResult();
+        hold.SetResult();
         await Wait.UntilAsync(() => launch.Note.StartsWith("This copies", StringComparison.Ordinal), "the session found");
         ui.Post(launch.Launch);
 
@@ -1963,7 +2068,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task Try_again_after_a_transfer_the_machine_reports_failed_signs_a_new_command()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         remoteHost.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Failed) { Reason = "the agent did not start" });
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
@@ -1981,7 +2086,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task Try_again_is_not_offered_through_a_loopback_an_account_switch_retired()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         link.Endpoints["host-id"] = localHost.Endpoint;
         localHost.Capabilities.Add(TransferProtocol.Capability);
         localHost.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Failed) { Reason = "the agent did not start" });
@@ -2040,7 +2145,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task A_transfer_is_measured_with_the_command_it_carries_so_a_prompt_that_fits_goes()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
@@ -2064,7 +2169,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task Sessions_to_bring_here_are_found_once_the_relay_connects_after_the_page_opened()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         link.Endpoints["host-id"] = localHost.Endpoint;
         localHost.Capabilities.Add(TransferProtocol.Capability);
         link.Switch();
@@ -2080,7 +2185,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task Sessions_to_bring_here_are_found_once_the_relay_is_back_for_the_same_account()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         link.Endpoints["host-id"] = localHost.Endpoint;
         localHost.Capabilities.Add(TransferProtocol.Capability);
         // Down for now, the same account: every machine stays as it was, and nothing is made.
@@ -2098,7 +2203,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task A_session_picked_to_bring_over_stays_picked_through_a_relay_reconnect()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
@@ -2119,21 +2224,19 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task A_session_picked_to_bring_over_stays_picked_when_the_relay_drops_while_discovery_is_asked()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
-        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        link.HoldSources = hold;
-        var asked = link.Asked;
+        var asked = laptopHost.Sent(LaunchProtocol.Options).Count;
+        var hold = Hold();
         _ = launch.RefreshAsync();
-        await Wait.UntilAsync(() => link.Asked > asked, "discovery asked");
+        await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > asked, "discovery asked");
 
-        // The relay drops while it is asked: its answer, given after, is empty.
+        // The relay drops while it is asked: its answer, given after, is not taken.
         link.Set(FleetState.Connecting, ("remote-id", "Build server"));
-        link.HoldSources = null;
         hold.SetResult();
         await Task.Delay(300);
         Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
@@ -2146,23 +2249,27 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task Discovery_asks_again_when_this_machines_host_comes_online_as_a_source_for_another()
     {
+        link.Always.Remove(("host-id", "Test PC"));
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         await Task.Delay(300);
-        var asked = link.Asked;
+        var asked = localHost.Sent(LaunchProtocol.Options).Count;
 
-        // This machine's own host appears on the relay: no machine is added, but it can be asked now.
+        // This machine's own host appears on the relay: no machine is added, but it can be asked now, through its loopback.
+        link.Endpoints["host-id"] = localHost.Endpoint;
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
 
-        await Wait.UntilAsync(() => link.Asked > asked, "discovery to ask again");
+        await Wait.UntilAsync(() => localHost.Sent(LaunchProtocol.Options).Count > asked, "discovery to ask again");
     }
 
     [Fact]
     public async Task Another_account_forgets_the_last_ones_sessions_and_an_answer_from_before_it_is_dropped()
     {
-        link.Sources.Add(Laptop());
+        Laptop();
         link.Endpoints["host-id"] = localHost.Endpoint;
         localHost.Capabilities.Add(TransferProtocol.Capability);
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
@@ -2170,8 +2277,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the other machine's session offered here");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value == $"@{LaptopId}/{Brought}"));
         // A reload whose answer about the last account's machines is still on its way.
-        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        link.HoldSources = hold;
+        var hold = Hold();
         _ = launch.RefreshAsync();
         await Task.Delay(300);
 
@@ -2179,7 +2285,6 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => !launch.Resumes.Any(r => r.Value.StartsWith('@')), "the last account's sessions to go");
         Assert.Equal("", launch.Resume?.Value ?? "");
-        link.HoldSources = null;
         hold.SetResult();
         await Task.Delay(300);
         Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
