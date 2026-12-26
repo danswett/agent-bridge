@@ -1,3 +1,4 @@
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
@@ -198,6 +199,37 @@ public sealed partial class LaunchFlowTests
         for (var i = 0; i < 200 && told.Count == 0; i++) { await source.RefreshAsync(); time.Advance(NoticeDelay); await Task.Delay(10); }
 
         Assert.Equal([2], told);
+    }
+
+    // #10179: Changed is raised off the discovery thread, so the upsert of a session live before the launcher can arrive after it is
+    // built. That session has not moved, so the version must not.
+    [Fact]
+    public async Task A_late_upsert_of_a_session_live_before_the_launcher_does_not_move_the_version()
+    {
+        const string id = "55555555-5555-4555-8555-555555555555";
+        Live(id, 901);
+        var late = new LateSource(source);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        var before = (await launcher.OptionsAsync()).Version;
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id), source.Revision));
+
+        Assert.Equal(before, (await launcher.OptionsAsync()).Version);
+    }
+
+    // The fixture's source, its Changed held back until the test delivers one.
+    sealed class LateSource(ISessionSource inner) : ISessionSource
+    {
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed;
+        public void Deliver(SessionChange change) => Changed?.Invoke(this, change);
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     [Fact]
