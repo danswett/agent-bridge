@@ -453,7 +453,8 @@ session gets one `system` notice keyed `lite-resend:<request id>`: the request i
 never the message text. Only a refusal with positive proof nothing was delivered (`off`, `malformed`,
 `lite-sender`, `lite-add`, `lite-target`, `rate`) tells it the message was not delivered and to send it again;
 every other refusal (`busy`, `notReplyTarget`, `composerNotEmpty`, `noSuchSession`, `notSameAccount`,
-`deliveryFailed`) and an unconfirmed item say the outcome is unknown and to check before resending. A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
+`deliveryFailed`) and an unconfirmed item say the outcome is unknown and to check before resending. So does any code when an agent attempt for the same item overlapped the resend
+(#10218). A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
 one is dropped with a log line). A script's item, or one held before items carried their principal
 (which still accepts its unchanged retry), is never resent.
 
@@ -812,6 +813,8 @@ demotion and its reason. The scheduler rechecks `PriorityCurrent` at preflight a
 journaled `demoted` and waits as normal, never typed urgent, without evicting queued work. A priority append
 failure latches the scheduler and the shared gate, so no later owner or lifecycle step proceeds; a clock refusal does not. The demotion
 is a journal fact: Query keeps it after handoff, beside any delivery reason. Owner arrivals do not demote other items for capacity.
+A person's promotion ([#4891](https://github.com/danswett/agent-bridge/issues/4891)) is journaled `promoted`: the prior `enqueued` or `demoted` header and body with only `priority` set to `urgent`.
+It is not a grant, so lapse checks never demote it; replay keeps it urgent and keeps a pre-key handoff lineage through it. Older hosts cannot replay `promoted`.
 Nothing calls this yet: no wiring or activation.
 No scheduler wiring, issuing UI, registered adapter, second scheduler or activation exists in 3a.
 Canonical Fleet flags remain [#651](https://github.com/danswett/slipgates-fleet/issues/651), owned by Fleet Quality.

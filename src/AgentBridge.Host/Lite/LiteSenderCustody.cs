@@ -293,9 +293,11 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // Fresh: this flight took the custody (an inherited item stays held). Left: some attempt may have reached the receiver's lane.
     // Settled: an answer released it. Other: some attempt ended other than proven offline. Clean: when this flight began, no earlier
     // attempt may have left (fresh, or marked idle); only a clean flight whose every attempt was proven offline marks the item idle.
-    sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean, Gone; }
+    sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean, Gone, Resend; }
     public const string Stale = "resendStale";
     readonly Dictionary<Guid, Flight> flights = [];
+    // #10218: ids whose resend shared its flight with another attempt; that attempt may have delivered or be unsettled.
+    readonly HashSet<Guid> overlapped = [];
 
     public string Self => inner.Self;
     public string Account => inner.Account;
@@ -325,6 +327,9 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
 
     internal bool Holds(Guid request) => custody.Holds(request);
 
+    // Reads and clears whether another attempt overlapped this id's resend.
+    internal bool Overlapped(Guid request) { lock (flights) { return overlapped.Remove(request); } }
+
     // Only an agent's message carrying its principal can be re-sealed, so only it is held for resend.
     static bool Resendable(LiteCustodyItem item) => item is { Kind: "agent", Credential: not null };
 
@@ -347,7 +352,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             var clean = (fresh || custody.IsIdle(item.Request)) && Resendable(item) && !(request is IDictionary<string, object?> m && m.ContainsKey("attachments"));
             try { custody.Attempting(item.Request); }
             catch { if (fresh && !flights.ContainsKey(item.Request)) { custody.Release(item.Request); } throw; }
-            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh, Clean = clean }; }
+            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh, Clean = clean, Resend = resend }; }
+            else { if (resend || flight.Resend) { overlapped.Add(item.Request); } flight.Resend |= resend; }
             flight.Out++;
         }
         var id = item.Request.ToString("D");

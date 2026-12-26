@@ -270,7 +270,7 @@ internal sealed partial class DeliveryLaneScheduler
             var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
             // Audit item 3: a typed-unconfirmed send says since when, beside the transport's own reason.
-            var latest = demoted.Length > 0 && record.State == "demoted" ? null :
+            var latest = demoted.Length > 0 && record.State == "demoted" || record.State == "promoted" ? null :
                 state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
                     ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
             if (journal.HandedToInbox(request)) { latest = "Handed to the session's inbox."; }
@@ -316,7 +316,7 @@ internal sealed partial class DeliveryLaneScheduler
     // A grant that lapsed (revoked, expired, journal doubt) fails closed: the item may only wait as normal.
     bool GrantLapsed(string session, Item item, DeliverySender sender)
     {
-        if (item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
+        if (item.PersonUrgent || item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
         try { return !priorities.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
         catch (InvalidOperationException) { return true; }
         finally { LatchJournalUncertainty(); }

@@ -246,7 +246,7 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
         callers.Kind = CallerKind.App;
         var at = Path.Combine(root, "queue");
         Directory.CreateDirectory(at);
-        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { QueueAction = (_, _) => new QueueActionResult(QueueActionOutcome.Done) };
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { QueueAction = (_, _, _) => new QueueActionResult(QueueActionOutcome.Done) };
         await using var server = LocalServer.Start(LocalEndpoint.For(at), LocalApi.Handler(service, new HostControl(new HostControlOptions { Profile = "test", Folder = at, Version = "0.1.0",
             Machine = new("machine1", "Fixture", "windows", "0.1.0"), Running = new(RemoteApproval: false), SignIn = (_, _, _) => throw new InvalidOperationException(),
             SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { } }), callers, logs.Add, credentials: store));
@@ -257,7 +257,7 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
 
         Assert.DoesNotContain(SessionQueueActions.DiscardCapability, (await pipe.CallAsync<HelloResult>(Ops.Hello, new { })).Capabilities);
         var error = await Assert.ThrowsAsync<HostErrorException>(() => pipe.CallAsync(SessionQueueActions.Op, new { id = Session, request = Guid.NewGuid().ToString(), action = "discard", reason = "stale" }));
-        Assert.Contains("discarding a queued message is for the person in the app", error.Message);
+        Assert.Contains("acting on a queued message is for the person in the app", error.Message);
     }
 
     [Fact]

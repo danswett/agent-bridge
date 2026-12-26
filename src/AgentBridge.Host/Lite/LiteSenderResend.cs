@@ -25,7 +25,7 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
         sender.Observe();
         Tell();
         var sent = 0;
-        var tried = new List<(LiteCustodyItem Item, LiteOutcome Outcome)>();
+        var tried = new List<(LiteCustodyItem Item, LiteOutcome Outcome, bool Overlap)>();
         var now = clock.GetUtcNow();
         var items = resendable().ToList();
         if (restarted)
@@ -40,27 +40,29 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
         {
             ct.ThrowIfCancellationRequested();
             if (waiting.TryGetValue(item.Request, out var until)) { if (until > now) { continue; } waiting.Remove(item.Request); }
-            if (await sender.ResendAsync(item, ct).ConfigureAwait(false) is not { } outcome || outcome.Code == CustodialLiteLink.Stale) { continue; }
+            var outcome = await sender.ResendAsync(item, ct).ConfigureAwait(false);
+            var overlap = sender.Overlapped(item.Request);
+            if (outcome is null || outcome.Code == CustodialLiteLink.Stale) { continue; }
             sent++;
             if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = clock.GetUtcNow() + RefusedBackOff; } // from the refusal, not the round's start
             log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + Loggable(code) + ")" : "")}");
-            if (tell is not null && (outcome.Kind is LiteKind.Unconfirmed or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused } && outcome.Code is not LiteReceiver.Busy)) { tried.Add((item, outcome)); }
+            if (tell is not null && (outcome.Kind is LiteKind.Unconfirmed or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused } && outcome.Code is not LiteReceiver.Busy)) { tried.Add((item, outcome, overlap)); }
         }
         if (tried.Count > 0)
         {
-            // Told only when the host's custody ended; pending, queued (durable or not) and busy are never told, nor is anything still resendable (rate, off, offline). Retry advice only for before-delivery refusals (proof nothing was typed or delivered); every other outcome is told as unknown.
+            // Told only when the host's custody ended; pending, queued (durable or not) and busy are never told, nor is anything still resendable (rate, off, offline). Retry advice only for before-delivery refusals (proof nothing was typed or delivered); every other outcome is told as unknown. An overlapping agent attempt makes any outcome unknown (#10218).
             var still = resendable().Select(i => i.Request).ToHashSet();
-            foreach (var (item, outcome) in tried.Where(t => !still.Contains(t.Item.Request))) { Queue(item.Sender, $"lite-resend:{item.Request:D}", Notice(item, outcome)); }
+            foreach (var (item, outcome, overlap) in tried.Where(t => !still.Contains(t.Item.Request))) { Queue(item.Sender, $"lite-resend:{item.Request:D}", Notice(item, outcome, overlap)); }
             Tell();
         }
         return sent;
     }
 
     // Ids and the code only, never the message text.
-    static string Notice(LiteCustodyItem item, LiteOutcome outcome) => outcome switch
+    static string Notice(LiteCustodyItem item, LiteOutcome outcome, bool overlap) => outcome switch
     {
-        { Kind: LiteKind.Unconfirmed } => $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but not confirmed ({(outcome.Code is { } c ? Loggable(c) : "unconfirmed")}); it may have been delivered and will not be resent",
-        { Kind: LiteKind.Refused } when CustodialLiteLink.IsBeforeDelivery(outcome.Code) => $"held message {item.Request:D} to {item.Session} on {item.Peer} was not delivered when resent ({Loggable(outcome.Code!)}) and will not be resent; send it again if it is still needed",
+        { Kind: LiteKind.Unconfirmed } when !overlap => $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but not confirmed ({(outcome.Code is { } c ? Loggable(c) : "unconfirmed")}); it may have been delivered and will not be resent",
+        { Kind: LiteKind.Refused } when !overlap && CustodialLiteLink.IsBeforeDelivery(outcome.Code) => $"held message {item.Request:D} to {item.Session} on {item.Peer} was not delivered when resent ({Loggable(outcome.Code!)}) and will not be resent; send it again if it is still needed",
         _ => $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but the outcome is unknown ({(outcome.Code is { } code ? Loggable(code) : outcome.Kind.ToString())}); it may have reached {item.Session} and will not be resent; check with them before resending",
     };
 

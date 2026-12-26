@@ -1890,6 +1890,167 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal(first, host.Sent(Ops.AttachmentDiscard)[0].GetProperty("attachment").GetString());
     }
 
+    QuestionViewModel Attaching(Question q, bool attach = true) => new(q, "s1", AgentKind.Copilot,
+        attach ? [.. connection.Capabilities, Capabilities.SessionsAnswerAttach] : [.. connection.Capabilities], deliveries, "Test PC") { Host = connection };
+
+    [Fact]
+    public async Task A_free_text_answer_sends_its_files_first_and_names_them_in_the_answer()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        Assert.True(q.ShowAttach);
+        await q.AddAsync("notes.txt", "text/plain", [1, 2, 3]);
+        Assert.True(q.HasDraft);
+        q.FreeText = "see the file";
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer");
+
+        Assert.Single(host.Sent(Ops.AttachmentStart));
+        var sent = host.Sent(Ops.SessionAnswer)[0];
+        Assert.Equal("see the file", sent.GetProperty("text").GetString());
+        Assert.Equal(q.Attachments[0].Id, sent.GetProperty("attachments")[0].GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task An_answer_of_files_alone_sends_them_with_no_words()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        await q.AddAsync("notes.txt", "text/plain", [1, 2, 3]);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer");
+        Assert.Null(q.Error);
+        Assert.Single(host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Send_waits_while_a_picture_for_the_answer_is_made_smaller()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var shrinker = new HeldShrinker();
+        var q = new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")
+        { Host = connection, Shrinker = shrinker };
+        q.FreeText = "look";
+        var adding = q.AddAsync("big.png", "image/png", new byte[AttachmentLimits.Bytes + 1]);
+        Assert.True(q.Uploading);
+        q.Send();
+        Assert.Empty(host.Sent(Ops.SessionAnswer));
+        shrinker.Result.SetResult([1, 2]);
+        await adding;
+        Assert.False(q.Uploading);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer with the picture");
+        Assert.Single(host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Try_again_waits_while_a_picture_for_the_failed_answer_is_made_smaller()
+    {
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("the host failed"));
+        var shrinker = new HeldShrinker();
+        var q = new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")
+        { Host = connection, Shrinker = shrinker };
+        q.FreeText = "look";
+        q.Send();
+        await Wait.UntilAsync(() => q.ShowResend, "the failure");
+        var adding = q.AddAsync("big.png", "image/png", new byte[AttachmentLimits.Bytes + 1]);
+        Assert.False(q.ShowResend);
+        q.Resend();
+        Assert.Single(host.Sent(Ops.SessionAnswer));
+        shrinker.Result.SetResult([1, 2]);
+        await adding;
+    }
+
+    [Fact]
+    public async Task A_picker_batch_holds_Send_between_its_files()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        q.FreeText = "both";
+        using (q.Ingesting())
+        {
+            await q.AddAsync("a.txt", "text/plain", [1]);
+            Assert.True(q.Uploading);
+            q.Send();
+            Assert.Empty(host.Sent(Ops.SessionAnswer));
+            await q.AddAsync("b.txt", "text/plain", [2]);
+        }
+        Assert.False(q.Uploading);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer with both");
+        Assert.Equal(2, host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").GetArrayLength());
+    }
+
+    [Fact]
+    public void The_paperclip_shows_only_for_free_text_to_a_host_that_takes_files_with_an_answer()
+    {
+        Assert.False(Attaching(Make.Free(), attach: false).ShowAttach);
+        Assert.False(Attaching(Make.Choice(options: ["a", "b"])).ShowAttach);
+        Assert.False((new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")).ShowAttach);
+        Assert.True(Attaching(Make.Free()).ShowAttach);
+    }
+
+    [Fact]
+    public async Task An_answer_takes_at_most_its_limit_of_files_and_adding_or_removing_one_keeps_the_text()
+    {
+        var q = Attaching(Make.Free());
+        q.FreeText = "kept";
+        for (var i = 0; i < AttachmentLimits.PerReply; i++) { await q.AddAsync($"f{i}.txt", "text/plain", [1]); }
+        await q.AddAsync("one-more.txt", "text/plain", [1]);
+        Assert.Equal(AttachmentLimits.PerReply, q.Attachments.Count);
+        Assert.Equal($"An answer carries at most {AttachmentLimits.PerReply} files.", q.Error);
+        q.Remove(q.Attachments[0]);
+        Assert.Equal(AttachmentLimits.PerReply - 1, q.Attachments.Count);
+        q.DiscardFiles();
+        Assert.Empty(q.Attachments);
+        Assert.Equal("kept", q.FreeText);
+        Assert.Empty(host.Sent(Ops.SessionAnswer));
+    }
+
+    [Fact]
+    public async Task A_failed_answer_whose_files_change_goes_again_under_a_new_request_and_lets_the_old_file_go()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.AttachmentDiscard, _ => new { discarded = true });
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("the host failed after reading it"));
+        var q = Attaching(Make.Free());
+        q.FreeText = "text only";
+        q.Send();
+        await Wait.UntilAsync(() => q.ShowResend, "the text-only failure");
+        var first = host.Sent(Ops.SessionAnswer)[0].GetProperty("request").GetString();
+
+        // Unchanged, Try again keeps the request.
+        q.Resend();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 2 && q.ShowResend, "the second failure");
+        Assert.Equal(first, host.Sent(Ops.SessionAnswer)[1].GetProperty("request").GetString());
+
+        // A file added after a text-only send: never the same request with another payload.
+        await q.AddAsync("notes.txt", "text/plain", [1]);
+        Assert.False(q.ShowResend);
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("again"));
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 3 && q.ShowResend, "the answer with the file");
+        var withFile = host.Sent(Ops.SessionAnswer)[2];
+        Assert.NotEqual(first, withFile.GetProperty("request").GetString());
+        Assert.Single(withFile.GetProperty("attachments").EnumerateArray());
+
+        // Removing the offered file changes the payload again, and the host lets that file go.
+        var file = q.Attachments[0];
+        q.Remove(file);
+        Assert.False(q.ShowResend);
+        await Wait.UntilAsync(() => host.Sent(Ops.AttachmentDiscard).Count == 1, "the file let go");
+        Assert.Equal(file.Id, host.Sent(Ops.AttachmentDiscard)[0].GetProperty("attachment").GetString());
+    }
+
     [Fact]
     public async Task A_delivered_reply_shows_Sends_check_for_about_a_second_with_nothing_on_the_line_and_keeps_its_room_until_the_box_is_typed_in()
     {
