@@ -28,14 +28,16 @@ public sealed class DoorbellTests : IDisposable
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
         public bool Proof, Unknown, Reown;
         public bool? WidthFits;
+        public int? Columns; // #10113: one row this wide, the text plus 5 columns, as the real composer judges it
+        public readonly List<string> Prefixed = [];
         public Action? Before, Pressed;
-        public bool CanType(string session, string text) => WidthFits != false;
-        public bool? Fits(string session, string text) => WidthFits;
+        public bool CanType(string session, string text) => Fits(session, text) != false;
+        public bool? Fits(string session, string text) => Columns is { } c ? text.Length + 5 <= c : WidthFits;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
         public readonly List<(int Pid, long StartedAt)?> Recovered = [];
         public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
         { Reasked++; Recovered.Add(recovered); if (Reown && enter()) { Entered++; return true; } return false; }
-        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
+        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; Prefixed.Add(text); if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
         public bool? Clears = false;
         public readonly List<(string Text, (int Pid, long StartedAt)? For)> Wiped = [];
         public bool? ClearOwn(string session, string text, Func<bool> clear, (int Pid, long StartedAt)? incarnation = null)
@@ -419,6 +421,25 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal(("doorbell-parked", "doorbell-parked", "doorbell-parked", 1), (ringer.Ring(target, 5), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Asked));
     }
 
+    // #10113: a console too narrow for the full pointer was never rung, so a typed session stayed deaf while idle. It is rung the
+    // compact pointer (no seq, no --through: the read serves all unread), which its recovery Enter, clear and sighting know as its own.
+    [Fact]
+    public void A_console_too_narrow_for_the_full_pointer_is_rung_the_compact_one_and_its_sighting_settles_it()
+    {
+        (composer.Keys, composer.Proof, composer.Columns) = (DoorbellKeys.Interrupted, true, 100);
+        using var journal = Journal();
+        var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+        Assert.Equal("doorbell-parked", ringer.Ring(target, ++position));
+        var rang = Assert.Single(composer.Typed);
+        Assert.Matches(@"\A\[ab:inbox r=\d+ n=1 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f\]\z", rang);
+        Assert.True(SessionInputClear.Rung(S, rang));
+        Assert.Equal("Mailbox (1 message)", AttributedDoorbellComposer.Label(rang, S, (_, _, _) => ["Lead"]));
+        Assert.Equal(("doorbell-parked", 1), (ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Entered));
+        Assert.Equal(rang, Assert.Single(composer.Prefixed));
+        Assert.True(ringer.Sighted(target, rang, ++position));
+        Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
+    }
+
     // #6191: the lane's own fence (a cancelled pass or a changed target) holds the recovery Enter; that refusal keeps it.
     [Fact]
     public void The_lanes_fence_holds_a_recovery_Enter()
@@ -576,14 +597,14 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("rung", ringer.Ring(target, ++position));
         DoorbellLane Held() => new(false, true, false, true, time.GetUtcNow());
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 1, 2), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, then full form
+        Assert.Equal(("doorbell-parked", 1, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, full, then compact form
         composer.Clears = null;
-        Assert.Equal(("doorbell-parked", 2, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
-        Assert.Equal(("doorbell-parked", 3), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
+        Assert.Equal(("doorbell-parked", 2, 4), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         time.Advance(TimeSpan.FromHours(1));
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         Assert.True(Assert.Single(journal.Rings(S)).Pending);
         Assert.Equal("park-timeout", ringer.Check(target, Held() with { ComposerEmpty = true })); // read empty later: the bound retires it
     }

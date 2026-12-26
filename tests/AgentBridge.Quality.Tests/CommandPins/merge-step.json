@@ -11,5 +11,6 @@
   "      or main's generation couldn't be recomputed.",
   "      One arm-check refuses only as stale (FRESHNESS_RULE=on) is closed and reopened so CI retests it on",
   "      today's main, with one comment saying why, when FRESHNESS_REFRESH=on (else the log says it would):",
-  "      never a draft, a stack base or one whose CI is running; at most FRESHNESS_REFRESH_MAX (default 2) a run."
+  "      never a draft, a stack base or one whose CI is running; at most FRESHNESS_REFRESH_MAX (default 2) a run.",
+  "      One arm-check refuses otherwise is told why in one comment a head (edited if the reasons change)."
 ]}

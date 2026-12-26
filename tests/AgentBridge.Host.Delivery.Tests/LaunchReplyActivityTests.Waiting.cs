@@ -75,14 +75,15 @@ public sealed partial class LaunchReplyActivityTests
 
     // What the one notice per launch is kept by (PushNotifier.LaunchOf).
     [Fact]
-    public async Task A_window_that_cannot_be_read_in_full_changes_its_question_id_but_never_when_it_was_first_asked()
+    public async Task A_window_that_cannot_be_read_in_full_keeps_its_question_id_and_when_it_was_first_asked()
     {
         await using var r = new Rig { Registers = false, Rows = Rig.Trust };
         await r.BeginAsync(followed: false);
         var first = Assert.Single(r.Launcher.TrustQuestions());
         await r.EndFollowingAsync();
         var last = Assert.Single(r.Launcher.TrustQuestions());
-        Assert.NotEqual(first.Id, last.Id);
+        // #7698 S3: a new id on each look was a change on each look; one with no screen can never be answered.
+        Assert.Equal(first.Id, last.Id);
         Assert.Equal((first.Agent, first.AskedAt), (last.Agent, last.AskedAt));
     }
 

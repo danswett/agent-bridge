@@ -60,9 +60,23 @@ internal sealed class SessionEvidenceGatherer
             cancel.ThrowIfCancellationRequested();
             var states = ImmutableDictionary.CreateBuilder<SessionHealthIdentity, SessionHealthState>();
             for (var i = 0; i < targets.Length; i++)
-                states[targets[i]] = SessionHealthState.Reduce(targets[i],
-                    previous.Sessions.GetValueOrDefault(targets[i]) is { Evidence: SessionHealthEvidence.Current } prior ? prior : null,
-                    observed[i], clock);
+            {
+                // The prior state always feeds its terminal and revision guards; only its age cannot cross a gap.
+                var prior = previous.Sessions.GetValueOrDefault(targets[i]);
+                // After the clock stepped back, the gap restarts the clock baseline; revision and Ended guards stay,
+                // and the last verified observation keeps refusing older ones unless it is now in the future.
+                var now = clock.GetUtcNow();
+                if (prior is { Evidence: not SessionHealthEvidence.Current } && prior.EvaluatedAt > now)
+                    prior = prior with
+                    {
+                        EvaluatedAt = now,
+                        EnteredAt = null,
+                        LastVerifiedAt = prior.LastVerifiedAt > now ? null : prior.LastVerifiedAt,
+                    };
+                var state = SessionHealthState.Reduce(targets[i], prior, observed[i], clock);
+                states[targets[i]] = prior is { Evidence: not SessionHealthEvidence.Current }
+                    && state.Evidence == SessionHealthEvidence.Current ? state with { EnteredAt = state.EvaluatedAt } : state;
+            }
             var snapshot = new SessionEvidenceSnapshot(previous.Tick + 1, clock.GetUtcNow(),
                 states.ToImmutable(), pending.Count);
             Volatile.Write(ref current, snapshot);

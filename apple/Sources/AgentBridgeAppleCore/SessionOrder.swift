@@ -486,6 +486,7 @@ public extension SessionOrder {
     func createGroup(_ name: String) throws -> String {
         let clean = try validateGroupName(name)
         guard groups.count < Self.maxGroups else { throw SessionGroupError.tooManyGroups }
+        try requireCounter()
         let id = UUID().uuidString.lowercased()
         write(member: false, id, clean)
         save()
@@ -494,7 +495,9 @@ public extension SessionOrder {
 
     func renameGroup(_ id: String, to name: String) throws {
         try requireGroup(id)
-        try write(member: false, id, validateGroupName(name, except: id))
+        let clean = try validateGroupName(name, except: id)
+        try requireCounter()
+        write(member: false, id, clean)
         save()
     }
 
@@ -506,6 +509,7 @@ public extension SessionOrder {
             try requireGroup(id)
         }
         guard groupOf(key) != id else { return }
+        try requireCounter()
         write(member: true, key, id)
         state.groupListed[key] = id == nil ? nil : nowMs
         if !isPinned(key) {
@@ -518,6 +522,7 @@ public extension SessionOrder {
     /// Its unpinned members return together to the top of the rest, in their order.
     func deleteGroup(_ id: String) throws {
         try requireGroup(id)
+        try requireCounter()
         let members = memberRegisters.keys.filter { groupOf($0) == id }
         let lifted = Set(members)
         state.order = state.order.filter(lifted.contains) + state.order.filter { !lifted.contains($0) }
@@ -554,6 +559,16 @@ public extension SessionOrder {
         guard groups.contains(where: { $0.id == id }) else { throw SessionGroupError.noSuchGroup }
     }
 
+    /// Whether a register can still be written: no counter is at 2^53-1, the most a stored record
+    /// holds (#9201). An edit past it is refused before anything changes.
+    private var counterLeft: Bool {
+        (groupRegisters.registers + memberRegisters.registers).allSatisfy { $0.counter < GroupRegister.maxCounter }
+    }
+
+    private func requireCounter() throws {
+        guard counterLeft else { throw SessionGroupError.counterExhausted }
+    }
+
     private var nowMs: Int64 {
         Int64((now().timeIntervalSince1970 * 1000).rounded(.down))
     }
@@ -587,7 +602,7 @@ public extension SessionOrder {
                 listingDirty = listingDirty || last != stamp
                 state.groupListed[key] = stamp
                 changed = changed || last == nil
-            } else if let last, stamp - last > 30 * 86_400_000, settled(String(key.prefix { $0 != "\n" })) {
+            } else if let last, stamp - last > 30 * 86_400_000, counterLeft, settled(String(key.prefix { $0 != "\n" })) {
                 write(member: true, key, nil)
                 state.groupListed[key] = nil
                 changed = true
