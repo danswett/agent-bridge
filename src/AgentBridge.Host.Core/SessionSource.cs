@@ -1779,8 +1779,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _lastActivity = _time.GetTimestamp();
             _ending.Remove(id);
             _recovery.Remove(id);
-            _restoreMarks.Remove(id);
-            _restoreMarksBefore.Remove(id);
+            // Restore marks outlive the row: the recorder owns them (Unmark, undo, prune), so a dropped
+            // and rediscovered session keeps its held boundary.
             _drivers?.Forget(id);
             entry.Timer?.Dispose();
             entry.Timer = null;
