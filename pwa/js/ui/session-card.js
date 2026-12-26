@@ -744,9 +744,14 @@ export class SessionCard {
       this.#moves?.check();
       // What is read is the first history node not wholly above the view: it is kept where it is, so
       // what changes below it (a gap drawn or taken away) moves nothing. None: all of it is above.
+      // Taken from the oldest turn on: what is above it (the line at the top, a note, the delegate
+      // lines) stays put as older turns go in below it, so it cannot hold the place (WebKit has no
+      // scroll anchoring to do it for us).
       const view = sc.getBoundingClientRect().top;
       const at = (n) => n.getBoundingClientRect().top - view + sc.scrollTop;
-      const read = follow ? null : [...this.turns.element.children].find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > view);
+      const nodes = [...this.turns.element.children];
+      const first = nodes.findIndex((n) => n.classList.contains('history-turn'));
+      const read = follow || first < 0 ? null : nodes.slice(first).find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > view);
       const from = read ? at(read) : 0;
       // An open question below what is read moves when what changes is between them (#8904).
       const asked = () => {
