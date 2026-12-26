@@ -77,7 +77,7 @@ namespace AgentBridge.App.Core
         public string UpdateAllText => updatingAll ? "Updating all machines\u2026" : "Update all machines";
         public string? UpdateAllSummary { get; private set; }
 
-        static bool Pending(FleetCardViewModel c) => c.UpdatePending && c.Actions?.Update is { } u && UpdateAll.Eligible(u);
+        static bool Pending(FleetCardViewModel c) => c.UpdateOffered && c.Actions?.Update is { } u && UpdateAll.Eligible(u);
 
         MachineUpdateViewModel? TurnRow(UpdateAllTurn turn) => FleetCards.FirstOrDefault(c => c.Id == turn.Key)?.Actions?.Update;
 
