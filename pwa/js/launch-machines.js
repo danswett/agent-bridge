@@ -4,6 +4,7 @@ import { awayWords } from './details-rows.js';
 
 export const VIEW_ONLY = 'View only';
 export const CANT_LAUNCH = "Can't take launches";
+export const CONNECTING = 'Connecting';
 
 // What keeps a machine from taking a launch now, in words, or null when nothing does.
 // away: awayWords for it (null while it is open); launches: it offers launch; viewOnly: it is
@@ -12,6 +13,15 @@ export function launchWhy({ away = null, launches, viewOnly }) {
   if (away) { return away.join(' · '); }
   if (viewOnly) { return VIEW_ONLY; }
   return launches ? null : CANT_LAUNCH;
+}
+
+// The same for one machine shown, from its link: phase, and stale (staleOf, null while open). Off
+// presence it is offline, with its age, start-up grace or not; any other gap is "Connecting", as
+// the app says, never a reason its hello has not given yet (#7710).
+export function linkWhy({ phase, stale = null, launches, viewOnly }, now = Date.now()) {
+  if (phase === 'open') { return launchWhy({ launches, viewOnly }); }
+  if (stale?.reason === 'offline') { return launchWhy({ away: awayWords({ ...stale, grace: false }, now) }); }
+  return phase === 'unsupported' ? launchWhy({ launches: false }) : CONNECTING;
 }
 
 // A machine the relay's roster keeps as offline, with no link on this device: listed, never picked.

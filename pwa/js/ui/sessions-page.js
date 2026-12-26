@@ -21,8 +21,7 @@ import { replyAccount } from '../reply-state.js';
 import { StopService } from '../stop-service.js';
 import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
-import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
-import { awayWords } from '../details-rows.js';
+import { VIEW_ONLY, linkWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER, transferSourcesOf } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
@@ -1161,8 +1160,8 @@ export class SessionsPage {
 
   // Why the picker cannot launch on it now, from what this device holds of it, or null.
   #launchWhy(l) {
-    const away = l.phase === 'open' ? null : awayWords(this.hosts.staleOf(l.id));
-    return launchWhy({ away, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
+    const stale = l.phase === 'open' ? null : this.hosts.staleOf(l.id);
+    return linkWhy({ phase: l.phase, stale, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
   }
 
   // The account's other machines that hand sessions on to targetId (#7708, transfer.js transferSourcesOf): a linked one from this
