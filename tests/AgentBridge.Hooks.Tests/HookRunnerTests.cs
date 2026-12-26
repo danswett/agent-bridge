@@ -768,6 +768,15 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Empty(SpoolFiles());
         Assert.Equal("event too large", Log().Last().GetProperty("reason").GetString());
     }
+
+    [Theory]
+    [InlineData("relative\\\\agent-bridge-host.exe")]
+    [InlineData("C:\\\\x\\\\other.exe")]
+    public void The_pointers_host_must_be_a_full_path_to_the_host(string host)
+    {
+        File.WriteAllText(Path.Combine(Bin, HookRunner.PointerFile), $"{{\"version\":1,\"pipe\":\"p\",\"host\":\"{host}\"}}");
+        Assert.Null(HookRunner.HostPipe(Bin));
+    }
 }
 
 [CollectionDefinition(nameof(HookRunnerTests), DisableParallelization = true)]
