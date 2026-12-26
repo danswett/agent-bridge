@@ -20,12 +20,6 @@ public struct BridgeEscaped: Sendable, Equatable {
 
     static let held = Self(shown: nil, marks: [], approve: .machine)
 
-    init(shown: String?, marks: [Mark], approve: Approve) {
-        self.shown = shown
-        self.marks = marks
-        self.approve = approve
-    }
-
     /// nil when the host escaped nothing; held when anything about it is not as the host writes it.
     static func read(_ json: JSONValue?, message: String) -> Self? {
         guard let json, json != .null else { return nil }
