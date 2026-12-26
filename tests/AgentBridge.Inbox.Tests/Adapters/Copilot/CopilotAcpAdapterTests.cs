@@ -214,7 +214,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal("sess_1", adapter.SessionId);
         // The runtime's error text never reaches the log, only its code (#8308 review).
         Assert.Equal(["reasoning_effort=xhigh: acp:config-refused: code -32603"], adapter.ConfigRefusals);
-        Assert.Equal(adapter.ConfigRefusals, logged);
+        Assert.Equal(adapter.ConfigRefusals, logged.Where(l => !l.StartsWith("acp: the runtime did not confirm the read-only", StringComparison.Ordinal))); // #9730 N7a's note is its own test's
         Assert.DoesNotContain(logged, l => l.Contains("SECRET-MARKER", StringComparison.Ordinal));
         Assert.True(await agent.Silent());
     }
@@ -379,7 +379,9 @@ public sealed class CopilotAcpAdapterTests
         adapter = new(new AcpClient(agent), @"C:\work") { AllowAll = allowAll, Log = logged.Add };
         await Ready();
         Assert.Equal("sess_1", adapter.SessionId);
-        Assert.Equal([$"allow_all={(allowAll ? "on" : "off")}: acp:config-not-offered"], logged);
+        // N7a's initialize fact comes first: Ready's runtime does not echo the read-only shell opt-in.
+        Assert.Equal(["acp: the runtime did not confirm the read-only shell opt-in (approveReadOnlyShellCommands: absent)",
+            $"allow_all={(allowAll ? "on" : "off")}: acp:config-not-offered"], logged);
     }
 
     // #9322: a mode the runtime does not offer is not run in another: the session is never named and the options after it are not sent.
@@ -1623,6 +1625,30 @@ public sealed class CopilotAcpAdapterTests
         await negotiate;
     }
 
+    // #9730 N7a (#8288 row 7): read-only shell commands are approved without asking, through Copilot's ACP opt-in; the runtime echoes the
+    // effective value, and a runtime that leaves it off (or does not say) is logged once as not confirming it; whether its commands then ask
+    // depends on the launch (AllowAll passes --allow-all regardless).
+    [Theory]
+    [InlineData("""{"github.com/copilot":{"approveReadOnlyShellCommands":true}}""", true, null)]
+    [InlineData("""{"github.com/copilot":{"approveReadOnlyShellCommands":false}}""", false, "false")]
+    [InlineData("{}", false, "absent")]
+    public async Task Initialize_opts_in_to_approving_read_only_shell_commands_and_logs_once_when_the_runtime_leaves_it_off(string echo, bool on, string? logged)
+    {
+        var log = new List<string>();
+        adapter = new(new AcpClient(agent), @"C:\work") { Log = log.Add };
+        var negotiate = adapter.NegotiateAsync(default);
+        var init = await agent.Next();
+        var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
+        Assert.Equal(JsonValueKind.True, meta.GetProperty("approveReadOnlyShellCommands").ValueKind);
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[],"_meta":""" + echo + "}");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+        await adapter.NegotiateAsync(default);
+        Assert.Equal(on, adapter.ApprovesReadOnlyShell);
+        if (logged is null) { Assert.Empty(log); }
+        else { Assert.Contains($"approveReadOnlyShellCommands: {logged}", Assert.Single(log)); }
+    }
+
     [Fact]
     public async Task A_turn_the_runtime_starts_holds_prompts_until_it_settles_and_is_reported_as_a_turn()
     {
@@ -2494,7 +2520,7 @@ public sealed class CopilotAcpAdapterTests
         Runtime("assistant.usage", """{"model":"m","inputTokens":-3}""");
         await Synced();
         Assert.Equal(new AcpUsage(1200, 200000, null), adapter.Usage);
-        Assert.Equal(["acp:usage-malformed"], logged);
+        Assert.Equal(["acp:usage-malformed"], logged.Where(l => !l.StartsWith("acp: the runtime did not confirm the read-only", StringComparison.Ordinal))); // #9730 N7a's note is its own test's
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.

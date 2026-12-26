@@ -203,6 +203,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public bool TakesImages { get; private set; }
     // _meta.steering.supported from initialize (Copilot CLI 1.0.128; the pre-standard ACP steering extension): held mail may join a running turn.
     public bool Steers { get; private set; }
+    // #9730 N7a: _meta["github.com/copilot"].approveReadOnlyShellCommands as initialize echoed it (CLI 1.0.129): read-only shell commands run
+    // without a permission request. Off, or not said, the runtime did not confirm it (an AllowAll launch still passes --allow-all).
+    public bool ApprovesReadOnlyShell { get; private set; }
     // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
     // the host (keeper.session) before any prompt.
     public string? SessionId { get { lock (gate) { return sessionId; } } }
@@ -222,6 +225,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // a set the runtime refuses, or does not answer, fails the launch, and so does an Ask launch whose advertised allow_all offers no off value.
     // A runtime that does not advertise allow_all keeps the spawn flag alone (an Ask spawn has none), logged. Null: left as the runtime has it.
     public bool? AllowAll { get; init; }
+    // Where negotiation facts worth a line go (the keeper's log): option refusals, and acp:-prefixed facts; null: none.
     public Action<string>? Log { get; init; }
     // Each set must be answered within this, or it is refused as a timeout and the next option is sent; the launch is not failed for it.
     public const int ConfigureSeconds = 15;
@@ -311,6 +315,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             && prompts.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.True;
         Steers = init.TryGetProperty("_meta", out var meta) && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("steering", out var steer)
             && steer.ValueKind == JsonValueKind.Object && steer.TryGetProperty("supported", out var on) && on.ValueKind == JsonValueKind.True;
+        var readOnly = meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("github.com/copilot", out var copilot) && copilot.ValueKind == JsonValueKind.Object
+            && copilot.TryGetProperty("approveReadOnlyShellCommands", out var echo) ? echo.ValueKind : JsonValueKind.Undefined;
+        ApprovesReadOnlyShell = readOnly == JsonValueKind.True;
+        if (!ApprovesReadOnlyShell)
+        {
+            Log?.Invoke($"acp: the runtime did not confirm the read-only shell opt-in (approveReadOnlyShellCommands: {(readOnly == JsonValueKind.False ? "false" : "absent")})");
+        }
         if (resume is not null)
         {
             // The load replays the session's history as session/update before it answers; sessionId is set only after, so none of it is
