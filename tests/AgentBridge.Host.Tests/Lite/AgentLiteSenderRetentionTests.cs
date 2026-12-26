@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using AgentBridge.Transport.Tests;
@@ -158,4 +159,110 @@ public partial class AgentLiteSenderTests
             Assert.Null(restarted.StatusLine());
         }
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
-    }}
+    }
+
+    // #9847: an aged item is archived (never deleted) to make room, an in-flight or young item never is, and an unsettled idle one
+    // tells its sender. The tick archives only at or above 75%, so a lone old item stays held (the test above).
+    static LiteCustodyItem Aged(LiteSenderOutbox outbox, string profile, TimeSpan age, bool idle = false)
+    {
+        var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "old", "normal", null, null, DateTimeOffset.UnixEpoch);
+        Assert.True(outbox.Hold(item));
+        if (idle) { outbox.Idle(item.Request); }
+        File.SetLastWriteTimeUtc(Path.Combine(profile, "lite-outbox", item.Request.ToString("N") + ".bin"), DateTime.UtcNow - age);
+        return item;
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void A_full_outbox_archives_aged_items_and_tells_the_sender_of_an_abandoned_one()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            List<string> log = [];
+            List<LiteCustodyItem> told = [];
+            var outbox = new LiteSenderOutbox(profile, new FakeTimeProvider(DateTimeOffset.UtcNow), maxItems: 3) { Log = log.Add, Archived = told.Add };
+            var kept = Aged(outbox, profile, TimeSpan.FromHours(25));
+            var idle = Aged(outbox, profile, TimeSpan.FromDays(8), idle: true);
+            var young = Aged(outbox, profile, TimeSpan.FromDays(6), idle: true);
+
+            Assert.True(outbox.Hold(kept with { Request = Guid.NewGuid() }));
+            Assert.Equal(2, outbox.ReadUsage().Count);
+            Assert.True(outbox.IsIdle(young.Request));
+            Assert.Equal(2, Directory.GetFiles(Path.Combine(profile, "lite-outbox-archive"), "*.bin").Length);
+            Assert.Equal(idle.Request, Assert.Single(told).Request);
+            Assert.Equal(2, log.Count(l => l.Contains("archived")));
+            Assert.Contains(log, l => l.Contains(idle.Request.ToString("D")) && l.Contains("unsettled"));
+            Assert.Contains("2 archived (1 abandoned)", outbox.StatusLine());
+
+            var (output, error) = (new StringWriter(), new StringWriter());
+            Assert.Equal(0, OutboxCommands.Run(["outbox", "status", "--json", "--profile", Path.GetFileName(profile)], Path.GetTempPath(), output, error));
+            using var status = JsonDocument.Parse(output.ToString());
+            Assert.Equal(2, status.RootElement.GetProperty("held").GetInt32());
+            Assert.Equal(2, status.RootElement.GetProperty("archived").GetInt32());
+            Assert.Equal(1, status.RootElement.GetProperty("abandoned").GetInt32());
+            Assert.False(status.RootElement.GetProperty("full").GetBoolean());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [Fact]
+    public void Outbox_status_reads_without_creating_a_folder_and_refuses_bad_arguments()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        var (output, error) = (new StringWriter(), new StringWriter());
+
+        Assert.Equal(0, OutboxCommands.Run(["outbox", "status", "--profile", "absent"], root, output, error));
+        Assert.Contains("Held: 0/", output.ToString());
+        Assert.Contains("Oldest held: none", output.ToString());
+        Assert.False(Directory.Exists(root));
+        Assert.Equal(2, OutboxCommands.Run(["outbox", "status", "--bogus"], root, output, error));
+        Assert.Equal(2, OutboxCommands.Run(["outbox", "status", "--profile", "../x"], root, output, error));
+        Assert.Contains("usage: " + OutboxCommands.Usage, error.ToString());
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void A_full_outbox_never_archives_an_in_flight_or_young_item_and_still_refuses()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var outbox = new LiteSenderOutbox(profile, new FakeTimeProvider(DateTimeOffset.UtcNow), maxItems: 3);
+            var flying = Aged(outbox, profile, TimeSpan.FromDays(30));
+            Aged(outbox, profile, TimeSpan.FromDays(6), idle: true);
+            Aged(outbox, profile, TimeSpan.FromHours(23));
+            outbox.InFlight = id => id == flying.Request;
+
+            Assert.Equal(LiteSenderOutbox.Full,
+                Assert.Throws<LiteCustodyException>(() => outbox.Hold(flying with { Request = Guid.NewGuid() })).Code);
+            Assert.Equal(3, outbox.ReadUsage().Count);
+            Assert.False(Directory.Exists(Path.Combine(profile, "lite-outbox-archive")));
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void Crossing_three_quarters_warns_once_and_the_tick_archives_only_above_it()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            List<string> log = [];
+            var outbox = new LiteSenderOutbox(profile, new FakeTimeProvider(DateTimeOffset.UtcNow), maxItems: 4) { Log = log.Add };
+            var old = Aged(outbox, profile, TimeSpan.FromHours(25));
+            Aged(outbox, profile, TimeSpan.FromHours(1));
+            outbox.Reap();
+            Assert.Equal(2, outbox.ReadUsage().Count);
+            Assert.DoesNotContain("nearly full", outbox.StatusLine());
+
+            Aged(outbox, profile, TimeSpan.FromHours(1));
+            Assert.Contains("; nearly full (3/4)", outbox.StatusLine());
+            Assert.Single(log, l => l.Contains("nearly full"));
+            outbox.Reap();
+            Assert.False(outbox.Holds(old.Request));
+            Assert.Equal(2, outbox.ReadUsage().Count);
+            Aged(outbox, profile, TimeSpan.FromHours(1));
+            Assert.Equal(2, log.Count(l => l.Contains("nearly full")));
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+}
