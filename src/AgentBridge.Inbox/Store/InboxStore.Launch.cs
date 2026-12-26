@@ -402,7 +402,7 @@ public sealed partial class InboxStore
         foreach (var (op, revision) in open)
         {
             Record(op, new(Contract.ReceiptState.TargetEnded, false, LaunchRow.EndedCode), revision + 1);
-            Exec("DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0", op);
+            Exec($"DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0; {RealMeta} WHERE id = $0", op);
         }
         Fault?.Invoke("after-end-settle");
         Exec("DELETE FROM sessions WHERE session = $0", session);

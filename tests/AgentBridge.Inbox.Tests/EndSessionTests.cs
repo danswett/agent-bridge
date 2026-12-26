@@ -143,6 +143,17 @@ public sealed class EndSessionTests : IDisposable
         Assert.True(Open().Launch(request)!.Ended); // durable
     }
 
+    // #9904 item 3: operations the end settles drop their metadata charge to their real size, as any settling transition does.
+    [Fact]
+    public void Ending_drops_the_settled_operations_metadata_charge()
+    {
+        var s = Named();
+        for (var i = 0; i < 4; i++) { Admit(s); }
+        Assert.True(s.Usage().Metadata >= 4 * InboxStore.MetaPerOp);
+        Assert.Equal(4, s.EndSession(request, "keeper-1"));
+        Assert.True(s.Usage().Metadata < InboxStore.MetaPerOp, $"metadata={s.Usage().Metadata}");
+    }
+
     [Fact]
     public void A_suspended_or_unnamed_launch_is_not_ended()
     {

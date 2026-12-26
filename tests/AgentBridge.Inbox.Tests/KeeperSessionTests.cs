@@ -47,6 +47,17 @@ public sealed class KeeperSessionTests : IDisposable
         Assert.Null(launch.CommitSession(request, Keeper, Session));
     }
 
+    // #9904 item 1: an ended launch is refused as ended, not reported as still starting.
+    [Fact]
+    public async Task An_ended_launch_reports_ended_not_starting()
+    {
+        await Registered();
+        Assert.Null(launch.CommitSession(request, Keeper, Session));
+        Assert.Equal(0, store.EndSession(request, Keeper));
+        Assert.Equal(new LaunchReply(LaunchStatus.Refused, LaunchRow.EndedCode), launch.Status(request));
+        Assert.Equal(new LaunchReply(LaunchStatus.Refused, LaunchRow.EndedCode), await launch.LaunchAsync(request));
+    }
+
     [Fact]
     public async Task Only_the_registered_keeper_of_that_request_may_name_a_session()
     {

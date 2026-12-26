@@ -705,7 +705,7 @@ async Task<int> ServeAsync(HostHandover handover)
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
         gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
-    { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
+    { Presence = keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Presence(keeper), Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
@@ -1397,6 +1397,8 @@ async Task<int> ServeAsync(HostHandover handover)
             // Whatever connection there is belongs to the account before; start over.
             connection?.Cancel();
             wake.Release();
+            // The new account's store, if a launch made one, gets its restart sweep and reaper now (#9271).
+            headless.Recover();
         }),
         Stop = () => stop.Cancel(),
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
@@ -1879,6 +1881,7 @@ async Task<int> ServeAsync(HostHandover handover)
                         signedInRelay = SavedRelay(identity) ?? signedInRelay;
                         PublishCredential();
                         Log($"signed in as {identity.Account!.Login} by another process");
+                        headless.Recover();
                     });
                     return true;
                 }
@@ -2090,7 +2093,7 @@ static string OsName() =>
     headless.ApprovesPermissions = () => answers.ApprovesPermissions;
     return (
         answers,
-        new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync }, Log, attachments),
+        new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync, InboxReplied = inbox.Replied }, Log, attachments),
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,
             // L4: an inbox-owned (headless) session is ended by its keeper, then waited for and terminated past the grace as after /exit.
