@@ -217,6 +217,24 @@ public sealed partial class LaunchFlowTests
         Assert.Equal(before, (await launcher.OptionsAsync()).Version);
     }
 
+    // #10183 review: a queued upsert older than the snapshot, with a model the session has since left, is already
+    // superseded by the seed, so it neither overwrites the model nor moves the version.
+    [Fact]
+    public async Task A_late_upsert_older_than_the_seed_does_not_move_the_version()
+    {
+        const string id = "66666666-6666-4666-8666-666666666666";
+        Live(id, 902);
+        var late = new LateSource(source);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        var before = (await launcher.OptionsAsync()).Version;
+        var stale = source.Get(id)! with { Model = "an-older-model" };
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, stale, source.Revision));
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id), source.Revision));
+
+        Assert.Equal(before, (await launcher.OptionsAsync()).Version);
+    }
+
     // The fixture's source, its Changed held back until the test delivers one.
     sealed class LateSource(ISessionSource inner) : ISessionSource
     {
