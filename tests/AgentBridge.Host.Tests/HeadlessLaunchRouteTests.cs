@@ -424,6 +424,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("held", "held: ")]
     [InlineData("held-at-adopt", "held: ")]
     [InlineData("held-at-resume", "held: ")]
+    [InlineData("input", "a headless reopen carries")]
     public async Task A_headless_session_whose_keeper_ended_is_reopened_headless(string how, string? expected)
     {
         // S2: discovery still lists it, its keeper proven gone (listed-*) or not (running); listed-stale: its process ended unseen.
@@ -452,7 +453,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
         var result = how is "restore" or "listed-stale-restore"
             ? await launcher.ResumeAsync(new ResumeAsk(Session, AgentKind.Copilot, null, RestoreRecorder.RestorePrincipal))
-            : await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Prompt = "carry on" }, "phone");
+            : await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Prompt = how == "input" ? "carry on" : null }, "phone");
 
         Assert.Empty(starter.Specs);
         Assert.Equal(how is "off" ? 0 : how.StartsWith("listed-stale", StringComparison.Ordinal) ? 2 : 1, reopening.Asked.Count);
@@ -486,7 +487,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Assert.Equal(expected is null ? [(start.Key, Session)] : [], registered);
             Assert.Equal(how == "held-at-resume", bound.Unfinished(start.Key));
         }
-        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running" or "listed-live" or "no-account" or "held" or "held-at-adopt", how); }
+        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running" or "listed-live" or "no-account" or "held" or "held-at-adopt" or "input", how); }
     }
 
     // #10078 review: a reopen held after its adoption leaves its launch suspended with its launch record unfinished. A later host start
@@ -499,7 +500,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var reopening = new Reopening(kept, f) { AtResume = Hold };
         var result = await Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session),
             account: new Account(LaunchAccount.Allowed("fake-pat-headless")))
-            .LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Prompt = "carry on" }, "phone");
+            .LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone");
         var key = reopening.Reopened[0].Key;
         LaunchProvenance Records() => new(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
         Assert.StartsWith("held: ", result.Reason);
@@ -536,7 +537,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var reopening = new Reopening(kept, f) { ResumeThrows = true };
         var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session),
             account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
-        try { await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Prompt = "carry on" }, "phone"); }
+        try { await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone"); }
         catch (InvalidOperationException) { }
         var key = reopening.Reopened[0].Key;
         Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(key));
