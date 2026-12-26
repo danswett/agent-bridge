@@ -18,6 +18,7 @@ public sealed class CiClusterMainTests
     [InlineData("missing", "UNKNOWN", null, 4)]
     [InlineData("red-before-green-since", "UNKNOWN", 800L, 4)]
     [InlineData("newer-timeout-older-pass", "UNKNOWN", 900L, 3)]
+    [InlineData("passed-in-red-run", "UNKNOWN", 900L, 3)]
     public void Clusters_are_classified_against_mains_newest_run_with_the_test(string main, string expected, long? evidence, int downloads)
     {
         var f = TwoPrs();
@@ -28,6 +29,12 @@ public sealed class CiClusterMainTests
         if (main == "missing") f.Main((900, 0.5, [("Else", "Passed")]), (800, 2, [("Else", "Failed")]));
         if (main == "red-before-green-since") f.Main((900, 0.5, [("T.X", "Passed")]), (800, 2, [("T.X", "Failed")]), (700, 2.5, [("T.X", "Passed")]));
         if (main == "newer-timeout-older-pass") f.Main((900, 2, [("T.X", "Timeout")]), (800, 3, [("T.X", "Passed")]));
+        if (main == "passed-in-red-run")
+        {
+            // T.X passed, but unrelated work turned the run red.
+            f.Main((900, 2, [("T.X", "Passed")]), (800, 3, [("T.X", "Passed")]));
+            f.Runs((900, 2, "failure"), (800, 3, "success"));
+        }
         var finding = Assert.Single(f.Classify().Findings);
         Assert.Equal((expected, evidence, Now.AddHours(-1)), (finding.Class, finding.MainRun, finding.FirstSeen));
         Assert.Equal(downloads, f.Downloads.Count);

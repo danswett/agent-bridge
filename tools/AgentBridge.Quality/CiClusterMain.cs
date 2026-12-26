@@ -20,7 +20,7 @@ static class CiClusterMain
     /// (every shard's coverage TRX is read, a failure kept beside a passing retry in a green run counting as non-green),
     /// and Incomplete when a read was capped, too large, failed or withheld a TRX (NotPublished), or a product shard it ran left no artifact. The newest
     /// run with the test decides MAIN-RED when it failed there; any other non-green or incomplete result there or after a
-    /// pass is UNKNOWN, never walked past. A pass is PR-LOCAL only in a run created before the cluster's newest PR failure
+    /// pass is UNKNOWN, never walked past; so is a pass in a run that didn't succeed. A pass is PR-LOCAL only in a green run created before the cluster's newest PR failure
     /// whose commit is an ancestor of every clustered PR's head (the compare API, once per commit and head); otherwise the
     /// walk goes on to older runs. Not resolved within 10 runs: UNKNOWN.
     /// </summary>
@@ -88,6 +88,8 @@ static class CiClusterMain
         // A failure kept beside a passing retry (product-test-retry's known flake) left the run green; it isn't a pass, nor main red.
         foreach (var g in open)
             if (run.Conclusion == "success" && result.GetValueOrDefault(g.Test) == "Failed") result[g.Test] = "Retried";
+            // A pass in a run that wasn't green proves nothing: the run's failure could hide this test's (UNKNOWN, not PR-LOCAL).
+            else if (run.Conclusion != "success" && result.GetValueOrDefault(g.Test) == "Passed") result[g.Test] = "NotGreen";
         // An unread shard could hold a worse result than any seen, so even a failure seen is no MAIN-RED evidence.
         if (!complete)
             foreach (var g in open)
