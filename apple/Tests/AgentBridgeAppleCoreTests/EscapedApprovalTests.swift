@@ -132,8 +132,8 @@ private let confirmable = #"{"shown":"\#(shownDigest)","marks":[[17,6],[27,6]],"
     }
 }
 
-// #9607 review: the sheet signs only the question it showed. If the feed moved on while it was open (another
-// question under the same id, a new one, or none), the press signs nothing and the person reviews again.
+/// #9607 review: the sheet signs only the question it showed. If the feed moved on while it was open (another
+/// question under the same id, a new one, or none), the press signs nothing and the person reviews again.
 @Test func aConfirmationSignsNothingOnceTheFeedHasMovedOffTheQuestionShown() throws {
     let machine = try P256.KeyAgreement.PrivateKey(rawRepresentation: escapedMachineKey).publicKey.x963Representation
     let shown = try escapedQuestion(confirmable)
