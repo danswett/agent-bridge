@@ -11,12 +11,17 @@ public sealed class EndWhenIdleServiceTests
 
     sealed class Rig
     {
-        public readonly FakeTimeProvider Time = new(DateTimeOffset.Parse("2026-12-12T20:00:00Z"));
+        public readonly Clock Time = new();
+        public readonly Source Sessions;
+        public readonly SemaphoreSlim Passes = new(0);
         public Session Row = Make(SessionStatus.Working);
         public bool EndsWhenIdle = true, Enabled = true, Reviewer;
         public bool? ReviewersOn;
         public DiscoveryHeld? Held;
         public bool NoSessions;
+        public int FailSnapshots;
+        // How long a pass takes after it reads the clock (a slow veto, say).
+        public TimeSpan SlowPass;
         public string? Veto;
         // What StopService's dispatch callback sees when it differs from the snapshot.
         public Session? AtDispatch;
@@ -26,7 +31,7 @@ public sealed class EndWhenIdleServiceTests
         public readonly List<string> Logs = [];
         public readonly EndWhenIdleService Service;
 
-        public Rig() => Service = new(new Source(this), _ => EndsWhenIdle, _ => Veto, () => Enabled, (request, dispatch) =>
+        public Rig() => Service = new(Sessions = new Source(this), _ => EndsWhenIdle, _ => Veto, () => Enabled, (request, dispatch) =>
         {
             BeforeDispatch?.Invoke();
             Stops.Add((request, dispatch(1, Time.GetUtcNow())));
@@ -42,11 +47,26 @@ public sealed class EndWhenIdleServiceTests
         StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() { Background = background },
     };
 
+    // Records each timer's due time, so the loop's waits are read in order rather than timed.
+    sealed class Clock() : FakeTimeProvider(DateTimeOffset.Parse("2026-12-12T20:00:00Z"))
+    {
+        readonly global::System.Threading.Channels.Channel<TimeSpan> armed = global::System.Threading.Channels.Channel.CreateUnbounded<TimeSpan>();
+        public Task<TimeSpan> NextTimer() => armed.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            armed.Writer.TryWrite(dueTime);
+            return timer;
+        }
+    }
+
     sealed class Source(Rig rig) : ISessionSource
     {
         public long Revision => 0;
-        public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => rig.NoSessions ? [] : [rig.Row];
+        public event EventHandler<SessionChange>? Changed;
+        public int Listeners => Changed?.GetInvocationList().Length ?? 0;
+        public void Change() => Changed?.Invoke(this, null!);
+        public IReadOnlyList<Session> Snapshot() { rig.Time.Advance(rig.SlowPass); rig.Passes.Release(); if (rig.FailSnapshots > 0 && rig.FailSnapshots-- > 0) { throw new InvalidOperationException("snapshot"); } return rig.NoSessions ? [] : [rig.Row]; }
         public DiscoveryHeld? Held => rig.Held;
         public SessionProcess? ProcessOf(string id) => null;
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
@@ -362,5 +382,103 @@ public sealed class EndWhenIdleServiceTests
         Assert.Empty(rig.Stops);
         Assert.Equal(["end when idle: session discovery is held; no session is ended while it lasts",
             "end when idle: session discovery is held; no session is ended while it lasts"], rig.Logs);
+    }
+
+    // #7705 (B9): with nothing due the loop waits for a session change or Bound, not every Poll; a change is still seen within Poll.
+    [Fact]
+    public async Task With_nothing_due_the_loop_waits_for_a_change_or_the_bound_not_every_poll()
+    {
+        var rig = new Rig();
+        using var stop = new CancellationTokenSource();
+        var run = rig.Service.RunAsync(stop.Token);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Bound, await rig.Time.NextTimer());
+        Assert.Equal(1, rig.Sessions.Listeners);
+
+        rig.Sessions.Change();
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        rig.Time.Advance(EndWhenIdleService.Poll);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Bound, await rig.Time.NextTimer());
+        rig.Time.Advance(EndWhenIdleService.Bound);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Bound, await rig.Time.NextTimer());
+
+        await stop.CancelAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, rig.Sessions.Listeners);
+    }
+
+    // A quiet session's grace wakes the loop at its deadline, with no change and no poll in between; the end then comes as before.
+    [Fact]
+    public async Task A_quiet_sessions_grace_wakes_the_loop_at_its_deadline()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        Assert.True(rig.Passes.Wait(0));
+        rig.Row = Make(SessionStatus.Idle);
+        using var stop = new CancellationTokenSource();
+        var run = rig.Service.RunAsync(stop.Token);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Grace, await rig.Time.NextTimer());
+        rig.Time.Advance(EndWhenIdleService.Grace);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        Assert.Single(rig.Stops);
+        await stop.CancelAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // PR #10112 review: the grace is counted from the pass's start, so a slow pass never pushes the end past its deadline.
+    [Fact]
+    public async Task A_slow_pass_still_wakes_at_the_grace_deadline()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        Assert.True(rig.Passes.Wait(0));
+        rig.Row = Make(SessionStatus.Idle);
+        rig.SlowPass = TimeSpan.FromSeconds(10);
+        using var stop = new CancellationTokenSource();
+        var run = rig.Service.RunAsync(stop.Token);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Grace - rig.SlowPass, await rig.Time.NextTimer());
+        await stop.CancelAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // An errored pass and a Busy end are read again after Poll, never left for Bound; the retried end then comes as before.
+    [Fact]
+    public async Task An_errored_end_is_tried_again_after_poll_not_the_bound()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        Assert.True(rig.Passes.Wait(0));
+        rig.Row = Make(SessionStatus.Idle);
+        rig.FailSnapshots = 1;
+        using var stop = new CancellationTokenSource();
+        var run = rig.Service.RunAsync(stop.Token);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        Assert.Contains("end when idle: pass failed: InvalidOperationException", rig.Logs);
+
+        rig.Answer = StopOutcome.Busy;
+        rig.Time.Advance(EndWhenIdleService.Poll);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Grace, await rig.Time.NextTimer());
+        rig.Time.Advance(EndWhenIdleService.Grace);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        Assert.Single(rig.Stops);
+
+        rig.Answer = StopOutcome.Ended;
+        rig.Time.Advance(EndWhenIdleService.Poll);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Grace, await rig.Time.NextTimer());
+        rig.Time.Advance(EndWhenIdleService.Grace);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        Assert.Equal(2, rig.Stops.Count);
+        await stop.CancelAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
     }
 }

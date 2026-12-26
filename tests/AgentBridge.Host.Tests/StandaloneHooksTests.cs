@@ -103,7 +103,11 @@ public sealed class StandaloneHooksTests : IDisposable
         Assert.True(state!.Standalone);
         Assert.Equal(Homes, state.Homes);
         Assert.Equal(Path.Combine(Profile, "runtime"), state.RuntimeRoot);
-        Assert.Equal(state.RuntimeRoot, (string?)Read(Path.Combine(Profile, "hooks", HookRunner.PointerFile))["runtimeRoot"]);
+        var pointer = Read(Path.Combine(Profile, "hooks", HookRunner.PointerFile));
+        Assert.Equal(state.RuntimeRoot, (string?)pointer["runtimeRoot"]);
+        Assert.Equal(LocalEndpoint.For(Profile).Address, (string?)pointer["pipe"]);
+        Assert.Equal(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(Source))!, "agent-bridge-host.exe"), (string?)pointer["host"]);
+        Assert.Equal(HookRunner.HostPipe(Path.Combine(Profile, "hooks")), ((string)pointer["pipe"]!, (string)pointer["host"]!));
         Assert.Equal(File.ReadAllBytes(Source), File.ReadAllBytes(Hook));
         var hooks = Read(Registration(agent))["hooks"]!.AsObject();
         foreach (var name in events) { Assert.Single(hooks[name]!.AsArray()); }

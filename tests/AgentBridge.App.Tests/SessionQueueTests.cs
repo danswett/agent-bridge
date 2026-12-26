@@ -35,6 +35,35 @@ public sealed class SessionQueueTests
         Assert.Equal(2, calls);
     }
 
+    // #4891: the badge's level follows the host's backlog thresholds (#4877, BacklogPolicySettings.Default).
+    [Theory]
+    [InlineData(4, 600, QueueLevel.Healthy, "4 waiting to be typed")]
+    [InlineData(5, 0, QueueLevel.BackingUp, "5 waiting to be typed, backing up")]
+    [InlineData(1, 601, QueueLevel.BackingUp, "1 waiting to be typed, backing up")]
+    [InlineData(14, 1800, QueueLevel.BackingUp, "14 waiting to be typed, backing up")]
+    [InlineData(15, 0, QueueLevel.Overloaded, "15 waiting to be typed, overloaded")]
+    [InlineData(1, 1801, QueueLevel.Overloaded, "1 waiting to be typed, overloaded")]
+    public async Task The_badge_level_follows_the_hosts_backlog_thresholds(int count, long oldest, QueueLevel level, string label)
+    {
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(
+            new(true, count, [Message with { AgeSeconds = 1 }, Message with { AgeSeconds = oldest }])));
+        await queue.RefreshAsync();
+        Assert.Equal(level, queue.BadgeLevel);
+        Assert.Equal(label, queue.BadgeLabel);
+    }
+
+    [Fact]
+    public async Task A_hidden_badge_has_no_level()
+    {
+        SessionQueue? snapshot = new(true, 20, [Message]);
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(snapshot));
+        await queue.RefreshAsync();
+        Assert.Equal(QueueLevel.Overloaded, queue.BadgeLevel);
+        snapshot = SessionQueue.Unavailable;
+        await queue.RefreshAsync();
+        Assert.Equal(QueueLevel.None, queue.BadgeLevel);
+    }
+
     [Fact]
     public async Task Absent_unavailable_and_empty_queues_hide_the_badge_without_claiming_the_same_state()
     {

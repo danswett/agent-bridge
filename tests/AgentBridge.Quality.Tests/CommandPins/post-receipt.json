@@ -1,6 +1,9 @@
 {"Order":12,"Args":[],"Code":2,"Text":"post-receipt: Missing --head.","Usage":[
   "  post-receipt --pr N --head SHA --comment-url URL --receipt context=model[,context=model]",
-  "               [--key-path FILE] [--app-id ID] [--repo owner/name] [--summary TEXT] [--dry-run]",
+  "               --tier FULL|DELTA --clean [--from OLD-SHA]",
+  "               [--key-path FILE] [--app-id ID] [--repo owner/name] [--dry-run]",
+  "      Writes exactly '{model}: CLEAN FULL {head}' or '{model}: CLEAN DELTA {old}..{head}'",
+  "      (--from is DELTA's OLD), and refuses any read arm-check would not count as clean.",
   "      Explicit key pin or AGENT_BRIDGE_RECEIPTS_KEY_PATH required. Dry run signs offline.",
   "      Records approved reviews only; never judges, arms or merges. No effect is retried.",
   "  post-receipt --pr N --head SHA --carry-from OLD-HEAD --old-base SHA --new-base SHA [--git-dir DIR]",
