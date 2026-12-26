@@ -91,7 +91,8 @@ public sealed partial class LaunchFlowTests
         var hello = await RequestAsync(ch, Ops.Hello, new { changes = true });
         var offered = hello.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToList();
         Assert.Contains(LaunchProtocol.Capability, offered);
-        Assert.Contains(LaunchProtocol.Notice, offered);
+        // #10056 review: not announced while a resumable store's change or a non-evented input tells no client.
+        Assert.DoesNotContain(LaunchProtocol.Notice, offered);
 
         launcher.RemoteFolderTrust = !launcher.RemoteFolderTrust;
         time.Advance(NoticeDelay);

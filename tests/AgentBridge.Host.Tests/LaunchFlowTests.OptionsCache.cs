@@ -1,3 +1,4 @@
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -182,6 +183,96 @@ public sealed partial class LaunchFlowTests
         await Task.Delay(500);
 
         Assert.Equal(before, (await launcher.OptionsAsync()).Version);
+    }
+
+    // #10056 review: what a held read keeps is read again when it can move with no event or mark of its own.
+    [Fact]
+    public async Task A_session_live_before_the_launcher_that_ends_moves_the_version()
+    {
+        Live("55555555-5555-4555-8555-555555555555", 901);
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var launcher = Launcher(Config(), time: time);
+        var told = Notices(launcher);
+
+        f.Processes.Exit(AgentKind.Copilot, 901);
+        for (var i = 0; i < 200 && told.Count == 0; i++) { await source.RefreshAsync(); time.Advance(NoticeDelay); await Task.Delay(10); }
+
+        Assert.Equal([2], told);
+    }
+
+    [Fact]
+    public async Task While_watched_a_workspace_folder_made_later_is_offered_on_the_next_ask()
+    {
+        var later = Path.Combine(f.Root, "later");
+        var launcher = Launcher(Config(c => c with { Workspaces = [.. c.Workspaces, new("Later", later, false)] }), time: new FakeTimeProvider(DateTimeOffset.UtcNow));
+        launcher.Watched(1);
+        Assert.DoesNotContain((await launcher.OptionsAsync()).Workspaces, w => w.Label == "Later");
+
+        Directory.CreateDirectory(later);
+
+        Assert.Contains((await launcher.OptionsAsync()).Workspaces, w => w.Label == "Later");
+    }
+
+    [Fact]
+    public async Task While_watched_agency_profiles_follow_the_catalog()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        agency.Profiles = "Profiles:\n  home\n";
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var launcher = new LaunchService(new DeliveryGate(), source, probe, screens, starter, locator, new AgencyCatalog(agency, clock),
+            new LaunchServiceOptions { Time = clock, CopilotHome = f.CopilotHome, ClaudeHome = f.ClaudeHome, CodexHome = f.CodexHome, Config = Config(), PlatformSupported = true, IsSystemDirectory = _ => false });
+        launcher.Watched(1);
+        await launcher.OptionsAsync();
+
+        agency.Profiles = "Profiles:\n  home\n  work\n";
+        clock.Advance(TimeSpan.FromMinutes(11));
+
+        Assert.Equal(["home", "work"], (await launcher.OptionsAsync()).Agents.Single(a => a.Id == "agency").Profiles!);
+    }
+
+    [Fact]
+    public async Task While_watched_a_resumable_session_updated_within_the_same_second_is_found()
+    {
+        var at = new DateTimeOffset(DateTimeOffset.UtcNow.AddHours(-1).Ticks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, TimeSpan.Zero);
+        Resumable(Newest, app, "Newest", at.AddMilliseconds(100));
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow));
+        launcher.Watched(1);
+        await launcher.OptionsAsync();
+
+        Resumable(Newest, app, "Newest", at.AddMilliseconds(600));
+
+        await WaitAsync(async () => (await launcher.OptionsAsync()).Resumable.Single(r => r.Id == Newest).UpdatedAt == at.AddMilliseconds(600));
+    }
+
+    [Fact]
+    public async Task While_watched_a_stuck_ownership_recheck_returns_at_the_budget_without_the_unchecked_session()
+    {
+        var owners = new BlocksLater();
+        var (service, time, _) = await BudgetedAsync(hold: false, ownership: _ => owners);
+        service.Watched(1);
+        Assert.Contains(Stuck, (await service.OptionsResolvedAsync()).Options.Resumable.Select(r => r.Id));
+        try
+        {
+            owners.Block = true;
+            var call = service.OptionsResolvedAsync();
+            await owners.Reached.Task.WaitAsync(Patience);
+            time.Advance(TimeSpan.FromSeconds(60));
+
+            Assert.DoesNotContain(Stuck, (await call.WaitAsync(Patience)).Options.Resumable.Select(r => r.Id));
+        }
+        finally { owners.Release.Set(); }
+    }
+
+    sealed class BlocksLater : IInputOwnership
+    {
+        public volatile bool Block;
+        public readonly TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly ManualResetEventSlim Release = new();
+        public bool InboxOwns(string sessionId)
+        {
+            if (Block && sessionId == Stuck) { Reached.TrySetResult(); Release.Wait(); }
+            return false;
+        }
     }
 
     sealed class Admitting : IHeadlessLauncher
