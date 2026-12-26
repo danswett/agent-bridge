@@ -76,7 +76,8 @@ static class LayoutCycleCapture
     }
 
     // The capture may stop on the thread pool (its timer); the level belongs to the UI thread.
-    // The task completes once the level is reset (or cannot be), so the capture reports "disarmed" only after it.
+    // The task completes once the level is reset and faults if it cannot be, so the capture reports "disarmed" only
+    // after a reset it can confirm.
     static Task ResetLevel(DispatcherQueue ui, int gen)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -85,15 +86,19 @@ static class LayoutCycleCapture
             try
             {
                 if (gen == generation) { Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.None; }
+                done.TrySetResult();
             }
-            catch (Exception error) { AppLog.Write($"layout cycle trace level not reset: {error.GetType().Name} 0x{error.HResult:X8}"); }
-            finally { done.TrySetResult(); }
+            catch (Exception error)
+            {
+                AppLog.Write($"layout cycle trace level not reset: {error.GetType().Name} 0x{error.HResult:X8}");
+                done.TrySetException(error);
+            }
         }
         if (ui.HasThreadAccess) { Reset(); }
         else if (!ui.TryEnqueueGuarded(Reset))
         {
             AppLog.Write("layout cycle trace level not reset: the UI thread has shut down");
-            done.TrySetResult();
+            done.TrySetException(new InvalidOperationException("the UI thread has shut down"));
         }
         return done.Task;
     }
