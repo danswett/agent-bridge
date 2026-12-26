@@ -39,8 +39,8 @@ On a channel through the relay only; never on the local pipe.
 ## Listing what can be brought
 
 There is no separate op. A client asks each other machine with `sessions.transfer.serve` for
-`launch.options`, and offers its `resumable` sessions, by machine, alongside the target's own,
-newest first by `updatedAt`. Those are exactly the sessions the source would resume
+`launch.options`, and offers its `resumable` sessions alongside the target's own,
+newest first by `updatedAt` (the PWA by machine). Those are exactly the sessions the source would resume
 itself: ended, never live, in a folder approved at it ([v1-launch.md](v1-launch.md#launchoptions)).
 The PWA reads a machine it shows over the link it already keeps to it, from what it holds for that
 link while it is fresh ([v1-launch.md](v1-launch.md), `launch.options.changed`, #7708); one it does
@@ -52,6 +52,14 @@ behind the slowest; a session already picked from one that then fails stays pick
 until that machine answers without it. A machine heard from again (a reconnect, a
 `launch.options.changed`, a renewed answer) is read again on its own. The key a command is signed for is the one that link's
 or channel's handshake proved for that machine.
+
+The Windows app reads each such machine over the link it already keeps to it, never
+over a channel of its own to look (#7708), and offers their sessions newest first whichever machine
+they are on. One whose link is not up, proved no key or lacks `serve` is asked over a short channel of
+its own under the same deadline. A machine whose read fails there or over its link, or that has not
+answered within 15 seconds on the page's clock, is named as not listed, as is one offline, including
+one on the relay's offline roster with no link kept. Each machine's sessions are offered as soon as it
+answers, never held for a slower one.
 
 ## `session.launch` with a transfer
 
