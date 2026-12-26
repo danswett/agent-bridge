@@ -135,7 +135,8 @@ public static class LocalApi
         {
             var caller = callers.Classify(channel, fresh: true);
             // Convert to headless also from the person's own terminal (agent-bridge-host fleet headless), as session.stop is.
-            if (channel is not LocalChannel || credentials?.Of(channel) is not null
+            // IsCredentialed, not Of: an expired or revoked credential never makes its pipe the person's (#10090 review).
+            if (channel is not LocalChannel || credentials?.IsCredentialed(channel) == true
                 || !(caller.Kind == CallerKind.App || op == SessionHeadless.Op && caller.Kind == CallerKind.HostCli))
             {
                 throw Refuse(op, caller, op switch
@@ -550,7 +551,7 @@ public static class LocalApi
         return await sessions.HandleAsync(channel, op, data, hello => callers.Classify(channel).Kind switch
         {
             CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or SessionQueueActions.PromoteCapability or SessionQueueActions.DeliverCapability)
-                || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
+                || channel is LocalChannel && credentials?.IsCredentialed(channel) != true), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
                 .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability } : [],

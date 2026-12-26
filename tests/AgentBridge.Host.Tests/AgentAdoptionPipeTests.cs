@@ -238,6 +238,28 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
         Assert.StartsWith("untraced:", sender);
     }
 
+    // Copilot review on #10090: a pipe whose credential was revoked is never the person's, so it is neither offered nor allowed a discard.
+    [Fact]
+    public async Task A_formerly_credentialed_app_pipe_is_neither_offered_nor_allowed_a_queue_discard()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        callers.Kind = CallerKind.App;
+        var at = Path.Combine(root, "queue");
+        Directory.CreateDirectory(at);
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { QueueAction = (_, _, _) => new QueueActionResult(QueueActionOutcome.Done) };
+        await using var server = LocalServer.Start(LocalEndpoint.For(at), LocalApi.Handler(service, new HostControl(new HostControlOptions { Profile = "test", Folder = at, Version = "0.1.0",
+            Machine = new("machine1", "Fixture", "windows", "0.1.0"), Running = new(RemoteApproval: false), SignIn = (_, _, _) => throw new InvalidOperationException(),
+            SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { } }), callers, logs.Add, credentials: store));
+        var token = store.Mint("source-session", "launch1", Environment.ProcessId, Started, AgentProtocol.ScopeRead);
+        await using var pipe = await LocalClient.ConnectAsync(LocalEndpoint.For(at));
+        await pipe.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+        store.Revoke("source-session", "fixture");
+
+        Assert.DoesNotContain(SessionQueueActions.DiscardCapability, (await pipe.CallAsync<HelloResult>(Ops.Hello, new { })).Capabilities);
+        var error = await Assert.ThrowsAsync<HostErrorException>(() => pipe.CallAsync(SessionQueueActions.Op, new { id = Session, request = Guid.NewGuid().ToString(), action = "discard", reason = "stale" }));
+        Assert.Contains("acting on a queued message is for the person in the app", error.Message);
+    }
+
     [Fact]
     public async Task An_app_opt_in_reports_the_named_store_failure_instead_of_success()
     {
