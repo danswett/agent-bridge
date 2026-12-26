@@ -16,6 +16,8 @@ public enum SessionGroupError: Error, Equatable {
     case tooManyGroups
     case noSuchGroup
     case emptyKey
+    /// A register counter is already 2^53-1, the most a stored record holds.
+    case counterExhausted
 }
 
 /// One register, as src/AgentBridge.App.Core/SessionGroups.cs and pwa/js/session-order.js write it:
@@ -46,8 +48,10 @@ struct GroupRegister: Equatable {
         (self.counter, deviceTag) = (counter, tag.lowercased())
     }
 
+    static let maxCounter: Int64 = 9_007_199_254_740_991
+
     private static func whole(_ json: JSONValue?) -> Int64? {
-        guard case let .number(number)? = json, number >= 0, number <= 9_007_199_254_740_991,
+        guard case let .number(number)? = json, number >= 0, number <= Double(maxCounter),
               number.rounded() == number else { return nil }
         return Int64(number)
     }
@@ -88,7 +92,7 @@ struct RegisterMap: Equatable {
         var at: [String: String.Index] = [:]
         if let text {
             for key in map.keys {
-                at[key] = text.range(of: OrderJSON.quote(key) + ":")?.lowerBound ?? text.endIndex
+                at[key] = Self.position(of: key, in: text)
             }
         }
         let end = text?.endIndex ?? "".endIndex
@@ -98,6 +102,20 @@ struct RegisterMap: Equatable {
     }
 
     init() {}
+
+    /// Where a key is written in a record's text, JSON whitespace allowed before its colon; the
+    /// end when it isn't.
+    private static func position(of key: String, in text: String) -> String.Index {
+        let quoted = OrderJSON.quote(key)
+        var from = text.startIndex
+        while let found = text.range(of: quoted, range: from ..< text.endIndex) {
+            if text[found.upperBound...].drop(while: { " \t\n\r".contains($0) }).first == ":" {
+                return found.lowerBound
+            }
+            from = found.upperBound
+        }
+        return text.endIndex
+    }
 
     var json: String {
         "{" + keys.compactMap { key in values[key].map { OrderJSON.quote(key) + ":" + $0.json } }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using AgentBridge.Inbox.Adapters.Copilot;
 
 namespace AgentBridge.Inbox.Keeper;
 
@@ -10,7 +11,8 @@ namespace AgentBridge.Inbox.Keeper;
 public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, (Guid Op, DateTimeOffset Since)? Oldest = null);
 
 // N10b (#9758): the session's context window use as the runtime last said it (inbox-contract §11.1), in or between turns; null when unknown.
-public sealed record KeeperUsage(long Used, long Size);
+// N10c: with its last call and its total since this keeper started (AcpUsage), each null while unknown, never 0.
+public sealed record KeeperUsage(long Used, long Size, AcpCall? LastCall = null, AcpTotal? Total = null);
 
 // FABLE-TURNS-REVIEW step 1 (inbox-contract §6): the keeper tells its host when a turn opens, while it stays open (held and urgent counts), and
 // when it ends, so the host can show mail held behind a turn instead of a silent "queued". Sent on each change, again over each new connection
@@ -46,13 +48,31 @@ public static class KeeperTurnReport
         };
         if (ends is not null) { data["ends"] = ends; }
         if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
-        // N10b (#9758, Eng m906): usage rides here until §11.4 lands, left out when unknown (never 0 or null) as oldest is.
-        if (usage is { } u) { data["usage"] = new JsonObject { ["used"] = u.Used, ["size"] = u.Size }; }
+        // N10b (#9758, Eng m906): usage rides here until §11.4 lands, left out when unknown (never 0 or null) as oldest is; so are its parts.
+        if (usage is { } u)
+        {
+            var use = new JsonObject { ["used"] = u.Used, ["size"] = u.Size };
+            if (u.LastCall is { } c) { use["lastCall"] = Known(c.Model is { } m ? new() { ["model"] = m } : new(), c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheWriteTokens); }
+            if (u.Total is { } sum)
+            {
+                use["total"] = Known(new() { ["calls"] = sum.Calls, ["since"] = sum.Since.ToString("O", CultureInfo.InvariantCulture) },
+                    sum.InputTokens, sum.OutputTokens, sum.CacheReadTokens, sum.CacheWriteTokens);
+            }
+            data["usage"] = use;
+        }
         // N2b: the commands ride here too, left out when unknown, so an older host (which ignores fields it does not know) still takes the turn.
         if (commands is { Count: > 0 }) { data["commands"] = new JsonArray([.. commands.Select(c => (JsonNode?)JsonValue.Create(c))]); }
         if (backgroundWork is { } b) { data["backgroundWork"] = Math.Clamp(b, 0, MaxBackgroundWork); }
         if (openQuestion is { } q) { data["openQuestion"] = q == Guid.Empty ? null : q.ToString("D"); }
         return data;
+    }
+
+    // A call's or total's token counts, each left out while unknown.
+    public static readonly string[] TokenNames = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"];
+    static JsonObject Known(JsonObject o, params long?[] tokens)
+    {
+        for (var i = 0; i < tokens.Length; i++) { if (tokens[i] is { } n) { o[TokenNames[i]] = n; } }
+        return o;
     }
 
     // #8600: the runtime's turn widened by the session's inbox backlog (mail behind a held admission the runtime does not hold yet), with the

@@ -7,7 +7,7 @@ using Xunit;
 // #6412: a pointer wider than the console's one composer row is never rung; the refusal is named and logged once per pointer, not silent.
 public sealed partial class MailboxActivationTests
 {
-    // The short-id pointer fits a 120-column console (the full-id one did not, Dec 13); a 100-column one still refuses.
+    // The short-id pointer fits a 120-column console (the full-id one did not, Dec 13); a 100-column one refuses it (and rings the compact one, #10113).
     [Theory, InlineData(100, false), InlineData(120, true), InlineData(180, true)]
     public void The_Copilot_composer_says_whether_the_pointer_fits_the_one_composer_row(int columns, bool fits)
     {
@@ -21,7 +21,7 @@ public sealed partial class MailboxActivationTests
     [WindowsFact("the queue store keeps items under DPAPI")]
     public async Task A_narrow_console_refuses_the_doorbell_with_a_logged_width_reason_once_per_pointer()
     {
-        console.Rows = Box(cells: 100); console.Next = (97, null);
+        console.Rows = Box(cells: 80); console.Next = (77, null); // #10113: too narrow for the compact pointer too
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
         await Send(lane, pump, "private words");
         for (var pass = 0; pass < 3; pass++) { time.Advance(TimeSpan.FromSeconds(2)); source.Change(); await pump.WhenIdleAsync(); }

@@ -1,11 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Protocol;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
 // R2 (#4969) slice 10: metadata rides the signed record, so each change replaces a machine's groups whole and nothing
-// merges back from an earlier revision. Ingress stays dark, so these frames enter through the cache directly.
+// merges back from an earlier revision. The cache tests feed frames directly; the last one puts through public ingress (R2h).
 public sealed class RegistryMetadataStreamTests
 {
     const string Generation = "0123456789abcdef";
@@ -138,4 +139,34 @@ public sealed class RegistryMetadataStreamTests
         cache.ApplyChanged(Change(4, Bare(4)));
         Same(Bare(4), Row(cache));
     }
-}
+
+    // R2h (#4969): the relay advertises every group and the machine envelope, and serves a full record as put, then its bare
+    // replacement whole. No producer publishes these yet (#8996).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_relay_advertises_every_metadata_group_and_admits_and_replaces_a_full_record()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        Assert.All(new[] { RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, RegistryStreamProtocol.NameCapability,
+            RegistryStreamProtocol.LifecycleCapability, RegistryStreamProtocol.LaunchCapability, RegistryStreamProtocol.AssignmentCapability,
+            RegistryStreamProtocol.QueueCapability, RegistryStreamProtocol.UsageCapability, RegistryStreamProtocol.MachineCapability },
+            c => Assert.Contains(c, host.Relay.Capabilities));
+        await using var watcher = await relay.ConnectAsync(token, "watcher", "app");
+        watcher.Relay.StartRegistryStream();
+        await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot is not null, "baseline before the put");
+        foreach (var record in new[] { Full(1), Bare(2) })
+        {
+            record["machine"] = host.Id;
+            await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+            await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot?.Frames.FirstOrDefault(f => f.GetProperty("machine").GetString() == host.Id)
+                is { ValueKind: JsonValueKind.Object } f && f.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object
+                && JsonNode.DeepEquals(record, JsonNode.Parse(r.GetRawText())), $"seq {record["seq"]} as put");
+        }
+        await using var reader = await relay.ConnectAsync(token, "reader", "app");
+        var bare = Bare(2);
+        bare["machine"] = host.Id;
+        Assert.True(JsonNode.DeepEquals(bare, JsonNode.Parse(Assert.Single(await reader.Relay.RegistryGetAsync()).GetProperty("record").GetRawText())));
+        Assert.Null(watcher.Relay.RegistryStreamError);
+    }}

@@ -28,6 +28,7 @@ public sealed class SessionService
     readonly ISessionReplier? replies;
     readonly PushNotifier? push;
     readonly AttachmentStore? attachments;
+    readonly AnswerFiles? answerFiles;
     readonly ISessionStopper? stops;
     readonly UsageService? usage;
     readonly ISessionLauncher? launcher;
@@ -40,6 +41,9 @@ public sealed class SessionService
     // Why this machine is read-only for other devices now (agent-ha-bridge running for the user,
     // design G5), or null: said in hello, beside the capabilities it takes away.
     public Func<string?>? ReadOnly { get; init; }
+    // The same, looked at live rather than as last offered (ServeReadOnly): what an answer the host settles itself, a Claude permission prompt
+    // it holds, is refused by, as AnswerService refuses one it would type. Unset falls back to ReadOnly.
+    internal Func<string?>? ReadOnlyNow { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
     // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
@@ -265,6 +269,9 @@ public sealed class SessionService
     // Approve on an approval the host escaped anything in, confirmed from a person's device through
     // the relay only (EscapedApprovals, #803).
     public EscapedApprovals? EscapedApprovals { get; init; }
+
+    // permissions.claudeApproval (#1003 C1): the Claude permission prompts the host holds, answered here and never typed. Null: off.
+    internal ClaudeApprovalBroker? ClaudeApprovals { get; init; }
     // Clear and send (#804): offered in hello to a person's approved device while replies.clearAndSend is confirm. Nothing acts on a clear yet (3b).
     public ReplyClearConfirmations? ReplyClear { get; init; }
 
@@ -334,10 +341,12 @@ public sealed class SessionService
         this.replies = replies;
         this.push = push;
         this.attachments = attachments;
+        answerFiles = attachments is null ? null : new AnswerFiles(attachments);
         this.stops = stops;
         this.usage = usage;
         this.launcher = launcher;
         this.transfers = transfers;
+        if (launcher is not null) { launcher.OptionsChanged += TellOptions; }
         if (push is not null)
         {
             push.Watching = Watching;
@@ -388,7 +397,7 @@ public sealed class SessionService
                     return hello;
                 }
             case Ops.SessionAnswer:
-                return await AnswerAsync(channel, data, actionAudit, untracedAnswer);
+                return await AnswerAsync(channel, data, actionAudit, untracedAnswer, Person);
             case Ops.SessionReply:
                 return await ReplyAsync(channel, data, replyIntent);
             case Ops.AttachmentStart or Ops.AttachmentChunk or Ops.AttachmentDiscard when attachments is not null:
@@ -710,7 +719,7 @@ public sealed class SessionService
 
     // untraced: whether the local caller is one the host could not trace to a person (CallerKind.Other). Its answer goes under a sender
     // that says so (AnswerService.Untraced), which an approval to a headless session refuses; anything else it may answer as before.
-    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null)
+    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null, Func<bool>? byPerson = null)
     {
         // A request without an id, question or request UUID fails as a request; anything
         // that can be read gets an outcome.
@@ -718,6 +727,8 @@ public sealed class SessionService
         var request = data.Deserialize<AnswerRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.answer needs an id, a question and a request");
         var (watch, progress) = Watch(request.Progress);
         if (answers is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take answers; answer at the machine"); }
+        var withFiles = request.Attachments is { Count: > 0 };
+        if (withFiles && answerFiles is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take files with an answer; send them with a reply"); }
         Action<AnswerOutcome>? Prepare(Guid operation, Session session, Question question)
         {
             if (AnswerGate(session, question, operation, "person-client") is not { } gate) { return null; }
@@ -735,9 +746,29 @@ public sealed class SessionService
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
+        if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
+        {
+            if (withFiles) { return new AnswerResult(AnswerOutcome.Refused, AnswerFiles.NoText); }
+            if (channel is SecureChannel && byPerson?.Invoke() != true) { return new AnswerResult(AnswerOutcome.Refused, "a Claude permission prompt is answered only by a person"); }
+            var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
+            var asked = source.Get(request.Id);
+            // G5 as every typed answer takes it: the machine read-only as it is now (ServeReadOnly), again just before the verdict.
+            string? readOnlyNow() => ReadOnlyNow is { } now ? now() : ReadOnly?.Invoke() ?? G5?.Active();
+            // Under the answerer's request memory (#9077 review): a resend, listed still or not, or after a restart, is given its request's
+            // outcome, a refusal included; a request that is not a canonical UUID is refused, never given one made up here.
+            var held = await answers.HeldAsync(request, channel.PeerId, key => HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed, readOnlyNow,
+                audit is null || asked is null ? null : question => Prepare(key, asked, question), () => source.Get(request.Id)?.Question, source.GetUnbudgeted(request.Id)?.Question), watch);
+            if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
+            return held;
+        }
         var sender = untraced?.Invoke() == true ? AnswerService.Untraced(channel.PeerId) : channel.PeerId;
-        var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: sender)
-            : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: sender);
+        Task<AnswerResult> Answer(AnswerRequest r) => audit is null ? answers.AnswerAsync(r, watch: watch, confirmed: confirmed, sender: sender)
+            : answers.AnswerAuditedAsync(r, Prepare, watch: watch, confirmed: confirmed, sender: sender);
+        var listedNow = withFiles ? source.Get(request.Id)?.Question : null;
+        // Files are checked against the whole question a digest names, not the listing's cut one, as AnswerService checks the answer.
+        var wholeAsked = listedNow is null ? null : AnswerFiles.Whole(listedNow, source.GetUnbudgeted(request.Id)?.Question, request.Whole);
+        if (listedNow is not null && wholeAsked is null) { return new AnswerResult(AnswerOutcome.Refused, AnswerService.WholeChanged); }
+        var result = withFiles ? await answerFiles!.SendAsync(channel.PeerId, request, wholeAsked, Answer) : await Answer(request);
         // Typed from this device: it needs no notification that the question was answered.
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
@@ -745,6 +776,45 @@ public sealed class SessionService
             TakeBack(takeBack, answer: true);
         }
         return progress ? result with { Timings = watch.Timings } : result;
+    }
+
+    // An answer to a Claude permission prompt the host holds (#1003 C1): only to the one listed for that session now, checked as any
+    // approval is (Answers.Check, and #803's confirmation for Approve of an escaped one), then given to the broker, which takes it only
+    // from a person through the relay, for the text that person was shown, once. Nothing is typed.
+    internal static AnswerResult HeldAnswer(ClaudeApprovalBroker broker, (string Session, string Request, string Digest, HeldApproval Listing) listed,
+        Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed,
+        Func<string?>? readOnly = null, Func<Question, Action<AnswerOutcome>?>? prepare = null, Func<Question?>? now = null, Question? whole = null)
+    {
+        if (!string.Equals(listed.Session, request.Id, StringComparison.OrdinalIgnoreCase) || asked is not { Kind: QuestionKind.Approval } question || question.Id != listed.Listing.Id)
+        {
+            return new(AnswerOutcome.Stale, "the session is no longer asking that question");
+        }
+        if (Answers.Check(question, request) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
+        // A whole digest is checked as AnswerService.Whole checks it: one naming any other question than the whole one held now settles nothing.
+        if (request.Whole is { } digest && (whole is not { Truncated: not true } all || all.Id != question.Id || QuestionProtocol.Digest(all) != digest)) { return new(AnswerOutcome.Refused, AnswerService.WholeChanged); }
+        if (AnswerService.EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return new(AnswerOutcome.Refused, unconfirmed); }
+        // Read-only or agent-ha-bridge active: refused, and the prompt stays held with no verdict, as a typed answer types nothing.
+        if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }
+        Action<AnswerOutcome>? terminal = null;
+        if (prepare is not null && (terminal = prepare(question)) is null) { return new(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
+        // The session's question re-read too, now the intent is written: one that took the prompt's place leaves it stale.
+        var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff)
+            : now is not null && now()?.Id != question.Id ? new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question") : Settle();
+        terminal?.Invoke(result.Outcome);
+        return result;
+
+        AnswerResult Settle()
+        {
+            var verdict = request.Fields is { } fields && fields.TryGetValue("decision", out var d) && d.ValueKind == JsonValueKind.String && d.GetString() == "approve" ? "allow" : "deny";
+            return broker.Resolve(principal, listed.Session, listed.Request, listed.Digest, verdict, listed.Listing.Id) switch
+            {
+                ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
+                ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, "a Claude permission prompt is answered only from a person's phone, browser or Windows app through the relay, or at the machine"),
+                ClaudeApprovalBroker.Result.Shown => new(AnswerOutcome.Stale, AnswerService.Changed),
+                ClaudeApprovalBroker.Result.Truncated => new(AnswerOutcome.Refused, "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"),
+                _ => new(AnswerOutcome.Stale, "the session is no longer asking that question"),
+            };
+        }
     }
 
     internal static GateAuditMetadata? AnswerGate(Session session, Question question, Guid operation, string actor)
@@ -821,6 +891,8 @@ public sealed class SessionService
     {
         public string Said = "";
         public Func<HelloResult, HelloResult>? Shape;
+        // Its hello, as last shaped for it, offered launch: only then is it told launch.options changed (#7698 S2).
+        public bool Launch;
     }
 
     // Only what a client acts on; machine.sessions changes all the time and is not a change here.
@@ -837,16 +909,22 @@ public sealed class SessionService
     {
         var watch = helloWatches.GetOrAdd(channel, c =>
         {
-            _ = c.Closed.ContinueWith(closed => helloWatches.TryRemove(c, out _), TaskScheduler.Default);
+            _ = c.Closed.ContinueWith(closed => { helloWatches.TryRemove(c, out _); Watchers(); }, TaskScheduler.Default);
             return new HelloWatch();
         });
+        Watchers();
         lock (watch)
         {
             watch.Said = Said(hello.Machine.ReadOnly, hello.Machine.Restore, hello.Machine.DiagnosticsReason, hello.Capabilities, hello.Machine.FleetFlags);
             watch.Shape = shape;
+            watch.Launch = hello.Capabilities.Contains(LaunchProtocol.Capability);
         }
         lock (helloGate) { helloTimer ??= Time.CreateTimer(_ => CheckHellos(), null, HelloCheck, HelloCheck); }
     }
+
+    // #7698 S2b: the launcher rechecks launch.options only while a channel watches. Told under a lock after each change, so the last word is the count then.
+    readonly Lock watchersGate = new();
+    void Watchers() { lock (watchersGate) { launcher?.Watched(helloWatches.Count); } }
 
     void CheckHellos()
     {
@@ -863,6 +941,7 @@ public sealed class SessionService
                 if (channel.Closed.IsCompleted)
                 {
                     helloWatches.TryRemove(channel, out _);
+                    Watchers();
                     continue;
                 }
                 // Not open yet: a hello answered in an IK handshake (#603) watches the channel a
@@ -878,6 +957,7 @@ public sealed class SessionService
                 var offered = Offered(channel);
                 var diagnosticsReason = DiagnosticsReason(offered);
                 string said;
+                IReadOnlyList<string> capabilities = offered;
                 if (shape is null) { said = Said(readOnly, restore, diagnosticsReason, offered, flags); }
                 else
                 {
@@ -885,10 +965,12 @@ public sealed class SessionService
                     {
                         ReadOnly = readOnly, Restore = restore, DiagnosticsReason = diagnosticsReason, FleetFlags = flags,
                     }, offered));
+                    capabilities = shaped.Capabilities;
                     said = Said(shaped.Machine.ReadOnly, shaped.Machine.Restore, shaped.Machine.DiagnosticsReason, shaped.Capabilities, shaped.Machine.FleetFlags);
                 }
                 lock (watch)
                 {
+                    watch.Launch = capabilities.Contains(LaunchProtocol.Capability);
                     if (said == watch.Said) { continue; }
                     watch.Said = said;
                 }
@@ -914,6 +996,24 @@ public sealed class SessionService
     {
         try { await channel.SendEventAsync(Events.HelloChanged, new { }); }
         // The channel has gone: Closed removes its watch.
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
+    }
+
+    // #7698 S2: launch.options changed, told to each open channel whose hello offered launch. Announced in hello (LaunchProtocol.Notice)
+    // only once the launcher says so (#7698 S3); a client that does not look for it ignores it.
+    void TellOptions(int version)
+    {
+        foreach (var (channel, watch) in helloWatches)
+        {
+            bool launch;
+            lock (watch) { launch = watch.Launch; }
+            if (launch && channel.IsOpen && !channel.Closed.IsCompleted) { _ = TellOptionsAsync(channel, version); }
+        }
+    }
+
+    static async Task TellOptionsAsync(IProtocolChannel channel, int version)
+    {
+        try { await channel.SendEventAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = version }); }
         catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
     }
 
@@ -956,6 +1056,7 @@ public sealed class SessionService
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
         if (offered.Contains(Capabilities.SessionsAnswer) || offered.Contains(Capabilities.SessionsReply)) { offered.Add(Capabilities.SessionsProgress); }
         if (attachments is not null && replies?.TakesAttachments == true) { offered.Add(Capabilities.SessionsAttach); }
+        if (attachments is not null && offered.Contains(Capabilities.SessionsAnswer)) { offered.Add(Capabilities.SessionsAnswerAttach); }
         // Large files come through the blob store of the relay this channel came through; an app on
         // this machine has no use for it, and sends them in chunks over its own pipe instead.
         if (attachments is not null && replies?.TakesAttachments == true && channel is SecureChannel && attachments.BlobBytes > 0) { offered.Add(Capabilities.SessionsAttachBlob); }
@@ -970,6 +1071,7 @@ public sealed class SessionService
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }
         if (usage?.Shares == true) { offered.Add(UsageProtocol.SharedCapability); }
         if (launcher?.Available == true) { offered.Add(LaunchProtocol.Capability); }
+        if (launcher is { Available: true, Notices: true }) { offered.Add(LaunchProtocol.Notice); }
         if (TrustAnswers?.Available == true && channel is SecureChannel) { offered.Add(TrustProtocol.Capability); }
         if (answers?.Available == true && channel is SecureChannel peer && EscapedApprovals?.Offers(peer.PeerId) == true) { offered.Add(EscapedApproval.Capability); }
         if (replies is not null && channel is SecureChannel clearer && ReplyClear?.Offers(clearer.PeerId) == true) { offered.Add(AgentBridge.Protocol.ReplyClear.Capability); }
@@ -1084,11 +1186,36 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         {
             return new LaunchResult(LaunchOutcome.Refused, $"a session from another machine is brought in through the relay, from {Product.Name}");
         }
+        // #1008: a Bypass Permissions yes is a person's, from their own device through the relay; never this machine's pipe.
+        // A resend of a launch already admitted is answered by its remembered outcome once its yes has expired (#9086 review), and only
+        // then: a yes refused for anything but its age, or a request this device did not send word for word, is refused as ever. Nothing
+        // starts again for it, and BypassBy stays unset, so a launch not remembered after all keeps Claude's warning.
+        if (request.Bypass is { } bypass)
+        {
+            var refusal = channel is not SecureChannel || TrustAnswers is null ? "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"
+                : TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request);
+            Guid.TryParseExact(request.Request, "D", out var key);
+            var binding = key != Guid.Empty ? LaunchService.RequestBinding(request) : "";
+            var remembered = refusal is not null && channel is SecureChannel && TrustAnswers is not null && key != Guid.Empty
+                && bypassAdmitted.TryGetValue(key, out var admitted) && admitted == (channel.PeerId, binding)
+                && launcher!.RemembersLaunch(key) && TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request, allowExpired: true) is null;
+            if (refusal is not null && !remembered) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
+            if (refusal is null)
+            {
+                foreach (var gone in bypassAdmitted.Keys.Where(k => !launcher!.RemembersLaunch(k)).ToList()) { bypassAdmitted.TryRemove(gone, out _); }
+                if (key != Guid.Empty) { bypassAdmitted.TryAdd(key, (channel.PeerId, binding)); }
+                request = request with { BypassBy = channel.PeerId };
+            }
+        }
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
                 ingress ?? new("local", "person-client", "person:local", audit.ControlWriterRun));
         return result.Trust is null ? result : result with { Trust = ForPeer(channel, result.Trust) };
     }
+
+    // #9086 review: each launch a Bypass yes was taken for, by its request UUID: the device that sent it and the request word for word
+    // (LaunchService.RequestBinding). Kept while the launcher remembers the launch, so only that device's exact resend is answered.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Peer, string Binding)> bypassAdmitted = new();
 
     // A folder-trust question as this caller may answer it: the machine says whether it can be
     // answered at all, and this says whether by this device. Only a device a person approved at

@@ -28,7 +28,7 @@ public static class ConfigCommands
     static readonly string[] Keys =
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
-        "sessions.restoreOnStart", "fleet.share", "load.enabled",
+        "sessions.restoreOnStart", "fleet.share", "fleet.machineRole", "load.enabled",
         "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.forms", "agents.headless.cancelStuckTurns", "agents.roster.shareMetadata",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",

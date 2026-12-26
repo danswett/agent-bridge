@@ -18,6 +18,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     static readonly TimeSpan TranscriptSearchCache = TimeSpan.FromSeconds(30);
     static readonly TimeSpan WakeDebounce = TimeSpan.FromMilliseconds(50);
     static readonly TimeSpan IdleRecovery = TimeSpan.FromSeconds(15);
+    // #7705 (B9): settled discovery backs off from IdleRecovery to this; it bounds how late a session whose file event is lost is found.
+    static readonly TimeSpan SettledCap = TimeSpan.FromMinutes(1);
     static readonly TimeSpan ActiveAfterEvent = TimeSpan.FromSeconds(30);
 
     readonly SessionSourceOptions _options;
@@ -57,6 +59,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     volatile bool _discoverRequested;
     // Monotonic discovery and activity timestamps, under _gate.
     long? _lastDiscovery;
+    TimeSpan _settledWait = IdleRecovery;
     long? _lastActivity;
     // Under _gate.
     DiscoveryHeld? _held;
@@ -77,6 +80,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // process may be the session of (#3644). Null where nothing launches (a read-only command).
     public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
+    // #9142: the Claude launches this host is still following, whose process (and its direct Claude children) holds nothing until
+    // its session lists or the launch stops being followed.
+    public Func<IReadOnlyList<PendingClaudeLaunch>>? PendingClaudeLaunches { get; set; }
     // #8665: the sessions headless keepers named, by the pid of the `copilot --acp` runtime running under each keeper. ACP session/load (a
     // resume) takes no lock and the runtime's command line names no session, so this is the only link from that runtime to its session.
     public Func<IReadOnlyList<AgentProcess>, IReadOnlyDictionary<int, string>>? HeadlessSessions { get; set; }
@@ -445,6 +451,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         try
         {
             var before = DiscoveryDelay();
+            // #7705 E1: an explicit refresh is a wake, so the settled wait starts again at 15 s.
+            lock (_gate) { _settledWait = IdleRecovery; }
             Pass(discover: true);
             if (_loop is not null && DiscoveryDelay() < before) { Wake(activity: false); }
         }
@@ -501,11 +509,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     TimeSpan DiscoveryDelay(long now)
     {
         if (_lastDiscovery is not { } last) { return TimeSpan.Zero; }
-        var active = _held is not null || _entries.Values.Any(e => !Settled(e)) ||
-            (_lastActivity is { } activity && _time.GetElapsedTime(activity, now) < ActiveAfterEvent);
-        var remaining = (active ? _options.PollInterval : IdleRecovery) - _time.GetElapsedTime(last, now);
+        var active = Active(now);
+        if (active) { _settledWait = IdleRecovery; }
+        var remaining = (active ? _options.PollInterval : _settledWait) - _time.GetElapsedTime(last, now);
         return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
     }
+
+    // Under _gate. A hold, a session not settled (SL's ending rows among them), or a file event within ActiveAfterEvent.
+    bool Active(long now) => _held is not null || _entries.Values.Any(e => !Settled(e)) ||
+        (_lastActivity is { } activity && _time.GetElapsedTime(activity, now) < ActiveAfterEvent);
 
     // Under _gate. A session nothing changes without a file event or its process's exit, both of
     // which wake the loop: one working (Not responding comes from the clock) or with background
@@ -557,8 +569,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             var now = _time.GetTimestamp();
             if (woke) { _lastActivity = now; }
-            var due = _discoverRequested || DiscoveryDelay(now) == TimeSpan.Zero;
+            var requested = _discoverRequested;
+            var due = requested || DiscoveryDelay(now) == TimeSpan.Zero;
             _discoverRequested = false;
+            // #7705: a settled pass nothing asked for doubles the next settled wait, up to SettledCap; any wake starts it again.
+            if (woke || requested) { _settledWait = IdleRecovery; }
+            else if (due && !Active(now)) { _settledWait = _settledWait * 2 < SettledCap ? _settledWait * 2 : SettledCap; }
             if (due) { _lastDiscovery = now; }
             return due;
         }
@@ -876,6 +892,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         accounted.UnionWith(observed.SearchHelpers);
         // #9142: and a helper a session's own Claude process started directly (Claude Code's `rg --ant-search-server`), unless it is a session itself.
         accounted.UnionWith(observed.ClaudeChildOf.Where(c => pids.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
+        // #9142: a Claude this host launched holds nothing while the launch is followed (pid and start, before Until, its session not yet
+        // listed), nor do its direct Claude children; read after observing, as Copilot's. An expired or unknown launch claims nothing.
+        if (agent == AgentKind.Claude && PendingClaudeLaunches?.Invoke() is { Count: > 0 } starting)
+        {
+            var now = _time.GetUtcNow();
+            var launched = observed.Processes.Where(p => p.StartedAt is { } born && starting.Any(l => l.ProcessId == p.Id && l.StartedAt == born
+                && now < l.Until && !sessions.Any(s => s.Id == l.SessionId))).Select(p => p.Id).ToHashSet();
+            accounted.UnionWith(launched);
+            accounted.UnionWith(observed.ClaudeChildOf.Where(c => launched.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
+        }
         // The host's own usage probe is nobody's session (#200), and nor is the `claude auth status`
         // it asks before one, though only when this host started it: a person's own run of it holds
         // as any Claude process does.
@@ -1823,11 +1849,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             watcher.Created += OnFileEvent;
             watcher.Deleted += OnFileEvent;
             watcher.Renamed += OnFileEvent;
-            watcher.Error += (_, _) => { _discoverRequested = true; Wake(activity: true); };
+            watcher.Error += OnWatcherError;
             watcher.EnableRaisingEvents = true;
             lock (_gate) { _watchers.Add(watcher); }
         }
         catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+    }
+
+    // A lost event (buffer overflow) asks for discovery at once, which also resets the settled backoff.
+    void OnWatcherError(object sender, ErrorEventArgs e)
+    {
+        _discoverRequested = true;
+        Wake(activity: true);
     }
 
     void OnFileEvent(object sender, FileSystemEventArgs e)

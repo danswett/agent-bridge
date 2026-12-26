@@ -187,6 +187,38 @@ public sealed partial class InboxStoreTests
         Assert.Equal(n / 3 * InboxStore.MaxRevisions, s.Outbox(0).Count);
     }
 
+    // #6696: the store's disk is bounded and flat. It writes only the db, its WAL and SHM, each within its cap, and no audit export or
+    // GC/migration scratch file (§4 caps those at 8 and 32 MiB; the store has neither). A second identical cycle reuses the first's pages.
+    [Fact]
+    public void Repeated_fill_and_collect_cycles_leave_only_the_db_wal_and_shm_within_their_caps_and_do_not_grow()
+    {
+        var sizes = new List<long>();
+        for (var cycle = 0; cycle < 2; cycle++)
+        {
+            using (var s = Open())
+            {
+                var ops = Enumerable.Range(1, 4 * InboxStore.GcBatch).Select(i => E(cycle * 10_000 + i, session: $"s{i % 4}"))
+                    .Select(e => Envelope.Create(e.Fields with { CorrelationId = new string('c', 512) }, e.Origin)).ToList();
+                Assert.All(ops, e => Assert.Equal("ok", R(s, e)));
+                foreach (var e in ops)
+                {
+                    Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+                    Assert.True(s.AckOutcome(e.Fields.OperationId, e.Fingerprint, 2));
+                }
+                now += InboxStore.Retention;
+                Assert.Equal(ops.Count, s.Collect());
+                var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories);
+                Assert.True(files.All(f => Path.GetFileName(f) is "inbox.db" or "inbox.db-wal" or "inbox.db-shm"), string.Join(", ", files));
+                long Size(string suffix) => files.Where(f => f.EndsWith("inbox.db" + suffix, StringComparison.Ordinal)).Sum(f => new FileInfo(f).Length);
+                Assert.True(Size("") <= StoreLimits.Default.Db && Size("-wal") <= StoreLimits.Default.Wal && Size("-shm") <= StoreLimits.Default.Shm,
+                    $"db={Size("")} wal={Size("-wal")} shm={Size("-shm")}");
+                s.Pragma("wal_checkpoint(TRUNCATE)");
+                sizes.Add(new FileInfo(Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()).Length);
+            }
+        }
+        Assert.True(sizes[1] <= sizes[0], string.Join(" -> ", sizes));
+    }
+
     // #8568: a settled row is charged at its real size. Worst-case strings and twelve longest-reason revisions price within the short names of
     // MetaPerOp; a short settled message prices far under it; a live one keeps the worst case.
     [Fact]

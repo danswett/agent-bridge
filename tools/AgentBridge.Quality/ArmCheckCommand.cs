@@ -13,16 +13,27 @@ sealed class AutoArmConfig
     /// Each receipt context's model prefix: a receipt is clean only when its description starts with
     /// it, then the model's version, then CLEAN and FULL (any ':' or ',' between), and any sha it names
     /// is the head; or CLEAN and DELTA after a CLEAN FULL on an earlier commit (see the three-argument Clean).
-    /// Carry, remerge, partial or qualified reads, Opus and Copilot never count.
+    /// Carry, remerge, partial or qualified reads and Copilot never count; claude- admits only Sonnet and Opus (see Allowed).
     /// </summary>
     public Dictionary<string, string> ReceiptPrefixes { get; set; } = new(StringComparer.Ordinal)
     {
         ["independent-review"] = "gpt-",
-        ["independent-review-2"] = "claude-sonnet-",
+        ["independent-review-2"] = "claude-",
     };
 
     // Quality's ruling: the context carries the family. The config may restate these, never change them.
-    static readonly string[] Families = ["gpt-", "claude-sonnet-"];
+    static readonly string[] Families = ["gpt-", "claude-"];
+
+    // Owner decision: a positive allowlist per family, so Haiku or any other claude- model never counts.
+    static readonly Dictionary<string, string[]> Allowed = new(StringComparer.Ordinal)
+    {
+        ["gpt-"] = ["gpt-"],
+        ["claude-"] = ["claude-sonnet-", "claude-opus-"],
+    };
+
+    /// <summary>Whether <paramref name="model"/> is an allowed reader for <paramref name="context"/>: an allowed prefix, then a version.</summary>
+    public bool AllowedModel(string context, string model) =>
+        ReceiptPrefixes.TryGetValue(context, out var prefix) && Allowed[prefix].Any(a => model.Length > a.Length && model.StartsWith(a, StringComparison.Ordinal));
 
     public void Validate(MergeRuleConfig config)
     {
@@ -34,13 +45,13 @@ sealed class AutoArmConfig
     }
 
     // Words that make a read less than a FULL read of the head, or not clean at all.
-    static readonly Regex Qualified = new(@"\b(NOT\s+CLEAN|opus|DELTA|REMERGE|CARRY|qualified|own|UNKNOWN|PARTIAL|excluded|permitted)\b",
+    static readonly Regex Qualified = new(@"\b(NOT\s+CLEAN|haiku|DELTA|REMERGE|CARRY|qualified|own|UNKNOWN|PARTIAL|excluded|permitted)\b",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     static readonly Regex Sha = new(@"\b[0-9a-f]{7,40}\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // The receipt command's own carry across a plain merge of main (pipeline-rules row 147) names the old head.
-    static readonly Regex Carried = new(@"\s*\(carried from [0-9a-f]{7,40}\)\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    static readonly Regex Carried = new(@"(?:\s*\(carried from [0-9a-f]{7,40}\))+\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // A status sits on the head commit, so a receipt that names no sha is about the head; one that names a sha must name the head.
     public bool Clean(StatusFact? receipt, string head) => Read(receipt, head, "FULL");
@@ -77,6 +88,9 @@ sealed class AutoArmConfig
 
     bool Read(StatusFact? receipt, string sha, string tier) => Read(receipt, sha, tier, out _);
 
+    /// <summary>Whether a receipt parses as a clean DELTA read of <paramref name="head"/>, and the OLD its range names (post-receipt's round trip).</summary>
+    public bool DeltaRead(StatusFact receipt, string head, out string? from) => Read(receipt, head, "DELTA", out from);
+
     // A DELTA receipt is scanned whole for "..", before any other parsing: it may hold one OLD..HEAD after the tier (two 7-40
     // hex shas joined by exactly two dots, standing alone, its end the head) and one "..." closing a sha at its end, as on #9835
     // ("exact head 1cde19f0fde1..."). Any other ".." anywhere (model token, tier, between tokens, trailing) fails it.
@@ -100,7 +114,7 @@ sealed class AutoArmConfig
         }
         var words = tier == "DELTA" ? @"(?:CLEAN[:,]?\s+(?<tier>DELTA)|(?<tier>DELTA)[:,]?\s+CLEAN)" : @"CLEAN[:,]?\s+(?<tier>" + tier + ")";
         if (receipt is not { State: "success", Description: { } text } || !ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
-            || Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+" + words + @"\b(?<rest>.*)\z",
+            || Regex.Match(text, @"\A(?:" + string.Join("|", Allowed[prefix].Select(Regex.Escape)) + @")[\w.\-]+[:,]?\s+" + words + @"\b(?<rest>.*)\z",
                 RegexOptions.CultureInvariant | RegexOptions.Singleline) is not { Success: true } match
             || Qualified.IsMatch(text.Remove(match.Groups["tier"].Index, match.Groups["tier"].Length)))
             return false;
