@@ -145,6 +145,6 @@ public sealed class CiClusterMainTests
         Assert.Equal(("UNKNOWN", (long?)900), (findings[0].Class, findings[0].MainRun));
         Assert.Equal(["main run 900 coverage-windows-latest-2 not read"], s.Incomplete);
         Assert.Contains("NotPublished", Assert.Single(s.Warnings), StringComparison.Ordinal);
-        Assert.Null(CiClusterMain.Withheld(CiClusterTrxTests.Zip(("T.X", "Passed"))));
+        Assert.Equal("Passed", CiClusterTrx.Outcomes(CiClusterTrxTests.Zip(("T.X", "Passed")), new(0), withheld: true)["T.X"]);
     }
 }

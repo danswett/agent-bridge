@@ -1,6 +1,4 @@
-using System.IO.Compression;
 using System.Text.Json;
-using System.Xml;
 
 namespace AgentBridge.Quality;
 
@@ -70,7 +68,7 @@ static class CiClusterMain
         var green = new HashSet<string>(StringComparer.Ordinal);
         bool Take(string name)
         {
-            if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true, refuse: Withheld) is not { } outcomes) return complete = false;
+            if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true, withheld: true) is not { } outcomes) return complete = false;
             // A failure in a shard whose job still succeeded was retried to a pass there, even when another job turned the run red.
             var retried = green.Contains(name[(name.StartsWith("coverage-", StringComparison.Ordinal) ? "coverage-".Length : "test-hang-".Length)..]);
             foreach (var g in open)
@@ -95,26 +93,6 @@ static class CiClusterMain
             foreach (var g in open)
                 if (result.GetValueOrDefault(g.Test) is not "Retried") result[g.Test] = "Incomplete";
         return result;
-    }
-
-    /// <summary>
-    /// Why a main run's artifact can't be evidence, or null: stage-ci-diagnostics withheld a TRX it refused to publish and
-    /// left a <c>not-published-N.trx</c> entry holding <c>&lt;NotPublished /&gt;</c> in its place, so a result (a first
-    /// attempt that failed before a passing retry, say) is missing. A refused artifact makes the run incomplete: UNKNOWN.
-    /// </summary>
-    internal static string? Withheld(byte[] zip)
-    {
-        using var archive = new ZipArchive(new MemoryStream(zip, writable: false), ZipArchiveMode.Read);
-        if (archive.Entries.Count > CiClusterTrx.MaxEntries) return null; // CiClusterTrx refuses it anyway
-        var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 1 << 20 };
-        foreach (var entry in archive.Entries.Where(e => e.FullName.EndsWith(".trx", StringComparison.OrdinalIgnoreCase)))
-        {
-            if (Path.GetFileName(entry.FullName).StartsWith("not-published-", StringComparison.OrdinalIgnoreCase)) return $"it holds {entry.FullName}, a TRX withheld as NotPublished";
-            using var reader = XmlReader.Create(entry.Open(), settings);
-            try { if (reader.MoveToContent() == XmlNodeType.Element && reader.LocalName == "NotPublished") return $"{entry.FullName} is a NotPublished marker"; }
-            catch (XmlException) { } // not a marker; parsing it is CiClusterTrx's job
-        }
-        return null;
     }
 
     /// <summary>

@@ -178,14 +178,14 @@ public sealed class CiClusterPrsTests
     }
 
     [Fact]
-    public void A_downloaded_zip_the_caller_refuses_is_warned_about_and_unread()
+    public void A_withheld_zip_is_warned_about_and_unread_when_the_caller_asks()
     {
         var f = new CiClusterFixture();
-        f.Zips[$"repos/{Repo}/actions/artifacts/7/zip"] = CiClusterTrxTests.Zip(("T.X", "Passed"));
+        f.Zips[$"repos/{Repo}/actions/artifacts/7/zip"] = CiClusterTrxTests.ZipOf(a => CiClusterTrxTests.Write(a, "trx/m.trx", "<NotPublished />"));
         var s = f.Session();
-        Assert.Null(s.Read(new(7, 1000), "main run 1 coverage-x-1", main: true, refuse: zip => zip.Length > 0 ? "it holds a marker" : null));
-        Assert.Equal(["main run 1 coverage-x-1 not read (it holds a marker)."], s.Warnings);
+        Assert.Null(s.Read(new(7, 1000), "main run 1 coverage-x-1", main: true, withheld: true));
+        Assert.Equal(["main run 1 coverage-x-1 not read (trx/m.trx is a NotPublished marker)."], s.Warnings);
         Assert.Equal(["main run 1 coverage-x-1 not read"], s.Incomplete);
-        Assert.Equal("Passed", s.Read(new(7, 1000), "again", main: true)!["T.X"]);
+        Assert.Empty(s.Read(new(7, 1000), "again", main: true)!);
     }
 }
