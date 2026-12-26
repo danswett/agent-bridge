@@ -421,7 +421,7 @@ public sealed partial class SessionCardViewModel : Observable
     // Whether a quit would lose anything typed on this card (#7004): its reply or answer, a reply
     // parked while the host took none, words kept from a question that went, or an unsaved fleet label.
     public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true
-        || fleetName?.HasDraft == true;
+        || heldDraft?.HasDraft == true || fleetName?.HasDraft == true;
     public void DismissOrphan() { OrphanText = null; OrphanNote = null; }
 
     // What became of an answer whose question has gone from the card.
@@ -683,6 +683,9 @@ public sealed partial class SessionCardViewModel : Observable
         });
     }
 
+    static string Joined(string? first, string second) =>
+        string.IsNullOrEmpty(first) ? second : second.Length == 0 || second == first ? first : $"{first}\n{second}";
+
     static string Kb(long bytes) => ((bytes + 1023) / 1024).ToString("N0", System.Globalization.CultureInfo.InvariantCulture) + " KB";
 
     void Sync()
@@ -717,6 +720,9 @@ public sealed partial class SessionCardViewModel : Observable
             if (q is not null && q.Id == question.Id) { rebuilt = question; carried = draft; }
             else
             {
+                // Words typed into a whole question held across a reconnect go with it (#9122 review).
+                draft = Joined(heldDraft?.UnsentText(), draft);
+                heldDraft = null;
                 if (draft.Length > 0)
                 {
                     OrphanText = draft;
@@ -736,15 +742,19 @@ public sealed partial class SessionCardViewModel : Observable
             // back saying something else takes nothing chosen for what it said: an option kept by its
             // value could now be "Delete files" where it was "Keep files". What was typed stays on the
             // card instead, and an answer that failed to go is not sent again (Reworded).
-            if (rebuilt is null || reworded) { heldDraft = null; }
-            else
+            // A held whole draft is taken only by the whole question it was typed for: one that came back
+            // saying something else (its options relabelled behind an unchanged listing) is treated as
+            // reworded, and its typed words are kept on the card (#9122 review).
+            var heldChanged = digest is not null && heldDraft is not null && !QuestionViewModel.SaysTheSame(heldDraft.Question, q);
+            if (rebuilt is null || reworded || heldChanged) { carried = Joined(heldDraft?.UnsentText(), reworded ? carried : ""); heldDraft = null; }
+            if (rebuilt is not null && !reworded)
             {
                 if (digest is not null && heldDraft is not null) { next.TakeDraft(heldDraft); heldDraft = null; }
                 // Taken after the held one: what was typed since the drop is the latest.
                 next.TakeDraft(rebuilt);
                 if (digest is null && rebuilt.Whole is not null) { heldDraft = rebuilt; }
             }
-            if (reworded)
+            if (reworded || heldChanged)
             {
                 next.Reworded();
                 if (carried.Length > 0)

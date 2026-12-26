@@ -2991,6 +2991,73 @@ public sealed class CardTests : IAsyncLifetime
         finally { card.Detach(); }
     }
 
+    // #9122: while the whole is refetched, the words live only in the held draft: the card still has a draft,
+    // and a replacement question keeps them as orphan text rather than dropping them.
+    [Fact]
+    public async Task A_held_whole_draft_counts_as_a_draft_and_survives_the_question_changing_during_the_refetch()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var whole = Make.Form(new Field { Name = "why", Type = FieldType.Text, Title = "Why?" });
+        var asks = 0;
+        host.On(QuestionProtocol.Op, _ => ++asks == 1 ? new QuestionResult { Question = whole, Digest = "abc" } : throw new InvalidOperationException("refused: not now"));
+        var listed = Make.Form() with { Truncated = true };
+        var card = new SessionCardViewModel(Make.Session(question: listed), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            card.Question!.Fields[0].Text = "because";
+            var before = c.ConnectionNumber;
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: listed));
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2, "the refetch");
+            Assert.True(card.HasDraft);
+
+            card.Update(Make.Session(question: Make.Choice() with { Id = "other" }));
+            Assert.Contains("because", card.OrphanText);
+            Assert.True(card.HasDraft);
+        }
+        finally { card.Detach(); }
+    }
+
+    // #9122: the whole comes back after a reconnect relabelled ("Keep files" now "Delete files"): the held choice is
+    // not carried into it by value; the typed words are kept as orphan text.
+    [Fact]
+    public async Task A_held_whole_draft_is_not_carried_into_a_whole_that_came_back_saying_something_else()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        AgentBridge.Protocol.Question Whole2(string keep) => Make.Form(
+            new Field { Name = "files", Type = FieldType.Choice, Title = "Files?", Options = [new Option("a", keep), new Option("b", "Ask me")] },
+            new Field { Name = "why", Type = FieldType.Text, Title = "Why?" });
+        var asks = 0;
+        host.On(QuestionProtocol.Op, _ => ++asks == 1 ? new QuestionResult { Question = Whole2("Keep files"), Digest = "abc" } : new QuestionResult { Question = Whole2("Delete files"), Digest = "def" });
+        var listed = Make.Form() with { Truncated = true };
+        var card = new SessionCardViewModel(Make.Session(question: listed), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            card.Question!.Fields[0].Options[0].IsSelected = true;
+            card.Question.Fields[1].Text = "because";
+            var before = c.ConnectionNumber;
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: listed));
+            await Wait.UntilAsync(() => card.Question is { } q && q.Fields.Count == 2 && q.Fields[0].Options[0].Label == "Delete files", "the relabelled whole");
+            Assert.False(card.Question!.Fields[0].Options[0].IsSelected);
+            Assert.Equal("", card.Question.Fields[1].Text);
+            Assert.Contains("because", card.OrphanText);
+        }
+        finally { card.Detach(); }
+    }
+
     // A whole question is read as a session's is (Received): one it can't read is never shown.
     [Fact]
     public async Task A_malformed_whole_question_is_dropped_and_the_cut_one_stays()
