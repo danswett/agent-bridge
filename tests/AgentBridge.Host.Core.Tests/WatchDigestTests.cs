@@ -10,6 +10,17 @@ public class WatchDigestTests
     [Fact]
     public void Nothing_to_say_is_no_digest() => Assert.Null(WatchDigest.Compose([], Label));
 
+    // #6579 (S5c): host notices ride the same digest after the session part; they are neither counted as sessions nor listed as names.
+    [Fact]
+    public void Host_notices_follow_the_sessions_and_are_not_counted_as_sessions()
+    {
+        var host = N(WatchRule.Host, "") with { Text = "Host CPU high.", Final = true };
+        var all = Enumerable.Range(0, 11).Select(i => N(WatchRule.Prompt, i.ToString("00"))).Append(host).ToList();
+        var d = WatchDigest.Compose(all, Label)!.Value;
+        Assert.Equal("11 sessions need you", d.Title);
+        Assert.Equal("11 waiting at a prompt: n-00, n-01, n-02, n-03, n-04, n-05, n-06, n-07, n-08, n-09 and 1 more. Host CPU high.", d.Body);
+    }
+
     [Fact]
     public void A_single_prompt_names_the_session_and_says_what_it_is_doing()
     {

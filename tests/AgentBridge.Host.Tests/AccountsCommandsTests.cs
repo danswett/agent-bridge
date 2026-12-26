@@ -23,6 +23,8 @@ public sealed class AccountsCommandsTests : IDisposable
     Action? during;
     string? profileRoot;
     string profile = "default";
+    // Set: config.json's write throws this, as a locked or read-only file would, on every platform.
+    Exception? configWriteFails;
 
     public void Dispose() => Directory.Delete(folder, true);
 
@@ -31,8 +33,11 @@ public sealed class AccountsCommandsTests : IDisposable
         public readonly Dictionary<string, string> Saved = new(StringComparer.OrdinalIgnoreCase);
         public string? Read(string target) => Saved.GetValueOrDefault(target);
         public bool Exists(string target) => Saved.ContainsKey(target);
-        public void Write(string target, string value) => Saved[target] = value;
-        public bool Delete(string target) => Saved.Remove(target);
+        // Fail: every write after the first and every delete throw, as Credential Manager might mid-rollback.
+        public Exception? Fail;
+        int writes;
+        public void Write(string target, string value) { if (Fail is not null && ++writes > 1) { throw Fail; } Saved[target] = value; }
+        public bool Delete(string target) => Fail is null ? Saved.Remove(target) : throw Fail;
     }
 
     Task<int> Run(params string[] args) => Run(vault, args);
@@ -44,7 +49,7 @@ public sealed class AccountsCommandsTests : IDisposable
             during?.Invoke();
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
-        }, output, error, profileRoot, profile);
+        }, output, error, profileRoot, profile, (path, root, e) => configWriteFails is { } fail ? throw fail : ConfigCommands.Save(path, root, e));
 
     LaunchConfig Launch()
     {
@@ -91,9 +96,13 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Equal(2, await Run("set", "work", "--agent", "claude"));
         Assert.Equal(2, await Run("set", "../work", "--agent", "copilot"));
         Assert.Equal(2, await Run("set", "work", "--agent", "copilot", "--expected-login"));
+        Assert.Equal(2, await Run("set", "work", "--agent", "copilot", "--ntoe", "work account"));
+        Assert.Equal(2, await Run("set", "work", "--agent", "copilot", "--note", "a", "--note", "b"));
+        Assert.Equal(2, await Run("set", "work", "--agent", "copilot", "--agent", "agency"));
         Assert.Equal(1, await Run((ICredentialVault?)null, "set", "work", "--agent", "copilot"));
         Assert.Contains("Credential Manager", error.ToString());
 
+        Assert.Equal([("work", Value, (string?)"octo-work")], checks);
         Assert.Empty(vault.Saved);
         Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
         NoValueShown();
@@ -158,12 +167,30 @@ public sealed class AccountsCommandsTests : IDisposable
         var path = Path.Combine(folder, HostSettings.FileName);
         vault.Saved["AgentBridge/agent-token/work"] = "fake-older-pat";
         File.WriteAllText(path, "{}");
-        File.SetAttributes(path, FileAttributes.ReadOnly);
-        try { Assert.Equal(1, await Run("set", "work", "--agent", "copilot")); Assert.Equal(1, await Run("set", "fresh", "--agent", "copilot")); }
-        finally { File.SetAttributes(path, FileAttributes.Normal); }
+        configWriteFails = new UnauthorizedAccessException("config.json is read-only");
+        Assert.Equal(1, await Run("set", "work", "--agent", "copilot"));
+        Assert.Equal(1, await Run("set", "fresh", "--agent", "copilot"));
 
         Assert.Equal(["AgentBridge/agent-token/work"], vault.Saved.Keys);
         Assert.Equal("fake-older-pat", vault.Saved["AgentBridge/agent-token/work"]);
+    }
+
+    // Copilot review (#7202): a putback that itself fails is reported, not thrown, and never claims nothing changed.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_vault_putback_that_fails_after_config_json_could_not_be_written_says_what_Credential_Manager_now_holds(bool earlier)
+    {
+        var path = Path.Combine(folder, HostSettings.FileName);
+        if (earlier) { vault.Saved["AgentBridge/agent-token/work"] = "fake-older-pat"; }
+        vault.Fail = new System.ComponentModel.Win32Exception(5);
+        File.WriteAllText(path, "{}");
+        configWriteFails = new UnauthorizedAccessException("config.json is read-only");
+        Assert.Equal(1, await Run("set", "work", "--agent", "copilot"));
+
+        Assert.Contains("could not be put back", error.ToString());
+        Assert.DoesNotContain("nothing changed", error.ToString());
+        NoValueShown();
     }
 
     [Fact]
