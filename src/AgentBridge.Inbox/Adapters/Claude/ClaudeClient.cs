@@ -8,6 +8,8 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 
 // A control request answered with a subtype other than "success".
 public sealed class ClaudeException(string subtype) : Exception("claude:control-" + subtype) { public string Subtype => subtype; }
+// A write refused because the transport is down: nothing of it was written.
+public sealed class ClaudeClosedException() : IOException("claude transport closed");
 
 // `claude -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --session-id <ours>
 // --permission-prompt-tool stdio` over stdio: one JSON object per line each way. The wire is not documented; every shape here is from the
@@ -34,6 +36,9 @@ public sealed class ClaudeClient(IAcpLines lines)
     // nothing while it runs. Raised before the line's own event.
     public event Action<ClaudeActivity>? Activity;
     public event Action? Closed;
+    // A write whose caller had stopped waiting failed (#8377 review): nobody saw it fail, so it is raised here, once. The client is down.
+    public event Action? WriteFailed;
+    int writeFailed;
     public Task RunAsync() => Task.Run(async () =>
     {
         try
@@ -106,8 +111,10 @@ public sealed class ClaudeClient(IAcpLines lines)
         Names(Prop(await RequestAsync(new ClaudeInitialize("initialize", null), ClaudeJson.Default.ClaudeInitialize, ct), "capabilities"));
     // One user message under a uuid we choose; the runtime names that uuid in command_lifecycle and in the turn's result. Priority is
     // "next" (read at the next tool boundary of an open turn), "later" (waits for the turn's end) or absent.
-    public Task SendUserAsync(string uuid, string sessionId, string text, string? priority, CancellationToken ct) =>
-        WriteAsync(JsonSerializer.Serialize(new("user", uuid, sessionId, null, new("user", [new("text", text)]), priority), ClaudeJson.Default.ClaudeUser), ct);
+    // begin: asked once this write holds the line and the client is open, immediately before it is written; false and nothing is
+    // written (the result is false). True marks the write as begun for the caller, under the caller's own lock.
+    public Task<bool> SendUserAsync(string uuid, string sessionId, string text, string? priority, CancellationToken ct, Func<bool>? begin = null) =>
+        WriteAsync(JsonSerializer.Serialize(new("user", uuid, sessionId, null, new("user", [new("text", text)]), priority), ClaudeJson.Default.ClaudeUser), ct, begin: begin);
     // Answers a request of the runtime's (can_use_tool) with a control_response naming its id. response is JSON the caller built with a
     // JSON writer; the id is encoded here, so nothing reaches the line unescaped. still: asked once this write holds the line,
     // immediately before it is written; false and nothing is written (the answer is false). An answer can wait here behind another
@@ -117,17 +124,38 @@ public sealed class ClaudeClient(IAcpLines lines)
     public Task<bool> RespondAsync(string requestId, string response, CancellationToken ct, Func<bool>? still = null) =>
         response.AsSpan().IndexOfAny('\r', '\n') >= 0 ? throw new ArgumentException("claude: a response is one line", nameof(response)) :
         WriteAsync($"{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{JsonEncodedText.Encode(requestId)}\",\"response\":{response}}}}}", ct, still);
-    async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null)
+    // ct ends the waits and never the write: a write that has begun is never abandoned part-way (review, Dec 18: a cancel's token
+    // reached the line writer). A caller that stops waiting on a write that blocks (review, Dec 21: a cancel could hang on it) leaves it
+    // holding the line until it ends, so nothing is written alongside it; if it then fails, part of a line may be on the stream, and
+    // every later write fails as after the stream closed.
+    async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null, Func<bool>? begin = null)
     {
         // Request ids are fixed ASCII or encoded, and the JSON is unindented with control characters escaped, so the line has no embedded newline.
         await writes.WaitAsync(ct);
+        Task? write = null;
+        var abandoned = false;
         try
         {
             if (still?.Invoke() == false) { return false; }
-            await (closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, ct));
+            if (closed) { throw new ClaudeClosedException(); }
+            if (begin?.Invoke() == false) { return false; }
+            // A writer that throws before returning its task may have written part of the line too: it fails as a faulted write does (#8377 CCR).
+            try { write = lines.WriteLineAsync(line, CancellationToken.None).AsTask(); }
+            catch (Exception e) when (e is not OutOfMemoryException) { write = Task.FromException(e); }
+            try { await write.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { abandoned = true; throw; }
             return true;
         }
-        finally { writes.Release(); }
+        finally
+        {
+            // A write its caller stopped waiting on goes to the handler even if it has ended by now (#8377 review: one that failed between
+            // the caller's cancel and this check released the line and left the client open).
+            // A write its caller waited on that failed may have left part of a line too (#8377 review: a write queued behind it went out
+            // after the partial line), so the client closes before the line is released.
+            if (write is null || (!abandoned && write.IsCompleted)) { if (write is { IsCompletedSuccessfully: false }) { closed = true; } writes.Release(); }
+            // The line is released whatever a WriteFailed handler throws (#8377 review: one that threw held every later write for good).
+            else { _ = write.ContinueWith(t => { try { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; if (Interlocked.Exchange(ref writeFailed, 1) == 0) { WriteFailed?.Invoke(); } } } finally { writes.Release(); } }, TaskScheduler.Default); }
+        }
     }
     static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;
     static string? Text(JsonElement e, string name) => Prop(e, name) is { ValueKind: JsonValueKind.String } v ? v.GetString() : null;
