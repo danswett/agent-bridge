@@ -13,6 +13,8 @@ public interface IMcpConnection : IMcpCalls
     bool Has(string capability);
     // A tokenless hello the host answered "pending" (#7427): when to ask again, and the asking (true once attributed).
     TimeSpan? RetryAttributionAfter => null;
+    // Why the host did not attribute this connection, a fixed code (McpHost.UnattributedReason, #7429); null when not known.
+    string? UnattributedReason => null;
     Task<bool> RetryAttributionAsync(CancellationToken ct = default) => Task.FromResult(false);
 }
 
@@ -45,6 +47,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","properties":{"include":{"type":"string","enum":["content"],"description":"Add each session's latest response and question. Default: status only."}}}"""),
         ("read_agent_session", "sessions.read", true, "Read a session's latest answer. Pass the since an earlier read returned to wait for a newer turn rather than get a stale answer.",
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
+        // #7429: listed only while the host has not attributed this connection, a diagnostic of last resort.
+        ("read_attribution_status", null, true, "Last resort: why the host has not attributed this session, so the acting tools are missing. reason is one fixed code: pending (asked again shortly), not-offered, outside-session, ancestry-unreadable, ancestry-ambiguous, revoked, store-unavailable, audit-unavailable, refused or unknown. Read-only; tell your user the code rather than working around it.",
+            """{"type":"object","properties":{},"additionalProperties":false}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send. attachments sends files with the message, as the person's own uploads go, to a headless session on this machine or on another of your machines present now (waiting while that machine fetches them).",
             """{"type":"object","required":["text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id. Give exactly one of session_id, role and role_id."},"role":{"type":"string","description":"A catalog role (fleet.roles): send to that role's seat holder, resolved and freshly rechecked before delivery, as CLI send --role. Give exactly one of session_id, role and role_id."},"role_id":{"type":"string","description":"A role seat ID (lowercase UUID v4): send to that seat's current holder, resolved and freshly rechecked before delivery, as CLI send --role-id. Give exactly one of session_id, role and role_id."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false},"request_id":{"type":"string","description":"Optional retry key, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --request-id: after a lost answer, resend with the same request_id and the host returns the first send's outcome instead of sending again."},"reply_to":{"type":"string","description":"Optional correlation id of the request this message answers, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --reply-to; the host threads it to that request."},"attachments":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"Full paths of up to 10 files on this machine (each at most 100 MiB) to send with the message, as CLI send --attach. Only a headless session takes them, on this machine or on another present now; anything else refuses them (unsupported:attachments) and sends nothing."}}}"""),
         ("read_send_receipt", null, false, "What your own earlier send_to_agent_session or CLI send became, by its request UUID, as CLI send status: outcome delivered, queued, refused (only a recorded refusal code), unknown, or error (the lookup itself could not be asked), with code and exit_code (0, 6, 1, 2, 3). Only this session's still-retained sends (about 120 s, host memory only). Read-only; sends no text, and no answer, including unknown, permits a resend.",
@@ -102,7 +107,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
         (tool.Needs is null || conn.Has(tool.Needs) || tool.Needs == LaunchProtocol.Launch && conn.Has("sessions.launch"))
         && (conn.Principal is not null || tool.Unattributed)
-        && (tool.Name is not ("read_inbox" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch" or "cancel_turn") || McpInbox.SessionOf(conn.Principal) is not null);
+        && (tool.Name is not ("read_inbox" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch" or "cancel_turn") || McpInbox.SessionOf(conn.Principal) is not null)
+        && (tool.Name != "read_attribution_status" || conn.Principal is null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {
@@ -206,7 +212,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             foreach (var tool in Tools.Where(t => Allowed(conn, t)))
             {
                 var entry = new JsonObject { ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = JsonNode.Parse(tool.Schema) };
-                if (tool.Name is "read_agent_usage" or "read_send_receipt" or "read_machine_load" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "wait_for_launch") { entry["annotations"] = new JsonObject { ["readOnlyHint"] = true }; }
+                if (tool.Name is "read_agent_usage" or "read_send_receipt" or "read_machine_load" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "wait_for_launch" or "read_attribution_status") { entry["annotations"] = new JsonObject { ["readOnlyHint"] = true }; }
                 tools.Add(entry);
             }
         }
@@ -276,6 +282,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 "read_agent_usage" => await McpTools.UsageAsync(conn, ct),
                 "read_machine_load" => await McpTools.PipeAsync(conn, MachineLoadReads.Op, a, ct),
                 "list_fleet_roles" => Roles(),
+                "read_attribution_status" => new JsonObject { ["attributed"] = false,
+                    ["reason"] = conn.RetryAttributionAfter is not null ? "pending" : conn.UnattributedReason ?? "unknown" },
                 "end_agent_session" => await McpTools.EndAsync(conn, (string)a["session_id"]!, (string?)a["request"], ct, (string?)a["machine"], (bool?)a["force"] == true),
                 "list_fleet_sessions" => await McpTools.PipeAsync(conn, "fleet.list", a, ct),
                 "find_fleet_session" => a.ContainsKey("name") ? await McpTools.FindNameAsync(conn, (string)a["name"]!, (string?)a["machine"], ct)
@@ -450,6 +458,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
             case "list_fleet_roles" when a.Count > 0: throw new McpToolException("list_fleet_roles takes no arguments.");
+            case "read_attribution_status" when a.Count > 0: throw new McpToolException("read_attribution_status takes no arguments.");
             case "read_machine_load":
                 if (a.Select(p => p.Key).FirstOrDefault(k => k != "machine") is { } other) { throw new McpToolException($"Unknown argument {other}."); }
                 Machine();
