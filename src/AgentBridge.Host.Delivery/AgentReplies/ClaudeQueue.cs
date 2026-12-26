@@ -125,8 +125,8 @@ public static class ClaudeQueue
     // Bound transcript-derived admission; omitted history leaves the slot held/unknown, never proven free. A longer transcript
     // refusing queueHeld is intended (#6061 item 3; docs/message-delivery.md "Incomplete history on admission").
     const long TailBytes = 4L << 20;
-    // The key keeps the sender and request, but not optional presentation markers or message text.
-    static readonly Regex Relay = new(@"^(\[[^\]]*? · request )([0-9a-fA-F-]{36})(?: · STALE: sent [0-9]{2}:[0-9]{2} PT, a newer message from this sender was delivered first)?(?: · send time not given)? · not typed by your user\]", RegexOptions.CultureInvariant);
+    // The key keeps the sender and request, but not optional presentation markers, the backlog summary or message text.
+    static readonly Regex Relay = new(@"^(\[[^\]]*? · request )([0-9a-fA-F-]{36})(?: · STALE: sent [0-9]{2}:[0-9]{2} PT, a newer message from this sender was delivered first)?(?: · send time not given)?(?: · [^·\]]+?)? · not typed by your user\]", RegexOptions.CultureInvariant);
     static (string Key, string Request)? RelayPrompt(string text) => Relay.Match(text) is { Success: true } m
         && Guid.TryParseExact(m.Groups[2].Value, "D", out var request) ? (m.Groups[1].Value + request.ToString("D"), m.Groups[2].Value) : null;
 
