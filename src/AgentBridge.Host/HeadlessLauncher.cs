@@ -654,7 +654,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         return null;
 
-        string Failed(string why, Guid? at = null) { GiveUpResume(start.Key, session, why, at); return why; }
+        string Failed(string why, Guid? at = null)
+        {
+            if (!start.Retry) { GiveUpResume(start.Key, session, why, at); return why; }
+            // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
+            try
+            {
+                if (Existing() is { } s && !(at is { } nonceAt && s.Resuspend(start.Key, nonceAt, Guid.NewGuid()))
+                    && s.Launch(start.Key) is { Suspended: true }) { s.Resume(start.Key, Guid.NewGuid()); }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})");
+            }
+            log($"launch {start.Key.ToString("D")[..8]}: not resumed yet, {why}");
+            return HeadlessStart.RetryPrefix + why;
+        }
     }
 
     public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
