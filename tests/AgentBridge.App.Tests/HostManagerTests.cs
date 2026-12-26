@@ -794,7 +794,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         host.Start();
 
         await Assert.ThrowsAsync<HostRefusedException>(() =>
-            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true, turnWait: HostStopRequest.PersonTurnWait));
+            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true, turnWait: HostStopRequest.PersonTurnWait, overTurns: true));
         await Assert.ThrowsAsync<HostRefusedException>(() =>
             manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true));
 
