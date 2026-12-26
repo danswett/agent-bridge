@@ -62,7 +62,8 @@ public sealed class ConversationResponseTests
             public sealed class Block : FrameworkElement { }
             public sealed class TurnData { public string? ResponseTurn, Turn; }
             public sealed class SessionData { public TurnData Activity = new(); }
-            public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new();
+            public static class AppLog { public static void Write(string line) { } }
+            public sealed class CardData { public string? Id => "probe"; public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new();
                 public IReadOnlyList<(string Text, DateTimeOffset? At)>? Parts;
                 public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies => Parts ?? [(Response, null)]; }
             public sealed class Queue {
@@ -81,6 +82,9 @@ public sealed class ConversationResponseTests
                 readonly MarkdownModel.Growing reply = new();
                 readonly Dictionary<string, IReadOnlyList<MdBlock>> earlier = [];
                 CardData? blocksOf;
+                readonly RenderDiagnostics renderDiagnostics = new();
+                int newestBlocks;
+                void NoteRenderFailure(CardData? card, string stage, IReadOnlyList<(string Text, DateTimeOffset? At)>? replies, int count, Exception e) { }
                 string? blocksFrom;
                 string? replyTurn;
                 readonly List<bool> arrivals = [];
