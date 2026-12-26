@@ -443,14 +443,23 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // Q16 P1 on #10114: a launch section refused for any problem loses its account choice, so a suspended or refreshed resume
-    // is refused too, never resumed under the user-level token.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_refused_launch_section_refuses_a_suspended_or_refreshed_resume_before_any_account(bool refreshed)
+    // is refused too, never resumed under the user-level token. A repeated account, agent or agents member is such a problem
+    // (Q16 FULL re-read of #10114): a later null or empty one must not hide the account the first one chose.
+    public static TheoryData<string, bool> RefusedSections => new()
     {
-        var (config, problems) = LaunchConfig.Read(System.Text.Json.JsonDocument.Parse(
-            """{ "tokens": [{ "name": "bad/name", "agent": "copilot" }], "agents": { "copilot": { "account": { "source": "login" } } } }""").RootElement);
+        { """{ "tokens": [{ "name": "bad/name", "agent": "copilot" }], "agents": { "copilot": { "account": { "source": "login" } } } }""", false },
+        { """{ "tokens": [{ "name": "bad/name", "agent": "copilot" }], "agents": { "copilot": { "account": { "source": "login" } } } }""", true },
+        { """{ "agents": { "copilot": { "account": { "source": "token", "name": "work" }, "account": null } } }""", false },
+        { """{ "agents": { "copilot": { "account": { "source": "token", "name": "work" }, "account": null } } }""", true },
+        { """{ "agents": { "copilot": { "account": { "source": "token", "name": "work" } }, "copilot": {} } }""", false },
+        { """{ "agents": { "copilot": { "account": { "source": "token", "name": "work" } } }, "agents": null }""", true },
+    };
+
+    [Theory]
+    [MemberData(nameof(RefusedSections))]
+    public async Task A_refused_launch_section_refuses_a_suspended_or_refreshed_resume_before_any_account(string launch, bool refreshed)
+    {
+        var (config, problems) = LaunchConfig.Read(System.Text.Json.JsonDocument.Parse(launch).RootElement);
         Assert.True(LaunchConfig.SectionUnread(problems));
         var suspended = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", false, 1);
         var resuming = new ResumingSuspended(suspended);

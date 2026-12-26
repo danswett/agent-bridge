@@ -168,13 +168,14 @@ public sealed record LaunchConfig
                 foreach (var bad in ids.Where(i => !TransferProtocol.IsDeviceId(i))) { problems.Add($"launch.remoteFolderTrustDevices: '{bad}' is not a device id; ignored"); }
                 config = config with { RemoteFolderTrustDevices = [.. ids.Where(TransferProtocol.IsDeviceId)] };
             }
-            if (Get(l, "agents") is { } agents)
+            if (Once(l, "agents", "launch") is { } agents)
             {
                 if (agents.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.agents is not an object"); }
                 var map = new Dictionary<string, AgentConfig>(StringComparer.Ordinal);
                 foreach (var entry in agents.EnumerateObject())
                 {
                     if (!LaunchProtocol.Agents.Contains(entry.Name)) { problems.Add($"launch.agents.{entry.Name} is not an agent this host launches; ignored"); continue; }
+                    if (map.ContainsKey(entry.Name)) { throw new FormatException($"launch.agents names {entry.Name} twice"); }
                     map[entry.Name] = ReadAgent(entry.Value, $"launch.agents.{entry.Name}");
                 }
                 config = config with { Agents = map };
@@ -256,7 +257,7 @@ public sealed record LaunchConfig
         if (Get(a, "efforts") is { } efforts) { config = config with { Efforts = Strings(efforts, $"{at}.efforts") }; }
         if (Get(a, "contexts") is { } contexts) { config = config with { Contexts = Strings(contexts, $"{at}.contexts") }; }
         if (Get(a, "extraArgs") is { } extra) { config = config with { ExtraArgs = Strings(extra, $"{at}.extraArgs", unique: false) }; }
-        if (Get(a, "account") is { } account) { config = config with { Account = ReadAccount(account, $"{at}.account") }; }
+        if (Once(a, "account", at) is { } account) { config = config with { Account = ReadAccount(account, $"{at}.account") }; }
         return config;
     }
 
@@ -302,6 +303,10 @@ public sealed record LaunchConfig
     // Absent and null are the same thing, as on the wire.
     static JsonElement? Get(JsonElement o, string name) =>
         o.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null ? v : null;
+
+    // A member that chooses an account is read only when written once: a later null must not hide the first (Q16 on #10114).
+    static JsonElement? Once(JsonElement o, string name, string at) =>
+        o.EnumerateObject().Count(p => p.NameEquals(name)) > 1 ? throw new FormatException($"{at} names {name} twice") : Get(o, name);
 
     static bool Bool(JsonElement v, string at) => v.ValueKind switch
     {
