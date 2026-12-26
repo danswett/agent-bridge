@@ -102,6 +102,44 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.False(store.Resume(request, Guid.NewGuid()));
     }
 
+    // #8458's threads: a stuck turn's suspension is undone only while it is exactly as taken. A resume that took the row meanwhile keeps its
+    // nonce, and the old keeper is not registered again.
+    [Fact]
+    public async Task Undoing_a_suspension_never_takes_back_a_resume_started_meanwhile()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = Assert.Single(spawner.Spawned).Nonce;
+        Assert.Null(await Keeper(nonce).RegisterAsync());
+        Assert.Null(store!.NameSession(request, "keeper-1", Guid.NewGuid().ToString("D")));
+        Assert.True(store.Suspend(request, "keeper-1", out var suspended));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(request, resumed));
+        Assert.False(store.Unsuspend(request, "keeper-1", nonce, suspended));
+        Assert.Equal((true, resumed), (store.Launch(request)!.Suspended, store.Launch(request)!.Nonce));
+    }
+
+    // Q8's P1-2 on #8458 over #8257: a resumed keeper that registered and never confirmed its load (loading) is suspended again at a fresh
+    // nonce, so the next try resumes it and that keeper never registers again.
+    [Fact]
+    public async Task A_resume_whose_keeper_never_loaded_is_suspended_again()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = Assert.Single(spawner.Spawned).Nonce;
+        Assert.Null(await Keeper(nonce).RegisterAsync());
+        Assert.Null(store!.NameSession(request, "keeper-1", Guid.NewGuid().ToString("D")));
+        Assert.True(store.Suspend(request, "keeper-1"));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(request, resumed));
+        Assert.Null(store.Register(request, resumed, "keeper-2"));
+        var fresh = Guid.NewGuid();
+        Assert.True(store.Resuspend(request, resumed, fresh));
+        Assert.Equal((true, fresh), (store.Launch(request)!.Suspended, store.Launch(request)!.Nonce));
+        Assert.NotNull(store.Register(request, resumed, "keeper-2"));
+        Assert.True(store.Resume(request, Guid.NewGuid()));
+    }
+
     // #8257 review: a resumed keeper's registration is persisted as loading until its keeper.session confirms the load, so after a host
     // restart the row is neither reported running nor named; recovery lists it, and a failed load is still marked from the resume's nonce.
     [Fact]
