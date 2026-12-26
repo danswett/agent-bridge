@@ -444,7 +444,17 @@ a time, once its host is present for the same account: same request id, re-seale
 first sealed with (this host, the sender session, its credential tag), same text and options, and `sentAt` from
 when custody took it. The custodial link re-checks, under the lock every attempt takes, that the item is still
 held and idle, so a stale resend is refused (`resendStale`) and never recreates released custody. The answer
-settles or keeps the item as for a first send. A script's item, or one held before items carried their principal
+settles or keeps the item as for a first send, except a resend refused before delivery (#6854): `rate` or
+`off` leaves it idle, and that loop tries it again 3 minutes after the refusal (past the receiver's rate window and replay
+memory; after a host restart, 3 minutes after its idle marker was written). Any other refusal made before delivery (`lite-target`, `lite-sender`, `lite-add`, `malformed`) releases
+it, and the host log records the refusal and its code, so the item is never stranded. When a resend ends the
+host's custody of an item without delivering it (released, or kept unconfirmed and so never resent), the sending
+session gets one `system` notice keyed `lite-resend:<request id>`: the request id, target session, host and code,
+never the message text. Only a refusal with positive proof nothing was delivered (`off`, `malformed`,
+`lite-sender`, `lite-add`, `lite-target`, `rate`) tells it the message was not delivered and to send it again;
+every other refusal (`busy`, `notReplyTarget`, `composerNotEmpty`, `noSuchSession`, `notSameAccount`,
+`deliveryFailed`) and an unconfirmed item say the outcome is unknown and to check before resending. A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
+one is dropped with a log line). A script's item, or one held before items carried their principal
 (which still accepts its unchanged retry), is never resent.
 
 Hold (#6952 slice 2): an agent's cross-machine send whose host is offline is held, not dropped. If the host was
@@ -544,7 +554,7 @@ Consumers must ask the controller for current capability; a stored receipt alone
 never authorizes delivery, and restart defaults to Unknown.
 
 ## Problem and cause
-Copilot CLI joins steers pending mid-turn with `\n\n` into one user turn (6 of 692 turns in one transcript). The host types bare text (`HaReplies.cs:26`) and only Lite and `RetryEpisode` set
+Copilot CLI joins steers pending mid-turn with `\n\n` into one user turn (6 of 692 turns in one transcript). The host types bare text and only Lite and `RetryEpisode` set
 `RequireIdle` (`ReplyService.cs:422`), so replies land in a working session with no sender boundary
 and only the agent's clock. Fix without CLI changes: self-describing deliveries, and no steered fyi.
 ## Overlap and dependencies, named before any code
@@ -897,7 +907,7 @@ They do not govern lane-enabled Claude: that path always holds normal sends unti
 idle, uses the lane journal, and ignores `claudeBusyQueue`. No qualification or
 activation is granted by retaining this history.
 Status: legacy only, as the [`agentMessaging.claudeBusyQueue` row in host-config.md](host-config.md) says: the flag counts only with `laneDelivery` off, and with `laneDelivery` on (the default) Claude sends use the host-held queue whatever it says. The rest of this section is the historical draft. The flag defaults off; slice B (#3843) is merged and does not arm it. Goal: stop refusing a working Claude on the default transport, so a busy refusal no longer needs the HA fallback. Phase 1 lane delivery stays Copilot-only and its journal, scheduler and slices are untouched; this is the Lite/`AgentAsync` typing path Claude uses, and **it stays Claude's path with `laneDelivery` on** (owner option 2, #3901): the lane does not replace it. **Rule: the `claudeBusyQueue` flag stays OFF until all of these have landed: slice C (#3865), D2a (#3869), D2b (#3876, #3926, #3952, #3968, #3973 and #3977: the store, the watcher, the derived slot, the arm keeper and the session-end release described below; #3926 holds a slot that nothing clears until #3952 and #3968 land with it, so those three merge together or in that order) slice E with its exit-6 caller fixes (slipgates-fleet #1148), and the option-2 slice (#3901), because the fleet will run with `laneDelivery` on; arming is then a separate owner act, after the SRE qualification in [busy-claude-queue-qualification.md](design/busy-claude-queue-qualification.md) passes.** Register it in the fleet flag registry ([#651](https://github.com/danswett/slipgates-fleet/issues/651)). Line numbers below are for `LiteDeliver.cs` and `ReplyService.cs` on main 269b9a1 and must be re-checked before a slice cites them.
-**Today.** `LiteDeliver` refuses a working Claude unless the flag is on: `Ready(s, busyQueue)` (LiteDeliver.cs:214) is `Question is null && (Status==Idle || busyQueue && Status==Working)`, and the request sets `RequireIdle = !busyQueue` (:133); `AgentAsync` rechecks (ReplyService.cs:715, :749). Lite also checks the composer (:116) and the rate limit. HA (`HaReplies.cs:26`) sets no `RequireIdle`, so it types into a working Claude. `ReplyMode {Steer,Queue}` is read by nothing; `QueueSubmit` (ctrl+q) is Copilot-only.
+**Today.** `LiteDeliver` refuses a working Claude unless the flag is on: `Ready(s, busyQueue)` (LiteDeliver.cs:214) is `Question is null && (Status==Idle || busyQueue && Status==Working)`, and the request sets `RequireIdle = !busyQueue` (:133); `AgentAsync` rechecks (ReplyService.cs:715, :749). Lite also checks the composer (:116) and the rate limit. HA replies were removed in H3 (#7686). `ReplyMode {Steer,Queue}` is read by nothing; `QueueSubmit` (ctrl+q) is Copilot-only.
 ### Verified versus assumed
 - **Verified:** a Claude prompt typed while it works is a `queue-operation` `enqueue` with that content (2.1.312, seen live; [host-replies.md](host-replies.md) line 15), which confirms by identity. A prompt typed while idle is a `user` entry with the same content. When Claude takes a queued prompt it records a `user` entry with `promptSource: "queued"` and the same words; the repo's Claude prompt parser (`AgentPrompts.cs`) documents this as seen live on 2.1.312 and already treats it as the enqueued prompt's consumption.
 - **Assumed, UNPROVEN until a real-transcript fixture proves each:** the `dequeue`/`remove` (`absorbed_mid_turn`) rows (from a peer builder's read-only notes, not checked here), so **a `remove` does not free the held slot or end a watch as proof of removal until proven**; Claude Code's own queue cap and TTL; what Esc, a Claude restart or a session end does to a queued prompt (assumed: a restart drops the in-memory queue); Claude's suggested-prompt text (below).
