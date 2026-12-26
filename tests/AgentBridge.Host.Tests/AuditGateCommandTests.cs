@@ -78,23 +78,23 @@ public sealed class AuditGateCommandTests : IDisposable
     }
 
     [Fact]
-    public void A_legacy_HA_dispatch_in_the_window_fails_with_exit_1()
+    // HA retirement H3 (#7686): a legacy-ha row from an older log is shown, never a fault.
+    public void A_legacy_HA_dispatch_in_the_window_is_shown_but_not_a_fault()
     {
         var log = Log();
         Floors(log);
         Op(log, "session.launch", "legacy-ha", outcome: "failed");
         var r = Gate(Since, "--messages", Messages());
-        Assert.Equal(1, r.Code);
-        Assert.Contains("FAIL", r.Out);
-        Assert.Contains("ha-fallback", r.Out);
+        Assert.Equal(0, r.Code);
+        Assert.Contains("legacy-HA dispatches 1", r.Out);
+        Assert.DoesNotContain("ha-fallback", r.Out);
     }
 
-
     [Fact]
-    public void A_message_recorder_fallback_fails()
+    public void A_message_recorder_fallback_is_not_a_fault()
     {
         Floors(Log());
-        Assert.Equal(1, Gate(Since, "--messages", Messages(500, 1)).Code);
+        Assert.Equal(0, Gate(Since, "--messages", Messages(500, 1)).Code);
     }
 
     [Theory]
@@ -206,7 +206,7 @@ public sealed class AuditGateCommandTests : IDisposable
 
     static readonly string[] Codes =
     [
-        "invalidated-window", "ha-fallback", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
+        "invalidated-window", "unaudited-write", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
         "sequence-break", "missing-window-evidence", "missing-message-evidence",
         "below-floor:launch", "below-floor:approval", "below-floor:stop", "below-floor:message",
     ];
@@ -215,13 +215,15 @@ public sealed class AuditGateCommandTests : IDisposable
     public void Json_reasons_are_only_codes_from_the_closed_list_never_text()
     {
         var log = Log();
+        // Pending until the next append writes its audit_write_failed row.
+        log.RecordUnauditedPerson("stop", "s1");
         Floors(log, launches: 3, answers: 2, stops: 1);
         Op(log, "session.launch", "legacy-ha", outcome: "failed");
         foreach (var args in new[] { new[] { "--messages", Messages(10, 2) }, Array.Empty<string>() })
         {
             using var doc = JsonDocument.Parse(Gate(Since, [.. args, "--host", "host-a", "--json"]).Out);
             var reasons = doc.RootElement.GetProperty("reasons").EnumerateArray().Select(e => e.GetString()!).ToArray();
-            Assert.Contains("ha-fallback", reasons);
+            Assert.Contains("unaudited-write", reasons);
             Assert.All(reasons, code => Assert.Contains(code, Codes));
             Assert.Equal(reasons.Distinct().Count(), reasons.Length);
         }
