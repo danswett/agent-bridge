@@ -192,6 +192,23 @@ R3a may first use the existing host-local name store to repair initial-name
 publication; that interim capture is not roaming or beta durability completion.
 R3b moves same-session metadata to the shared service once Beta P0 lane B2's
 durable CAS primitive exists; R4's committed assignments also depend on B2.
+Until then each owning host keeps its committed assignments as local execution
+evidence in `fleet-assignments.json` (#9062), keyed by activation: ids only
+(project, owner/name repository, at most four work item and PR numbers), bound
+once from the committed launch claim and changed only by an explicit claim or
+release from the same activation or a person. The bind happens when the
+publisher mints the activation of a process that started inside its launch's
+own window (from queued, on the same host clock, to launched plus five minutes'
+skew); an earlier process inherits nothing. The launch is owned, in the
+launch request store, by the first such process by pid and exact start, so a
+later process of the same session (a resume, even inside the window) inherits
+nothing; and only a freshly saved activation binds, so a lost assignment file
+never replays an old launch to a reused activation. An activation minted while
+a launch is still queued or launching stays pending in that host run and is
+bound once the launch is launched. No record, or an unusable file
+(never overwritten), means unknown, never unassigned. It is capped, oldest
+dropped and counted, publishes and enforces nothing, and is not the shared
+service record.
 If that host leaves, retain truthful offline/stale projection, do not invent a
 successor or relocate its queue. Another job owner resumes reconciled durable
 work; unavailable service means HOLD for dependent changes/effects.

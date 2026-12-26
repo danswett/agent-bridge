@@ -58,16 +58,49 @@ public sealed partial class SessionView
 
     // The reply as it streams: each update reads only what it added past the blocks already closed.
     readonly MarkdownModel.Growing reply = new();
+    // The turn's earlier replies as read, which no longer grow (#4581).
+    readonly Dictionary<string, IReadOnlyList<MdBlock>> earlier = [];
+    // What could not be drawn, in counts and ids, written once each until a real failure is caught (#2738).
+    readonly RenderDiagnostics renderDiagnostics = new();
+    // The blocks the newest reply read to when the replies were last read.
+    int newestBlocks;
+
+    // The turn's replies as one list of blocks, each earlier reply ended by its time (#4581): only the last still grows.
+    IReadOnlyList<MdBlock> ReadReplies(IReadOnlyList<(string Text, DateTimeOffset? At)> replies)
+    {
+        if (replies.Count == 1) { earlier.Clear(); var only = reply.Read(replies[0].Text); newestBlocks = only.Count; return only; }
+        var was = new Dictionary<string, IReadOnlyList<MdBlock>>(earlier);
+        earlier.Clear();
+        var read = new List<IReadOnlyList<MdBlock>>(replies.Count);
+        foreach (var (text, _) in replies.Take(replies.Count - 1))
+        {
+            if (!earlier.TryGetValue(text, out var blocks)) { earlier[text] = blocks = was.TryGetValue(text, out var e) ? e : MarkdownModel.Parse(text); }
+            read.Add(blocks);
+        }
+        read.Add(reply.Read(replies[^1].Text));
+        newestBlocks = read[^1].Count;
+        return ConversationBlocks.Replies(read, [.. replies.Select(r => r.At)], MessageClock.Local);
+    }
+
+    void NoteRenderFailure(SessionCardViewModel? card, string stage, IReadOnlyList<(string Text, DateTimeOffset? At)>? replies, int count, Exception e)
+    {
+        if (renderDiagnostics.Failure(card?.Id, stage, replies is null ? [] : [.. replies.Select(r => r.Text)], count, e) is { } line) { AppLog.Write(line); }
+    }
 
     void ShowResponse(bool reset)
     {
         var card = Card;
-        var from = card is { HasVoice: true } ? card.Response : null;
+        var replies = card is { HasVoice: true } ? card.Replies : null;
+        // The replies' times and where each ends are part of what is drawn: a time the stored history brings
+        // later, or a boundary moving within the same words, redraws the ends it marks.
+        var from = replies is null ? null : $"{replies.Count}\n{string.Join(",", replies.Select(r => $"{r.At?.UtcTicks}:{r.Text.Length}"))}\n{card!.Response}";
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
         var sameCard = card == blocksOf;
         blocksOf = card;
         blocksFrom = from;
-        IReadOnlyList<MdBlock> next = from is null ? [] : reply.Read(from);
+        IReadOnlyList<MdBlock> next;
+        try { next = replies is null ? [] : ReadReplies(replies); }
+        catch (Exception e) when (e is not OutOfMemoryException) { NoteRenderFailure(card, "parse", replies, blocks.Count, e); throw; }
         var atEnd = !reset && HistoryAtEnd();
         var offset = ConversationScroll?.VerticalOffset ?? 0;
         var reading = reset || atEnd ? null : ReadingHistory();
@@ -81,14 +114,23 @@ public sealed partial class SessionView
             blocks = new ConversationItems(next.Select(b => new ConversationBlock(b)));
             ConversationList.ItemsSource = blocks;
         }
-        else if (!(retained = ConversationBlocks.Update(blocks, next)))
+        else
         {
-            // Replacing ItemsSource also resets the history header's viewport and realised rows.
-            var common = Math.Min(blocks.Count, next.Count);
-            for (var i = 0; i < common; i++) { blocks[i] = new ConversationBlock(next[i]); }
-            while (blocks.Count > next.Count) { blocks.RemoveAt(blocks.Count - 1); }
-            for (var i = common; i < next.Count; i++) { blocks.Add(new ConversationBlock(next[i])); }
-            ConversationList.ItemsSource = blocks;
+            try { retained = ConversationBlocks.Update(blocks, next); }
+            catch (Exception e) when (e is not OutOfMemoryException) { NoteRenderFailure(card, "update", replies, next.Count, e); throw; }
+            if (!retained)
+            {
+                // Replacing ItemsSource also resets the history header's viewport and realised rows.
+                var common = Math.Min(blocks.Count, next.Count);
+                for (var i = 0; i < common; i++) { blocks[i] = new ConversationBlock(next[i]); }
+                while (blocks.Count > next.Count) { blocks.RemoveAt(blocks.Count - 1); }
+                for (var i = common; i < next.Count; i++) { blocks.Add(new ConversationBlock(next[i])); }
+                ConversationList.ItemsSource = blocks;
+            }
+        }
+        if (replies is not null && renderDiagnostics.NewestMissing(card?.Id, [.. replies.Select(r => r.Text)], newestBlocks, next.Count, blocks.Count) is { } missing)
+        {
+            AppLog.Write(missing);
         }
         // Indexes have moved: the anchor taken again once the list has laid them out.
         if (!reset && retained && !ReferenceEquals(leading, blocks.FirstOrDefault()) && !atEnd && !pinEnd && reading is null) { responseAnchors++; }

@@ -259,6 +259,8 @@ export class PushRegistrar {
 
 // Closes this machine's question notifications that are no longer true: the session has
 // gone, or is not asking that question any more. Called with the machine's complete list.
+// A question notice with no session is the host's session watch digest: about several sessions
+// or none, it is not one session's question the roster can show stale, and the host replaces it.
 // current(): whether the store still holds that machine's synced list, asked once the
 // notifications are in hand: a machine no longer shown has an empty store meanwhile, which
 // says nothing about its questions.
@@ -267,7 +269,7 @@ export async function closeStaleNotices(registration, hostId, store, current = (
   if (!current()) { return; }
   for (const n of shown) {
     const d = n.data ?? {};
-    if (d.machine !== hostId || d.kind !== 'question') { continue; }
+    if (d.machine !== hostId || d.kind !== 'question' || !d.session) { continue; }
     const s = store.get(d.session);
     if (!s?.question || s.question.id !== d.question) { n.close(); }
   }
