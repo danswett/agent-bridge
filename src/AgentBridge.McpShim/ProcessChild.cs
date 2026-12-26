@@ -29,7 +29,7 @@ internal sealed class ProcessChild : IMcpChild
 
     public static IMcpChild Start(string pointer, string install)
     {
-        using var host = HostImage.Open(pointer, install);
+        using var host = HostImage.Open(pointer, install, HostImage.SessionRuntime, Console.Error.WriteLine);
         var start = new ProcessStartInfo(host.Path)
         {
             UseShellExecute = false,
