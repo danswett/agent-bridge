@@ -55,7 +55,7 @@ test('a parked lane stays readable on a phone-width row whatever else the row ho
     const { readSession } = await import('./js/protocol.js');
     const now = new Date().toISOString();
     window.agentBridgeDemo.upsert(readSession({
-      id, title: 'SG Builder Opus LANE-MESSAGING R14 on DSWETT-DEV-VM1', agent: 'copilot', driver: 'agent', activity: {}, updatedAt: now, statusSince: now,
+      id, title: 'SG Builder Opus LANE-MESSAGING R14 on Desktop', agent: 'copilot', driver: 'agent', activity: {}, updatedAt: now, statusSince: now,
       status: 'waiting', question: { id: 'q', kind: 'free', message: 'Continue?', fields: [] }, repository: 'danswett/agent-bridge-with-a-very-long-repository-name',
       queueDeferral: { reason: 'composer-unverified', laneError: 'composer-unverified', pendingCount: 2 },
     }));
