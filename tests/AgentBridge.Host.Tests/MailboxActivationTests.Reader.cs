@@ -278,6 +278,28 @@ public sealed partial class MailboxActivationTests
         });
     }
 
+    // #9755: a pipe already asked for this incarnation repeats on its partner's proof, and that proof is lost before the repeat
+    // re-arms it. The loss's signal must still reach it.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_proof_lost_while_a_repeat_is_acknowledged_still_signals_that_pipe()
+    {
+        var (wireA, wireB) = (new EventWire(), new EventWire());
+        await using var a = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(42, Started, "node.exe")], true), wireA);
+        await using var b = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(42, Started, "node.exe")], true), wireB);
+        await ReaderComposition(async (_, inbox) =>
+        {
+            void Lose() { var process = source.Process; source.Process = null; source.Change(); source.Process = process; source.Change(); }
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, a, logs.Add)));
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, b, logs.Add)));
+            Lose();
+            Assert.True(SpinWait.SpinUntil(() => wireA.Events(InboxReadOps.Register) == 1 && wireB.Events(InboxReadOps.Register) == 1, TimeSpan.FromSeconds(5)));
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, b, logs.Add)));
+            inbox.BeforeRepeatAck = () => { inbox.BeforeRepeatAck = null; Lose(); };
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, a, logs.Add)));
+            Assert.True(SpinWait.SpinUntil(() => wireA.Events(InboxReadOps.Register) == 2, TimeSpan.FromSeconds(5)));
+        });
+    }
+
     // #7699 review: an ambiguous ancestry can clear with the session's incarnation unchanged; the waiter is asked once it binds.
     [WindowsFact("mailbox reader composition uses Windows process attribution")]
     public async Task A_pipe_refused_as_ambiguous_is_signalled_when_the_ambiguity_clears_without_a_new_incarnation()
