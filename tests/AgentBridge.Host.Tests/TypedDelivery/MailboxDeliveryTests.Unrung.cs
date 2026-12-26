@@ -47,7 +47,7 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
     }
 
-    // #10113 (VM5 logs: "doorbell refused: reason=width" for every send to a narrow window): mail whose pointer the box is too narrow
+    // #10113 (host logs: "doorbell refused: reason=width" for every send to a narrow window): mail whose pointer the box is too narrow
     // for is a doorbell-width deferral at once and, after StuckAfter, logged, flagged and mailboxStuck; still queued, never dropped.
     [Fact]
     public async Task Mail_too_wide_to_ring_is_a_width_deferral_and_is_flagged_stuck_after_ten_minutes()
