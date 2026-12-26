@@ -2151,12 +2151,14 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         await Task.Delay(300);
-        var asked = link.Asked;
+        var (asked, fresh) = (link.Asked, link.AskedFresh);
 
         // This machine's own host appears on the relay: no machine is added, but it can be asked now.
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
 
         await Wait.UntilAsync(() => link.Asked > asked, "discovery to ask again");
+        // Only the machines not answered yet: a machine coming online asks no other again (#7697).
+        Assert.Equal(fresh, link.AskedFresh);
     }
 
     [Fact]
