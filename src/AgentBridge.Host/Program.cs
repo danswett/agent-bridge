@@ -970,7 +970,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
     await using var homeAssistant = HaRunning.Start(settings, identity.Folder, source, usageMonitor, haActive, IsDevBuild(), HostVersion(), Log, answers,
         stops, launcher, hostUpdates, drivers, haAuth, () => load.Current, launchAudit: agentAudit);
-    load.SetConsumerDemand(HostLoadSampling.Demand(settings, !localOnly, homeAssistant is not null, hostWatch));
+    load.SetConsumerDemand(HostLoadSampling.Demand(settings, !localOnly, hostWatch));
     // What takes answering, replying, ending and launching away while it runs (design G5).
     // Asked afresh by what acts on it (updates, the readiness checks, the app's status).
     string? ServeReadOnly() => ReadOnlyReason() ?? g5.Active();
