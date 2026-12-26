@@ -342,6 +342,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.queue.discard` | `session.queue.action` with `action: "discard"`: drop one queued message ([Queue actions](#sessionqueueaction)). Offered where a delivery lane runs, on the same terms as `sessions.window.show` |
 | `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
@@ -415,7 +416,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-No actions or push updates are offered.
+No push updates are offered; a person discards one entry with [`session.queue.action`](#sessionqueueaction).
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.
@@ -1675,6 +1676,25 @@ that Windows kept another window in front. `refused` means no verified current
 console can be shown or the host does not support it; `failed` means the attempt
 failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
 read as `failed`. This changes no keystroke delivery and launches no new session.
+
+### `session.queue.action`
+
+A person acts on one message waiting in a session's host lane (#4891). Request `data` is
+`{ "id": "<session id>", "request": "<request UUID>", "action": "discard", "reason": "<why>" }`
+(`QueueActionRequest`); `discard` is the only action so far, advertised as `sessions.queue.discard`.
+`reason` is required, nonblank and at most 200 characters. Callers are those of `session.window.show`:
+the unscoped local app, or a relay peer with a current `person` pin; an agent is always refused.
+
+The host appends an audit row (`principal` `person:local` or `person:<device id>`, `request`,
+`target` the session, `reason` "discard: <why>", outcome `attempted`) before the lane sees the
+request, and a second row with the result. An audit that cannot be written refuses the discard.
+The entry is dropped only while it still waits: one being handed off now is refused, and one no
+longer waiting is `gone`. The sender's status then reads `Dropped` with code `discarded`, and its
+lane notice says `reason=discarded by the person`; the person's reason never reaches the sender
+or the target, and the target's typed drop summary does not count it.
+
+Result is `{ "outcome", "reason"? }` (`QueueActionResult`): `done`, `gone`, `refused` (nothing
+changed) or `failed` (the drop could not be recorded; read the queue again). Unknown outcomes read as `failed`.
 
 ### `session.input.clear`
 
