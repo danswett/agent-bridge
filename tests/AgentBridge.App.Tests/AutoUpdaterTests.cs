@@ -1635,6 +1635,50 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(applied);
     }
 
+    // Q2 (#9043): an unattended install's bounded turn wait is not a person's press; a keeper that stays still refuses it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unattended_update_with_a_turn_wait_still_refuses_over_a_keeper_that_stays()
+    {
+        await StartAsync();
+        var updating = Manager(packageNow: () => [], keepers: () => { held.Advance(TimeSpan.FromSeconds(31)); return [9090]; });
+        processes.OnStart = () => host.Start();
+        var applied = false;
+
+        var busy = await Assert.ThrowsAsync<HostBusyException>(() =>
+            updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: HostStopRequest.AutoTurnWait));
+
+        Assert.Contains("keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
+        Assert.False(applied);
+        Assert.False(Assert.Single(host.Sent(HostOps.Stop)).TryGetProperty("overTurns", out var o) && o.GetBoolean());
+    }
+
+    // #9043, by trigger: a person's press is never refused for a turn (owner, Dec 18), so past the wait it installs over a keeper that stays,
+    // while an unattended one (above) refuses. A wait that ran out in a press that then failed is made again by the next (review of #8396).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_persons_update_goes_ahead_over_a_keeper_that_stays_and_waits_again_in_its_next_attempt()
+    {
+        await StartAsync();
+        var (arrives, looks) = (true, 0);
+        var updating = Manager(packageNow: () => Volatile.Read(ref arrives) && looks > 0 ? [7070] : [], keepers: () =>
+        {
+            Interlocked.Increment(ref looks);
+            held.Advance(TimeSpan.FromSeconds(31));
+            return [9090];
+        });
+        processes.OnStart = () => host.Start();
+        var press = HostStopRequest.PersonTurnWait;
+        await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => { }, turnWait: press, overTurns: true));
+        (arrives, looks) = (false, 0);
+        var applied = false;
+
+        await updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: press, overTurns: true).WaitAsync(FakeHost.Patience);
+
+        Assert.True(applied);
+        Assert.Equal(1, looks);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_update_stops_nothing_when_a_host_of_the_package_cannot_be_reached()
@@ -6503,6 +6547,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             Assert.Equal(kind == "auto" ? HostStopRequest.AutoTurnWait : HostStopRequest.PersonTurnWait,
                 TimeSpan.Parse(wait, System.Globalization.CultureInfo.InvariantCulture));
         }
+        // #8396: only a person's install (the press or Restart to update) asks the host to wait past turns.
+        Assert.Equal(kind is "press" or "local", stop.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True);
         if (kind == "now") { Assert.Equal([Press], Departed()); }
         else { Assert.Empty(Departed()); }
     }
