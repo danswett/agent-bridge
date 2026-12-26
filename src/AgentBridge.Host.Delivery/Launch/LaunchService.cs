@@ -1595,6 +1595,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
             Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
+            Account = AccountName(plan.Account),
         };
         async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)
         {
