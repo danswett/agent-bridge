@@ -366,7 +366,7 @@ export class ReplyBox {
       e.box = h('div', { class: 'reply-box' },
         h('div', { class: 'text-wrap' }, e.input, e.bytes),
         e.files,
-        e.tools = h('div', { class: 'reply-tools' }, h('label', { class: 'check reply-urgent' }, e.urgent, ' Urgent'), e.attach, e.send)),
+        e.tools = h('div', { class: 'reply-tools' }, h('label', { class: 'check reply-urgent' }, e.urgent, icon('urgent'), ' Urgent'), e.attach, e.send)),
       e.hint, e.updating = h('p', { class: 'note reply-updating', hidden: true }), e.error,
       h('div', { class: 'answer-actions' }, e.resend, e.cancel),
       e.picker,
