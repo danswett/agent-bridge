@@ -2484,6 +2484,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
 
             // Before a worktree or a process exists (#1518).
+            // Codex applies -c overrides in order and --oss/--local-provider outrank them, so extras switching the provider would bill
+            // another key despite the login (Copilot review on #10114).
+            if (plan.Account is { Login: true } && plan.Launcher.Kind == AgentKind.Codex
+                && extras.Any(e => e.Contains("model_provider", StringComparison.OrdinalIgnoreCase) || e == "--oss" || e.StartsWith("--local-provider", StringComparison.Ordinal)))
+            { return Refused($"launch.agents.{plan.Launcher.Id}.extraArgs switch the model provider, which would bypass its `login` account source; remove them at the machine"); }
             var resolvedAccount = await ResolveAccountAsync(key, plan.Launcher, plan.Account, ct);
             if (resolvedAccount.Refusal is { } accountRefusal) { return Refused(accountRefusal); }
 
