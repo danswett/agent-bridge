@@ -78,6 +78,9 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
+                    // #8600: the ACP transport closing with the runtime alive halts the keeper instead of wedging it with a prompt held.
+                    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    acp.Closed += () => closed.TrySetResult();
                     // Headless ask_user Q3: forms are offered unless the person turned agents.headless.forms off (L1; the ack's forms, on when absent),
                     // and each one opened is reported to the host (keeper.question) to be answered through the inbox.
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: host!.Forms)
@@ -139,7 +142,12 @@ public static class KeeperCommand
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"),
                         // #9148: the Copilot adapter ends between turns on request (ends: if-between in each report above), decided under its prompt gate.
                         c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
-                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c));
+                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c), closed: closed.Task);
+                    if (code == KeeperServe.TransportClosed)
+                    {
+                        error.WriteLine($"{KeeperServe.TransportClosedCode} keeper: the ACP transport closed with the runtime still running; the runtime was ended so the host can resume it");
+                        return code;
+                    }
                     if (code == KeeperServe.NoSession && adapter.ModeRefusal is { } mode)
                     {
                         error.WriteLine($"{KeeperServe.ModeRefusedCode} keeper: launch ended before its first prompt: {Plain(mode)}");

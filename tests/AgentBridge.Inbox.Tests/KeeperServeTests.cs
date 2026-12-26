@@ -11,6 +11,7 @@ public sealed class KeeperServeTests
     readonly List<string> steps = [];
     readonly Channel<string> events = Channel.CreateUnbounded<string>();
     readonly TaskCompletionSource<int> exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     int drains;
 
     sealed class Owner(List<string> steps, Action? disposing = null) : IDisposable
@@ -44,7 +45,7 @@ public sealed class KeeperServeTests
         s => { steps.Add($"drain {s}"); return drainable ? wrap(Drain()) : null; },
         events.Reader,
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
-        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween);
+        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween, closed.Task);
 
     Func<CancellationToken, Task<bool>>? endIfBetween;
 
@@ -87,6 +88,21 @@ public sealed class KeeperServeTests
         await events.Writer.WriteAsync(KeeperServe.End);
 
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains("end", steps);
+        Assert.Equal("dispose", steps[^1]);
+    }
+
+    // #8600: the ACP transport closed under a live runtime (the adapter is dead, so a held prompt would wait forever): the keeper ends the
+    // runtime and exits with its own code, so the host resumes the session with a fresh keeper.
+    [Fact]
+    public async Task A_closed_transport_ends_the_runtime_and_the_keeper()
+    {
+        start = ct => Task.Delay(Timeout.Infinite, ct);
+        var serving = Serve();
+        Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("start"); } }, TimeSpan.FromSeconds(10)));
+        closed.TrySetResult();
+
+        Assert.Equal(KeeperServe.TransportClosed, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Contains("end", steps);
         Assert.Equal("dispose", steps[^1]);
     }
