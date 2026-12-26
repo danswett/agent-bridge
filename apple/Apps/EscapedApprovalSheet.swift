@@ -11,6 +11,7 @@ struct EscapedApprovalSheet: View {
     let approve: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var ready = false
+    @State private var endShown = false
 
     var body: some View {
         NavigationStack {
@@ -26,11 +27,15 @@ struct EscapedApprovalSheet: View {
                     .accessibilityLabel("Approve once: I've read the escaped command")
                     .buttonStyle(.borderedProminent)
                     .disabled(!ready)
-                    // The button counts from when it is first drawn, at the end of the command.
-                    .task {
-                        // A cancelled wait (the sheet closed) leaves the button off.
+                    // The second counts only while the button, at the command's end, is on screen: a lazy stack can
+                    // build it early, and scrolling it away restarts the wait.
+                    .onScrollVisibilityChange(threshold: 1) { endShown = $0 }
+                    .task(id: endShown) {
+                        guard endShown, !ready else { return }
+                        // A cancelled wait (scrolled away or closed) leaves the button off.
                         do { try await Task.sleep(for: .seconds(1)) } catch { return }
                         ready = true
+                        AccessibilityNotification.Announcement("Approve is now available").post()
                     }
                 }
                 .padding()

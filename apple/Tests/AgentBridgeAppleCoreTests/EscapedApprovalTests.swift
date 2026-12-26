@@ -83,6 +83,13 @@ private let confirmable = #"{"shown":"\#(shownDigest)","marks":[[17,6],[27,6]],"
         "Approving runs everything below, boxed characters included.",
     ])
     #expect(BridgeEscaped.digest("Allow shell?\n\nrm \\u202E -rf\\u200B x") == shownDigest)
+    // A combining mark the host escaped for want of a visible base (a space before it) is hidden too.
+    let mark = #"{"id":"q","kind":"approval","message":"rm \\u0307 x","escaped":{"shown":""# + shownDigest
+        + #"","marks":[[3,6]],"approve":"confirm"},"fields":[]}"#
+    #expect(try #require(BridgeQuestion(json: JSONDecoder().decode(JSONValue.self, from: Data(mark.utf8)))).escapedWarnings == [
+        #"Boxed codes like \u000D are characters that run but aren't drawn."#,
+        "Approving runs everything below, boxed characters included.",
+    ])
 }
 
 @Test func approveGoesOnlyAsASignedConfirmationOfWhatWasReadAndDenyGoesAsAlways() throws {
