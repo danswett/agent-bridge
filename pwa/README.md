@@ -751,6 +751,9 @@ Breaches warn without failing this measurement slice; set `PWA_TYPING_PERF_GATE=
 them in the fix slice. Missing input, lost text and a broken sensitivity control always fail.
 The existing stack blocks service workers, so worker/push latency and actual device/OS/input-method
 latency remain unmeasured; these profiles do not establish the owner's all-platform guarantee.
+A keystroke in the reply box costs nothing that scales with the draft: the byte count is skipped
+while the draft can't reach the 75% notice, the notice is written only when it changes, and the
+box isn't re-measured while it can't change height (`test/unit/reply-keystroke.test.mjs`).
 
 ```
 npm ci                                    # esbuild for the build (the unit tests build the site too), and Playwright

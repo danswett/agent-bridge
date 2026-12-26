@@ -419,7 +419,8 @@ public final class SessionOrder {
         let live = Set(all.map { kept($0.key) })
         // A role's row outlasts that trim, for its successor (session-order-roaming.md §13).
         for index in state.order.indices.reversed() where state.order.count + state.pinned.count > Self.maxKeys
-            && !live.contains(state.order[index]) && !Self.isRole(state.order[index]) {
+            && !live.contains(state.order[index]) && !Self.isRole(state.order[index])
+        {
             state.order.remove(at: index)
         }
         // Past maxRoles roles' rows, the vacant ones placed lowest go, with their groups.
@@ -639,6 +640,7 @@ public extension SessionOrder {
     func createGroup(_ name: String) throws -> String {
         let clean = try validateGroupName(name)
         guard groups.count < Self.maxGroups else { throw SessionGroupError.tooManyGroups }
+        try requireCounter()
         let id = UUID().uuidString.lowercased()
         write(member: false, id, clean)
         save()
@@ -647,7 +649,9 @@ public extension SessionOrder {
 
     func renameGroup(_ id: String, to name: String) throws {
         try requireGroup(id)
-        try write(member: false, id, validateGroupName(name, except: id))
+        let clean = try validateGroupName(name, except: id)
+        try requireCounter()
+        write(member: false, id, clean)
         save()
     }
 
@@ -660,6 +664,7 @@ public extension SessionOrder {
         }
         let key = kept(key)
         guard rawGroup(key) != id else { return }
+        try requireCounter()
         write(member: true, key, id)
         state.groupListed[key] = id == nil ? nil : nowMs
         if !state.pinned.contains(key) {
@@ -672,6 +677,7 @@ public extension SessionOrder {
     /// Its unpinned members return together to the top of the rest, in their order.
     func deleteGroup(_ id: String) throws {
         try requireGroup(id)
+        try requireCounter()
         let members = memberRegisters.keys.filter { rawGroup($0) == id }
         let lifted = Set(members)
         state.order = state.order.filter(lifted.contains) + state.order.filter { !lifted.contains($0) }
@@ -708,6 +714,16 @@ public extension SessionOrder {
         guard groups.contains(where: { $0.id == id }) else { throw SessionGroupError.noSuchGroup }
     }
 
+    /// Whether a register can still be written: no counter is at 2^53-1, the most a stored record
+    /// holds (#9201). An edit past it is refused before anything changes.
+    private var counterLeft: Bool {
+        (groupRegisters.registers + memberRegisters.registers).allSatisfy { $0.counter < GroupRegister.maxCounter }
+    }
+
+    private func requireCounter() throws {
+        guard counterLeft else { throw SessionGroupError.counterExhausted }
+    }
+
     private var nowMs: Int64 {
         Int64((now().timeIntervalSince1970 * 1000).rounded(.down))
     }
@@ -741,8 +757,9 @@ public extension SessionOrder {
                 listingDirty = listingDirty || last != stamp
                 state.groupListed[key] = stamp
                 changed = changed || last == nil
-            } else if let last, stamp - last > 30 * 86_400_000, !Self.isRole(key),
-                      settled(String(key.prefix { $0 != "\n" })) {
+            } else if let last, stamp - last > 30 * 86_400_000, !Self.isRole(key), counterLeft,
+                      settled(String(key.prefix { $0 != "\n" }))
+            {
                 // A role's group is a stable preference: it outlasts a vacancy (session-order-roaming.md §13).
                 write(member: true, key, nil)
                 state.groupListed[key] = nil

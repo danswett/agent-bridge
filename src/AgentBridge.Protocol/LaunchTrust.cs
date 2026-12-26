@@ -18,6 +18,16 @@ public static class TrustProtocol
     // as the other.
     public static string Action(string choice) => $"launch.trust:{choice}";
 
+    // #1008: a person's own yes to Claude's Bypass Permissions warning, given before the launch from a device that showed them
+    // BypassWarning (session.launch's bypass). Signed for this action, with request and target.session the launch's own request and
+    // target.shown the digest of BypassWarning (EscapedApproval.Shown), so a yes to other words, or for another launch, confirms nothing.
+    public const string Bypass = "launch.bypass:accept";
+    public const string BypassWarning = "WARNING: Claude Code running in Bypass Permissions mode\n\n"
+        + "In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.\n"
+        + "This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged.\n\n"
+        + "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.";
+    public static readonly string BypassShown = EscapedApproval.Shown(BypassWarning);
+
     // The agent's own words, as read from its window, are cut at this.
     public const int MaxText = 2048;
 }
