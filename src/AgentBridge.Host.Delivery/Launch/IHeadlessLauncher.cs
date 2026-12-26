@@ -39,20 +39,15 @@ public interface IHeadlessLauncher
     // protects them). Null when a store could not be read.
     IReadOnlySet<string>? SuspendedSessions() => Suspended().Select(s => s.Session).ToHashSet(StringComparer.OrdinalIgnoreCase);
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
-    // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume), unless start.Holder
-    // held its session: then it stays suspended.
+    // Null once the keeper named the session again; else why not (given up unless held: then suspended).
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
     // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
     void GiveUpResume(Guid key, string session, string reason) { }
     // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
     // inbox's. Null, or why not (then nothing is kept).
     string? Adopt(HeadlessSuspended s) => "unsupported";
-    // #10076: a headless session whose keeper is proven gone (an update, a crash or a reboot), its input still the inbox's, with the spawn
-    // settings its launch kept (Key: that launch); else why not, a fixed code: live and keeper-unknown while its keeper may still run.
+    // #10076: an ended session's kept settings (or why not); Reopen adopts them under key, giving the old launch up atomically.
     (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) => (null, "unsupported");
-    // #10076: that session made a launch born suspended under key with kept's settings, its ended launch given up in one transaction, so its
-    // input stays the inbox's; the caller then resumes it as an update's (ResumeAsync). Null, or why not (then nothing changed). holder, when
-    // given, is read in that transaction, last before it commits: its words refuse it.
     string? Reopen(Guid key, HeadlessSuspended kept, Func<string?>? holder = null) => "unsupported";
 }
 
@@ -77,8 +72,7 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
     public Func<string?>? StillFresh { get; init; }
-    // A resume's (#10078 review): what holds its session now, read in the store's resume and again just before the keeper is spawned. A
-    // holder there starts no keeper and gives nothing up: the launch stays suspended, and ResumeAsync answers the holder's words.
+    // A resume's current holder, read in the store and at the spawn: held, it stays suspended.
     public Func<string?>? Holder { get; init; }
     // The session's agent depth (an agent's launch 1, a person's 0), kept with the spawn so a resume issues its credential at the same depth.
     public int Depth { get; init; }
