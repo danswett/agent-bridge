@@ -279,4 +279,34 @@ public sealed class LayoutCycleCaptureSessionTests
         await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("layout cycle trace: disarmed (#7529)", rig.Writes[^1][^1]);
     }
+
+    // CCR on #8530 (L186): a reset that never finishes is not reported as "disarmed".
+    [Fact]
+    public async Task A_reset_that_times_out_says_tracing_may_still_be_on()
+    {
+        var rig = new Rig(resetDone: false);
+        rig.Traced();
+        rig.Session.Stop();
+        rig.RunPosted();
+        await Task.Delay(50);
+        rig.Time.Advance(TimeSpan.FromSeconds(10));
+        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        var lines = rig.Writes.SelectMany(w => w).ToList();
+        Assert.DoesNotContain("layout cycle trace: disarmed (#7529)", lines);
+        Assert.Equal("layout cycle trace: level reset not confirmed; tracing may still be on (#7529)", lines[^1]);
+    }
+
+    [Fact]
+    public async Task A_reset_that_fails_says_tracing_may_still_be_on()
+    {
+        var rig = new Rig(resetDone: false);
+        rig.Traced();
+        rig.Session.Stop();
+        rig.ResetDone.TrySetException(new InvalidOperationException("queue shut down"));
+        rig.RunPosted();
+        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        var lines = rig.Writes.SelectMany(w => w).ToList();
+        Assert.DoesNotContain("layout cycle trace: disarmed (#7529)", lines);
+        Assert.Equal("layout cycle trace: level reset not confirmed; tracing may still be on (#7529)", lines[^1]);
+    }
 }
