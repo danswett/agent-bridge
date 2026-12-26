@@ -1933,13 +1933,14 @@ public partial class MergeRuleTests
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Codex clear lab (dispatch only: presses Clear in a live Codex on a hosted runner, judges no pull request).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
+    //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
     //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
         "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Codex clear lab", "Flake hunt",
         "Lab nightly (held)", "Lab release verification (held)",
-        "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "FULL app preparation", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
@@ -4267,6 +4268,7 @@ public partial class MergeRuleTests
     [InlineData("status", null, null, null, null, null, "independent-review", true)]
     [InlineData("schedule", null, null, null, null, null, null, true)]
     [InlineData("workflow_dispatch", null, null, null, null, null, null, true)]
+    [InlineData("push", null, null, "main", null, null, null, true)]
     [InlineData("pull_request_target", null, null, null, null, null, null, true)]
     [InlineData("check_suite", null, null, "main", null, null, null, false)]
     [InlineData("check_suite", null, null, "topic", null, null, null, true)]
@@ -4320,7 +4322,7 @@ public partial class MergeRuleTests
             github["github.event.check_suite.head_branch"] = branch;
             github["github.event.workflow_run.head_sha"] = eventName == "workflow_run" ? head : null;
             var sweep = eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch"
-                : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
+                : eventName == "push" || eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
             // Scoped admission cancels queued jobs, while the running writer's job guard survives cancellation.

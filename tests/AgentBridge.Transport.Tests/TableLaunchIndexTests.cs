@@ -100,6 +100,22 @@ public sealed class TableLaunchIndexTests
 
     // A starting row may be re-observed as starting, never sent back to it; a stored row breaking a write rule (registered without
     // both execution IDs) fails closed as unavailable, never as found.
+    // Review (gpt, d0a4d4db): a delayed put keeps the journal's outcome time, so the result horizon never moves with receipt; a
+    // time from the future is store time, and one before the row's last outcome is that outcome's.
+    [Fact]
+    public async Task A_delayed_outcome_keeps_its_journal_time_within_the_rows_bounds()
+    {
+        var opened = (await store.OpenLaunchAsync(Account, Scope, Machine, Request, Caller)).Row!;
+        table.Now += TimeSpan.FromMinutes(10);
+        var late = await store.UpdateLaunchAsync(Account, Scope, Machine, Request, 1, new("unconfirmed", ChangedAt: opened.ChangedAt.AddMinutes(1)));
+        Assert.Equal(opened.ChangedAt.AddMinutes(1) + TableRoleSeatStore.LaunchHorizon, late.Row!.ExpiresAt);
+        var future = await store.UpdateLaunchAsync(Account, Scope, Machine, Request, 2, Started() with { ChangedAt = table.Now.AddHours(1) });
+        Assert.Equal(table.Now, future.Row!.ChangedAt);
+        await store.OpenLaunchAsync(Account, Scope, Machine, Second, Caller);
+        var early = await store.UpdateLaunchAsync(Account, Scope, Machine, Second, 1, new("failed", ChangedAt: DateTimeOffset.UnixEpoch));
+        Assert.Equal(table.Now, early.Row!.ChangedAt); // the open's own time
+    }
+
     // Review (sonnet, fd573a85): the open's idempotence, both caps and pruning each have a test that fails without them.
     [Fact]
     public async Task A_second_open_of_a_still_open_row_answers_it_again()

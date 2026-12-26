@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Protocol;
 
@@ -23,8 +24,94 @@ public sealed partial class ReplyService
     internal const string TranscriptAdvanced = "transcript-advanced";
     internal const string ForeignDraft = "foreign-draft";
     // Sessions whose box may still hold words of a stopped handoff that could not be taken out, with the process they
-    // were typed into: every later send to that process is refused as occupied until its box reads empty.
-    readonly ConcurrentDictionary<string, (int Pid, string Words)> fragments = new(StringComparer.Ordinal);
+    // were typed into (its start when known): every later send to that process is refused as occupied until its box reads empty.
+    readonly ConcurrentDictionary<string, (int Pid, DateTimeOffset? Started, string Words)> fragments = new(StringComparer.Ordinal);
+    // #8623: the marks are kept on disk so a host restart does not forget them; one read back is obeyed only for the same
+    // process (id and start time) and only to refuse, and is dropped otherwise.
+    IFragmentMarks? kept;
+    readonly ConcurrentDictionary<string, FragmentMark> restored = new(StringComparer.Ordinal);
+
+    public void UseMarks(IFragmentMarks marks)
+    {
+        kept = marks;
+        IReadOnlyList<FragmentMark> all;
+        try { all = marks.All(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks could not be read back: {e.GetType().Name}"); return; }
+        foreach (var mark in all)
+        {
+            // Copilot review (#9132): marks never expire by age; one whose process is confirmed gone is dropped on read back.
+            if (Gone(AgentKind.Claude, mark.ProcessId, mark.ProcessStarted) && Gone(AgentKind.Codex, mark.ProcessId, mark.ProcessStarted))
+            {
+                try { marks.Drop(mark.Session); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(mark.Session)} could not be removed: {e.GetType().Name}"); }
+                continue;
+            }
+            restored[mark.Session] = mark;
+        }
+    }
+
+    // #9132 review: the identity the handoff was fenced on, never a later lookup (a lost binding, or a reused process id).
+    void Mark(string session, int pid, string words, SessionProcess? process)
+    {
+        var started = process is { StartedAt: { } s } && process.Id == pid ? s : (DateTimeOffset?)null;
+        fragments[session] = (pid, started, words);
+        restored.TryRemove(session, out _);
+        if (kept is null) { return; }
+        if (started is null)
+        { log($"a stopped handoff's mark for {Short(session)} is kept in memory only: its process start is not known"); return; }
+        try { kept.Save(new FragmentMark(session, pid, started.Value)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be kept: {e.GetType().Name}"); }
+    }
+
+    void Unmark(string session)
+    {
+        if (!(fragments.TryRemove(session, out _) | restored.TryRemove(session, out _)) || kept is null) { return; }
+        try { kept.Drop(session); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be removed: {e.GetType().Name}"); }
+    }
+
+    // Whether pid's box is marked, judged on the one process snapshot the reply's stale check used (Copilot review, #9132: a
+    // second lookup could see a rebind and drop the new process's mark). A mark for another process is dropped only once that
+    // process is confirmed gone or its id reused with another start; while the live start is not known it holds, and one read
+    // back after a restart is adopted once its start matches.
+    bool Marked(string session, int pid, AgentKind agent, SessionProcess? snapshot)
+    {
+        var live = snapshot is { Id: var id, StartedAt: { } now } && id == pid ? now : (DateTimeOffset?)null;
+        bool Ended(int recPid, DateTimeOffset? recStart) =>
+            snapshot is { Id: var sid, StartedAt: { } at } && sid == recPid && recStart is { } r && at.UtcTicks != r.UtcTicks
+            || Gone(agent, recPid, recStart);
+        if (fragments.TryGetValue(session, out var f))
+        {
+            if (f.Pid == pid && (f.Started is not { } s || live is not { } n || n.UtcTicks == s.UtcTicks)) { return true; }
+            if (Ended(f.Pid, f.Started)) { Unmark(session); }
+            return false;
+        }
+        if (!restored.TryGetValue(session, out var mark)) { return false; }
+        if (mark.ProcessId != pid || live is { } at2 && at2.UtcTicks != mark.ProcessStarted.UtcTicks)
+        {
+            if (Ended(mark.ProcessId, mark.ProcessStarted)) { Unmark(session); }
+            return false;
+        }
+        if (live is null) { return true; }
+        fragments[session] = (pid, mark.ProcessStarted, "");
+        restored.TryRemove(session, out _);
+        log($"a stopped handoff's mark for {Short(session)} was restored after a host restart");
+        return true;
+    }
+
+    // Whether the process a mark was made for is confirmed no longer running: the agent's processes were listed in full and
+    // none has its id with its start (an unknown start matches any). A list that cannot be read never confirms it, and an
+    // unidentified runtime (its command line not read, which Windows lists while Known) with that id and start still holds it.
+    bool Gone(AgentKind agent, int recPid, DateTimeOffset? recStart)
+    {
+        try
+        {
+            var observed = processes.Observe(agent);
+            return observed.Known && !observed.Processes.Concat(observed.Unidentified)
+                .Any(p => p.Id == recPid && (recStart is not { } r || p.StartedAt is not { } s || s.UtcTicks == r.UtcTicks));
+        }
+        catch (Exception e) { log($"stopped-handoff marks: could not list {agent} processes: {e.GetType().Name}"); return false; }
+    }
     // Stopped handoffs per session since its last whole one, which bounds the stop, take out and offer again loop.
     readonly ConcurrentDictionary<string, int> withdrawals = new(StringComparer.Ordinal);
 
@@ -66,7 +153,18 @@ public sealed partial class ReplyService
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(t.Pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
+            // #9003: Claude's box is proven against what the sends provably wrote, so a dialog phrase inside it is its own words.
+            var reserved = t.Agent == AgentKind.Claude ? t.Owned[..Math.Clamp(t.Typed, 0, t.Owned.Length)] : t.Owned;
+            if (screen.Rows is not { } rows) { return "composer-unverified"; }
+            if (Find(t.Agent, rows, rows.Count, reserved, screen.Cursor) is not { } box)
+            {
+                // #9061 review: a Claude box hidden only by a dialog phrase among its words that are not, character for character,
+                // the start of what was written (the whole plan, or the written start and one character more) is someone else's
+                // now. Reading its words that way only marks that loss; nothing is ever pressed through it.
+                if (t.Agent == AgentKind.Claude && ClaudeComposer.Find(rows, rows.Count, reserved, screen.Cursor, anyWords: true) is { Empty: false } seen
+                    && !seen.BeginsExactly(t.Agent, t.Owned, t.Typed)) { t.Lost = true; return ForeignDraft; }
+                return "composer-unverified";
+            }
             // CCR r4987534367: Codex shows a pasted burst only after buffering it (two to four seconds, docs/host-replies.md), so
             // an empty box it was never pressed on is believed only once it has stayed empty past that.
             if (box.Empty && t.Agent == AgentKind.Codex && !t.Pressed)
@@ -93,7 +191,8 @@ public sealed partial class ReplyService
             InjectionResult result;
             try { result = await ResumeKeysAsync(t.Pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
+            // #8624: a press its own fence stopped because the transcript moved meets a moved transcript, never offered again.
+            if (result.Status != InjectionStatus.Typed) { return t.Unchanged() ? "composer-unverified" : TranscriptAdvanced; }
             t.Pressed = true;
             await Task.Delay(options.PollInterval, options.Time);
         }
@@ -121,7 +220,7 @@ public sealed partial class ReplyService
                     // P1: emptied without a press, its words may have been sent: the lane goes on unconfirmed, nothing offered again.
                     if (left == EmptiedUnpressed)
                     {
-                        fragments.TryRemove(session.Id, out _);
+                        Unmark(session.Id);
                         log($"a stopped lane handoff {requestId} left {Short(session.Id)}'s box without the host taking it out; not offered again");
                         return null;
                     }
@@ -133,7 +232,7 @@ public sealed partial class ReplyService
                     }
                     if (left is not null) { return left; }
                     cleared = true;
-                    fragments.TryRemove(session.Id, out _);
+                    Unmark(session.Id);
                     log($"took back a stopped lane handoff {requestId} from {Short(session.Id)}");
                     return ReplyResult.ResumeCleared;
                 }
