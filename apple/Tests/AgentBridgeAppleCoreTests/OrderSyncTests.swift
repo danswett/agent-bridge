@@ -11,9 +11,16 @@ private actor Relay: AccountRecords {
     private(set) var puts = 0
     /// Puts to refuse as conflict, as if another device wrote first.
     private var conflicts = 0
+    /// When set, the next get suspends until `release()`, as a slow relay would.
+    private var holdNextGet = false
+    private var gate: CheckedContinuation<Void, Never>?
 
-    func recordGet(kind: String, id: String) -> AccountRecordResult {
+    func recordGet(kind: String, id: String) async -> AccountRecordResult {
         gets += 1
+        if holdNextGet {
+            holdNextGet = false
+            await withCheckedContinuation { gate = $0 }
+        }
         guard let row = rows[kind + "/" + id] else { return AccountRecordResult(error: "not-found", version: 0, body: nil) }
         return AccountRecordResult(error: nil, version: row.version, body: row.body)
     }
@@ -39,6 +46,19 @@ private actor Relay: AccountRecords {
 
     func jumpOrder(to version: Int64) {
         rows["order/p1"]?.version = version
+    }
+
+    func hold() {
+        holdNextGet = true
+    }
+
+    func release() {
+        gate?.resume()
+        gate = nil
+    }
+
+    var held: Bool {
+        gate != nil
     }
 }
 
@@ -111,6 +131,29 @@ private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1
     await relay.conflict(1)
     #expect(await engine.pull() == .synced)
     #expect(await (relay.gets, relay.puts) == (5, 5))
+    #expect(await relay.orderVersion() == 1)
+}
+
+@MainActor @Test func pullsDuringACycleShareOneFollowUpAndNeverOverlap() async throws {
+    let relay = Relay()
+    let order = device()
+    order.setPinned(key("a"), true)
+    let engine = try sync(order, relay)
+    await relay.hold()
+    let first = Task { await engine.pull() }
+    while await !relay.held {
+        await Task.yield()
+    }
+    let second = Task { await engine.pull() }
+    let third = Task { await engine.pull() }
+    for _ in 0 ..< 50 {
+        await Task.yield()
+    }
+    #expect(await relay.gets == 1, "no second cycle starts while the first is in flight")
+    await relay.release()
+    let results = await [first.value, second.value, third.value]
+    #expect(results == [.synced, .synced, .synced])
+    #expect(await relay.gets == 2, "the pulls made during the cycle share exactly one follow-up")
     #expect(await relay.orderVersion() == 1)
 }
 
