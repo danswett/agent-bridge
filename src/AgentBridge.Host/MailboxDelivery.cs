@@ -186,16 +186,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var (target, seen) = (rung, Seen?.Invoke(rung));
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return "ring-settled"; }
-        var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
+        var rang = Doorbell.Forms(new(ring.Tag, ring.N, ring.First, ring.Last, session)); // #10113: any line it may have been typed as
         // #6191: a prompt consumed after the ring ends its episode (the box may hold a recall), so recovery ownership is given up for good.
         bool Owned((string? Text, long Position)? s) { if (s?.Position > ring.Position) { ringer.Relinquish(ring.Id); return false; } return true; }
-        Owned(seen); bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
+        Owned(seen); bool? unconsumed = seen is { Text: { } said } ? !rang.Contains(said) : null;
         var now = Time.GetUtcNow();
         var clear = !ended && idle == true && empty == true && unconsumed == true;
         var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
         if (!clear) { clearSince.TryRemove(session, out _); }
         var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || target.Same(Current(session)))
-            && (Seen is null || Seen(target) is { Text: { } fresh } again && fresh != rang && Owned(again))); // #6191: and its transcript, read again, shows it not taken
+            && (Seen is null || Seen(target) is { Text: { } fresh } again && !rang.Contains(fresh) && Owned(again))); // #6191: and its transcript, read again, shows it not taken
         if (result == "doorbell-parked")
         {
             return Parked(idle is null ? "idle-unknown" : idle != true ? "not-idle" :
@@ -280,6 +280,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // #8927 review: a record names the start its host estimated then; a restarted host's live bound incarnation within StartSlack is that
     // same process, so the proof, the ring and its key fences are judged against the live one.
     DoorbellTarget Bound(DoorbellTarget recorded) => Current?.Invoke(recorded.Session) is { } live && recorded.Same(live) ? live : recorded;
+    // #10113: the session's filed, unread mail and its oldest acceptance; null when there is none.
+    internal (int Count, DateTimeOffset Oldest)? Unread(string session) =>
+        journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Accepted.Header.At).ToArray() is { Length: > 0 } at ? (at.Length, at.Min()) : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>
