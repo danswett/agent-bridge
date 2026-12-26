@@ -300,6 +300,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ResumableStore resumable;
     internal ResumableStore Resumable => resumable;
     readonly LaunchProvenance provenance;
+    internal LaunchProvenance Provenance => provenance;
     readonly LaunchStatusLedger statusLedger;
     readonly LaunchServiceOptions options;
     readonly Action<string> log;
@@ -1978,10 +1979,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is { } headless) { _ = Task.Run(() => ResumeSuspendedAsync(headless, ct)); }
     }
 
-    // After an app update (inbox-contract §7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
-    // time, by a keeper that loads its session. The session's environment is made again as at its launch: the account checked now, and a new
-    // agent credential at the launch's depth, bound to the new keeper and named to the session once it is named again (it replaces the old
-    // keeper's). One that cannot be resumed is given up, and the account's devices told.
+    // After an app update (inbox-contract §7.6): each headless launch the update suspended is resumed, one at a time, its account and agent
+    // credential made again. One that cannot be resumed is given up, and the account's devices told.
     async Task ResumeSuspendedAsync(IHeadlessLauncher headless, CancellationToken ct)
     {
         try
@@ -1998,8 +1997,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 try
                 {
-                    // A held reopen stays fenced and suspended; its record binds once the keeper registers.
-                    if (!reopened.Contains(s.Key)) { await ResumeOneAsync(headless, s, "after an app update", ct); }
+                    // A held reopen stays fenced and suspended; its record binds once the keeper registers. Recovery runs while the pipe
+                    // serves, so a reopen recorded since the read above is read again, and is the update resume's fence.
+                    string? Reopened()
+                    {
+                        try { return provenance.UnfinishedHeadless().Contains(s.Key) ? "it was reopened" : null; }
+                        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+                        { return "its launch records are unreadable"; }
+                    }
+                    var now = reopened.Contains(s.Key) ? "it was reopened" : Reopened();
+                    if (now is null) { await ResumeOneAsync(headless, s, "after an app update", ct, Reopened, keepHeld: true); }
+                    else if (now != "it was reopened") { log($"launch {Short(s.Key)}: not resumed, {now}; it stays suspended"); }
                     else if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => HeldBy(s.Session), keepHeld: true) is null)
                     { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
                 }

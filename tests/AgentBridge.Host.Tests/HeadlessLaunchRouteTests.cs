@@ -976,8 +976,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         public bool Composed => true;
         public bool OwnsIt = true;
+        public Action? OnSuspended;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
-        public IReadOnlyList<HeadlessSuspended> Suspended() => [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)];
+        public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)]; }
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             var started = at ?? DateTimeOffset.UtcNow;
@@ -1015,6 +1016,19 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
         // The restore record keeps its first launch's settings: a resume is not told to it as a start.
         Assert.Equal(0, started);
+    }
+
+    // #10078 review (r5060602358): a reopen accepted while recovery runs is fenced, not resumed as an update's.
+    [Fact]
+    public void A_reopen_recorded_after_recovery_starts_is_not_resumed_as_an_update()
+    {
+        var key = Guid.NewGuid();
+        var resuming = new Resuming(f, key, true);
+        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        resuming.OnSuspended = () => launcher.Provenance.Preparing(key, "", "fleet", headless: true);
+        launcher.ResumeSuspended(CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => logged.ToArray().Any(l => l.Contains("reopened after its keeper ended") || l.Contains("not resumed")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
+        Assert.DoesNotContain(logged.ToArray(), l => l.Contains("after an app update"));
     }
 
     // #9502: the same resume through the host's own composition (LiteComposition.Create's SessionResumed subscription), not a test
