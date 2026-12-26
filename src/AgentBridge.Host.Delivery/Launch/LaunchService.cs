@@ -384,6 +384,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (source is not null)
         {
             source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+            // Changed is raised async, so a session live before this service can arrive late as an Upserted: seed it here so it is not seen as moved.
+            lock (versionGate)
+            {
+                foreach (var live in source.Snapshot()) { models.TryAdd(live.Id, live.Model); }
+            }
         }
     }
 
