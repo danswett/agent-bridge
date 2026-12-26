@@ -940,6 +940,7 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Folder-trust questions answered by a person from their devices, where config.json allows it.
     var trustAnswers = new FolderTrustAnswers(identity.Key, launcher, Log) { Trust = trustedPeers };
+    launcher.BypassPerson = device => trustedPeers.HasRole(device, TrustedPeerStore.Person);
     // Approve on an approval with escaped characters, confirmed from a person's device approved here
     // (#803): permissions.escapedApprovalDevices, or while that is absent the folder-trust devices,
     // as the app's Settings changes them.
@@ -969,8 +970,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
     await using var homeAssistant = HaRunning.Start(settings, identity.Folder, source, usageMonitor, haActive, IsDevBuild(), HostVersion(), Log, answers,
-        HaReplies.For(replies, attachments), stops, launcher, hostUpdates, drivers, haAuth, () => load.Current, launchAudit: agentAudit);
-    load.SetConsumerDemand(HostLoadSampling.Demand(settings, !localOnly, homeAssistant is not null, hostWatch));
+        stops, launcher, hostUpdates, drivers, haAuth, () => load.Current, launchAudit: agentAudit);
+    load.SetConsumerDemand(HostLoadSampling.Demand(settings, !localOnly, hostWatch));
     // What takes answering, replying, ending and launching away while it runs (design G5).
     // Asked afresh by what acts on it (updates, the readiness checks, the app's status).
     string? ServeReadOnly() => ReadOnlyReason() ?? g5.Active();

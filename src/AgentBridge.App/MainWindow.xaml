@@ -598,7 +598,7 @@
                                 local:ReceiptMarkView.Announcement="{x:Bind ViewModel.UpdateAllSummary, Mode=OneWay}"
                                 Text="{x:Bind ViewModel.UpdateAllSummary, Mode=OneWay}"
                                 Visibility="{x:Bind local:Ui.Some(ViewModel.UpdateAllSummary), Mode=OneWay}" />
-                                                        <!-- Every machine listed, this one included (#51), under the grid (ui.md 6.6.1). -->
+                            <!-- Every machine listed, this one included (#51), under the grid (ui.md 6.6.1). -->
                             <Button
                                 AutomationProperties.AutomationId="CheckAllUpdates"
                                 AutomationProperties.Name="Check every machine for updates, this one included"
