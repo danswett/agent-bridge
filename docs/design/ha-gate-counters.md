@@ -304,7 +304,9 @@ A flushed extension with the anchored prefix intact is `audit-incomplete`, not
 coverage loss; a shortened/changed prefix still fails. A head whose stored fault is
 `none` heals instead (#7041 A1) when every line past it is complete, chains from its
 tail hash, and none is marked `previousTailIncomplete`: a stop between the append and
-the head write lost nothing. A head already storing a fault keeps it.
+the head write lost nothing. A head already storing a fault keeps it. Each head stores
+only its own stream's fault (#7041 A2), so a torn launch line never marks the agents
+head; the profile answer (reports, export, retention and compaction) still asks both.
 Replace stale `.head.new`
 only under the writer lock; checkpoint replacement remains atomic and flushed.
 

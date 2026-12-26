@@ -609,6 +609,8 @@ internal sealed class ClaudeHistory : HistoryDialect
             case "assistant":
                 {
                     var key = message is { } msg ? Json.Str(msg, "id") : null;
+                    // As live shows it (ClaudeParser.Assistant): an API error as the host's sentence, none of its words (#867).
+                    var failure = AgentErrors.Claude(e, at);
                     foreach (var block in Blocks(message))
                     {
                         switch (Json.Str(block, "type"))
@@ -617,7 +619,7 @@ internal sealed class ClaudeHistory : HistoryDialect
                                 turn.Reasoning(thinking, at);
                                 break;
                             case "text" when Text.NonBlank(Json.Str(block, "text")) is { } text:
-                                turn.Response(text, at, key);
+                                turn.Response(failure?.Message ?? text, at, key);
                                 break;
                             case "tool_use":
                                 {
@@ -632,6 +634,7 @@ internal sealed class ClaudeHistory : HistoryDialect
                                 }
                         }
                     }
+                    if (failure is not null) { turn.Failed(at); }
                     break;
                 }
         }

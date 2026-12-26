@@ -141,6 +141,21 @@ test('a failed old unsubscribe cannot block a healthy replacement client', async
   assert.deepEqual(b.ops(), ['load.get', 'load.subscribe']);
 });
 
+test('a replacement client detaches the old feed first, and a slower old attach cannot outlive it', async (t) => {
+  for (const held of ['load.get', 'load.subscribe']) {
+    const a = await fake(t, { hold: [held] }), b = await fake(t), feed = new LoadFeed();
+    const old = feed.attach('a', a.client);
+    await flush();
+    await feed.attach('a', b.client);
+    a.answer(a.sent.find((m) => m.op === held), sample({ cpu: { percent: 99 } }));
+    await old;
+    a.update(sample({ cpu: { percent: 98 } }));
+    assert.deepEqual(a.ops(), held === 'load.get' ? ['load.get'] : ['load.get', 'load.subscribe', 'load.unsubscribe'], held);
+    assert.deepEqual(b.ops(), ['load.get', 'load.subscribe'], held);
+    assert.equal(feed.load('a').cpu.percent, 37.5, held);
+  }
+});
+
 test('the bars-only feed preserves finite fractional and huge memory figures as before', async (t) => {
   for (const memory of [{ totalBytes: 100.5, availableBytes: 25.5 }, { totalBytes: 2 ** 63, availableBytes: 2 ** 62 }]) {
     const raw = sample({ memory }), a = await fake(t, { result: raw }), feed = new LoadFeed();

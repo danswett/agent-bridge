@@ -1,7 +1,12 @@
 # Answering a Claude Code permission prompt from a device (#1003)
 
-Status: **design and contract only; sensitive. No code path in this change can produce an allow** (a deny, or no output, only), because the one thing an allow
-needs, an authenticated channel for a device's answer (#3847), does not exist yet. Nothing here is registered or on by default: PR1 adds the hook-side code and
+**Superseded for the allow path by [claude-approval-channel.md](claude-approval-channel.md).** A decision file
+never drives an allow; a device's answer travels only over that authenticated channel. The design of slice C,
+the device answer, is [#9064](https://github.com/danswett/agent-bridge/pull/9064), approved by the owner on Dec 20, 2026
+and built as slices C1-C3, off by default.
+
+Historical status, as written for PR1 (before #9064): **design and contract only; sensitive. No code path in this change can produce an allow** (a deny, or no output, only), because the one thing an allow
+needs, an authenticated channel for a device's answer (#3847), did not exist yet (#9064 now designs it). Nothing here is registered or on by default: PR1 adds the hook-side code and
 its tests only. Part of the program C "fleet tools into Slipgates" work; #1003 is the No-RDP gap (a Claude permission prompt sends the person to
 the machine). The host side (the registration, the marker, the app and push) is PR2.
 
@@ -30,7 +35,7 @@ person answers on a device, and print that decision. With no usable decision it 
   has authenticated), and PR2 does not turn anything on before that is designed, tested and approved. Until then this contract is the hook side only.
 - **What is shown.** The device shows the host's bounded, escaped preview of the command (the existing escaped-approval rules, PR2). **A truncated command is never answerable**: the id binds the full input, but a person would see only a prefix. The hook's
   decision carries no command text and the log carries reasons only.
-- **Default off, checked in code.** `ClaudeApproval.Enabled(setting)` is false whatever the setting says while `AuthenticatedChannel` is false, and a test pins it.
+- **Default off, checked in code.** Superseded: the decision file below was never enabled and is deleted (#9069); the hook asks the host over its pipe instead (claude-approval-channel.md).
 - **Default off (setting).** The existing `permissions.remoteApproval` defaults **on** (it governs Copilot approvals today), so this uses its own setting,
   **`permissions.claudeApproval`, default off** (PR2), registered only when on. Off means no hook, and the terminal prompt as today.
 - **Timeout.** The hook's wait (100 s, measured on a monotonic clock so a stepped wall clock cannot stretch it) is shorter than the hook timeout Claude is
@@ -48,7 +53,7 @@ from a plugin's PreToolUse hook, so this slice may not see them); whether it fir
 what happens when a hook times out; and whether it fires under `bypassPermissions` (by its wording it does not, since no prompt occurs).
 A live check on a build is needed before PR2 turns anything on; none was done here.
 
-## PR1 (this change): the hook-side contract only
+## PR1: the hook-side contract only (retired in #9069; see claude-approval-channel.md)
 
 `ClaudeApproval` (`AgentBridge.Hooks`): the request id; the decision file's path (`<runtime>\agent-bridge-claude\<session>.decision.json`) and
 fields (`request`, `proof`, `verdict`, `principal`, `at`); an `allow` verdict is refused as `unavailable` and only a `deny` is ever printed; the verdict check above; the exact hook output; and the bounded wait on a fake
