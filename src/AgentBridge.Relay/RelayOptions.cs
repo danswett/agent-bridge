@@ -63,6 +63,12 @@ public sealed class RelayOptions
     public bool AllowInsecurePush { get; set; }
     public int MaxPushesPerMinute { get; set; } = 30;
 
+    // Native push (#2440 A3). Each target names a deployment's bundle topic and APNs environment; the
+    // relay only sends to Apple's two fixed origins. None configured: native pushes refuse, Web Push works.
+    public Dictionary<string, ApnsTarget> ApnsTargets { get; set; } = new(StringComparer.Ordinal);
+    public int MaxApnsPerMinute { get; set; } = 30;
+    public int MaxApnsPerHostPerMinute { get; set; } = 10;
+
     // The blob store for files over 256 KiB (design §4.6; Blobs.cs). Off unless configured.
     public BlobOptions Blobs { get; set; } = new();
 
