@@ -189,9 +189,11 @@ public final class SessionOrder {
         state.collapsedGroups = strings("collapsedGroups").filter(live.contains)
         for (key, value) in record["adopted"] as? [String: Any] ?? [:] {
             guard let value = value as? [String: Any], let role = value["role"] as? String else { continue }
+            let ms = value["at"] as? Double ?? 0
+            guard ms.isFinite, abs(ms) < 9e15 else { continue }
             state.adopted[key] = Adopted(role: role, pinned: value["pinned"] as? Bool == true,
                                          listed: value["listed"] as? Bool == true, group: value["group"] as? String,
-                                         at: (value["at"] as? Double).map { Int64($0) } ?? 0)
+                                         at: Int64(ms))
         }
         return (state, groups, RegisterMap(records?["membership"]))
     }
