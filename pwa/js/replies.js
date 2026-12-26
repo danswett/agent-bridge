@@ -17,9 +17,17 @@ export const ReplyLimits = Object.freeze({
   message: 48 * 1024,
 });
 
+// A draft's UTF-8 bytes, or null when its length alone shows it under `from` bytes: no UTF-16
+// unit takes more than three (a lone surrogate goes as U+FFFD). So a keystroke encodes the
+// whole draft only once it could be near the limit (#2736).
+export function draftBytes(text, from) {
+  return text.length * 3 < from ? null : utf8Bytes(text);
+}
+
 // Null when the reply can be sent; otherwise why not, worded as the host words it. `data`
 // is the session.reply request data ({ id, request, text, attachments? }).
 export function checkReply(data) {
+  if (data.mode != null && data.mode !== 'queue' && data.mode !== 'steer') { return 'mode must be queue or steer'; }
   const attachments = Array.isArray(data.attachments) ? data.attachments : [];
   if (attachments.length > AttachmentLimits.perReply) { return `a reply carries at most ${AttachmentLimits.perReply} attachments`; }
   if (attachments.some((a) => !UUID.test(a?.id ?? ''))) { return 'each attachment must be the UUID of one sent with attachment.start'; }
@@ -59,11 +67,22 @@ export async function longReply(text, { files = 0, uuid, largeMax = 0 } = {}) {
 
 // The session.reply request data. Text is sent well-formed: a lone surrogate, which the C#
 // host cannot read, becomes U+FFFD. Attachments are named by id only; their bytes went first.
-export const replyRequest = ({ sessionId, request, text, attachments = [] }) => ({
+export const replyRequest = ({ sessionId, request, text, attachments = [], mode }) => ({
   id: sessionId, request, text: wellFormed(text),
   ...(attachments.length ? { attachments: attachments.map((a) => ({ id: a.id })) } : {}),
+  ...(mode ? { mode } : {}),
 });
 
 // What the host will type: every control character and line or paragraph separator is a
 // space, so a reply always arrives as one line (InjectableText.Collapse in C#).
 export const typedForm = (text) => text.replace(/[\p{Cc}\u2028\u2029]/gu, ' ');
+
+// The note under the box once a reply is accepted (#6850), or '' for none. A steer mode wins; a
+// result stage "queued" without one is the agent's own queue; a host with no mode can't queue, so
+// it steers, never silently. A reply left in the inbox gets none: its status says where it went.
+export const urgentNote = (result, urgent) => {
+  if (result?.outcome !== 'delivered') { return ''; }
+  const steered = (result?.mode ?? (result?.stage === 'queued' ? 'queue' : 'steer')) === 'steer';
+  const agentQueued = !steered && result?.stage === 'queued';
+  return agentQueued ? 'Queued for after the current turn' : !steered ? '' : urgent ? 'Sent as urgent' : "Sent as urgent: this machine can't queue it";
+};

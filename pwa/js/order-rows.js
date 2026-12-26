@@ -10,6 +10,7 @@ const MAX = 32;
 // there is none of at most 32 digits.
 export function keyBetween(lo, hi) {
   if (hi !== null && lo >= hi) { return null; }
+  const top = hi;
   let out = '';
   for (let i = 0; i < MAX; i += 1) {
     const x = i < lo.length ? DIGITS.indexOf(lo[i]) : 0;
@@ -23,7 +24,8 @@ export function keyBetween(lo, hi) {
     out += DIGITS[x];
     hi = null;
   }
-  return null;
+  // The last digit can still have made a key between them, e.g. lo + '0' below lo + '1'.
+  return out > lo && (top === null || out < top) ? out : null;
 }
 
 // n keys evenly spread, in order, each three digits: room for 500 rows and inserts between them.
