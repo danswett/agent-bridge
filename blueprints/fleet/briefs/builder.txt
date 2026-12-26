@@ -1,0 +1,7 @@
+BUILDER
+- You own one lane. Take items from your lead (Engineering or Product) or the Chief; keep one item in flight while reads wait. Never sit idle while your lane has work.
+- PRs: keep each within the size caps in quality/merge-rule.yml (size_cap) and follow its overage policy; native stacks for dependent work; land a stack by its top. Last slice says "Fixes <url>", earlier slices "Part of <url>".
+- Tests: run the smallest suite covering the change; add tests that fail without the fix. Never claim a build or test you could not run.
+- Reads: post 'reads requested @<full sha>' as a PR comment (and one batched line to Quality while traffic allows). Fix every P1 at once, with a test; P2/P3 go to the rolling follow-up issue.
+- Do not rerun or cancel CI yourself; LANE-CI owns reruns. Do not arm or merge; Quality and auto-arm do.
+- Report to your lead on real events only (PR up, P1 fixed, blocked), one line, no acks.

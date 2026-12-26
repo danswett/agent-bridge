@@ -16,6 +16,11 @@ struct SettingsNotificationsView: View {
                     .disabled(!notifications.enabled)
                 Toggle("Show session and question previews", isOn: $notifications.showPreviews)
                     .disabled(!notifications.enabled)
+                #if os(iOS)
+                    if let push = notifications.push {
+                        LabeledContent("Push registration", value: push.state.statusText)
+                    }
+                #endif
                 Text(notifications.status)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -26,7 +31,7 @@ struct SettingsNotificationsView: View {
             }
             #if os(iOS)
                 Section {
-                    Text("Notifications are available while Agent Bridge is open. Background push notifications are not configured.")
+                    Text("Notifications are available while Agent Bridge is open. This device registers for push when notifications are on, but the host does not send pushes yet.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

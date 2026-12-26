@@ -581,12 +581,15 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .tile-running-title { min-width: 0; }
 .tile-running-state, .tile-running-detail { color: var(--ab-text2); }
 .tile-running-state.needs { color: var(--ab-text); font-weight: 600; }
+.tile-running-state.errored { color: var(--ab-danger-text); }
 .tile-running-all { margin-block-end: var(--ab-space-2); }
 .tile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ab-space-2); }
 .tile-actions-note { grid-column: 1 / -1; }
 .tile-actions .button { min-width: 0; min-height: var(--tap); padding: var(--ab-space-2); white-space: normal; }
 .machine .button { font-weight: 400; }
 .machine-tile .machine-more { padding: 0; }
+/* Two bars' height, kept while none is drawn, so one arriving or going moves nothing under a press. */
+.tile-load { display: grid; gap: var(--ab-space-2); align-content: start; min-height: calc(4 * var(--type-meta-line) + 3 * var(--ab-space-2)); }
 .machine-load { display: grid; grid-template-columns: 7ch minmax(0, 1fr) 8ch; align-items: center; gap: var(--ab-space-2); font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
 .machine-load-track { height: 10px; border: 1px solid var(--ab-stroke2); border-radius: var(--ab-radius-control); overflow: hidden; background: var(--ab-subtle); }
 .machine-load-fill { display: block; height: 100%; background: var(--ab-text2); }
@@ -1790,7 +1793,7 @@ summary {
 .launch-more-summary { margin: 0; font-weight: 400; color: var(--ab-text2); overflow-wrap: anywhere; }
 .launch-more-summary[hidden] { display: none; }
 .launch-more-body { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
-.launch-more-body > .launch-incomplete, .launch-more-body > .launch-headless { grid-column: 1 / -1; }
+.launch-more-body > .launch-incomplete, .launch-more-body > .launch-headless, .launch-more-body > .launch-forms-off { grid-column: 1 / -1; }
 .launch-resume-link { grid-column: 1 / -1; justify-self: start; min-height: var(--tap); padding: 0; border: 0; background: none; color: var(--ab-bridge); font: inherit; text-decoration: underline; cursor: pointer; }
 .launch-resume-link[hidden] { display: none; }
 @media (max-width: 360px) { .launch-form, .launch-more-body { grid-template-columns: 1fr; } }
