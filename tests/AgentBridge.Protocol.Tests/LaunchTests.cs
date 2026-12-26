@@ -45,6 +45,31 @@ public class LaunchTests
         Assert.Null(LaunchProtocol.Check(Launch() with { DisplayRole = "builder" }));
     }
 
+    // #9062: the committed claim's ids, typed, so no host parses the opaque claim.
+    [Fact]
+    public void An_assignment_is_ids_only_and_needs_a_claim()
+    {
+        var assignment = new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [9657] };
+        var launch = Launch() with { Claim = "agent-bridge#9062|builder", DisplayRole = "builder", Assignment = assignment };
+        Assert.Null(LaunchProtocol.Check(launch));
+        var json = JsonSerializer.Serialize(launch, ProtocolJson.Options);
+        Assert.Contains("""
+            "assignment":{"project":"slipgates","repository":"danswett/agent-bridge","workItems":[9062],"prs":[9657]}
+            """, json);
+        Assert.Equal(launch, JsonSerializer.Deserialize<LaunchRequest>(json, ProtocolJson.Options));
+        Assert.Null(LaunchProtocol.Check(launch with { Assignment = new LaunchAssignment { Project = "slipgates", Repository = "o/r" } }));
+
+        Assert.Equal("assignment requires claim", LaunchProtocol.Check(Launch() with { DisplayRole = "builder", Assignment = assignment }));
+        const string IdsOnly = "assignment holds ids only: a project, an owner/name repository and at most 4 distinct positive work item and PR numbers";
+        foreach (var bad in new LaunchAssignment[]
+        {
+            assignment with { Project = "slip gates" }, assignment with { Project = null }, assignment with { Repository = "agent-bridge" },
+            assignment with { Repository = "o/r/x" }, assignment with { WorkItems = [0] }, assignment with { Prs = [9657, 9657] },
+            assignment with { WorkItems = [1, 2, 3], Prs = [4, 5] },
+        })
+        { Assert.Equal(IdsOnly, LaunchProtocol.Check(launch with { Assignment = bad })); }
+    }
+
     [Fact]
     public void A_launch_names_only_launchers_and_permissions_the_protocol_knows()
     {
@@ -158,6 +183,32 @@ public class LaunchTests
             """.Trim(), partial);
         var read = JsonSerializer.Deserialize<LaunchOptions>(partial, ProtocolJson.Options)!;
         Assert.Equal(new ResumableIncomplete(2, "deadline"), read.ResumableIncomplete);
+    }
+
+    // L1b contract (Eng R5): headlessForms is additive and optional. Absent it is not written and reads as null (on); present it round-trips;
+    // a client built before it, reading the same answer, ignores it and keeps the rest.
+    [Fact]
+    public void Headless_forms_is_additive_absent_present_and_ignored_by_an_old_client()
+    {
+        var defaults = new LaunchDefaults { Permissions = "ask" };
+        var absent = JsonSerializer.Serialize(new LaunchOptions { Defaults = defaults, Headless = true }, ProtocolJson.Options);
+        Assert.DoesNotContain("headlessForms", absent);
+        Assert.Null(JsonSerializer.Deserialize<LaunchOptions>(absent, ProtocolJson.Options)!.HeadlessForms);
+
+        var present = JsonSerializer.Serialize(new LaunchOptions { Defaults = defaults, Headless = true, HeadlessForms = false }, ProtocolJson.Options);
+        Assert.Contains("\"headlessForms\":false", present);
+        Assert.False(JsonSerializer.Deserialize<LaunchOptions>(present, ProtocolJson.Options)!.HeadlessForms);
+        Assert.False(Received.Read<LaunchOptions>(JsonSerializer.Deserialize<JsonElement>(present), out _).HeadlessForms);
+
+        var old = JsonSerializer.Deserialize<OldLaunchOptions>(present, ProtocolJson.Options)!;
+        Assert.Equal((true, "ask"), (old.Headless, old.Defaults?.Permissions));
+    }
+
+    // The launch.options shape as a client built before L1b knew it.
+    sealed record OldLaunchOptions
+    {
+        public LaunchDefaults? Defaults { get; init; }
+        public bool? Headless { get; init; }
     }
 
     [Theory]
