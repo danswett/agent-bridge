@@ -17,7 +17,7 @@ struct SessionActions: View {
     @State private var attachments: [(UUID, String)] = []
     /// The question the confirm sheet shows, pinned when it opened: the sheet never re-renders onto a newer one.
     @State private var confirmingEscaped: BridgeQuestion?
-    @State private var clearing: (box: BridgeReplyBox, reply: String, request: UUID?)?
+    @State private var clearing: (box: BridgeReplyBox, reply: String, request: UUID?, connection: UUID)?
     @State private var keptBox: UUID?
 
     private var replyText: Binding<String> {
@@ -125,7 +125,7 @@ struct SessionActions: View {
             .sheet(isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } })) {
                 if let clearing {
                     ClearAndSendSheet(box: clearing.box, reply: clearing.reply, title: session?.title ?? "Session", machine: host.name) {
-                        clearAndSend(clearing.box, reply: clearing.reply, request: clearing.request)
+                        clearAndSend(clearing.box, reply: clearing.reply, request: clearing.request, opened: clearing.connection)
                     }
                 }
             }
@@ -186,7 +186,7 @@ struct SessionActions: View {
             if box.clearable, !box.truncated, host.can(BridgeReplyBox.capability), attempt.operation.data["attachments"] == nil,
                let reply = attempt.operation.data["text"]?.string, session != nil
             {
-                Button("Clear and Send…", systemImage: "delete.left") { clearing = (box, reply, attempt.operation.requestID) }
+                Button("Clear and Send…", systemImage: "delete.left") { clearing = (box, reply, attempt.operation.requestID, host.connectionID) }
                     .disabled(busy || deliveryBlocked || !host.isLive || host.readOnlyReason != nil)
             }
             Button("Keep It") { keptBox = attempt.operation.requestID }
@@ -289,9 +289,10 @@ struct SessionActions: View {
     }
 
     /// Signed on the sheet's own button, only for the box the sheet showed, still the latest refusal, on the connection it was shown on.
-    private func clearAndSend(_ shown: BridgeReplyBox, reply: String, request: UUID?) {
+    private func clearAndSend(_ shown: BridgeReplyBox, reply: String, request: UUID?, opened: UUID) {
         do {
             guard host.isLive else { throw BridgeOperationError("Not sent: this machine is unavailable.") }
+            guard host.connectionID == opened else { throw BridgeOperationError("Not sent: the connection changed. Review it again.") }
             guard !busy, !deliveryBlocked, host.readOnlyReason == nil, session != nil, let attempt, attempt.operation.requestID == request,
                   let result = attempt.result, BridgeReplyBox.input(result) == shown, let peer = host.peerKey
             else { throw BridgeOperationError("The input box changed. Review it again.") }
