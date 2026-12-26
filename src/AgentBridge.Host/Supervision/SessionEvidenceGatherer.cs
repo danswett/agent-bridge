@@ -63,6 +63,9 @@ internal sealed class SessionEvidenceGatherer
             {
                 // The prior state always feeds its terminal and revision guards; only its age cannot cross a gap.
                 var prior = previous.Sessions.GetValueOrDefault(targets[i]);
+                // After the clock stepped back, the gap restarts the clock baseline; revision and Ended guards stay.
+                if (prior is { Evidence: not SessionHealthEvidence.Current } && prior.EvaluatedAt > clock.GetUtcNow())
+                    prior = prior with { EvaluatedAt = clock.GetUtcNow(), EnteredAt = null, LastVerifiedAt = null };
                 var state = SessionHealthState.Reduce(targets[i], prior, observed[i], clock);
                 states[targets[i]] = prior is { Evidence: not SessionHealthEvidence.Current }
                     && state.Evidence == SessionHealthEvidence.Current ? state with { EnteredAt = state.EvaluatedAt } : state;

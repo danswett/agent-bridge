@@ -85,6 +85,7 @@ public sealed class SessionReaperService : IAsyncDisposable
         if (!await gate.WaitAsync(0, ct)) { return null; }
         try
         {
+            filed = unconfirmed = 0;
             var began = clock.GetTimestamp();
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2), clock);
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
@@ -157,6 +158,8 @@ public sealed class SessionReaperService : IAsyncDisposable
             if (receipt.Stale is { } stale)
                 log(filed > 0 || unconfirmed > 0 ? $"session reaper stale: intents={stale.Count}; notices filed={filed}" + (unconfirmed > 0 ? $"; unconfirmed={unconfirmed}" : "")
                     : $"session reaper stale dry-run: intents={stale.Count}; no effects");
+            else if (filed > 0 || unconfirmed > 0)
+                log($"session reaper stale: planning incomplete; notices filed={filed}; unconfirmed={unconfirmed}");
             foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
             {
                 try { subscriber(receipt); }
@@ -175,7 +178,6 @@ public sealed class SessionReaperService : IAsyncDisposable
     async Task<SessionReaperReceipt> PlanStaleAsync(SessionReaperReceipt receipt,
         IReadOnlyList<SessionReaperHealthFact>? evidence, bool act, CancellationToken token)
     {
-        filed = unconfirmed = 0;
         if (evidence is null || evidence.Select(fact =>
                 Guid.TryParseExact(fact.Identity.Session, "D", out var id) || Guid.TryParseExact(fact.Identity.Session, "N", out id)
                     ? id.ToString("N") : fact.Identity.Session).Distinct(StringComparer.OrdinalIgnoreCase).Count() != evidence.Count)
