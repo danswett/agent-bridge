@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 using Xunit;
 
 // Quality on #4019: the Home Assistant connector reaches the answer, stop and launch services ONLY through the three composed,
-// audited delegates (HaRunning.AnswerDelegate, StopDelegate, LaunchDelegate), so a press is always an audited HA-path action the
+// audited delegates (HaRunning.AnswerDelegate, LaunchDelegate; stop's left with #7686), so a press is always an audited HA-path action the
 // windowed gate can count. A direct call anywhere under the HA files would be an unaudited path: this scan turns red on it.
 public sealed class HaAuditedPathGuardTests
 {
@@ -15,12 +15,11 @@ public sealed class HaAuditedPathGuardTests
         ("a SessionService start", new(@"\bSessionService\s*\.\s*Start|\bnew\s+SessionService\b")),
     ];
 
-    // Owner decision (b): a host with no audit log at all still performs the action; these three lines in HaRunning.cs, by their exact
+    // Owner decision (b): a host with no audit log at all still performs the action; these two lines in HaRunning.cs, by their exact
     // trimmed text, are the only plain calls the scan allows. Anything else, with or without a comment, is red.
     static readonly string[] AllowedNoAuditLines =
     [
         ": (request, ct) => answers.AnswerAsync(request, ct, sender: \"home-assistant\");",
-        ": stops.StopAsync;",
         "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)",
     ];
 
