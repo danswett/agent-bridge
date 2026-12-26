@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Reaping;
 using AgentBridge.Host.Supervision;
@@ -647,15 +648,294 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         SessionReaperPolicyTests.Builder().Id, Guid.NewGuid(), new(42, DateTimeOffset.Parse("2026-11-18T04:00:00Z")));
     static readonly Guid HealthRun = Guid.NewGuid();
     long healthRevision;
-    SessionReaperEvidence Unresponsive()
+    SessionReaperEvidence Unresponsive() => Unresponsive(Target, null);
+    SessionReaperEvidence Unresponsive(SessionHealthIdentity target, DateTimeOffset? since)
     {
         var revision = ++healthRevision;
         var now = clock.GetUtcNow();
         return Evidence with { Snapshot = Evidence.Snapshot with { At = now,
                 Sessions = [.. Evidence.Snapshot.Sessions.Select(row => row with { At = now })] },
-            Health = [new(Target, new(Target, HealthRun, revision, revision, now, now.AddMinutes(1))
-                { Complete = true, BoundedProbeExhausted = true })] };
+            Health = [new(target, new(target, HealthRun, revision, revision, now, now.AddMinutes(1))
+                { Complete = true, BoundedProbeExhausted = true, Since = since })] };
     }
+
+    // The lane journal's keyed notice id, modelled: a key files once, and a repeat, even from a new host run, is Known.
+    readonly Dictionary<string, int> notices = [];
+    readonly List<AgentAuditEntry> audit = [];
+    SystemNotice Notify(string session, string key, string text, SessionProcess observed)
+    {
+        Assert.Equal(Target.Session, session);
+        Assert.Equal(Target.Process, observed);
+        Assert.StartsWith("Supervisor", text, StringComparison.Ordinal);
+        notices[key] = notices.GetValueOrDefault(key) + 1;
+        return new(notices[key] == 1 ? SystemNoticeOutcome.Filed : SystemNoticeOutcome.Known);
+    }
+    SessionReaperService Supervised(Func<SessionReaperEvidence> evidence, Func<SessionReaperSettings> config,
+        Func<AgentAuditEntry, bool>? append = null)
+    {
+        var service = Service(_ => Task.FromResult(evidence()), config);
+        service.Actions = SessionReaperHost.Actions(config, append ?? (entry => { audit.Add(entry); return true; }), log.Add,
+            new SupervisorNoticeBoundary(Notify));
+        return service;
+    }
+    static SessionReaperSettings Acting => Settings with { StalePolicy = true, SupervisorActions = true };
+
+    [Fact]
+    public async Task A_stale_notice_is_filed_once_per_episode_and_not_again_after_a_host_restart()
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        await using (var first = Supervised(() => Unresponsive(Target, since), () => Acting))
+        {
+            await first.CycleAsync();
+            clock.Advance(TimeSpan.FromMinutes(15));
+            var due = Assert.IsType<SessionReaperReceipt>(await first.CycleAsync());
+            Assert.Equal("notice filed", Assert.Single(due.Stale!, intent => intent.Operation == "notify-session").Reason);
+            Assert.Contains(log, line => line == "session reaper stale: intents=2; notices filed=1");
+            clock.Advance(TimeSpan.FromMinutes(1));
+            var later = Assert.IsType<SessionReaperReceipt>(await first.CycleAsync());
+            Assert.Equal("notice already filed", Assert.Single(later.Stale!, intent => intent.Operation == "notify-session").Reason);
+        }
+        // A restarted host has a new run and a new entry time; the episode is named by what outlives it.
+        var restarted = Target with { HostRun = Guid.NewGuid() };
+        await using (var second = Supervised(() => Unresponsive(restarted, since), () => Acting))
+        {
+            await second.CycleAsync();
+            clock.Advance(TimeSpan.FromMinutes(15));
+            await second.CycleAsync();
+        }
+        Assert.Equal(2, Assert.Single(notices).Value);
+        Assert.Equal(2, audit.Count(entry => entry is { Principal: "supervisor:local", Action: "supervisor.notify", Outcome: "requested" }));
+        Assert.All(audit, entry => Assert.Equal("supervisor.notify", entry.Action));
+    }
+
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, false)]
+    public async Task No_stale_notice_is_filed_while_off_or_without_a_native_episode_start(bool stale, bool actions, bool native)
+    {
+        var since = native ? clock.GetUtcNow().AddMinutes(-1) : (DateTimeOffset?)null;
+        await using var service = Supervised(() => Unresponsive(Target, since),
+            () => Settings with { StalePolicy = stale, SupervisorActions = actions });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(20));
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(notices);
+        Assert.Empty(audit);
+        Assert.DoesNotContain(log, line => line.Contains("supervisor action", StringComparison.Ordinal));
+        Assert.All(due.Stale ?? [], intent => Assert.StartsWith("dry-run:", intent.Reason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_new_stale_episode_files_a_new_notice()
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        await using var service = Supervised(() => Unresponsive(Target, since), () => Acting);
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await service.CycleAsync();
+        // The session moved on and stalled again: its native state start is new.
+        since = clock.GetUtcNow();
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await service.CycleAsync();
+        Assert.Equal(2, notices.Count);
+        Assert.All(notices.Values, count => Assert.Equal(1, count));
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_switch_turned_off_while_evidence_is_read_refuses_the_notice(bool stale, bool actions)
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        var current = Acting;
+        var reads = 0;
+        await using var service = Supervised(() =>
+        {
+            // The pass has already loaded settings with both switches on; the owner turns one off mid-read.
+            if (++reads == 2) current = Acting with { StalePolicy = stale, SupervisorActions = actions };
+            return Unresponsive(Target, since);
+        }, () => current);
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(notices);
+        Assert.Equal("notice refused (disabled)", Assert.Single(due.Stale!, intent => intent.Operation == "notify-session").Reason);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_switch_turned_off_while_the_attempt_is_audited_refuses_the_notice(bool stale, bool actions)
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        var current = Acting;
+        await using var service = Supervised(() => Unresponsive(Target, since), () => current, entry =>
+        {
+            audit.Add(entry);
+            if (entry.Outcome == "attempted") current = Acting with { StalePolicy = stale, SupervisorActions = actions };
+            return true;
+        });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(notices);
+        Assert.Equal("notice refused (disabled)", Assert.Single(due.Stale!, intent => intent.Operation == "notify-session").Reason);
+        Assert.Equal(["attempted", "refused"], audit.Select(entry => entry.Outcome));
+        Assert.Single(audit.Select(entry => entry.Request).Distinct());
+    }
+
+    [Fact]
+    public async Task An_unconfirmed_notice_is_still_reported_when_planning_fails_later_in_the_cycle()
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        var other = Target with { Session = Guid.NewGuid().ToString("N") };
+        var broken = false;
+        await using var service = Supervised(() =>
+        {
+            var evidence = Unresponsive(Target, since);
+            return evidence with { Health = [evidence.Health![0], new(other, evidence.Health[0].Observation! with { Identity = other })] };
+        }, () => broken ? throw new IOException("fixture") : Acting, entry =>
+        {
+            if (entry.Outcome != "attempted") { broken = true; return false; }
+            audit.Add(entry);
+            return true;
+        });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        log.Clear();
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal(1, Assert.Single(notices).Value);
+        Assert.NotNull(due.Problem);
+        Assert.Contains(log, line => line == "session reaper stale: planning incomplete; notices filed=0; unconfirmed=1");
+    }
+
+    [Fact]
+    public async Task A_notice_whose_outcome_could_not_be_recorded_is_reported_unconfirmed_not_dry_run()
+    {
+        var since = clock.GetUtcNow().AddMinutes(-1);
+        await using var service = Supervised(() => Unresponsive(Target, since), () => Acting,
+            entry => { if (entry.Outcome != "attempted") return false; audit.Add(entry); return true; });
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        log.Clear();
+        var due = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal(1, Assert.Single(notices).Value);
+        Assert.Equal("notice unknown (audit-unavailable)", Assert.Single(due.Stale!, intent => intent.Operation == "notify-session").Reason);
+        Assert.Contains(log, line => line == "session reaper stale: intents=2; notices filed=0; unconfirmed=1");
+        Assert.DoesNotContain(log, line => line.StartsWith("session reaper stale dry-run", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("End")]
+    [InlineData("Recover")]
+    [InlineData("Probe")]
+    public async Task The_supervisor_boundary_files_notices_only_and_refuses_every_other_action(string action)
+    {
+        var kind = Enum.Parse<SupervisorActionKind>(action);
+        var boundary = new SupervisorNoticeBoundary(Notify);
+        Assert.Equal(SupervisorActionOutcome.Refused, await boundary.ExecuteAsync(new(Guid.NewGuid(), Target, kind), default));
+        Assert.Empty(notices);
+        Assert.Equal(SupervisorActionOutcome.Requested,
+            await boundary.ExecuteAsync(new(Guid.NewGuid(), Target, SupervisorActionKind.NotifySession), default));
+        Assert.Equal(SupervisorActionOutcome.Requested,
+            await boundary.ExecuteAsync(new(Guid.NewGuid(), Target, SupervisorActionKind.NotifyBacklog), default));
+        Assert.NotEqual(SupervisorNoticeBoundary.Text, SupervisorNoticeBoundary.BacklogText);
+    }
+
+    SessionReaperEvidence Working(SessionHealthIdentity target)
+    {
+        var revision = ++healthRevision;
+        var now = clock.GetUtcNow();
+        return Evidence with { Snapshot = Evidence.Snapshot with { At = now,
+                Sessions = [.. Evidence.Snapshot.Sessions.Select(row => row with { At = now })] },
+            Health = [new(target, new(target, HealthRun, revision, revision, now, now.AddMinutes(1))
+                { Complete = true, Working = true, Since = now })] };
+    }
+    DeliveryBacklog Queue(int depth, string? oldest = "message-a", TimeSpan? age = null, bool available = true, TimeSpan? observed = null)
+    {
+        var now = clock.GetUtcNow() - (observed ?? TimeSpan.Zero);
+        return !available ? new(false, now, Reason: DeliveryBacklogReason.JournalUncertain)
+            : depth == 0 ? new(true, now) : new(true, now, depth, 0, depth, 0, now - (age ?? TimeSpan.FromMinutes(1)),
+                age ?? TimeSpan.FromMinutes(1), OldestId: oldest);
+    }
+    SessionReaperService Backlogged(SessionHealthIdentity target, Func<DeliveryBacklog> queue,
+        Func<SessionReaperSettings>? config = null)
+    {
+        var service = Supervised(() => Working(target), config ?? (() => Acting));
+        service.ReadBacklog = session => { Assert.Equal(target.Session, session); return queue(); };
+        return service;
+    }
+
+    [Fact]
+    public async Task An_overloaded_queue_files_one_notice_per_oldest_message_even_after_a_host_restart()
+    {
+        await using (var first = Backlogged(Target, () => Queue(16)))
+        {
+            await first.CycleAsync();
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await first.CycleAsync();
+            Assert.Contains(log, line => line == "session reaper backlog: notices filed=1");
+        }
+        await using (var second = Backlogged(Target with { HostRun = Guid.NewGuid() }, () => Queue(16)))
+            await second.CycleAsync();
+        Assert.Equal(2, Assert.Single(notices).Value);
+        Assert.Equal(2, audit.Count(entry => entry is { Action: "supervisor.notify-backlog", Outcome: "requested" }));
+    }
+
+    [Fact]
+    public async Task A_drained_queue_ends_the_episode_and_a_new_oldest_message_starts_another()
+    {
+        var queue = Queue(16);
+        await using var service = Backlogged(Target, () => queue);
+        await service.CycleAsync();
+        queue = Queue(0);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.CycleAsync();
+        queue = Queue(2, "message-b", TimeSpan.FromMinutes(31));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.CycleAsync();
+        Assert.Equal(2, notices.Count);
+        Assert.All(notices.Values, count => Assert.Equal(1, count));
+    }
+
+    [Theory]
+    [InlineData("stale-off")]
+    [InlineData("actions-off")]
+    [InlineData("unavailable")]
+    [InlineData("old-evidence")]
+    [InlineData("backing-up")]
+    [InlineData("no-oldest")]
+    [InlineData("no-hook")]
+    public async Task No_backlog_notice_without_both_switches_and_current_overloaded_evidence(string missing)
+    {
+        var queue = missing switch
+        {
+            "unavailable" => Queue(16, available: false),
+            "old-evidence" => Queue(16, observed: TimeSpan.FromMinutes(2)),
+            "backing-up" => Queue(6, age: TimeSpan.FromMinutes(11)),
+            "no-oldest" => Queue(16, oldest: null),
+            _ => Queue(16),
+        };
+        await using var service = Backlogged(Target, () => queue, missing switch
+        {
+            "stale-off" => () => Acting with { StalePolicy = false },
+            "actions-off" => () => Acting with { SupervisorActions = false },
+            _ => () => Acting,
+        });
+        var reads = 0;
+        var read = service.ReadBacklog!;
+        service.ReadBacklog = missing == "no-hook" ? null : session => { reads++; return read(session); };
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.CycleAsync();
+        Assert.Empty(notices);
+        Assert.Empty(audit);
+        // Either switch off means the backlog is never read, not merely that the adapter refuses.
+        if (missing is "stale-off" or "actions-off") Assert.Equal(0, reads);
+    }
+
     async Task<SessionReaperReceipt> Cycle(bool stale, Func<SessionReaperEvidence>? evidence = null)
     {
         await using var service = Service(_ => Task.FromResult((evidence ?? Unresponsive)()),
@@ -731,6 +1011,35 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Empty(recovered.Ended);
         using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", recovered.Id + ".json")));
         Assert.Equal("none", json.RootElement.GetProperty("health")[0].GetProperty("nextAction").GetString());
+    }
+
+    [Fact]
+    public async Task Stale_health_is_reduced_once_per_cycle_in_one_shared_evidence_snapshot()
+    {
+        var enabled = true;
+        var fail = false;
+        await using var service = Service(_ => fail ? throw new IOException("fixture") : Task.FromResult(Unresponsive()),
+            () => Settings with { StalePolicy = enabled });
+        Assert.Equal(0, service.HealthSnapshot.Tick);
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+
+        var snapshot = service.HealthSnapshot;
+        Assert.Equal(2, snapshot.Tick);
+        var (identity, state) = Assert.Single(snapshot.Sessions);
+        Assert.Equal(Target, identity);
+        Assert.Equal(SessionHealthEvidence.Current, state.Evidence);
+        Assert.Equal(SessionHealthKind.Unresponsive, state.Kind);
+        Assert.Equal(Assert.Single(receipt.Health!).SecondsInState, state.Age!.Value.TotalSeconds);
+        fail = true;
+        await service.CycleAsync();
+        Assert.Equal(2, service.HealthSnapshot.Tick);
+        Assert.Equal(SessionHealthEvidence.Unknown, Assert.Single(service.HealthSnapshot.Sessions).Value.Evidence);
+        (fail, enabled) = (false, false);
+        await service.CycleAsync();
+        Assert.Equal(2, service.HealthSnapshot.Tick);
+        Assert.Null(Assert.Single(service.HealthSnapshot.Sessions).Value.Age);
     }
 
     [Fact]

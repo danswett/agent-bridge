@@ -52,7 +52,8 @@ public sealed class ObserverHosts(string root, string profileFolder, string prof
         }
     }
 
-    // The root alias as a logon task starts it (serve --profile), marked as started for a switch.
+    // The root alias as a logon task starts it (serve --profile), marked as started for a switch (its first launcher leaves
+    // a stop marker standing): the switch's own start, and recovery's start of the previous pair.
     public static ProcessStartInfo RootAliasStart(string root, string profile)
     {
         var info = new ProcessStartInfo(Path.Combine(Path.GetFullPath(root), OperatingSystem.IsWindows() ? "agent-bridge-hostw.exe" : "agent-bridge-hostw"))
@@ -64,7 +65,7 @@ public sealed class ObserverHosts(string root, string profileFolder, string prof
         return info;
     }
 
-    static void Start(ProcessStartInfo info)
+    internal static void Start(ProcessStartInfo info)
     {
         using var started = ProcessLaunch.Start(info) ?? throw new InvalidOperationException("the root alias did not start");
     }

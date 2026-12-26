@@ -68,6 +68,19 @@ public class LiveRegionTests
         Assert.Equal("{x:Bind Card.FleetName.StatusText, Mode=OneWay}", (string?)status.Attribute(local + "ReceiptMarkView.Announcement"));
     }
 
+    // The Launch box's fleet name error appears as the person types or the roster changes (#9688 review): a polite live setting alone raises
+    // nothing, so the announcer says it.
+    [Fact]
+    public void Launch_fleet_name_error_is_announced_through_the_live_region()
+    {
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace local = "using:AgentBridge.App";
+        var launch = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "LaunchView.xaml"));
+        var error = Assert.Single(launch.Descendants(ui + "TextBlock"), e => (string?)e.Attribute("AutomationProperties.AutomationId") == "LaunchFleetNameError");
+        Assert.Equal("{x:Bind ViewModel.FleetNameError, Mode=OneWay}", (string?)error.Attribute("Text"));
+        Assert.Equal("{x:Bind ViewModel.FleetNameError, Mode=OneWay}", (string?)error.Attribute(local + "ReceiptMarkView.Announcement"));
+    }
+
     [Fact]
     public void Rebinding_session_details_does_not_repeat_a_stored_window_announcement()
     {

@@ -28,14 +28,16 @@ public sealed class DoorbellTests : IDisposable
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
         public bool Proof, Unknown, Reown;
         public bool? WidthFits;
+        public int? Columns; // #10113: one row this wide, the text plus 5 columns, as the real composer judges it
+        public readonly List<string> Prefixed = [];
         public Action? Before, Pressed;
-        public bool CanType(string session, string text) => WidthFits != false;
-        public bool? Fits(string session, string text) => WidthFits;
+        public bool CanType(string session, string text) => Fits(session, text) != false;
+        public bool? Fits(string session, string text) => Columns is { } c ? text.Length + 5 <= c : WidthFits;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
         public readonly List<(int Pid, long StartedAt)?> Recovered = [];
         public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
         { Reasked++; Recovered.Add(recovered); if (Reown && enter()) { Entered++; return true; } return false; }
-        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
+        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; Prefixed.Add(text); if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
         public bool? Clears = false;
         public readonly List<(string Text, (int Pid, long StartedAt)? For)> Wiped = [];
         public bool? ClearOwn(string session, string text, Func<bool> clear, (int Pid, long StartedAt)? incarnation = null)
@@ -101,6 +103,152 @@ public sealed class DoorbellTests : IDisposable
         composer.WidthFits = true;
         Assert.Equal("rung", ringer.Ring(target, 4));
         Assert.Single(journal.Rings(S)); Assert.Single(composer.Typed);
+    }
+
+    // #6669 slice 1: a console too narrow for the pointer keeps "accepted, not rung" once per range, across a restart too;
+    // a later ring covering the mail closes it. It is kept in a keyed sidecar, so the journal an older host replays gains nothing.
+    [Fact]
+    public void A_width_refusal_keeps_unrung_once_per_range_outside_the_journal_and_a_covering_ring_closes_it()
+    {
+        var sidecar = Path.Combine(folder, "mailbox", "unrung.txt");
+        int Unrung() => File.ReadAllLines(sidecar).Count(l => !l.StartsWith("mac ", StringComparison.Ordinal));
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        var journaled = lines.Count;
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 1)); Assert.Equal("doorbell-width", ringer.Ring(target, 2));
+        Assert.Equal(journaled, lines.Count);
+        Assert.Equal(1, Unrung()); Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        store.Accept(Item(), "agent", "normal"); journaled = lines.Count;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 3)); Assert.Equal(2, Unrung()); Assert.Equal(journaled, lines.Count);
+        using (var replayed = Journal(lines))
+        {
+            var (_, again) = Open(replayed);
+            Assert.True(replayed.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+            Assert.Equal("doorbell-width", again.Ring(target, 4)); Assert.Equal(2, Unrung()); Assert.False(replayed.MailboxDamaged);
+        }
+        // An altered sidecar is not authentic, so it names no mail unrung.
+        File.WriteAllText(sidecar, File.ReadAllText(sidecar).Replace(" 1 ", " 2 ", StringComparison.Ordinal));
+        using (var forged = Journal(lines))
+        {
+            Open(forged);
+            Assert.False(forged.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        }
+        composer.WidthFits = true;
+        Assert.Equal("rung", ringer.Ring(target, 5));
+        // Q12 P2 (#8814): a recorded ring is intent, not notification; only its sighting (ring-settled) closes unrung.
+        Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        Assert.True(ringer.Sighted(target, composer.Typed[^1], 6));
+        Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        using var reopened = Journal(lines);
+        Assert.False(reopened.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+    }
+
+    // #8822 review: mail a sighted ring announced stays announced when a later, wider pointer is refused for width.
+    [Fact]
+    public void A_width_refusal_after_a_sighted_ring_leaves_the_announced_mail_rung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        Assert.Equal("rung", RingAndSettle(ringer));
+        var second = Item(); store.Accept(second, "agent", "normal");
+        composer.WidthFits = false; time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        Assert.True(journal.MailboxOutcome(second.Request, S, second.Sender)!.Unrung);
+    }
+
+    // #8822 review: journal times are whole milliseconds and a ring has no journal order, so a ring sighted in the same
+    // millisecond mail expired is a tie. The fixed tie rule: the ring wins, so a tie never hides mail (it reads rung).
+    [Fact]
+    public void A_ring_sighted_in_the_same_millisecond_mail_expired_wins_the_tie_and_the_mail_reads_rung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        var expired = Item(); store.Accept(expired, "agent", "fyi");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        time.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(1, store.Expire(S));
+        store.Accept(Item(), "agent", "normal");
+        composer.WidthFits = true;
+        Assert.Equal("rung", RingAndSettle(ringer));
+        var ring = Assert.Single(journal.Rings(S));
+        var m = journal.Mailbox(S).Single(e => e.Id == expired.Request).M;
+        Assert.True(ring.First <= m && m <= ring.Last);
+        Assert.False(journal.MailboxOutcome(expired.Request, S, expired.Sender)!.Unrung);
+        using var replayed = Journal(lines); Open(replayed);
+        Assert.False(replayed.MailboxOutcome(expired.Request, S, expired.Sender)!.Unrung);
+    }
+
+    // #8822 review: a sidecar loaded after a long downtime is pruned and rewritten, but a range naming unread mail no
+    // sighted ring announced is kept however old.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_stale_unrung_range_is_pruned_on_load_unless_it_still_names_unannounced_mail(bool announced)
+    {
+        var sidecar = Path.Combine(folder, "mailbox", "unrung.txt");
+        int Ranges() => File.ReadAllLines(sidecar).Count(l => !l.StartsWith("mac ", StringComparison.Ordinal));
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var mail = Item(); store.Accept(mail, "agent", "normal");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        composer.WidthFits = true;
+        if (announced) { Assert.Equal("rung", RingAndSettle(ringer)); }
+        Assert.Equal(1, Ranges());
+        time.Advance(TimeSpan.FromDays(9));
+        using var reopened = Journal(lines); Open(reopened);
+        Assert.Equal(announced ? 0 : 1, Ranges());
+        Assert.Equal(!announced, reopened.MailboxOutcome(mail.Request, S, mail.Sender)!.Unrung);
+    }
+
+    // Q12 (#8822): a ring recorded before its keys that then fails (keys uncertain, or a crash before any key) never notified
+    // anyone, so the mail it covers stays unrung, in this process and after a restart that recovers the ring pending.
+    [Fact]
+    public void A_covering_ring_that_parks_or_is_recovered_pending_leaves_the_mail_unrung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 1));
+        composer.WidthFits = true; composer.Keys = DoorbellKeys.Uncertain;
+        Assert.Equal("doorbell-parked", ringer.Ring(target, 2));
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+        Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        using var recovered = Journal(lines);
+        Open(recovered);
+        Assert.True(Assert.Single(recovered.Rings(S)).Pending);
+        Assert.True(recovered.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+    }
+
+    // Q12 P1 (#8822 at 657e22db): an older host replaying an unrung journal record took it as mailbox damage, and its dispatch then dropped
+    // another session's restored typed enqueue with its payload. Width refusals write no journal byte, so what any older reader parses is
+    // the journal it already knew; read without the sidecar (an older host ignores it), nothing is damaged and the typed enqueue still delivers.
+    [Fact]
+    public async Task A_downgraded_reader_without_the_sidecar_sees_no_damage_and_another_sessions_typed_enqueue_still_delivers()
+    {
+        var b = Item() with { Target = "s2", Address = "s2" };
+        byte[][] before;
+        using (var journal = Journal())
+        {
+            journal.Write(b.Target, new DeliveryHeader(b.Sender.From, b.Request.ToString("D"), null, b.At, "normal", 0), b.Body, DeliveryState.Enqueued);
+            var (store, ringer) = Open(journal);
+            var a = Item(); store.Accept(a, "agent", "normal");
+            before = lines.Select(l => l.ToArray()).ToArray();
+            composer.WidthFits = false;
+            Assert.Equal("doorbell-width", ringer.Ring(target, 1)); Assert.Equal("doorbell-width", ringer.Ring(target, 2));
+            Assert.True(journal.MailboxOutcome(a.Request, S, a.Sender)!.Unrung);
+        }
+        Assert.Equal(before, lines);
+        File.Delete(Path.Combine(folder, "mailbox", "unrung.txt"));
+        using var downgraded = Journal(lines);
+        Assert.False(downgraded.MailboxDamaged);
+        Assert.Equal("mailboxed", Assert.Single(downgraded.Mailbox(S)).State);
+        var typed = new List<string>();
+        var lane = new DeliveryLaneScheduler(downgraded, new DeliveryGate(time), _ => (true, true), (_, h, _) => { typed.Add(h.Id); return Task.CompletedTask; }, _ => { }, time);
+        lane.Restore([b], _ => (() => true, () => false));
+        Assert.True(lane.HasPending("s2"));
+        Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s2"));
+        Assert.Equal([b.Request.ToString("D")], typed);
     }
 
     [Fact]
@@ -273,6 +421,25 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal(("doorbell-parked", "doorbell-parked", "doorbell-parked", 1), (ringer.Ring(target, 5), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Asked));
     }
 
+    // #10113: a console too narrow for the full pointer was never rung, so a typed session stayed deaf while idle. It is rung the
+    // compact pointer (no seq, no --through: the read serves all unread), which its recovery Enter, clear and sighting know as its own.
+    [Fact]
+    public void A_console_too_narrow_for_the_full_pointer_is_rung_the_compact_one_and_its_sighting_settles_it()
+    {
+        (composer.Keys, composer.Proof, composer.Columns) = (DoorbellKeys.Interrupted, true, 100);
+        using var journal = Journal();
+        var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+        Assert.Equal("doorbell-parked", ringer.Ring(target, ++position));
+        var rang = Assert.Single(composer.Typed);
+        Assert.Matches(@"\A\[ab:inbox r=\d+ n=1 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f\]\z", rang);
+        Assert.True(SessionInputClear.Rung(S, rang));
+        Assert.Equal("Mailbox (1 message)", AttributedDoorbellComposer.Label(rang, S, (_, _, _) => ["Lead"]));
+        Assert.Equal(("doorbell-parked", 1), (ringer.Check(target, new(false, true, false, true, time.GetUtcNow())), composer.Entered));
+        Assert.Equal(rang, Assert.Single(composer.Prefixed));
+        Assert.True(ringer.Sighted(target, rang, ++position));
+        Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
+    }
+
     // #6191: the lane's own fence (a cancelled pass or a changed target) holds the recovery Enter; that refusal keeps it.
     [Fact]
     public void The_lanes_fence_holds_a_recovery_Enter()
@@ -430,14 +597,14 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("rung", ringer.Ring(target, ++position));
         DoorbellLane Held() => new(false, true, false, true, time.GetUtcNow());
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 1, 2), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, then full form
+        Assert.Equal(("doorbell-parked", 1, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, full, then compact form
         composer.Clears = null;
-        Assert.Equal(("doorbell-parked", 2, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
-        Assert.Equal(("doorbell-parked", 3), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
+        Assert.Equal(("doorbell-parked", 2, 4), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         time.Advance(TimeSpan.FromHours(1));
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         Assert.True(Assert.Single(journal.Rings(S)).Pending);
         Assert.Equal("park-timeout", ringer.Check(target, Held() with { ComposerEmpty = true })); // read empty later: the bound retires it
     }

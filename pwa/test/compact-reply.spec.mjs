@@ -90,6 +90,28 @@ async function session(page, { long = true, query = '' } = {}) {
 test.describe('on a phone', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
+  // #2736: a keystroke that clears an error frees the room it took, so the box is measured again
+  // even when the words were only added to.
+  test('installed on an iPhone with little room, a scrolling draft grows back when a keystroke clears the error', async ({ page }) => {
+    const v = await session(page, { long: false, query: '&attach=0' });
+    await page.evaluate(() => { document.documentElement.dataset.platform = 'ios'; document.documentElement.dataset.standalone = 'true'; });
+    await page.setViewportSize({ width: 390, height: 270 });
+    await input(v).fill(`/clear\n${FIVE}\n${FIVE}`);
+    await box(v).getByRole('button', { name: 'Send' }).tap();
+    await expect(box(v).getByRole('alert')).toBeVisible();
+    // A width change refits the box with the error up, so the error's line is taken from the box.
+    const tall = await height(input(v));
+    await page.setViewportSize({ width: 391, height: 270 });
+    await expect.poll(() => height(input(v))).toBeLessThan(tall);
+    await input(v).focus();
+    await input(v).evaluate((t) => t.setSelectionRange(t.value.length, t.value.length));
+    const before = await height(input(v));
+    expect(await input(v).evaluate((t) => t.style.overflowY)).toBe('auto');
+    await page.keyboard.type('x');
+    await expect(box(v).getByRole('alert')).toBeHidden();
+    expect(await height(input(v))).toBeGreaterThan(before);
+  });
+
   test('the box is three lines at rest, 100 tall, Attach before the text and Send after it, in one row', async ({ page }) => {
     const v = await session(page, { long: false });
     const b = box(v);

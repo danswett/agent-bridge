@@ -9,7 +9,7 @@ public sealed class SessionEvidenceGathererTests
     static readonly TimeSpan Budget = TimeSpan.FromSeconds(10);
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
     static readonly Guid HostRun = Guid.NewGuid(), Launch = Guid.NewGuid(), Source = Guid.NewGuid();
-    readonly FakeTimeProvider clock = new(Now);
+    readonly SkewedClock clock = new(Now);
     readonly List<SessionHealthIdentity> listed = [Target(1), Target(2), Target(3)];
     readonly ConcurrentDictionary<SessionHealthIdentity, int> reads = new();
     Func<SessionHealthIdentity, CancellationToken, Task<SessionHealthObservation?>?> special = (_, _) => null;
@@ -223,6 +223,27 @@ public sealed class SessionEvidenceGathererTests
     }
 
     [Fact]
+    public async Task A_gap_in_evidence_restarts_the_state_age_instead_of_carrying_it_across()
+    {
+        var gatherer = Gatherer();
+        await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        special = (id, _) => id == listed[0] ? Task.FromResult<SessionHealthObservation?>(null) : null;
+        await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        special = (_, _) => null;
+        clock.Advance(TimeSpan.FromSeconds(5));
+
+        var resumed = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.Zero, resumed.Sessions[listed[0]].Age);
+        Assert.Equal(TimeSpan.FromSeconds(10), resumed.Sessions[listed[1]].Age);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        gatherer.Invalidate();
+        var invalidated = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.All(listed, id => Assert.Equal(TimeSpan.Zero, invalidated.Sessions[id].Age));
+    }
+
+    [Fact]
     public async Task An_empty_discovery_is_a_successful_roster_with_no_sessions()
     {
         var gatherer = Gatherer();
@@ -345,41 +366,103 @@ public sealed class SessionEvidenceGathererTests
     }
 
     [Fact]
-    public async Task Stopping_between_ticks_invalidates_health_without_starting_another_read()
+    public async Task Contradictory_and_missing_reads_keep_the_reducers_guards_and_only_the_age_restarts()
     {
+        var id = listed[0];
+        listed.RemoveRange(1, 2);
+        SessionHealthObservation? next = null;
+        special = (_, _) => Task.FromResult(next);
         var gatherer = Gatherer();
-        using var stop = new CancellationTokenSource();
-        var run = gatherer.RunAsync(Budget, stop.Token);
-        clock.Advance(Budget);
-        await WaitUntil(() => gatherer.Current.Tick == 1);
-        stop.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Wait));
-        Assert.Equal(1, gatherer.Current.Tick);
-        Assert.All(listed, id =>
+        SessionHealthObservation Fact(long revision, bool ended) =>
+            new(id, Source, revision, revision, clock.GetUtcNow(), clock.GetUtcNow().AddMinutes(1))
+            { Complete = true, ExitedAndQuiescent = ended, Working = !ended };
+        async Task<SessionHealthState> Tick(SessionHealthObservation? fact)
         {
-            Assert.Equal(1, reads[id]);
-            Assert.Equal(SessionHealthEvidence.Unknown, gatherer.Current.Sessions[id].Evidence);
-            Assert.Null(gatherer.Current.Sessions[id].Age);
-        });
+            next = fact;
+            clock.Advance(TimeSpan.FromSeconds(30));
+            return (await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait)).Sessions[id];
+        }
+
+        var ended = await Tick(Fact(1, ended: true));
+        Assert.Equal(SessionHealthKind.Ended, ended.Kind);
+        // Ended is terminal: consecutive contradictory reads never revive the session.
+        foreach (var revision in new long[] { 2, 3 })
+        {
+            var contradicted = await Tick(Fact(revision, ended: false));
+            Assert.Equal((SessionHealthKind.Ended, SessionHealthEvidence.Unknown, 1L, ended.LastVerifiedAt),
+                (contradicted.Kind, contradicted.Evidence, contradicted.Revision, contradicted.LastVerifiedAt));
+        }
+
+        var missing = await Tick(null);
+        missing = await Tick(null);
+        Assert.Equal((SessionHealthKind.Ended, ended.LastVerifiedAt), (missing.Kind, missing.LastVerifiedAt));
+        Assert.Null(missing.Age);
+
+        // A stale revision is still refused after a gap.
+        Assert.Equal(1L, (await Tick(Fact(0, ended: true))).Revision);
+        var recovered = await Tick(Fact(4, ended: true));
+        Assert.Equal((SessionHealthEvidence.Current, TimeSpan.Zero), (recovered.Evidence, recovered.Age));
+        Assert.Equal(clock.GetUtcNow(), recovered.EnteredAt);
     }
 
     [Fact]
-    public async Task The_run_loop_reads_every_session_once_per_shared_interval()
+    public async Task Reads_recover_after_the_clock_steps_back_without_waiting_for_it_to_catch_up()
     {
+        var id = listed[0];
+        listed.RemoveRange(1, 2);
+        SessionHealthObservation? next = null;
+        special = (_, _) => Task.FromResult(next);
         var gatherer = Gatherer();
-        using var stop = new CancellationTokenSource();
-        var run = gatherer.RunAsync(Budget, stop.Token);
-        Assert.Equal(0, gatherer.Current.Tick);
-        Assert.Empty(reads);
-        for (var tick = 1; tick <= 2; tick++)
+        SessionHealthObservation Fact(long revision) =>
+            new(id, Source, revision, revision, clock.GetUtcNow(), clock.GetUtcNow().AddMinutes(1)) { Complete = true, Working = true };
+        async Task<SessionHealthState> Tick(long revision)
         {
-            clock.Advance(Budget);
-            await WaitUntil(() => gatherer.Current.Tick == tick);
-            Assert.All(listed, id => Assert.Equal(tick, reads[id]));
+            next = Fact(revision);
+            clock.Advance(TimeSpan.FromSeconds(30));
+            next = next with { At = clock.GetUtcNow(), ValidUntil = clock.GetUtcNow().AddMinutes(1) };
+            return (await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait)).Sessions[id];
         }
-        stop.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Wait));
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            gatherer.RunAsync(Budget - TimeSpan.FromSeconds(1), CancellationToken.None).GetAwaiter().GetResult());
+
+        Assert.Equal(SessionHealthEvidence.Current, (await Tick(1)).Evidence);
+        clock.Skew = TimeSpan.FromMinutes(-10);
+        // The step back itself is a gap; after it, an older revision is still refused and a newer one recovers.
+        Assert.Equal(SessionHealthEvidence.Unknown, (await Tick(2)).Evidence);
+        Assert.Equal(1L, (await Tick(0)).Revision);
+        var recovered = await Tick(3);
+        Assert.Equal((SessionHealthEvidence.Current, 3L, TimeSpan.Zero), (recovered.Evidence, recovered.Revision, recovered.Age));
+        Assert.Equal(clock.GetUtcNow(), recovered.EnteredAt);
     }
-}
+
+    [Fact]
+    public async Task A_step_back_after_a_gap_still_refuses_observations_older_than_the_last_verified_one()
+    {
+        var id = listed[0];
+        listed.RemoveRange(1, 2);
+        SessionHealthObservation? next = null;
+        special = (_, _) => Task.FromResult(next);
+        var gatherer = Gatherer();
+        async Task<SessionHealthState> Tick(SessionHealthObservation? fact)
+        {
+            next = fact;
+            return (await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait)).Sessions[id];
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var verifiedAt = clock.GetUtcNow();
+        var first = await Tick(new(id, Source, 1, 1, verifiedAt, verifiedAt.AddMinutes(1)) { Complete = true, Working = true });
+        Assert.Equal((SessionHealthEvidence.Current, verifiedAt), (first.Evidence, first.LastVerifiedAt));
+        clock.Advance(TimeSpan.FromMinutes(10));
+        Assert.Equal(SessionHealthEvidence.Unknown, (await Tick(null)).Evidence);
+
+        // The clock steps back, but not past the last verified observation, so an older one is still stale.
+        clock.Skew = TimeSpan.FromMinutes(-5);
+        var older = verifiedAt.AddSeconds(-10);
+        var stale = await Tick(new(id, Source, 2, 2, older, clock.GetUtcNow().AddMinutes(1)) { Complete = true, Working = true });
+        Assert.Equal((SessionHealthEvidence.Unknown, 1L, verifiedAt), (stale.Evidence, stale.Revision, stale.LastVerifiedAt));
+    }
+
+    sealed class SkewedClock(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        public TimeSpan Skew { get; set; }
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Skew;
+    }}
