@@ -735,7 +735,7 @@ public sealed partial class SessionCardViewModel : Observable
         }
         if (q is not null && question is null)
         {
-            var next = new QuestionViewModel(q, session.Id, session.Agent, caps, ctx.Deliveries, name, ctx.Current) { SignEscaped = ctx.SignEscaped, SessionTitle = session.Title, Whole = digest, WholeWhy = why };
+            var next = new QuestionViewModel(q, session.Id, session.Agent, caps, ctx.Deliveries, name, ctx.Current) { SignEscaped = ctx.SignEscaped, SessionTitle = session.Title, Whole = digest, WholeWhy = why, Host = ctx.Host, Shrinker = ctx.Shrinker };
             shownListed = listed;
             wholeShown = wholeKey;
             // Only the same question rebuilt for new capabilities takes its draft along. One that came
