@@ -237,6 +237,8 @@ public sealed class InboxHost : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: SteerSettled }
                 && (r.State is ProviderAdmitted && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(ProviderAdmitted, false, SteerSettled)
+            : q is { Outcome: Outcome.Evidence, State: RuntimeIngested, Reason: Receipt.IdleSettled }
+                && (r.State is ProviderAdmitted or RuntimeIngested && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(RuntimeIngested, false, Receipt.IdleSettled)
             : q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State is Queued or CancelRequested ? q.Reason == Resent ? Again(id, r) : new Receipt(r.State)
             : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r is { Reconciling: true } && r.Reason != Unconfirmed ? r with { Reason = Unconfirmed } : null;

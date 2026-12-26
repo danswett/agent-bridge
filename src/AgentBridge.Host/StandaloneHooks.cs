@@ -671,7 +671,14 @@ public sealed partial class StandaloneHooks(
         {
             Migrator.CopyHook(source, hook);
         }
-        Write(Path.Combine(folder, HookRunner.PointerFile), new JsonObject { ["version"] = 1, ["runtimeRoot"] = Path.Combine(profile, "runtime") });
+        // The pipe and the host image let Claude's permission hook prove the pipe's server is this host before it asks (#1003 C2).
+        Write(Path.Combine(folder, HookRunner.PointerFile), new JsonObject
+        {
+            ["version"] = 1,
+            ["runtimeRoot"] = Path.Combine(profile, "runtime"),
+            ["pipe"] = LocalEndpoint.For(profile).Address,
+            ["host"] = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(source))!, "agent-bridge-host.exe"),
+        });
     }
 
     void Register(JsonObject root, string agent)
