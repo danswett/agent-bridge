@@ -285,6 +285,7 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // Refusals the receiver makes before any delivery attempt, codes the lane never reports, so this attempt typed nothing.
     // Any other refusal (busy, notReplyTarget, deliveryFailed, a refused reoffer) may follow typed keys and keeps custody.
     static readonly HashSet<string> BeforeDelivery = [LiteReceiver.Off, LiteReceiver.Malformed, LiteReceiver.Sender, LiteReceiver.AddMismatch, LiteReceiver.Target, LiteReceiver.Rate];
+    internal static bool IsBeforeDelivery(string? code) => code is not null && BeforeDelivery.Contains(code);
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     // Each request with attempts in flight. Custody is released only when the last one ends, so the id stays bound to its message

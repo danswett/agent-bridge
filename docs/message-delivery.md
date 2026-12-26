@@ -450,7 +450,10 @@ memory; after a host restart, 3 minutes after its idle marker was written). Any 
 it, and the host log records the refusal and its code, so the item is never stranded. When a resend ends the
 host's custody of an item without delivering it (released, or kept unconfirmed and so never resent), the sending
 session gets one `system` notice keyed `lite-resend:<request id>`: the request id, target session, host and code,
-never the message text. A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
+never the message text. Only a refusal with positive proof nothing was delivered (`off`, `malformed`,
+`lite-sender`, `lite-add`, `lite-target`, `rate`) tells it the message was not delivered and to send it again;
+every other refusal (`busy`, `notReplyTarget`, `composerNotEmpty`, `noSuchSession`, `notSameAccount`,
+`deliveryFailed`) and an unconfirmed item say the outcome is unknown and to check before resending. A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
 one is dropped with a log line). A script's item, or one held before items carried their principal
 (which still accepts its unchanged retry), is never resent.
 

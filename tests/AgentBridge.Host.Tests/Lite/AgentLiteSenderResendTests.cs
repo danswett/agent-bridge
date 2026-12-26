@@ -299,11 +299,16 @@ public partial class AgentLiteSenderTests
         Assert.Equal(notices[0], notices[1]);
     }
 
-    // #10086 Q23: deliveryFailed can come after the keys reached the receiver, so it is told as outcome unknown, never "send it again";
-    // only a pre-delivery refusal (proof of non-delivery) carries retry advice.
+    // #10086 Q23/Q29: only a before-delivery refusal (proof nothing was typed or delivered) carries "send it again";
+    // every other refusal is told as outcome unknown, check before resending.
     [Theory]
     [InlineData(LiteReceiver.DeliveryFailed, false)]
+    [InlineData(LiteCodes.ComposerNotEmpty, false)]
+    [InlineData(LiteCodes.NotReplyTarget, false)]
+    [InlineData(LiteCodes.NoSuchSession, false)]
+    [InlineData(LiteReceiver.NotSameAccount, false)]
     [InlineData(LiteReceiver.Target, true)]
+    [InlineData(LiteReceiver.Malformed, true)]
     public async Task A_refusal_after_delivery_may_have_started_is_told_as_unknown_never_send_it_again(string code, bool retry)
     {
         using var rig = new Rig();

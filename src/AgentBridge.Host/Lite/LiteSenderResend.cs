@@ -48,7 +48,7 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
         }
         if (tried.Count > 0)
         {
-            // Told only when the host's custody ended; pending, queued (durable or not) and busy are never told, nor is anything still resendable (rate, off, offline). Retry advice only on proof of non-delivery: unconfirmed and deliveryFailed are told as outcome unknown.
+            // Told only when the host's custody ended; pending, queued (durable or not) and busy are never told, nor is anything still resendable (rate, off, offline). Retry advice only for before-delivery refusals (proof nothing was typed or delivered); every other outcome is told as unknown.
             var still = resendable().Select(i => i.Request).ToHashSet();
             foreach (var (item, outcome) in tried.Where(t => !still.Contains(t.Item.Request))) { Queue(item.Sender, $"lite-resend:{item.Request:D}", Notice(item, outcome)); }
             Tell();
@@ -60,8 +60,8 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
     static string Notice(LiteCustodyItem item, LiteOutcome outcome) => outcome switch
     {
         { Kind: LiteKind.Unconfirmed } => $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but not confirmed ({(outcome.Code is { } c ? Loggable(c) : "unconfirmed")}); it may have been delivered and will not be resent",
-        { Kind: LiteKind.Refused, Code: LiteReceiver.DeliveryFailed } => $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but the outcome is unknown ({LiteReceiver.DeliveryFailed}); it may have reached {item.Session} and will not be resent; check with them before resending",
-        _ => $"held message {item.Request:D} to {item.Session} on {item.Peer} was not delivered when resent ({(outcome.Code is { } code ? Loggable(code) : outcome.Kind.ToString())}) and will not be resent; send it again if it is still needed",
+        { Kind: LiteKind.Refused } when CustodialLiteLink.IsBeforeDelivery(outcome.Code) => $"held message {item.Request:D} to {item.Session} on {item.Peer} was not delivered when resent ({Loggable(outcome.Code!)}) and will not be resent; send it again if it is still needed",
+        _ => $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but the outcome is unknown ({(outcome.Code is { } code ? Loggable(code) : outcome.Kind.ToString())}); it may have reached {item.Session} and will not be resent; check with them before resending",
     };
 
     void Queue(string session, string key, string text)
