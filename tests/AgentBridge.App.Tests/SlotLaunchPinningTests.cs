@@ -1,28 +1,9 @@
 using AgentBridge.App.Core;
 using Xunit;
 
-// Pointer generations and launch pinning (no-restart-update-architecture.md section 5 step 2).
+// Pointer generations and the generation-checked choice of the app's slot.
 public sealed partial class SlotPreparationTests
 {
-    const string PinTxn = "0123456789abcdef0123456789abcdef";
-
-    UpdateTransaction.Record Switching(SlotPointer.Target next, SlotPointer.Target? previous)
-    {
-        var now = DateTimeOffset.UtcNow;
-        var intent = new WriterIntent.Record(10, 20, PinTxn, 3, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
-        var record = new UpdateTransaction.Record(PinTxn, 3, UpdateTransaction.Phase.PendingHealth, next.Slot.Version, next, previous,
-            new(100, 200, 101, 201), intent.UpdateDeadline);
-        using var held = new WriterIntent(Root).Lock(TimeSpan.FromSeconds(5)) ?? throw new TimeoutException();
-        new UpdateTransaction(Root).Publish(held, intent, record);
-        return record;
-    }
-
-    void Cleared(UpdateTransaction.Record record)
-    {
-        using var held = new WriterIntent(Root).Lock(TimeSpan.FromSeconds(5)) ?? throw new TimeoutException();
-        Assert.Null(new UpdateTransaction(Root).Clear(held, record));
-    }
-
     [Fact]
     public void Every_pointer_change_carries_a_newer_generation()
     {
@@ -46,41 +27,6 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
-    public void While_a_transaction_exists_the_app_starts_from_its_last_healthy_slot_and_hosts_from_the_pointer()
-    {
-        var old = PointerTarget("old");
-        new SlotPointer(Root).Publish(old);
-        var next = PointerTarget("new");
-        var record = Switching(next, old);
-        new SlotPointer(Root).Publish(next);
-
-        using (var app = SlotEntry.Resolve(Root, "AgentBridge.exe"))
-        {
-            Assert.Equal(old, app.Target);
-            Assert.Equal(Path.Combine(Root, old.Slot.RelativePath, "AgentBridge.exe"), app.Executable);
-        }
-        using (var host = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")) { Assert.Equal(next, host.Target); }
-
-        Cleared(record);
-        using var after = SlotEntry.Resolve(Root, "AgentBridge.exe");
-        Assert.Equal(next, after.Target);
-    }
-
-    [Fact]
-    public void A_first_switch_pins_the_app_to_legacy_current()
-    {
-        var legacy = LegacyFile();
-        var next = PointerTarget("new");
-        Switching(next, null);
-        new SlotPointer(Root).Publish(next);
-
-        using var app = SlotEntry.Resolve(Root, "AgentBridge.exe");
-
-        Assert.Equal(legacy, app.Executable);
-        Assert.Null(app.Target);
-    }
-
-    [Fact]
     public void A_choice_the_pointer_moved_under_is_dropped_and_made_again()
     {
         var old = PointerTarget("old");
@@ -89,40 +35,6 @@ public sealed partial class SlotPreparationTests
         var leases = 0;
 
         using var app = SlotEntry.Resolve(Root, "AgentBridge.exe", () => { if (leases++ == 0) { new SlotPointer(Root).Publish(next); } });
-
-        Assert.Equal(2, leases);
-        Assert.Equal(next, app.Target);
-    }
-
-    [Fact]
-    public void A_transaction_written_after_the_choice_pins_the_app_on_the_retry()
-    {
-        var old = PointerTarget("old");
-        new SlotPointer(Root).Publish(old);
-        var next = PointerTarget("new");
-        var leases = 0;
-
-        using var app = SlotEntry.Resolve(Root, "AgentBridge.exe", () =>
-        {
-            // The candidate is published between this reader's reads: it must never start.
-            if (leases++ == 0) { Switching(next, old); new SlotPointer(Root).Publish(next); }
-        });
-
-        Assert.Equal(2, leases);
-        Assert.Equal(old, app.Target);
-    }
-
-    [Fact]
-    public void A_transaction_cleared_after_the_choice_releases_the_pin_on_the_retry()
-    {
-        var old = PointerTarget("old");
-        new SlotPointer(Root).Publish(old);
-        var next = PointerTarget("new");
-        var record = Switching(next, old);
-        new SlotPointer(Root).Publish(next);
-        var leases = 0;
-
-        using var app = SlotEntry.Resolve(Root, "AgentBridge.exe", () => { if (leases++ == 0) { Cleared(record); } });
 
         Assert.Equal(2, leases);
         Assert.Equal(next, app.Target);
@@ -165,15 +77,25 @@ public sealed partial class SlotPreparationTests
         using (new FileStream(PointerFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
     }
 
-    [Fact]
-    public void An_unreadable_transaction_is_not_a_launch_from_the_pointer()
+    // #8406: nothing writes update-txn.json, so one left on disk must not choose where the app starts. Before, a readable
+    // one pinned the app to its previous slot (or legacy current) and an unreadable one failed the start.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_leftover_update_record_does_not_change_where_the_app_starts(bool readable)
     {
-        var target = PointerTarget("new");
-        new SlotPointer(Root).Publish(target);
-        File.WriteAllText(Path.Combine(Root, "update-txn.json"), "{}");
+        LegacyFile();
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var next = PointerTarget("new");
+        new SlotPointer(Root).Publish(next);
+        LeftoverUpdateRecord.Write(Root, readable, next, old);
 
-        Assert.ThrowsAny<System.Text.Json.JsonException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe"));
+        using var app = SlotEntry.Resolve(Root, "AgentBridge.exe");
         using var host = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe");
-        Assert.Equal(target, host.Target);
+
+        Assert.Equal(next, app.Target);
+        Assert.Equal(Path.Combine(Root, next.Slot.RelativePath, "AgentBridge.exe"), app.Executable);
+        Assert.Equal(next, host.Target);
     }
 }

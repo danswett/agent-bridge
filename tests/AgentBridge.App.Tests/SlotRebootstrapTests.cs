@@ -111,11 +111,27 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(before, Files());
     }
 
+    // #8406: nothing writes update-txn.json, so one left on disk must not hold the press. Before, a readable one refused
+    // it as "an update is under way" and an unreadable one as "the update record can't be read", for good.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_leftover_update_record_does_not_refuse_updating_the_startup_files(bool readable)
+    {
+        var target = ActivatedInstall();
+        LeftoverUpdateRecord.Write(Root, readable);
+
+        Assert.Null(Startup().Rebootstrap(() => null, () => null));
+
+        Assert.Equal(File.ReadAllBytes(Installed(target)), File.ReadAllBytes(Path.Combine(Root, "agent-bridge-hostw.exe")));
+        Assert.Equal(target, JsonSerializer.Deserialize<SlotPointer.Target>(File.ReadAllText(Ledger)));
+        Assert.False(Startup().Older(Installed(target)));
+    }
+
     [Theory]
     [InlineData("agent", "only by a person")]
     [InlineData("host", "Stop the host in Settings")]
     [InlineData("install", "an update is being installed")]
-    [InlineData("transaction", "update record can't be read")]
     [InlineData("package", "can't be verified against its package")]
     [InlineData("ledger", "record of this installation's startup files can't be read")]
     [InlineData("no-ledger", "record of this installation's startup files is missing")]
@@ -128,7 +144,6 @@ public sealed partial class SlotPreparationTests
         string? canonical = null; // moved: a ledger naming its slot away from its canonical place; pinning refuses, preparing nothing there
         switch (unproven)
         {
-            case "transaction": File.WriteAllText(Path.Combine(Root, "update-txn.json"), "{}"); break;
             case "package": File.AppendAllText(Path.Combine(Root, target.Package), "changed"); break;
             case "ledger": File.WriteAllText(Ledger, "{"); break;
             case "alias": File.WriteAllText(Path.Combine(Root, "agent-bridge-hostw.exe"), "unexpected"); break;
