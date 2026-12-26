@@ -13,6 +13,8 @@ Ctrl+Q; urgent (lane priority `urgent` only, still behind the person-issued agen
 Enter at most once per session per 60 s, else Ctrl+Q; idle (status and screen both idle) = Enter. The key is chosen
 after the paste and only an Enter actually sent spends the steer. An interrupted Ctrl+Q send stays `Unconfirmed` and is
 never resumed with Enter. Doorbell rings must use the same `QueueSubmitPolicy.Choose` and steer budget. Other agents are unchanged.
+**Dec 11, 2026 (#6805):** the person's own normal message (owner lane, `mode: "queue"`) to a working Copilot is
+always sent with Ctrl+Q at once, with or without the setting; the setting still governs agent messages.
 The [current delivery contract](../message-delivery.md) remains the implementation reference;
 normative changes must accompany a separately authorized activating PR.
 

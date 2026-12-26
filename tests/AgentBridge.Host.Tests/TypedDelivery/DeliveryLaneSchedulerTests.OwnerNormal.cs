@@ -8,8 +8,9 @@ using Xunit;
 
 public sealed partial class DeliveryLaneSchedulerTests
 {
-    // #6850: an owner reply sent as normal (mode=queue) waits in the queueable lane for the turn to end; an urgent one (steer, or
-    // no mode: the default for older clients) still reaches the working session now. The lane chosen survives a restart and a retry.
+    // #6850: an owner reply sent as normal (mode=queue) keeps the normal lane; an urgent one (steer, or no mode: the default for
+    // older clients) still steers. #6805 (owner Dec 11): normal now reaches the working session at once with Ctrl+Q, typed once.
+    // The lane chosen survives a restart and a retry.
     [Theory]
     [InlineData("queue", false)]
     [InlineData("queue", true)]
@@ -28,7 +29,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         await using var source = fixture.Source();
         await source.RefreshAsync();
         var console = new BatchConsole(events, "", "") { Width = 300, Footer = working };
-        console.AfterPaste = () => console.Footer = "redrawing";
+        console.AfterPaste = () => console.Footer = mode == "queue" ? working : "redrawing";
         var folder = Path.Combine(fixture.Root, "profile");
         OwnerReplyQueue? owner = null;
         LaneComposition Open()
@@ -67,18 +68,14 @@ public sealed partial class DeliveryLaneSchedulerTests
                 Assert.Contains(request.Text!, console.Text);
                 return;
             }
-            // Normal: nothing reaches the working session; the reply waits, never dropped, until the turn ends.
-            Assert.Equal(("", 0), (console.Text, console.Submits));
-            Assert.Equal(AnswerOutcome.Queued, (await owner!.OfferAsync(request, proof, () => true))!.Outcome);
-            Fixture.Append(events, Copilot.TurnEnd(3));
+            // #6805, owner Dec 11 (supersedes #6850's wait): normal goes into the working session's own queue now, Ctrl+Q once, never Enter.
+            Assert.Equal((request.Text, 1, SubmitKey.Queue), (console.Text, console.Submits, console.LastSubmit));
+            Fixture.Append(events, Copilot.TurnEnd(6));
             console.Footer = null; console.AfterPaste = null;
             await source.RefreshAsync();
             await lane.Screens.RefreshAsync(id);
             await scheduler.DeliverNextAsync(id);
-            fixture.Time.Advance(ReplyService.SettleTime);
-            await lane.Screens.RefreshAsync(id);
-            await scheduler.DeliverNextAsync(id);
-            Assert.Equal((request.Text, 1), (console.Text, console.Submits));
+            Assert.Equal(1, console.Submits);
             var delivered = await owner!.OfferAsync(request, proof, () => true);
             Assert.Equal((AnswerOutcome.Delivered, (ReplyMode?)ReplyMode.Queue), (delivered!.Outcome, delivered.Mode));
         }

@@ -326,6 +326,31 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.Recorded && end.State == DeliveryOfferState.Delivered && !end.Results.Contains(','), end.ToString());
     }
 
+    // #6805, owner Dec 11 (copilotBusyQueue off): the person's normal message to a working Copilot is enqueued at once with Ctrl+Q,
+    // also when the turn starts during the paste, and is submitted once (the turn ending after it never adds a second key). Agent
+    // mail still waits untyped, and an open question card is never typed over or answered: nothing is typed and the send waits.
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("turn-starts-in-paste")]
+    [InlineData("agent")]
+    [InlineData("question")]
+    public async Task An_owner_message_to_a_working_Copilot_is_queued_at_once_with_the_setting_off(string mode)
+    {
+        ComposerConsole? console = null;
+        var end = await DeliverAsync(AgentKind.Copilot, mode == "turn-starts-in-paste" ? ComposerFault.ScreenChangePartway : ComposerFault.None,
+            from: new DeliverySender("person", Owner: mode != "agent"), passes: mode is "agent" or "question" ? 1 : 3, priority: new DeliveryPriorityRequest(),
+            setup: c => { console = c; if (mode != "turn-starts-in-paste") { c.Work(); } if (mode == "question") { c.Ask(); } });
+        end.AssertFloor();
+        if (mode is "agent" or "question")
+        {
+            Assert.True(end.NothingTyped && console!.Submits.Count == 0, end.ToString());
+            return;
+        }
+        Assert.Equal([SubmitKey.Queue], console!.Submits);
+        Assert.Equal(console.HostTyped, Assert.Single(console.Recorded));
+        Assert.True(end.Recorded && end.State == DeliveryOfferState.Delivered && !end.Parked, end.ToString());
+    }
+
     // One mailbox acceptance whose MAC no longer matches (its class rewritten), replayed as journal history: damage is host-wide.
     static DeliveryJournalRecord[] DamagedHistory()
     {
@@ -641,7 +666,8 @@ public sealed class TypedDeliveryContractTests
         else { Assert.True(end is { Typed: true, State: DeliveryOfferState.Unconfirmed }, end.ToString()); Assert.True(end.Reason is { } why && !why.Contains("nothing was typed") && why.Contains("no longer proves the reserved text"), end.Reason); }
     }
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null, Func<bool>? current = null)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null, Func<bool>? current = null,
+        DeliveryPriorityRequest? priority = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -683,7 +709,7 @@ public sealed class TypedDeliveryContractTests
             results.Add((await scheduler.DeliverNextAsync(id)).ToString());
         }
         await screens.RefreshAsync(id);
-        var offered = scheduler.Offer(request, id, sender, body, current ?? (() => true));
+        var offered = scheduler.Offer(request, id, sender, body, current ?? (() => true), priority: priority);
         // Only a damaged history may refuse at the offer; every other case must be admitted as pending.
         if (history is null || offered.State != DeliveryOfferState.Refused)
         {

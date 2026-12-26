@@ -400,7 +400,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             // Only Claude's handoff types attachments: their @path mentions are part of the fenced text (#7670 review).
             if (request.HandoffText is not null && refs.Count > 0 && session.Agent != AgentKind.Claude)
             { return FileRefused("delivery handoff requires a fenced text-only reply and current queue capability"); }
-            if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
+            if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown, request.Sender is { Owner: true }))
             { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
             { return Refused("only a confirmed person's Copilot reply may clear the composer"); }
@@ -785,8 +785,9 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 // minute, spent on the Enter actually sent. Idle needs status and screen to agree; this pre-paste key is provisional.
                 if (!requireIdle && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle or SessionStatus.Working } current)
                 {
+                    var owner = request.Sender is { Owner: true };
                     provisional = QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown,
-                        SubmitGuard.Ready(current, state, allowWorkingWait: false), true, request.Urgent) ?? provisional;
+                        SubmitGuard.Ready(current, state, allowWorkingWait: false), true, request.Urgent, owner) ?? provisional;
                     choose = box =>
                     {
                         if (source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle or SessionStatus.Working } fresh)
@@ -794,8 +795,8 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                         var ready = SubmitGuard.Ready(fresh, box, allowWorkingWait: false);
                         var ownerSteer = request is { Urgent: true, Sender.Owner: true };
                         var key = ownerSteer ? SubmitKey.Enter : QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
-                            ready, true, urgent: request.Urgent) ?? provisional;
-                        var queued = QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
+                            ready, true, urgent: request.Urgent, owner) ?? provisional;
+                        var queued = QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown, owner);
                         steered = !ownerSteer && request.Urgent && !ready && key == SubmitKey.Enter && queued;
                         sent = key;
                         // Owner urgent means Enter now; other sends retain their idle checks and steer budget.
