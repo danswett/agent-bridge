@@ -12,9 +12,7 @@ namespace AgentBridge.Hooks;
 // #1003 C2 (docs/design/claude-approval-channel.md): Claude's PermissionRequest hook asks the host's approval.wait. Before anything is sent, the
 // credential above all, the pipe's server must run the image the hook pointer names, as this user, at this elevation, so a same-user squatter
 // on the pipe name cannot hand it an allow. Only an exact "allow" or "deny" is a verdict; anything else prints nothing, so Claude asks at the
-// machine. A server under a debugger, or started with an environment that loads a profiler, startup hook or other code, is refused too.
-// Not stopped (the design note says so): a same-user process that can rewrite the pointer, replace the host image it names, or write into
-// the running host's memory.
+// machine. Not stopped (the design note says so): a same-user process that can rewrite the pointer or replace the host image it names.
 public static class ClaudeApprovalClient
 {
     public const string Op = "approval.wait";
@@ -147,7 +145,7 @@ public static class ClaudeApprovalClient
     internal static string? ServerRefusal(NamedPipeClientStream pipe, string hostImage)
     {
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid)) { return "process"; }
-        var process = OpenProcess(ProcessQueryLimitedInformation | ProcessQueryInformation | ProcessVmRead, false, pid);
+        var process = OpenProcess(ProcessQueryLimitedInformation, false, pid);
         if (process == IntPtr.Zero) { return "process"; }
         try
         {
@@ -164,55 +162,11 @@ public static class ClaudeApprovalClient
                 if (server.User is null || server.User != self.User) { return "owner"; }
                 var elevated = Elevated(token);
                 if (elevated is null || elevated != Elevated(self.AccessToken.DangerousGetHandle())) { return "elevation"; }
-                // #10181 r5059845695: the image proves the file, not what the runtime loaded beside it. A debugger, or an environment that
-                // told the runtime at start to load a profiler, a startup hook or other code, is no host.
-                if (!CheckRemoteDebuggerPresent(process, out var debugged) || debugged) { return "injected"; }
-                return Environment(process) is { } block && !InjectedEnv(block) ? null : "injected";
+                return null;
             }
             finally { CloseHandle(token); }
         }
         finally { CloseHandle(process); }
-    }
-
-    // True when a NUL-separated environment block names a variable the runtime reads at start to load code or change how it loads it: any
-    // CORECLR_, COR_ or COMPlus_ setting, or a DOTNET_ one outside the few the SDK and installers set.
-    internal static bool InjectedEnv(string block)
-    {
-        foreach (var entry in block.Split('\0'))
-        {
-            if (entry.Length == 0 || entry.StartsWith('=')) { continue; }
-            var name = entry.IndexOf('=') is > 0 and var at ? entry[..at] : entry;
-            if (name.StartsWith("CORECLR_", StringComparison.OrdinalIgnoreCase) || name.StartsWith("COR_", StringComparison.OrdinalIgnoreCase)
-                || name.StartsWith("COMPlus_", StringComparison.OrdinalIgnoreCase)) { return true; }
-            if (name.StartsWith("DOTNET_", StringComparison.OrdinalIgnoreCase) && !Array.Exists(SafeDotnet, safe => safe.EndsWith('*')
-                ? name.StartsWith(safe[..^1], StringComparison.OrdinalIgnoreCase) : name.Equals(safe, StringComparison.OrdinalIgnoreCase))) { return true; }
-        }
-        return false;
-    }
-
-    static readonly string[] SafeDotnet = ["DOTNET_ROOT*", "DOTNET_CLI_*", "DOTNET_NOLOGO", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE",
-        "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "DOTNET_GENERATE_ASPNET_CERTIFICATE", "DOTNET_HOST_PATH"];
-
-    // The environment the process started with, read from its PEB (x64 and ARM64 layouts). Null when it cannot be read, so the caller fails closed.
-    static string? Environment(IntPtr process)
-    {
-        if (!System.Environment.Is64BitProcess || !IsWow64Process(process, out var wow64) || wow64) { return null; }
-        var info = new byte[48];
-        if (NtQueryInformationProcess(process, 0, info, info.Length, out _) != 0) { return null; }
-        var peb = BinaryPrimitives.ReadInt64LittleEndian(info.AsSpan(8));
-        if (Read(process, peb + 0x20, 8) is not { } parameters) { return null; }
-        var at = BinaryPrimitives.ReadInt64LittleEndian(parameters);
-        if (Read(process, at + 0x80, 8) is not { } env || Read(process, at + 0x3F0, 8) is not { } size) { return null; }
-        var length = BinaryPrimitives.ReadInt64LittleEndian(size);
-        if (length is <= 0 or > 4 * 1024 * 1024 || length % 2 != 0) { return null; }
-        return Read(process, BinaryPrimitives.ReadInt64LittleEndian(env), (int)length) is { } block ? Encoding.Unicode.GetString(block) : null;
-    }
-
-    static byte[]? Read(IntPtr process, long address, int length)
-    {
-        if (address == 0) { return null; }
-        var buffer = new byte[length];
-        return ReadProcessMemory(process, (IntPtr)address, buffer, (IntPtr)length, out var read) && (long)read == length ? buffer : null;
     }
 
     static bool? Elevated(IntPtr token)
@@ -223,17 +177,7 @@ public static class ClaudeApprovalClient
     }
 
     const uint ProcessQueryLimitedInformation = 0x1000;
-    const uint ProcessQueryInformation = 0x0400;
-    const uint ProcessVmRead = 0x0010;
     const uint TokenQuery = 0x0008;
-    [DllImport("ntdll.dll")]
-    static extern int NtQueryInformationProcess(IntPtr process, int infoClass, byte[] info, int length, out int returned);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr read);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool IsWow64Process(IntPtr process, out bool wow64);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool CheckRemoteDebuggerPresent(IntPtr process, out bool present);
     const int TokenElevation = 20;
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);

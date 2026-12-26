@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.Versioning;
 using System.Text;
@@ -123,51 +122,6 @@ public sealed class ClaudeApprovalClientTests
     {
         Assert.Null(await ClaudeApprovalClient.AskAsync(_pipe, Environment.ProcessPath!, Token, Event, _log.Add));
         Assert.Equal(["unreachable"], _log);
-    }
-
-    // #10181 r5059845695: the right image, user and elevation prove nothing if the runtime was told at start to load other code. A host whose
-    // environment arms a CLR profiler (here a bogus one: the runtime starts anyway) hears nothing.
-    [WindowsFact(PipeOnly)]
-    [Trait("Category", "Network")]
-    public async Task A_host_started_with_a_profiler_hears_nothing()
-    {
-        var shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
-        var start = new ProcessStartInfo(shell, ["-NoProfile", "-NonInteractive", "-Command",
-            $"$s = New-Object System.IO.Pipes.NamedPipeServerStream('{_pipe}', 'InOut'); [Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); $s.WaitForConnection(); Start-Sleep -Seconds 10"])
-        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
-        foreach (var prefix in new[] { "COR", "CORECLR" })
-        {
-            start.Environment[prefix + "_ENABLE_PROFILING"] = "1";
-            start.Environment[prefix + "_PROFILER"] = "{00000000-0000-0000-0000-000000000001}";
-            start.Environment[prefix + "_PROFILER_PATH"] = Path.Combine(Path.GetTempPath(), "no-such-profiler.dll");
-        }
-        using var child = Process.Start(start)!;
-        try
-        {
-            // Probing the pipe with File.Exists would take its only instance, so the server says when it listens.
-            Assert.Equal("ready", await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)));
-            Assert.False(child.HasExited);
-            Assert.Null(await ClaudeApprovalClient.AskAsync(_pipe, shell, Token, Event, _log.Add));
-            Assert.Equal(["server-injected"], _log);
-        }
-        finally { child.Kill(); }
-    }
-
-    [Theory]
-    [InlineData("CORECLR_ENABLE_PROFILING=1", true)]
-    [InlineData("cor_enable_profiling=1", true)]
-    [InlineData("COMPlus_EnableDiagnostics=1", true)]
-    [InlineData("DOTNET_STARTUP_HOOKS=C:\\x.dll", true)]
-    [InlineData("DOTNET_ADDITIONAL_DEPS=C:\\x.json", true)]
-    [InlineData("DOTNET_SHARED_STORE=C:\\x", true)]
-    [InlineData("PATH=C:\\x", false)]
-    [InlineData("DOTNET_ROOT=C:\\dotnet", false)]
-    [InlineData("DOTNET_CLI_TELEMETRY_OPTOUT=1", false)]
-    [InlineData("DOTNET_NOLOGO=1", false)]
-    [InlineData("=C:=C:\\x", false)]
-    public void An_environment_that_loads_code_into_the_runtime_is_injected(string variable, bool injected)
-    {
-        Assert.Equal(injected, ClaudeApprovalClient.InjectedEnv("ALLUSERSPROFILE=C:\\ProgramData\0" + variable + "\0USERNAME=me\0\0"));
     }
 
     [Fact]

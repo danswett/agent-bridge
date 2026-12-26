@@ -69,20 +69,24 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   Built, first half (#9069): `ClaudeApprovalClient` (the proof: the server's image is the one the hook pointer's `host` names, and its owner and
   elevation are this user's; then `hello`, `agent.hello` with the inherited `AGENT_BRIDGE_TOKEN`, `approval.wait`), `claude permission` in
   `HookRunner` (not spooled; no credential, pointer or proof prints nothing), and `pipe`/`host` in the pointer. Not yet registered with Claude.
-  The host refuses .NET startup hooks (`StartupHookSupport` off), so `DOTNET_STARTUP_HOOKS` cannot load code into the unchanged image.
-  The proof also reads the server's start environment from its PEB and refuses a debugged server, or one whose environment loads code
-  into the runtime (any `CORECLR_`, `COR_` or `COMPlus_` variable, or a `DOTNET_` one beyond the SDK's few); an unreadable one is refused.
-  Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or write into the running host's memory
-  (see the threat model below: a stated non-goal).
+  The host refuses .NET startup hooks (`StartupHookSupport` off). The launcher (`HostLauncher`, and the app's root-alias and `HostManager`
+  starts) starts the host with every `CORECLR_`, `COR_` and `COMPlus_` variable removed, and `DOTNET_PROFILER*`, `DOTNET_STARTUP_HOOKS`
+  and `DOTNET_ENABLE_PROFILING` too, so the environment that starts the unchanged image cannot load code into its runtime.
+  Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or write into the running host's memory,
+  and code already inside the host (see the threat model below: a stated non-goal).
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".
 
 ## Threat model and non-goals
 
-In scope: a same-user process that does not hold the user's full power over the host. Such a process can squat the pipe name, start an
-unchanged host image with an environment that loads code into the runtime, or run it under a debugger; C2's proof refuses each of these.
+In scope: a same-user process that does not hold the user's full power over the host. Such a process can squat the pipe name; C2's proof
+refuses a squatter. The launcher starts the host with a scrubbed environment, so an inherited profiler or startup-hook variable cannot load
+code into it. A host started outside the launcher with such an environment has code already inside it: a non-goal below.
 
-Non-goal (Eng ruling on #10181): a same-user process that can write into the running host's memory (code injection into the live process,
-by any means) already has the user's own power, so it is outside the approval-authority boundary. The channel does not try to detect it and
+Non-goal (S58 ruling on #10181): code already inside the host is not checked for. A same-user process that can write into the running
+host's memory (code injection into the live process, by any means) already has the user's own power, so it is outside the approval-authority boundary. The channel does not try to detect it and
 no further bar is planned. The same holds for a process that can rewrite the hook pointer or replace the host image it names.
+
+Non-goal: a same-user profiler or debugger attach to the running host over the .NET diagnostics pipe is the same class. Turning
+`DOTNET_EnableDiagnostics` off against keeping `dotnet-dump`/`trace` on hosts is tracked in #10216.
