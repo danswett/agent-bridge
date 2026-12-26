@@ -148,7 +148,8 @@ public interface IFleetLink : IAsyncDisposable
     IBlobStore? Blobs => null;
     // Session transfer (Transfers): what the account's machines other than target hand on, and a
     // command this app signs for one of them. None in a stand-in.
-    Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct) => Task.FromResult<IReadOnlyList<TransferSource>>([]);
+    // Not fresh, a link may answer from what each machine said before (#7697).
+    Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct, bool fresh = true) => Task.FromResult<IReadOnlyList<TransferSource>>([]);
     SignedCommand? SignTransfer(TransferSource from, string session, string to) => null;
     // The account's machines that are offline, as the relay's roster remembers them; null while
     // the relay keeps none (an older relay), so none can be forgotten either.
@@ -264,7 +265,7 @@ public sealed class Fleet : IAsyncDisposable
 
     public void Start() => link.Start();
 
-    public Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct) => link.TransferSourcesAsync(target, ct);
+    public Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct, bool fresh = true) => link.TransferSourcesAsync(target, ct, fresh);
     public Task<string?> ForgetAsync(string machineId, CancellationToken ct) => link.ForgetAsync(machineId, ct);
     public SignedCommand? SignTransfer(TransferSource from, string session, string to) => link.SignTransfer(from, session, to);
     public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) => link.SignTrust(machinePublic, machine, question, choice, request);
@@ -791,17 +792,31 @@ public sealed class RelayFleetLink : IFleetLink, ITimingsLink
     }
 
     // Every host in the relay's presence but the target (this machine's own included: it can be a
-    // source too), asked at once, each over a short channel of its own.
-    public async Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct)
+    // source too), asked at once, each over a short channel of its own. Not fresh, only a host not
+    // yet answered is asked: machines coming and going ask no other (#7697). A short channel hears
+    // no notice of a change, so the Launch page opening asks fresh.
+    public async Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct, bool fresh = true)
     {
         if (current is not { } c) { return []; }
-        var hosts = c.Relay.Presence.Where(p => p.Kind == "host" && p.Id != target && p.Id != c.Relay.DeviceId).ToList();
-        var found = await Task.WhenAll(hosts.Select(async h =>
+        var hosts = c.Relay.Presence.Where(p => p.Kind == "host" && p.Id != c.Relay.DeviceId).ToList();
+        Dictionary<string, TransferSource?> known;
+        lock (answersLock)
         {
+            // Per connection: another account, or the relay again, starts over.
+            if (answers.For != c) { answers = (c, []); }
+            foreach (var gone in answers.Of.Keys.Except(hosts.Select(h => h.Id)).ToList()) { answers.Of.Remove(gone); }
+            known = fresh ? [] : new(answers.Of);
+        }
+        var found = await Task.WhenAll(hosts.Where(h => h.Id != target).Select(async h =>
+        {
+            if (known.TryGetValue(h.Id, out var had)) { return had; }
             try
             {
                 await using var ch = await OpenAsync(h.Id, ct);
-                return await Transfers.AskAsync(ch, ch is RelayClientChannel { Channel.PeerStatic: { } k } ? [.. k] : null, h.Id, h.Name, SourceOptionsTimeout, ct);
+                var got = await Transfers.AskAsync(ch, ch is RelayClientChannel { Channel.PeerStatic: { } k } ? [.. k] : null, h.Id, h.Name, SourceOptionsTimeout, ct);
+                // Kept, a host that serves none too; one that failed is asked again next time.
+                lock (answersLock) { if (answers.For == c) { answers.Of[h.Id] = got; } }
+                return got;
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -811,6 +826,9 @@ public sealed class RelayFleetLink : IFleetLink, ITimingsLink
         }));
         return [.. found.OfType<TransferSource>()];
     }
+
+    readonly object answersLock = new();
+    (Current? For, Dictionary<string, TransferSource?> Of) answers = (null, []);
 
     // launch.options can take a minute on a slow machine (LaunchViewModel.OptionsTimeout).
     public TimeSpan SourceOptionsTimeout { get; init; } = TimeSpan.FromSeconds(90);
