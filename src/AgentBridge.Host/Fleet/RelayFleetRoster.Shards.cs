@@ -90,7 +90,7 @@ public sealed partial class RelayFleetRoster
     // re-encoded, so the budget is on those bytes.
     static readonly Func<JsonElement, bool> IngressMetadata = RosterFieldCatalog.Fields.Single(f => f.Name == "metadata").Valid;
     static readonly IReadOnlyList<Func<JsonElement, bool>> RowChecks = [.. RosterFieldCatalog.Checks.Where(c => c != IngressMetadata),
-        row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m, row.TryGetProperty("name", out _), RosterRoleMetadata.Groups) is var _];
+        row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m, row.TryGetProperty("name", out _), RosterRoleMetadata.Groups, retain: true) is var _];
 
     static bool SessionRow(JsonElement row)
     {

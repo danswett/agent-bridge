@@ -1496,6 +1496,65 @@
       ],
       "refused": []
     },
+    "QueueActionRequest": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "discard",
+          "json": {
+            "id": "session-1",
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "action": "discard",
+            "reason": "sent to the wrong session"
+          }
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42,
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "action": "discard",
+            "reason": "sent to the wrong session"
+          },
+          "reads": {
+            "id": "",
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "action": "discard",
+            "reason": "sent to the wrong session"
+          }
+        }
+      ],
+      "refused": []
+    },
+    "QueueActionResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "done",
+          "json": {
+            "outcome": "done"
+          }
+        },
+        {
+          "name": "refused",
+          "json": {
+            "outcome": "refused",
+            "reason": "the message is being delivered now"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "outcome": "done",
+            "reason": 42
+          },
+          "reads": {
+            "outcome": "done"
+          }
+        }
+      ],
+      "refused": []
+    },
     "QueueDeferral": {
       "direction": "host",
       "valid": [
@@ -1544,6 +1603,57 @@
             "oldestPendingAt": "2026-10-28T04:22:13.182Z",
             "oldestAgeSeconds": 150,
             "draftBlocked": true
+          }
+        }
+      ],
+      "refused": []
+    },
+    "MailboxStuck": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "reader-unproven",
+          "json": {
+            "reason": "reader-unproven",
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          }
+        },
+        {
+          "name": "probe-unfit",
+          "json": {
+            "reason": "probe-unfit",
+            "held": 1,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "mailbox-unfiled",
+          "json": {
+            "reason": "mailbox-unfiled",
+            "held": 2147483647,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "unknown-reason-from-a-newer-host",
+          "json": {
+            "reason": "future-reason",
+            "held": 1,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          },
+          "reads": {
+            "reason": "",
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
           }
         }
       ],
@@ -4295,6 +4405,22 @@
               "oldestPendingAt": "2026-10-28T04:22:13.182Z",
               "oldestAgeSeconds": 150,
               "draftBlocked": true
+            }
+          }
+        },
+        {
+          "name": "mail-stuck",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "mailboxStuck": {
+              "reason": "reader-unproven",
+              "held": 2,
+              "since": "2026-10-28T04:10:43.182Z"
             }
           }
         },
