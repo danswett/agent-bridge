@@ -14,15 +14,17 @@ public sealed class ReceiptCommandTests
     readonly StringWriter output = new();
     readonly List<(string Method, string Path, string Body)> calls = [];
 
-    int Run(string[]? changes = null, Func<HttpRequestMessage, HttpResponseMessage>? respond = null,
+    // A null value drops the option; "dry-run" and "clean" are flags.
+    int Run(string?[]? changes = null, Func<HttpRequestMessage, HttpResponseMessage>? respond = null,
         string? environmentPin = null, Func<string, string>? readKey = null)
     {
         var options = new Dictionary<string, string>
         {
             ["pr"] = "7", ["head"] = Head, ["comment-url"] = Comment,
-            ["receipt"] = "independent-review=claude-sonnet-5.5,independent-review-2=gpt-6.1-sol"
+            ["receipt"] = "independent-review=gpt-6.1-sol,independent-review-2=claude-sonnet-5.5", ["tier"] = "FULL", ["clean"] = ""
         };
-        for (var i = 0; i < (changes?.Length ?? 0); i += 2) options[changes![i]] = changes[i + 1];
+        for (var i = 0; i < (changes?.Length ?? 0); i += 2)
+            if (changes![i + 1] is { } value) options[changes[i]!] = value; else options.Remove(changes[i]!);
         using var http = new HttpClient(new Fake(request =>
         {
             Assert.Equal("https", request.RequestUri!.Scheme);
@@ -31,7 +33,7 @@ public sealed class ReceiptCommandTests
                 request.Content?.ReadAsStringAsync().GetAwaiter().GetResult() ?? ""));
             return respond?.Invoke(request) ?? Reply(request);
         }));
-        return ReceiptCommand.Run(options.SelectMany(p => p.Key == "dry-run" ? new[] { "--dry-run" } : new[] { "--" + p.Key, p.Value }).ToArray(),
+        return ReceiptCommand.Run(options.SelectMany(p => p.Key is "dry-run" or "clean" ? new[] { "--" + p.Key } : new[] { "--" + p.Key, p.Value }).ToArray(),
             output, http, _ => environmentPin, readKey ?? (path => path == "fixture.pem" ? Pem : throw new IOException()));
     }
 
@@ -60,14 +62,73 @@ public sealed class ReceiptCommandTests
     [InlineData("receipt", "independent-review=a,independent-review=b")]
     [InlineData("receipt", "independent-review=claude sonnet")]
     [InlineData("receipt", "")]
-    [InlineData("summary", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")]
-    [InlineData("summary", "bad\nsummary")]
+    [InlineData("summary", "read in full, no findings")]
     [InlineData("app-id", "../42")]
     [InlineData("unknown", "value")]
     public void Invalid_arguments_refuse_before_reading_any_key_or_sending(string name, string value)
     {
         Assert.Equal(2, Run([name, value], readKey: _ => throw new Xunit.Sdk.XunitException("key read")));
         Assert.Empty(calls);
+    }
+
+    const string Old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", OldBase = "cccccccccccccccccccccccccccccccccccccccc", NewBase = "dddddddddddddddddddddddddddddddddddddddd";
+
+    // #10089: readers never type receipt text, so anything arm-check would not count is refused before any key or network use.
+    [Theory]
+    [InlineData("clean", null)]
+    [InlineData("tier", null)]
+    [InlineData("tier", "full")]
+    [InlineData("tier", "PARTIAL")]
+    [InlineData("tier", "CARRY")]
+    [InlineData("tier", "DELTA")]
+    [InlineData("from", Old)]
+    [InlineData("tier", "DELTA", "from", "bbbbbbb")]
+    [InlineData("tier", "DELTA", "from", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")]
+    [InlineData("tier", "DELTA", "from", Head)]
+    [InlineData("receipt", "independent-review=claude-sonnet-5.5")]
+    [InlineData("receipt", "independent-review-2=gpt-6.1-sol")]
+    [InlineData("receipt", "independent-review-2=claude-haiku-4.5")]
+    [InlineData("receipt", "independent-review-2=claude-opus-")]
+    [InlineData("receipt", "independent-review=copilot-gpt-6")]
+    [InlineData("receipt", "independent-review=gpt-6-own")]
+    [InlineData("receipt", "independent-review=gpt-6-PARTIAL")]
+    [InlineData("receipt", "independent-review=gpt-6-REMERGE")]
+    public void A_read_arm_check_would_not_count_as_clean_is_refused_before_any_key_or_network(params string?[] changes)
+    {
+        Assert.Equal(2, Run(changes, readKey: _ => throw new Xunit.Sdk.XunitException("key read")));
+        Assert.Empty(calls);
+        Assert.StartsWith("post-receipt: ", output.ToString(), StringComparison.Ordinal);
+    }
+
+    // Round trip: what post-receipt writes is exactly what arm-check's own parser accepts, and nothing looser.
+    [Theory]
+    [InlineData("FULL", "gpt-6.1-sol", "claude-sonnet-5.5")]
+    [InlineData("FULL", "gpt-5.3-codex", "claude-opus-5.6")]
+    [InlineData("DELTA", "gpt-6.2-astra", "claude-opus-5.5")]
+    [InlineData("DELTA", "gpt-6.1-sol", "claude-sonnet-5.6")]
+    public void Every_posted_description_round_trips_through_arm_check(string tier, string gpt, string claude)
+    {
+        Assert.Equal(0, Run(["key-path", "fixture.pem", "tier", tier, "from", tier == "DELTA" ? Old : null,
+            "receipt", $"independent-review={gpt},independent-review-2={claude}"]));
+        var posted = calls.Where(c => c.Path == "/repos/danswett/agent-bridge/statuses/" + Head)
+            .Select(c => JsonSerializer.Deserialize<JsonElement>(c.Body))
+            .Select(b => new StatusFact(b.GetProperty("context").GetString()!, b.GetProperty("state").GetString()!,
+                b.GetProperty("description").GetString(), "agent-bridge-receipts", DateTimeOffset.UnixEpoch, b.GetProperty("target_url").GetString()))
+            .ToList();
+        Assert.Equal(["independent-review", "independent-review-2"], posted.Select(p => p.Context));
+        Assert.Equal(tier == "FULL" ? [$"{gpt}: CLEAN FULL {Head}", $"{claude}: CLEAN FULL {Head}"]
+            : [$"{gpt}: CLEAN DELTA {Old}..{Head}", $"{claude}: CLEAN DELTA {Old}..{Head}"], posted.Select(p => p.Description));
+        var arm = new AutoArmConfig();
+        List<(string, StatusFact)> pair = [(Old, new("independent-review", "success", $"{gpt}: CLEAN FULL {Old}", "danswett", DateTimeOffset.UnixEpoch)),
+            (Old, new("independent-review-2", "success", $"{claude}: CLEAN FULL {Old}", "danswett", DateTimeOffset.UnixEpoch))];
+        Assert.All(posted, p =>
+        {
+            Assert.Equal(tier == "FULL", arm.Clean(p, Head));
+            Assert.True(arm.Clean(p, Head, pair));
+            Assert.False(arm.Clean(p, NewBase, pair));
+            Assert.False(arm.Clean(p with { Context = p.Context == "independent-review" ? "independent-review-2" : "independent-review" }, Head, pair));
+        });
+        if (tier == "DELTA") Assert.All(posted, p => Assert.False(arm.Clean(p, Head, [])));
     }
 
     [Theory]
@@ -91,7 +152,7 @@ public sealed class ReceiptCommandTests
         Assert.Equal(0, Run(["key-path", "fixture.pem", "dry-run", ""]));
         Assert.Empty(calls);
         Assert.Contains("jwt ok: 3 parts", output.ToString());
-        Assert.Contains("independent-review-2 = success: Reviewed by gpt-6.1-sol", output.ToString());
+        Assert.Contains($"independent-review-2 = success: claude-sonnet-5.5: CLEAN FULL {Head}", output.ToString());
         Assert.Contains("aaaaaaaa (PR 7)", output.ToString());
         Assert.DoesNotContain(Pem, output.ToString());
         Assert.DoesNotContain("PRIVATE KEY", output.ToString());
@@ -113,7 +174,7 @@ public sealed class ReceiptCommandTests
         var pin = directory ? AppContext.BaseDirectory : Path.Combine(AppContext.BaseDirectory, $"{Guid.NewGuid():N}.pem");
         using var http = new HttpClient(new Fake(_ => throw new Xunit.Sdk.XunitException("network")));
         Assert.Equal(2, ReceiptCommand.Run(["--pr", "7", "--head", Head, "--comment-url", Comment,
-            "--receipt", "independent-review=claude-sonnet-5.5", "--key-path", pin], output, http,
+            "--receipt", "independent-review=gpt-6.1-sol", "--tier", "FULL", "--clean", "--key-path", pin], output, http,
             _ => throw new Xunit.Sdk.XunitException("environment fallback")));
         Assert.Contains("the explicit pin must name an existing file; no fallback", output.ToString());
     }
@@ -154,9 +215,9 @@ public sealed class ReceiptCommandTests
         {
             Assert.Equal(("POST", "/repos/danswett/agent-bridge/statuses/" + Head), (call.Method, call.Path));
             var context = index == 0 ? "independent-review" : "independent-review-2";
-            var model = index == 0 ? "claude-sonnet-5.5" : "gpt-6.1-sol";
+            var model = index == 0 ? "gpt-6.1-sol" : "claude-sonnet-5.5";
             Assert.Equal(JsonSerializer.Serialize(new { state = "success", context,
-                description = $"Reviewed by {model}; read in full, no findings", target_url = Comment }), call.Body);
+                description = $"{model}: CLEAN FULL {Head}", target_url = Comment }), call.Body);
         });
         Assert.Equal(("DELETE", "/installation/token"), (calls[^1].Method, calls[^1].Path));
         Assert.DoesNotContain("fixture-token", output.ToString());
@@ -201,8 +262,6 @@ public sealed class ReceiptCommandTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(respond(request));
     }
-
-    const string Old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", OldBase = "cccccccccccccccccccccccccccccccccccccccc", NewBase = "dddddddddddddddddddddddddddddddddddddddd";
 
     static object Status(string context, string state, string description, string url, string login = "danswett", int minute = 0) =>
         new { context, state, description, target_url = url, creator = new { login }, created_at = $"2026-12-16T10:{minute:00}:00Z" };
@@ -286,6 +345,8 @@ public sealed class ReceiptCommandTests
     [Theory]
     [InlineData("--receipt", "independent-review=gpt-6.1-sol")]
     [InlineData("--comment-url", Comment)]
+    [InlineData("--tier", "FULL")]
+    [InlineData("--from", Old)]
     [InlineData("--old-base", "short")]
     public void Carry_mode_refuses_review_options_and_bad_bases_before_any_key_or_network(string name, string value)
     {
