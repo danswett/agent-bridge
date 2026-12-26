@@ -433,6 +433,34 @@ public sealed class SessionEvidenceGathererTests
         Assert.Equal(clock.GetUtcNow(), recovered.EnteredAt);
     }
 
+    [Fact]
+    public async Task A_step_back_after_a_gap_still_refuses_observations_older_than_the_last_verified_one()
+    {
+        var id = listed[0];
+        listed.RemoveRange(1, 2);
+        SessionHealthObservation? next = null;
+        special = (_, _) => Task.FromResult(next);
+        var gatherer = Gatherer();
+        async Task<SessionHealthState> Tick(SessionHealthObservation? fact)
+        {
+            next = fact;
+            return (await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait)).Sessions[id];
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var verifiedAt = clock.GetUtcNow();
+        var first = await Tick(new(id, Source, 1, 1, verifiedAt, verifiedAt.AddMinutes(1)) { Complete = true, Working = true });
+        Assert.Equal((SessionHealthEvidence.Current, verifiedAt), (first.Evidence, first.LastVerifiedAt));
+        clock.Advance(TimeSpan.FromMinutes(10));
+        Assert.Equal(SessionHealthEvidence.Unknown, (await Tick(null)).Evidence);
+
+        // The clock steps back, but not past the last verified observation, so an older one is still stale.
+        clock.Skew = TimeSpan.FromMinutes(-5);
+        var older = verifiedAt.AddSeconds(-10);
+        var stale = await Tick(new(id, Source, 2, 2, older, clock.GetUtcNow().AddMinutes(1)) { Complete = true, Working = true });
+        Assert.Equal((SessionHealthEvidence.Unknown, 1L, verifiedAt), (stale.Evidence, stale.Revision, stale.LastVerifiedAt));
+    }
+
     sealed class SkewedClock(DateTimeOffset start) : FakeTimeProvider(start)
     {
         public TimeSpan Skew { get; set; }
