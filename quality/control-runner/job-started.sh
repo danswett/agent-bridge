@@ -16,7 +16,8 @@ case "$want" in ?*/?*) ;; *) refuse "repository file names no repository";; esac
 [ -n "$ev" ] && [ -n "$wf" ] && [ -n "$repo" ] || refuse "event, workflow or repository unreadable"
 [ "${repo,,}" = "${want,,}" ] || refuse "repository is not $want"
 # A pull request that points a job at this runner runs its own copy of a workflow, at refs/pull/N/merge or its branch:
-# only main's file has this ref, and pull_request_target, status, check_suite, workflow_run and schedule always run it.
+# only main's file has this ref, and pull_request_target, status, check_suite, workflow_run, schedule and a push to
+# main (merge-rule.yml declares branches: [main]) always run it.
 # The repository part ignores case; the file and the branch do not (refs/heads/Main is another branch).
 pre="${wf:0:${#want}}"; rest="${wf:${#want}}"
 [ "${pre,,}" = "${want,,}" ] && [ "$rest" = "/.github/workflows/merge-rule.yml@refs/heads/main" ] || refuse "workflow is not main's merge-rule.yml"

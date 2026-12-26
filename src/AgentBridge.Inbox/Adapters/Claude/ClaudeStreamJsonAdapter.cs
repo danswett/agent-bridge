@@ -25,8 +25,12 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 // AnswerAsync, with the request's own control_response. NOTHING IS EVER ANSWERED WITHOUT A PERSON: no allow or deny by default, by
 // rule or after a wait, so a turn that asks waits until someone answers, and every message queued behind it waits with it. The
 // runtime's permission_suggestions (such as switching the session to accept edits) are never offered and never applied.
-public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter, IQuestionSource
+// #8493: a turn whose result line is lost would stay open for ever; one the runtime writes nothing for faults turn-silent (TurnSettle), report-only.
+public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity,
+    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter, IQuestionSource
 {
+    readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     // What a request may hold and still be shown whole (C6). Past any of these it is not opened and not cut down: request-unopened.
     public const int MaxQuestions = 16, MaxOptions = 32, MaxTextChars = 4096, MaxRequestInputChars = MaxInputBytes;
@@ -62,6 +66,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         // two doors compare, since a steer envelope and an append envelope for one message never share a fingerprint.
         public string? Into { get; init; }
         public required string Digest { get; init; }
+        public bool Urgent { get; init; }
     }
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
@@ -102,11 +107,33 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
     Op? open; // the message whose "started" opened the turn now running. The wire has no turn id, so that message's uuid is the turn's.
+    // #8493: the open turn's silence watch. Running: tool calls started and not yet finished (a long tool writes nothing while it runs).
+    // Quiet: the silence summed over checks (TurnSettle.Step); Silent: turn-silent was said and no line has been heard since.
+    sealed class Watch(Op opener, DateTimeOffset now)
+    {
+        public readonly Op Opener = opener;
+        public readonly CancellationTokenSource Done = new();
+        public readonly HashSet<string> Running = [];
+        public DateTimeOffset Checked = now;
+        public TimeSpan Quiet;
+        public bool Silent;
+    }
+    Watch? watch;
     string? down; // why nothing more is written: the stream closed, or a write failed and may have left part of a line on it
     bool negotiated, writing, quiesced, unnamed; // unnamed: a turn of ours started without declaring msg_lifecycle_v1
     long cursor;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public string SessionId => sessionId;
+    DateTimeOffset since; // when the open turn's first message started
+    // R3 (F2): the open turn, as CopilotAcpAdapter's Running and TurnReport, so the keeper watches it (KeeperWatch) and reports it to its
+    // host (KeeperTurnReport), which is what lets turn.cancel reach it (CancelAsync, fenced on this epoch and this turn id). Since: when
+    // the message that opened it started. Held: our sends not yet started, written or not: the runtime queues each "later" and starts it
+    // only after this turn, so they wait on it as Copilot's held prompts do; a steer is meant for this turn and is not counted. Null
+    // between turns and once the adapter is down (no turn of it can then be watched or cancelled).
+    public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return open is { } o && down is null ? (o.Uuid, since, Waiting().Count()) : null; } } }
+    public AgentBridge.Inbox.Keeper.KeeperTurn? TurnReport { get { lock (gate) { return open is { } o && down is null
+        ? new(o.Uuid, since, Waiting().Count(), Waiting().Count(w => w.Urgent), RuntimeEpoch) : null; } } }
+    IEnumerable<Op> Waiting() => ops.Values.Where(o => !o.Now.Settled && o.Now.Turn is null && o.Into is null);
     // The handshake must be answered within this, or negotiation fails with a TimeoutException (as CopilotAcpAdapter). Null: no bound.
     // The handshake is the initialize request answered with success and nothing more: the capability the receipts depend on
     // (msg_lifecycle_v1) is not in that answer. The runtime declares it on system/init, written only once a turn starts (OnTurnInit).
@@ -150,7 +177,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     async Task<Negotiation> NegotiateOnceAsync()
     {
         client.Lifecycle += OnLifecycle; client.Result += OnResult; client.TurnInit += OnTurnInit; client.Closed += OnClosed;
-        client.Requested += OnRequested; client.Withdrawn += OnWithdrawn; client.ToolResult += OnToolResult;
+        client.Requested += OnRequested; client.Withdrawn += OnWithdrawn; client.ToolResult += OnToolResult; client.Activity += OnActivity;
         _ = client.RunAsync();
         await client.InitializeAsync(default);
         lock (gate) { negotiated = true; Emit("negotiated", null, null); }
@@ -186,7 +213,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             if (steer && (string.IsNullOrEmpty(f.ExpectedTurnId) || open?.Uuid != f.ExpectedTurnId)) { return Stale; }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload) { Into = steer ? f.ExpectedTurnId : null, Digest = f.PayloadDigest });
+            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload)
+                { Into = steer ? f.ExpectedTurnId : null, Digest = f.PayloadDigest, Urgent = f.Class == MessageClass.Urgent });
         }
         if (ct.CanBeCanceled) { ct.Register(() => Withdraw(op, "withdrawn-before-write")); }
         _ = PumpAsync();
@@ -434,6 +462,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     void OnLifecycle(ClaudeLifecycle l)
     {
         Op? op;
+        Watch? started = null;
         lock (gate)
         {
             if ((op = Named(l.SessionId, l.Uuid)) is null) { return; }
@@ -443,15 +472,48 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 if (op.Now.State >= RuntimeIngested) { return; }
                 // With no turn open this message opens one; otherwise it was read into the open turn and shares its id.
                 var opens = open is null;
-                if (opens) { turnEnd = new(TaskCreationOptions.RunContinuationsAsynchronously); }
+                if (opens) { (turnEnd, since) = (new(TaskCreationOptions.RunContinuationsAsynchronously), Clock()); }
                 op.Now = op.Now with { State = RuntimeIngested, Reconciling = false, Turn = (open ??= op).Uuid };
-                if (opens) { Emit("turn-start", op, null); }
+                if (opens) { Emit("turn-start", op, null); watch?.Done.Cancel(); watch = started = new(op, Clock()); }
                 Emit("ingested", op, RuntimeIngested);
             }
             else if (l.State == "cancelled") { Settle(op, false, "cancelled"); }
             else { return; } // "completed" is not the evidence: the turn's result is
         }
+        if (started is not null) { _ = SilentAsync(started); }
         op.Admission.TrySetResult(Admitted(op));
+    }
+    // #8493: any line of this session's (or naming none) is activity for the open turn: its silence starts again, and a turn said silent is heard.
+    void OnActivity(ClaudeActivity a)
+    {
+        lock (gate)
+        {
+            if (watch is not { } w || a.SessionId is { } named && named != sessionId) { return; }
+            w.Quiet = TimeSpan.Zero;
+            if (w.Silent) { w.Silent = false; Emit("turn-heard", w.Opener, null); }
+            foreach (var tool in a.Finished) { w.Running.Remove(tool); }
+            foreach (var tool in a.Started) { if (w.Running.Count < capacity) { w.Running.Add(tool); } }
+        }
+    }
+    // One check every TurnSettle.SilentCheck while the turn is open. A running tool call, a question waiting on a person or a request
+    // nobody can answer is not silence. Report-only: turn-silent is said once a silence and nothing is ended, cancelled or written.
+    async Task SilentAsync(Watch w)
+    {
+        while (true)
+        {
+            try { await after(TurnSettle.SilentCheck, w.Done.Token); }
+            catch (OperationCanceledException) { return; }
+            lock (gate)
+            {
+                if (watch != w || down is not null) { return; }
+                var now = Clock();
+                w.Quiet += TurnSettle.Step(w.Checked, now);
+                w.Checked = now;
+                if (w.Running.Count > 0 || unopened.Count > 0 || questions.Values.Any(q => q.Turn == w.Opener.Uuid)) { w.Quiet = TimeSpan.Zero; }
+                var behind = ops.Values.Count(o => !o.Now.Settled && o.Now.Turn is null);
+                if (!w.Silent && TurnSettle.Silent(w.Quiet, behind)) { w.Silent = true; Emit("fault:" + TurnSettle.TurnSilent, w.Opener, null); }
+            }
+        }
     }
     void OnResult(ClaudeResult r)
     {
@@ -477,6 +539,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         ended[open.Uuid] = how; endedOrder.Enqueue(open.Uuid);
         if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
         CloseQuestions(open.Uuid); open = null;
+        watch?.Done.Cancel(); watch = null;
         // A question's id names its turn, so none of this turn's can be asked again, and its unshown requests ended with it.
         retired.Clear(); unopened.Clear();
         turnEnd.TrySetResult(how);
@@ -624,6 +687,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             foreach (var op in unsettled) { op.Now.Reconciling = true; }
             Emit("unknown", open, null);
             turnEnd.TrySetResult(null); // no turn end will come: a cancel waiting on it settles cancel-unknown
+            watch?.Done.Cancel(); // nor any more lines: the turn's checks stop
             CloseQuestions(null);
         }
         foreach (var op in unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + why)); }

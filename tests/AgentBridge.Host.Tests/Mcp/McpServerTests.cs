@@ -206,7 +206,7 @@ public sealed class McpServerTests
 
     // Owner (Dec 14): launch_agent_session can start a headless Copilot session, as fleet launch --headless: the native launch carries
     // headless, and the host applies its own rules (copilot, a plain workspace, agents.headless.copilot). A non-boolean is refused before any
-    // call, and effort or context with headless is refused as the CLI refuses it (the ACP runtime applies only the model).
+    // call, and an effort or context goes with headless (#8288 headless parity: the keeper's runtime applies them).
     [Fact]
     public async Task A_headless_launch_carries_headless_and_bad_headless_arguments_are_refused_before_any_call()
     {
@@ -216,17 +216,18 @@ public sealed class McpServerTests
         var replies = await RunAsync(With(conn),
             Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Say PILOT UP."}"""),
             Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":"yes"}"""),
-            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high"}"""),
+            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high","context":"long_context"}"""),
             Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false,"effort":"high"}"""),
             Call(5, "launch_agent_session", """{"agent":"copilot","workspace":"repos"}"""));
-        Assert.Equal(["session.launch", "session.launch", "session.launch"], conn.Ops);
+        Assert.Equal(["session.launch", "session.launch", "session.launch", "session.launch"], conn.Ops);
         Assert.True((bool?)conn.Data[0]!["headless"]);
+        Assert.Equal((true, "high", "long_context"), ((bool?)conn.Data[1]!["headless"], (string?)conn.Data[1]!["effort"], (string?)conn.Data[1]!["context"]));
         // Owner (Dec 15): false is typed (as --typed, effort kept); left out, the host decides (headless by default where it can take it).
-        Assert.False((bool?)conn.Data[1]!["headless"]);
-        Assert.Null(conn.Data[2]!["headless"]);
+        Assert.False((bool?)conn.Data[2]!["headless"]);
+        Assert.Null(conn.Data[3]!["headless"]);
         Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
         Assert.Contains("headless must be a boolean", replies[1].ToJsonString());
-        Assert.Contains("takes no effort or context", replies[2].ToJsonString());
+        Assert.Equal("started", (string?)replies[2]["result"]!["structuredContent"]!["outcome"]);
     }
 
     // #8971: end_when_idle and display_role map to the native launch's endWhenIdle and displayRole, as fleet launch --end-when-idle and
@@ -426,6 +427,15 @@ public sealed class McpServerTests
     [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster:seats","sessionId":"0123456789abcdef"}""")]
     [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster:seats","displayRole":"builder"}""")]
     [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster:seats","machine":"HOST2"}""")]
+    [InlineData("find_fleet_session", """{"roleId":"0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B"}""")]
+    [InlineData("find_fleet_session", """{"roleId":5}""")]
+    [InlineData("find_fleet_session", """{"roleId":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","fresh":true}""")]
+    [InlineData("find_fleet_session", """{"roleId":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","machine":"HOST2"}""")]
+    [InlineData("send_to_agent_session", """{"role_id":"0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-1f60-8a7b-9c8d7e6f5a4b","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_id":5,"text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","role":"chief","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","session_id":"agent_bridge_0123456789abcdef","text":"x"}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
         var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list");
@@ -559,6 +569,28 @@ public sealed class McpServerTests
         Assert.Equal(nothingSent ? true : (bool?)null, (bool?)reply["nothingSent"]);
         Assert.Equal(!marked ? "unconfirmed" : outcome == "discarded" ? null : code, (string?)reply["code"]);
         Assert.Equal(1, conn.Ops.Count(op => op == "agent.send"));
+    }
+
+    // #6866: role_id is CLI send --role-id: every look asks fleet.find for that seat, and the put carries it.
+    [Fact]
+    public async Task A_send_by_role_id_finds_that_seats_holder_and_sends_with_the_seat()
+    {
+        const string seat = "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", full = "01234567-89ab-cdef-0123-456789abcdef";
+        var conn = new Conn("agent:m/s")
+        {
+            Answer = op => op == "fleet.find"
+                ? JsonSerializer.SerializeToNode(new { result = "found", fleetScope = "fixture-account", seat = new { roleId = seat, epoch = 2 },
+                    session = new { node = "agent_bridge_0123456789abcdef", sessionId = full, machine = "0123456789abcdef0123456789abcdef", state = "idle", online = true, trust = "own-account" } })
+                : new JsonObject { ["outcome"] = "delivered", ["request"] = Guid.NewGuid().ToString("D") },
+        };
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session", $$"""{"role_id":"{{seat}}","text":"hello"}"""));
+        var finds = conn.Ops.Select((op, i) => (op, i)).Where(x => x.op == "fleet.find").Select(x => conn.Data[x.i]!).ToList();
+        Assert.Equal(2, finds.Count);
+        Assert.All(finds, f => Assert.Equal(seat, (string?)f["roleId"]));
+        var sent = conn.Data[conn.Ops.IndexOf("agent.send")]!;
+        Assert.Equal((seat, 2, full), ((string?)sent["roleId"], (int?)sent["epoch"], (string?)sent["sessionId"]));
+        var reply = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal(("delivered", seat, 0), ((string?)reply["outcome"], (string?)reply["role_id"], (int?)reply["exit_code"]));
     }
 
     [Theory]

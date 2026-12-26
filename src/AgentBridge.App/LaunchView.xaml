@@ -91,6 +91,11 @@
                     Text="{x:Bind ViewModel.Note, Mode=OneWay}"
                     Foreground="{x:Bind local:LaunchView.NoteBrush(ViewModel.NoteWarns), Mode=OneWay}"
                     Visibility="{x:Bind local:Ui.Some(ViewModel.Note), Mode=OneWay}" />
+                <Button
+                    AutomationProperties.AutomationId="LaunchApproveFolder"
+                    Content="Approve a folder"
+                    Click="OnApproveFolder"
+                    Visibility="{x:Bind local:Ui.Show(ViewModel.ShowApproveFolder), Mode=OneWay}" />
                 <InfoBar
                     AutomationProperties.AutomationId="LaunchBusy"
                     IsClosable="False" Severity="Warning"
@@ -201,6 +206,9 @@
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Profiles, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Profile, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowProfile), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchProfileNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.ProfileNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.ProfileNote), Mode=OneWay}" />
                             <ComboBox
                                 Tag="model" Header="Model" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchModel"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
@@ -238,6 +246,11 @@
                                 AutomationProperties.AutomationId="LaunchHeadless"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
                                 IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
+                            <TextBlock
+                                Text="Agent forms are off on this machine: a headless session's forms are cancelled."
+                                TextWrapping="Wrap" Style="{StaticResource AbSecondaryText}"
+                                AutomationProperties.AutomationId="LaunchHeadlessFormsOff"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFormsOff), Mode=OneWay}" />
                             <TextBlock
                                 Text="Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console."
                                 Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" AutomationProperties.AutomationId="LaunchHeadlessNeedsAllowAll"

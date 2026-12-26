@@ -86,6 +86,12 @@ public static partial class LaunchProtocol
         if (launch.Claim is { } claim && (claim.Length is 0 or > 200 || claim.Any(char.IsControl)))
         { return "claim must be 1 to 200 characters without control characters"; }
         if (requireClaimDisplayRole && launch.Claim is not null && launch.DisplayRole is null) { return "claim requires displayRole"; }
+        if (launch.Assignment is { } assignment)
+        {
+            if (launch.Claim is null) { return "assignment requires claim"; }
+            if (!IsAssignment(assignment.Project, assignment.Repository, assignment.WorkItems, assignment.Prs))
+            { return $"assignment holds ids only: a project, an owner/name repository and at most {MaxAssignmentReferences} distinct positive work item and PR numbers"; }
+        }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -165,6 +171,18 @@ public static partial class LaunchProtocol
 
     public const int MaxRole = 64;
 
+    // roster-anchor.md: at most four assignment references a session.
+    public const int MaxAssignmentReferences = 4;
+
+    // One rule for every assignment a host takes: plain ids, never titles, branches or other text.
+    public static bool IsAssignment(string? project, string? repository, IReadOnlyList<int>? workItems, IReadOnlyList<int>? prs) =>
+        IsAssignmentName(project) && repository?.Split('/') is [var owner, var name] && IsAssignmentName(owner) && IsAssignmentName(name)
+        && (workItems?.Count ?? 0) + (prs?.Count ?? 0) <= MaxAssignmentReferences && PositiveDistinct(workItems) && PositiveDistinct(prs);
+
+    static bool IsAssignmentName(string? s) => s is { Length: > 0 and <= 100 } && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+
+    static bool PositiveDistinct(IReadOnlyList<int>? n) => n is null || n.All(i => i > 0) && n.Distinct().Count() == n.Count;
+
     public static bool IsRole(string? value) => value is not null && RoleName().IsMatch(value);
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")]
@@ -209,11 +227,21 @@ public sealed record LaunchRequest
     // (docs/protocol/v1-transfer.md). Not with resume; needs workspace.
     public LaunchTransfer? Transfer { get; init; }
     public string? Claim { get; init; }
+    // #9062: the committed work claim's ids (roster-contract.md `assignment`), typed so no host parses the opaque claim.
+    // Only with a claim; the host records it with the launch for its assignment store. Grants and routes nothing.
+    public LaunchAssignment? Assignment { get; init; }
     public bool? EndWhenIdle { get; init; }
     // Headless (inbox-contract §6, docs/design/session-adoption.md section 4): the session runs under a keeper over ACP, its input inbox-owned
     // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
     // while its person-set agents.headless.copilot is on.
     public bool? Headless { get; init; }
+    // #1008: with Allow all on Claude, the person's yes to its Bypass Permissions warning, signed by their device (TrustProtocol.Bypass).
+    // Only through the relay, from a device launch.remoteFolderTrustDevices lists: a bad one is refused there, and on any other path it confirms nothing.
+    [Strict(Strictness.Security)]
+    public SignedCommand? Bypass { get; init; }
+    // Set by the host only, once Bypass checks out: the device that gave it. In process only, so no client can claim it.
+    [JsonIgnore]
+    public string? BypassBy { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
@@ -227,6 +255,21 @@ public sealed record LaunchRequest
     // The exact full session id a fleet launch replaces (roster replaces); in process only, like SeatRole.
     [JsonIgnore]
     public string? Replaces { get; init; }
+}
+
+// session.launch's assignment (#9062): ids only, checked by LaunchProtocol.Check.
+public sealed record LaunchAssignment
+{
+    public string? Project { get; init; }
+    public string? Repository { get; init; }
+    public IReadOnlyList<int>? WorkItems { get; init; }
+    public IReadOnlyList<int>? Prs { get; init; }
+
+    // By value: a stored assignment read back is the same assignment.
+    public bool Equals(LaunchAssignment? other) => other is not null && Project == other.Project && Repository == other.Repository
+        && (WorkItems ?? []).SequenceEqual(other.WorkItems ?? []) && (Prs ?? []).SequenceEqual(other.Prs ?? []);
+
+    public override int GetHashCode() => HashCode.Combine(Project, Repository);
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started
@@ -296,6 +339,9 @@ public sealed record LaunchOptions
     // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
     // then offer the Headless tick (headless on the launch).
     public bool? Headless { get; init; }
+    // L1b: false beside an offered Headless tick while the person-set agents.headless.forms is off (an agent's forms are then cancelled);
+    // absent otherwise, which a client reads as on.
+    public bool? HeadlessForms { get; init; }
     // #8558: with Headless, the permissions a headless launch needs ("allowAll": a headless session cannot answer permission prompts). A
     // client offers the Headless tick only while these are picked.
     public string? HeadlessPermissions { get; init; }
