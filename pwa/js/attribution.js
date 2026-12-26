@@ -6,6 +6,7 @@
 // A host's top-level response and reasoning are last-writer-wins, kept for older clients: a
 // delegate's thinking can be there in place of the main agent's answer. activity.source says
 // which delegate wrote each, and activity.own carries the main agent's own text beside it.
+import { NO_TIME } from './protocol.js';
 import { ago, duration, timeOfDay } from './ui/time.js';
 
 // The main agent's own words, never a delegate's (v1-sessions.md, Activity, the `own` row):
@@ -378,7 +379,8 @@ function eventLines(mine, now, startsHere = () => true, reportsHere = () => true
 // { earlier: lines, gaps: Map(turn id or null -> lines) }, only gaps that have lines.
 export function delegateGaps(session, marks = [], now = Date.now(), { start = false } = {}) {
   const mine = ownDelegates(session);
-  const timed = (Array.isArray(marks) ? marks : []).map((m) => ({ id: m.id, at: Date.parse(m.at ?? '') })).filter((m) => Number.isFinite(m.at));
+  // NO_TIME is the decoder's "no sent time", never a real one (D4).
+  const timed = (Array.isArray(marks) ? marks : []).filter((m) => m.at !== NO_TIME).map((m) => ({ id: m.id, at: Date.parse(m.at ?? '') })).filter((m) => Number.isFinite(m.at));
   const gaps = new Map();
   if (!timed.length) {
     const lines = eventLines(mine, now);
