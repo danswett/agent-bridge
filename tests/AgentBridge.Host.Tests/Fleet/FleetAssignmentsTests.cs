@@ -33,9 +33,25 @@ public sealed class FleetAssignmentsTests : IDisposable
         Assert.Equal(AssignmentWrite.Written, Open().Bind(A, Work));
         var read = Open().Read(A);
         Same(Work, read!.Assignment);
-        Assert.Equal(A, read.By);
+        Assert.Equal(FleetAssignments.Launch, read.By);
         Assert.True(read.Revision > 0);
         Assert.Null(Open().Read(B));
+        Assert.Empty(logs);
+    }
+
+    // #4972 R4b: a store written before the launch marker kept the activation as By; it loads unchanged, as the session's own.
+    [Fact]
+    public void A_store_from_before_the_launch_marker_loads_unchanged()
+    {
+        Directory.CreateDirectory(root);
+        System.IO.File.WriteAllText(File, """
+            {"schema":"agent-bridge.fleet-assignments/v1","dropped":0,"entries":{"@A":{"assignment":{"project":"slipgates","repository":"danswett/agent-bridge","workItems":[9062],"prs":[9657]},"by":"@A","revision":1,"writtenAt":"2026-12-01T08:59:00.0000000+00:00"}}}
+            """.Replace("@A", A));
+        var store = Open();
+        Assert.True(store.Usable);
+        Assert.Equal(A, store.Read(A)!.By);
+        Assert.Throws<ArgumentException>(() => store.Claim(A, Other, FleetAssignments.Launch));
+        Assert.Throws<ArgumentException>(() => store.Release(A, FleetAssignments.Launch));
         Assert.Empty(logs);
     }
 

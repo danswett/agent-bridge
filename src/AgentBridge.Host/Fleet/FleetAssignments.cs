@@ -9,7 +9,8 @@ namespace AgentBridge.Host.Fleet;
 // work item and PR numbers between them (roster-anchor.md). No titles, branches or other free text.
 public sealed record FleetAssignment(string Project, string Repository, IReadOnlyList<int> WorkItems, IReadOnlyList<int> Prs);
 
-// Assignment null is an explicit release; By is the writing activation or Person. No record at all is unknown.
+// Assignment null is an explicit release; By is the writing activation, Person, or Launch for the bind at launch (a store
+// from before that marker kept the activation, and reads as the session's own). No record at all is unknown.
 public sealed record AssignmentRecord(FleetAssignment? Assignment, string By, long Revision);
 
 public enum AssignmentWrite { Written, AlreadyBound, NotAllowed, Unusable }
@@ -23,6 +24,8 @@ public sealed class FleetAssignments
     public const string FileName = "fleet-assignments.json";
     public const int MaxEntries = 4096;
     public const string Person = "person";
+    // #4972 R4b: By on a launch bind, so a published source can tell the launcher's claim from the session's own.
+    public const string Launch = "launch";
     const string Schema = "agent-bridge.fleet-assignments/v1";
     const long MaxRevision = long.MaxValue / 2;
     static readonly TimeSpan Skew = TimeSpan.FromMinutes(5);
@@ -65,7 +68,7 @@ public sealed class FleetAssignments
         lock (gate)
         {
             if (!Usable) { return AssignmentWrite.Unusable; }
-            return entries.ContainsKey(activationId) ? AssignmentWrite.AlreadyBound : Write(activationId, assignment, activationId);
+            return entries.ContainsKey(activationId) ? AssignmentWrite.AlreadyBound : Write(activationId, assignment, Launch);
         }
     }
 
@@ -130,7 +133,7 @@ public sealed class FleetAssignments
         if (saved is not { Schema: Schema, Dropped: >= 0, Entries: { } loaded }) { return null; }
         foreach (var (key, e) in loaded)
         {
-            if (!Activation(key) || e is null || e.Revision is <= 0 or > MaxRevision || (e.By != Person && !Activation(e.By))
+            if (!Activation(key) || e is null || e.Revision is <= 0 or > MaxRevision || (e.By is not (Person or Launch) && !Activation(e.By))
                 || (e.Assignment is not null && !Valid(e.Assignment))
                 || !DateTimeOffset.TryParseExact(e.WrittenAt, "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at)
                 || at > now + Skew)
