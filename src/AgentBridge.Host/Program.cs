@@ -1599,7 +1599,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
         reaper.Actions = AgentBridge.Host.Reaping.SessionReaperHost.Actions(identity.Folder, agentAudit, Log, liteDeliver.SystemNotices);
-        reaper.ReadBacklog = session => liteDeliver.Composition?.Built?.ReadBacklog(session);
+        reaper.ReadBacklog = session => liteDeliver.Composition?.Built?.ReadNoticeBacklog(session);
         tail.Run("reaper start", reaper.Start);
     }
     await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>

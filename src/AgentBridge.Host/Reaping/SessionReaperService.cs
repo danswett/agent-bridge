@@ -238,13 +238,16 @@ public sealed class SessionReaperService : IAsyncDisposable
         var count = 0;
         foreach (var id in evidence.Select(fact => fact.Identity))
         {
-            if (!Guid.TryParse(id.Session, out var session)) continue;
+            if (!Guid.TryParse(id.Session, out var session) || id.Launch == Guid.Empty) continue;
             if (read(id.Session) is not { } queue) continue;
             var target = new BacklogPolicyTarget(id.Profile, host, id.HostRun, session, id.Launch);
             var facts = new BacklogPolicyFacts(target, queue.Available ? queue.Depth : null, queue.OldestAge ?? TimeSpan.Zero,
                 queue.ObservedAt, queue.Available, queue.Available);
-            if (backlogPolicy.Evaluate(BacklogPolicyState.Initial(target), facts).Severity != BacklogPolicySeverity.Overloaded
-                || queue.OldestId is not { } oldest) continue;
+            BacklogPolicySeverity severity;
+            // #9773: a row the policy rejects is that row's problem only; it must not abort the scan or reset every health age.
+            try { severity = backlogPolicy.Evaluate(BacklogPolicyState.Initial(target), facts).Severity; }
+            catch (ArgumentException) { continue; }
+            if (severity != BacklogPolicySeverity.Overloaded || queue.OldestId is not { } oldest) continue;
             var request = new Guid(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
                 string.Join('|', id.Profile, session.ToString("N"), "backlog", oldest))).AsSpan(0, 16));
             if (noticed.Contains(request)) continue;
