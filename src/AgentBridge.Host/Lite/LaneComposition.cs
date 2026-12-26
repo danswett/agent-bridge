@@ -395,7 +395,12 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
 
     public QueueActionResult ActOnQueue(string session, string request, string action) =>
         !Enabled() || Built is not { } built ? new(QueueActionOutcome.Refused, "the delivery lane is not running") :
-        action == SessionQueueActions.Promote ? built.Promote(session, request) : built.Discard(session, request);
+        action switch
+        {
+            SessionQueueActions.Promote => built.Promote(session, request),
+            SessionQueueActions.Deliver => built.Promote(session, request, through: true),
+            _ => built.Discard(session, request),
+        };
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
