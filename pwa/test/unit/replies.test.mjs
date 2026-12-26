@@ -271,16 +271,18 @@ test('a long reply is refused where it cannot go as a file', async () => {
   await assert.rejects(longReply(over, { files: 10 }), { message: 'This reply is over 16 KiB, so it goes as a file, and a reply carries at most 10 attachments. Remove one first.' });
   await assert.rejects(longReply('x'.repeat(300_000)), { message: 'This reply is 293 KiB, over the 256 KiB limit for an attachment.' });
 });
-// ---- mode (#6850): normal queues, urgent steers; anything else is refused, never defaulted ----
+// ---- mode (#6850): normal queues, urgent steers; a request with any other is refused, and a result's unknown mode reads as steer ----
 
-test('a reply carries its mode, and a result keeps only queue or steer', () => {
+test('a reply carries its mode, and a result reads an unknown mode as steer', () => {
   assert.equal(checkReply(reply('x', { mode: 'queue' })), null);
   assert.equal(checkReply(reply('x', { mode: 'steer' })), null);
   assert.equal(checkReply(reply('x', { mode: 'now' })), 'mode must be queue or steer');
   assert.equal(replyRequest({ sessionId: 's1', request: REQUEST, text: 'x', mode: 'queue' }).mode, 'queue');
   assert.equal('mode' in replyRequest({ sessionId: 's1', request: REQUEST, text: 'x' }), false);
   assert.equal(readReplyResult({ outcome: 'delivered', mode: 'queue' }).mode, 'queue');
-  assert.equal(readReplyResult({ outcome: 'delivered', mode: 'later' }).mode, undefined);
+  assert.equal(readReplyResult({ outcome: 'delivered', mode: 'later' }).mode, 'steer');
+  // docs/protocol/v1-sessions.md: an unknown result mode is steer, and steer wins over stage queued.
+  assert.equal(urgentNote(readReplyResult({ outcome: 'delivered', mode: 'future', stage: 'queued' }), true), 'Sent as urgent');
   assert.equal(readReplyResult({ outcome: 'delivered' }).mode, undefined);
   // An agent's own queue (stage "queued") survives on a delivered reply.
   assert.equal(readReplyResult({ outcome: 'delivered', stage: 'queued' }).stage, 'queued');

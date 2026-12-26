@@ -132,6 +132,22 @@ test.describe('on a phone', () => {
     await expect(b.getByRole('button', { name: 'Send' })).toBeFocused();
   });
 
+  // #9990: Urgent stands over Attach; a short text makes the box taller rather than letting them overlap.
+  for (const ios of [false, true]) {
+    test(`Urgent and Attach never overlap, even beside a one-line text${ios ? ' (installed on an iPhone)' : ''}`, async ({ page }) => {
+      const v = await session(page, { long: false });
+      if (ios) { await page.evaluate(() => { document.documentElement.dataset.platform = 'ios'; document.documentElement.dataset.standalone = 'true'; }); }
+      const b = box(v);
+      const apart = async () => {
+        const [u, a] = [await b.locator('.reply-urgent').boundingBox(), await b.getByRole('button', { name: 'Attach a file or image' }).boundingBox()];
+        return u.y + u.height <= a.y + 0.5 || a.y + a.height <= u.y + 0.5;
+      };
+      expect(await apart()).toBe(true);
+      await input(v).evaluate((t) => { t.style.setProperty('min-height', '44px', 'important'); t.style.setProperty('height', '44px', 'important'); });
+      expect(await apart()).toBe(true);
+    });
+  }
+
   test('it is three lines at rest, grows a line at a time to six lines, then scrolls inside', async ({ page }) => {
     const v = await session(page, { long: false });
     const t = input(v);

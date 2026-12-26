@@ -735,6 +735,40 @@ test.describe('normal or urgent', () => {
     expect((await log(page)).map((r) => r.mode)).toEqual(['queue']);
   });
 
+  // The mode is part of what goes, so the size check counts it: a draft that fits only without
+  // it is refused here, not sent to be refused by the host.
+  test('a draft is checked with its mode, so one that fits only without it is refused', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    const data = { id: IDLE, request: '00000000-0000-4000-8000-000000000000', text: 'x' };
+    const fixed = Buffer.byteLength(JSON.stringify({ id: 1, op: 'session.reply', data }));
+    const text = 'x' + '\u0001'.repeat(Math.floor((48 * 1024 - fixed) / 6));
+    expect(Buffer.byteLength(JSON.stringify({ id: 1, op: 'session.reply', data: { ...data, text } }))).toBeLessThanOrEqual(48 * 1024);
+    const reply = box(page, IDLE);
+    await reply.getByRole('textbox', { name: 'Reply' }).fill(text);
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply.getByRole('alert')).toHaveText('The reply is too large to send.');
+    expect(await log(page)).toEqual([]);
+  });
+
+  // Q12: the box is rebuilt when its machine stops and resumes taking replies; the note comes back from the entry.
+  test('the note survives the reply box being rebuilt', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    await urgent(page).check();
+    await send(page, 'urgent');
+    await expect(note(page)).toHaveText('Sent as urgent');
+    const taking = (on) => page.evaluate((v) => {
+      const h = window.agentBridgeDemo.host;
+      h.capabilities = v ? [...h.capabilities, 'sessions.reply'] : h.capabilities.filter((x) => x !== 'sessions.reply');
+      h.disconnect();
+    }, on);
+    await taking(false);
+    await expect(box(page, IDLE)).toHaveCount(0);
+    await taking(true);
+    await expect(box(page, IDLE)).toHaveCount(1);
+    await expect(note(page)).toHaveText('Sent as urgent');
+  });
   // An agent that queued the reply itself (stage queued, no mode) says it is queued, never urgent.
   for (const marked of [false, true]) {
     test(`a reply the agent queued says so, not urgent (urgent ${marked})`, async ({ page }) => {
