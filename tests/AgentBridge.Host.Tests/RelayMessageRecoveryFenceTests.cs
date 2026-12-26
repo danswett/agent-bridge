@@ -279,6 +279,37 @@ public sealed class RelayMessageRecoveryFenceTests
         finally { Directory.Delete(root, true); }
     }
 
+    // #10188: the sender's explicit revocation latches on the inherited-relay path too, so mail a newer incarnation inherits is not
+    // authorized again when the sender's revocation callback later turns false.
+    [Fact]
+    public void Inherited_relay_mail_keeps_its_senders_revocation_once_seen()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(Path.GetTempPath(), "relay-mailbox-latch-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var clock = new FakeTimeProvider(); var source = new Source(); var replier = new Replier(); var gate = new DeliveryGate(clock);
+            var recovery = LiteComposition.MailRecovery(LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true), () => null, () => true);
+            MailboxDelivery? mail = null; var revoked = false;
+            using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true, gate, replier,
+                new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, false)), clock), root, _ => { }, clock, recovery: recovery)
+            {
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true, admission: true),
+                OpenMailbox = (journal, _) => mail = Mailbox(root, journal, clock, source, replier, gate, recovery,
+                    inherit: (_, _) => (() => true, () => false)),
+            };
+            Assert.Equal(DeliveryOfferState.Queued, new LaneCompositionRelayHandoff(lane).Offer(Message(clock) with { Revoked = () => revoked }).State);
+            source.Process = new(44, DateTimeOffset.UnixEpoch.AddSeconds(5));
+            Assert.True(mail!.Authorized(Target));
+            revoked = true;
+            Assert.False(mail.Authorized(Target));
+            revoked = false;
+            Assert.False(mail.Authorized(Target));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     // #8927 review: mail recorded at start T (filed, or migrated from the typed lane after a restart) is owed its doorbell by the live
     // proven incarnation a restarted host re-estimates at T+400 ms, with no fresh send or manual read.
     [Theory, InlineData(false), InlineData(true)]
@@ -321,7 +352,8 @@ public sealed class RelayMessageRecoveryFenceTests
     }
 
     static MailboxDelivery Mailbox(string root, DeliveryJournal journal, TimeProvider clock, Source source, Replier replier, DeliveryGate gate,
-        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, bool proven = true, Func<string>? mode = null)
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, bool proven = true, Func<string>? mode = null,
+        Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? inherit = null)
     {
         var queue = new DeliveryQueueStore(root);
         var store = new MailboxStore(root, journal, queue, _ => { }, clock);
@@ -333,7 +365,10 @@ public sealed class RelayMessageRecoveryFenceTests
         return new(mode ?? (() => MessageDeliverySettings.All), _ => source.Agent, _ => false, readers, store,
             new DoorbellRinger(store, journal, replier, clock, _ => { }, gate), journal, _ => 0,
             entry => queue.TryLoad(entry.Id) is { } item ? recovery(item) : null, _ => new HashSet<Guid>())
-        { Time = clock, Current = _ => target };
+        {
+            Time = clock, Inherit = inherit,
+            Current = inherit is null ? _ => target : _ => new DoorbellTarget(Target, source.Process!.Id, source.Process.StartedAt!.Value.UtcTicks),
+        };
     }
 
     sealed class Doors : IInboxReaderAdverts
