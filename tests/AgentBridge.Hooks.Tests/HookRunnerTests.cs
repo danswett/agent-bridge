@@ -40,8 +40,11 @@ public sealed class HookRunnerTests : IDisposable
         File.SetLastWriteTimeUtc(path, _now.UtcDateTime - age);
     }
 
-    HookEnvironment Env(DateTimeOffset? at = null, TimeSpan? drain = null, TimeSpan? inputWait = null, TimeSpan? letThrough = null) => new()
+    HookEnvironment Env(DateTimeOffset? at = null, TimeSpan? drain = null, TimeSpan? inputWait = null, TimeSpan? letThrough = null,
+        Func<string?>? token = null, Func<string, string, string, string, Action<string>, string?>? askHost = null) => new()
     {
+        Token = token ?? (() => null),
+        AskHost = askHost ?? ((_, _, _, _, _) => throw new InvalidOperationException("no host in these tests")),
         FallbackDrain = drain ?? TimeSpan.FromSeconds(2),
         InputWait = inputWait ?? TimeSpan.FromSeconds(5),
         LetThroughInputWait = letThrough ?? TimeSpan.FromMilliseconds(500),
@@ -767,6 +770,47 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Equal("{}\n", Encoding.UTF8.GetString(output.ToArray()));
         Assert.Empty(SpoolFiles());
         Assert.Equal("event too large", Log().Last().GetProperty("reason").GetString());
+    }
+
+    // #1003 C2: Claude's PermissionRequest asks the host the pointer names, with the session's credential, and prints only its verdict.
+    (string Pipe, string Host, string Token, string Event)? _asked;
+
+    string Permission(string? token, bool withHost = true, string verdict = "allow", params string[] extra)
+    {
+        var host = Path.Combine(_root, "app", "agent-bridge-host.exe");
+        File.WriteAllText(Path.Combine(Bin, HookRunner.PointerFile), withHost
+            ? JsonSerializer.Serialize(new { version = 1, runtimeRoot = Runtime, pipe = "AgentBridge.Host.0123", host })
+            : Encoding.UTF8.GetString(HookRunner.Pointer(Runtime)));
+        var env = Env(token: () => token, askHost: (pipe, h, t, ev, log) => { _asked = (pipe, h, t, ev); return verdict; });
+        return Invoke("{\"tool_name\":\"Bash\"}", env, ["claude", HookRunner.ClaudePermissionHook, .. extra]);
+    }
+
+    [Fact]
+    public void Claude_permission_prints_the_hosts_verdict_and_spools_nothing()
+    {
+        Assert.Contains("\"behavior\":\"allow\"", Permission("tok"), StringComparison.Ordinal);
+        Assert.Equal(("AgentBridge.Host.0123", Path.Combine(_root, "app", "agent-bridge-host.exe"), "tok", "{\"tool_name\":\"Bash\"}"), _asked);
+        Assert.Empty(SpoolFiles());
+        Assert.Equal("allow", Log().Last().GetProperty("path").GetString());
+        Assert.DoesNotContain("tok", File.ReadAllText(SpoolContract.LogPath(Runtime)), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null, true, "credential")]
+    [InlineData("  ", true, "credential")]
+    [InlineData("tok", false, "pointer")]
+    public void Claude_permission_without_a_credential_or_a_named_host_asks_nobody_and_prints_nothing(string? token, bool withHost, string why)
+    {
+        Assert.Equal("", Permission(token, withHost));
+        Assert.Null(_asked);
+        Assert.Equal(why, Log().Last().GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public void Claude_permission_on_the_fallback_path_asks_nobody()
+    {
+        Assert.Equal("", Permission("tok", extra: "--fallback"));
+        Assert.Null(_asked);
     }
 
     [Theory]

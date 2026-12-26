@@ -1149,6 +1149,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 laneComposition is null ? null : laneComposition.HoldForHeadless)
             : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        QueueAction = laneComposition is null ? null : laneComposition.Discard,
         // A session not yet kept (its keeper predates its transcript) falls back to the session's own history.
         HeadlessHistory = (id, before, limit) => Owned(id)
             && AgentBridge.Inbox.Keeper.KeeperTranscript.Read(Path.Combine(identity.Folder, "inbox", AgentBridge.Inbox.Keeper.KeeperTranscript.Folder), id, before, limit) is { Missing: not true } kept ? kept : null,

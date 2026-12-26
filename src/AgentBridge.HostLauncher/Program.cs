@@ -13,6 +13,8 @@ if (AgentBridge.Transport.ProfileFolders.RootProblem is { } profileRootRefusal) 
 // so neither the host nor a launcher this one starts inherits it.
 var stableEntry = Environment.GetEnvironmentVariable(AgentBridge.Local.HostLauncherContract.StableEntryVariable);
 Environment.SetEnvironmentVariable(AgentBridge.Local.HostLauncherContract.StableEntryVariable, null);
+// No CLR profiler or startup hook reaches the host this starts (#10181, HostEnvironment).
+AgentBridge.Local.HostEnvironment.ScrubProcess();
 // The update coordinator's own run of this image (update-coordinator.md), only for --coordinator-v1.
 if (CoordinatorMode.Requested(args)) { return await CoordinatorMode.RunAsync(args); }
 // A person's slots on|off|status (SlotsMode), answered by this copy, the root's too: never forwarded to a slot or a host.
