@@ -7,7 +7,7 @@ using AgentBridge.Host.Migration;
 namespace AgentBridge.Host.Fleet;
 
 // Host-local activation ids (roster-contract.md, "Closed state, error recovery"). An activation is
-// one process of one session: the same live process (pid and exact start) keeps its id across a
+// one process of one session: the same live process (pid and a start within SessionProcess.StartSlack) keeps its id across a
 // host restart; a new process, or one whose start is unknown, gets a new id that inherits nothing.
 // The publisher fills these under rosterDurableErrorV1, dark in production. At most MaxEntries records, the oldest minted dropped.
 public sealed class FleetActivations
@@ -42,14 +42,20 @@ public sealed class FleetActivations
 
     public int Count { get { lock (gate) { return entries.Count; } } }
 
-    public string Get(string sessionId, SessionProcess? process, string? errorGeneration = null)
+    public string Get(string sessionId, SessionProcess? process, string? errorGeneration = null) => Get(sessionId, process, errorGeneration, out _);
+
+    // Saved: this call minted and saved the activation; a reused one (this process seen before, perhaps by an earlier host
+    // run) is false, so whatever is done once per activation (#9062 B2c: binding its launch) is never redone after a restart.
+    public string Get(string sessionId, SessionProcess? process, string? errorGeneration, out bool saved)
     {
+        saved = false;
         if (process is not { Id: > 0 }) { return Mint(); }
         if (process.StartedAt is not { } started) { return Uncertain(sessionId, process.Id); }
         var start = Stamp(started);
         lock (gate)
         {
-            if (entries.TryGetValue(sessionId, out var known) && known.Pid == process.Id && known.StartedAt == start)
+            // #8927: a restarted Linux host re-estimates the same start up to SessionProcess.StartSlack off; the stored start stands.
+            if (entries.TryGetValue(sessionId, out var known) && Parses(known.StartedAt, out var stored) && process.Is(known.Pid, stored.UtcTicks))
             { return known.ActivationId; }
             var minted = new Entry(Mint(), process.Id, start, Stamp(time.GetUtcNow()), errorGeneration);
             var next = new Dictionary<string, Entry>(entries, StringComparer.Ordinal) { [sessionId] = minted };
@@ -58,6 +64,7 @@ public sealed class FleetActivations
             // Saved before it is kept: an id the file does not hold is never handed out as one that survives a restart.
             Save(next);
             entries = next;
+            saved = true;
             return minted.ActivationId;
         }
     }
@@ -73,6 +80,15 @@ public sealed class FleetActivations
             uncertainOrder.Enqueue((sessionId, pid));
             while (uncertain.Count > bound) { uncertain.Remove(uncertainOrder.Dequeue()); }
             return id;
+        }
+    }
+
+    // The start this saved activation was minted with, so a re-estimate inside StartSlack never moves it (#8927); null when not saved.
+    public DateTimeOffset? StartedAtOf(string sessionId, string activationId)
+    {
+        lock (gate)
+        {
+            return entries.TryGetValue(sessionId, out var e) && e.ActivationId == activationId && Parses(e.StartedAt, out var at) ? at : null;
         }
     }
 
