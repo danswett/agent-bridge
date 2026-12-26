@@ -11,13 +11,17 @@ namespace AgentBridge.Host.Tests;
 public sealed class AccountsCommandsTests : IDisposable
 {
     const string Value = "fake-named-pat-not-a-secret";
+    const string EnvValue = "fake-env-pat-not-a-secret";
     readonly string folder = Directory.CreateTempSubdirectory("ab-accounts-").FullName;
     readonly FakeVault vault = new();
     readonly StringWriter output = new();
     readonly StringWriter error = new();
     readonly List<(string Name, string Token, string? Login)> checks = [];
     string? secret = Value;
+    string? userToken;
     string login = "octo-work";
+    Action? during;
+    string? profileRoot;
     string profile = "default";
     // Set: config.json's write throws this, as a locked or read-only file would, on every platform.
     Exception? configWriteFails;
@@ -27,7 +31,8 @@ public sealed class AccountsCommandsTests : IDisposable
     sealed class FakeVault : ICredentialVault
     {
         public readonly Dictionary<string, string> Saved = new(StringComparer.OrdinalIgnoreCase);
-        public string? Read(string target) => Saved.GetValueOrDefault(target);
+        // As Credential Manager's reader: a saved value that does not look like a token reads as none.
+        public string? Read(string target) => Saved.GetValueOrDefault(target) is { } v && CopilotCredentials.LooksLikeToken(v) ? v : null;
         public bool Exists(string target) => Saved.ContainsKey(target);
         // Fail: every write after the first and every delete throw, as Credential Manager might mid-rollback.
         public Exception? Fail;
@@ -38,13 +43,14 @@ public sealed class AccountsCommandsTests : IDisposable
 
     Task<int> Run(params string[] args) => Run(vault, args);
 
-    Task<int> Run(ICredentialVault? store, params string[] args) => AccountsCommands.RunAsync(["accounts", .. args], folder, store, () => secret,
+    Task<int> Run(ICredentialVault? store, params string[] args) => AccountsCommands.RunAsync(["accounts", .. args], folder, store, () => secret, () => userToken,
         (name, token, expected) =>
         {
             checks.Add((name, token, expected));
+            during?.Invoke();
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
-        }, output, error, profile, (path, root, e) => configWriteFails is { } fail ? throw fail : ConfigCommands.Save(path, root, e));
+        }, output, error, profileRoot, profile, (path, root, e) => configWriteFails is { } fail ? throw fail : ConfigCommands.Save(path, root, e));
 
     LaunchConfig Launch()
     {
@@ -59,6 +65,7 @@ public sealed class AccountsCommandsTests : IDisposable
         foreach (var text in new[] { output.ToString(), error.ToString(), File.Exists(Path.Combine(folder, HostSettings.FileName)) ? File.ReadAllText(Path.Combine(folder, HostSettings.FileName)) : "" })
         {
             Assert.DoesNotContain(Value, text);
+            Assert.DoesNotContain(EnvValue, text);
         }
     }
 
@@ -71,7 +78,7 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Equal([new AgentToken("work", "copilot", "octo-work") { Note = "work account" }], Launch().Tokens);
         Assert.Null(Launch().Agent("copilot").Account);
         Assert.Equal([("work", Value, (string?)"octo-work")], checks);
-        Assert.Contains("config set launch.agents.copilot.account", output.ToString());
+        Assert.Contains("accounts use copilot work", output.ToString());
         Assert.Equal(0, ConfigCommands.Run(["config", "set", "launch.agents.copilot.account", """{"source":"token","name":"work"}"""], folder, output, error));
         Assert.Equal(new AgentAccount(false, "work"), Launch().Agent("copilot").Account);
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "launch.agents.copilot.account", """{"source":"env"}"""], folder, output, error));
@@ -112,6 +119,23 @@ public sealed class AccountsCommandsTests : IDisposable
 
         Assert.Equal(Value, vault.Saved["AgentBridge/agent-token/work"]);
         Assert.Equal(["work"], Launch().Tokens.Select(t => t.Name));
+    }
+
+    [Fact]
+    public async Task Removing_a_token_in_use_under_another_case_is_refused_since_it_is_the_same_credential()
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        Assert.Equal(0, await Run("use", "copilot", "work"));
+
+        Assert.Equal(1, await Run("remove", "Work"));
+
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+        Assert.Equal(["work"], Launch().Tokens.Select(t => t.Name));
+
+        // Hand-edited, as serve reads it: trimmed.
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{"launch":{"tokens":[{"name":"work","agent":"copilot"}],"agents":{"agency":{"account":{"source":"token","name":" work "}}}}}""");
+        Assert.Equal(1, await Run("remove", "work"));
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
     }
 
     [Theory]
@@ -170,12 +194,25 @@ public sealed class AccountsCommandsTests : IDisposable
         NoValueShown();
     }
 
+    // Quality P3 (#7202): a saved value this host cannot read back could not be put back, so it is never replaced.
+    [Fact]
+    public async Task Set_leaves_a_saved_value_it_cannot_read_back_alone()
+    {
+        vault.Saved["AgentBridge/agent-token/work"] = "not a token value";
+        configWriteFails = new UnauthorizedAccessException("config.json is read-only");
+
+        Assert.Equal(1, await Run("set", "work", "--agent", "copilot"));
+
+        Assert.Equal("not a token value", vault.Saved["AgentBridge/agent-token/work"]);
+        Assert.Contains("is not a token; remove it first", error.ToString());
+        NoValueShown();
+    }
     [Fact]
     public async Task The_printed_commands_name_the_profile_the_token_was_saved_for()
     {
         profile = "other";
         Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
-        Assert.Contains("config set --profile other launch.agents.copilot.account", output.ToString());
+        Assert.Contains("accounts use copilot work --profile other", output.ToString());
         Assert.Contains("serve --profile other", output.ToString());
     }
 
@@ -188,9 +225,129 @@ public sealed class AccountsCommandsTests : IDisposable
     }
 
     [Fact]
-    public void Saving_a_token_is_for_a_person()
+    public async Task Use_sets_and_clears_each_agents_source_and_refuses_a_token_for_Claude_or_one_not_listed()
     {
-        Assert.True(AccountsCommands.Writes(["accounts", "set"]));
-        Assert.False(AccountsCommands.Writes(["accounts", "help"]));
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+
+        Assert.Equal(0, await Run("use", "agency", "work"));
+        Assert.Equal(0, await Run("use", "copilot", "login"));
+        Assert.Equal(2, await Run("use", "claude", "work"));
+        Assert.Equal(1, await Run("use", "copilot", "nope"));
+        Assert.Equal(2, await Run("use", "gemini", "login"));
+
+        Assert.Equal(new AgentAccount(false, "work"), Launch().Agent("agency").Account);
+        Assert.Equal(AgentAccount.StoredLogin, Launch().Agent("copilot").Account);
+        Assert.Null(Launch().Agent("claude").Account);
+        Assert.Equal(0, await Run("use", "copilot", "default"));
+        Assert.Null(Launch().Agent("copilot").Account);
+    }
+
+    [Fact]
+    public async Task Remove_refuses_a_token_in_use_and_otherwise_deletes_both_the_value_and_the_name()
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        Assert.Equal(0, await Run("use", "copilot", "work"));
+
+        Assert.Equal(1, await Run("remove", "work"));
+        Assert.Contains("in use by copilot", error.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+
+        Assert.Equal(0, await Run("use", "copilot", "default"));
+        Assert.Equal(0, await Run("remove", "work"));
+        Assert.Empty(vault.Saved);
+        Assert.Empty(Launch().Tokens);
+        Assert.Equal(1, await Run("remove", "work"));
+    }
+
+    [Fact]
+    public async Task List_shows_names_saved_state_and_sources_and_offers_the_user_level_token_only_while_Copilot_still_reads_it()
+    {
+        userToken = EnvValue;
+        Assert.Equal(0, await Run("set", "work", "--agent", "agency", "--expected-login", "octo-work"));
+        vault.Saved.Clear();
+
+        Assert.Equal(0, await Run("list"));
+        var listed = output.ToString();
+        Assert.Contains("work\tagency\tas octo-work\tnot saved", listed);
+        Assert.Contains("copilot: COPILOT_GITHUB_TOKEN from your user environment (default)", listed);
+        Assert.Contains("agency: COPILOT_GITHUB_TOKEN from your user environment (default)", listed);
+        Assert.Contains("accounts import-env", listed);
+
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, await Run("use", "copilot", "login"));
+        Assert.Equal(0, await Run("list"));
+        Assert.DoesNotContain("import-env", output.ToString());
+        NoValueShown();
+    }
+
+    [Fact]
+    public async Task Import_env_saves_the_user_level_token_checked_against_launch_copilotAccount_and_with_use_makes_Copilot_launch_with_it()
+    {
+        Assert.Equal(1, await Run("import-env", "personal"));
+        Assert.Contains("not set", error.ToString());
+        userToken = EnvValue;
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{"version":1,"launch":{"copilotAccount":"octo-work"}}""");
+
+        Assert.Equal(0, await Run("import-env", "personal", "--use"));
+
+        Assert.Equal(EnvValue, vault.Saved["AgentBridge/agent-token/personal"]);
+        Assert.Equal([("personal", EnvValue, (string?)"octo-work")], checks);
+        Assert.Equal(new AgentAccount(false, "personal"), Launch().Agent("copilot").Account);
+        Assert.Equal("copilot", Assert.Single(Launch().Tokens).Agent);
+        Assert.Contains("unchanged", output.ToString());
+        NoValueShown();
+    }
+
+    [Fact]
+    public async Task Import_env_refuses_a_config_serve_would_not_read_or_a_copilotAccount_changed_while_GitHub_answered()
+    {
+        userToken = EnvValue;
+        var config = Path.Combine(folder, HostSettings.FileName);
+        var malformed = """{"version":1,"launch":{"copilotAccount":"octo-work","agents":{"copilot":{"account":{"source":"env"}}}}}""";
+        File.WriteAllText(config, malformed);
+        Assert.Equal(1, await Run("import-env", "personal", "--use"));
+        Assert.Empty(checks);
+        Assert.Equal(malformed, File.ReadAllText(config));
+
+        File.WriteAllText(config, """{"version":1,"launch":{"copilotAccount":"octo-work"}}""");
+        during = () => File.WriteAllText(config, """{"version":1,"launch":{"copilotAccount":"octo-home"}}""");
+        Assert.Equal(1, await Run("import-env", "personal", "--use"));
+        Assert.Contains("changed while", error.ToString());
+        Assert.Empty(vault.Saved);
+        Assert.Equal("octo-home", Launch().CopilotAccount);
+        Assert.Empty(Launch().Tokens);
+    }
+
+    [Fact]
+    public async Task Remove_keeps_the_shared_value_while_another_profile_lists_uses_or_may_use_the_name()
+    {
+        profileRoot = Directory.CreateTempSubdirectory("ab-profiles-").FullName;
+        try
+        {
+            var other = Path.Combine(Directory.CreateDirectory(Path.Combine(profileRoot, "scratch")).FullName, HostSettings.FileName);
+            foreach (var config in new[] { """{"launch":{"tokens":[{"name":"work","agent":"copilot"}]}}""",
+                """{"launch":{"agents":{"agency":{"account":{"source":"token","name":"Work"}}}}}""", "{" })
+            {
+                File.WriteAllText(other, config);
+                Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+                Assert.Equal(0, await Run("remove", "work"));
+                Assert.Contains("stays in Credential Manager for profile scratch", output.ToString());
+                Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+                Assert.Empty(Launch().Tokens);
+                Assert.Equal(config, File.ReadAllText(other));
+            }
+            File.WriteAllText(other, """{"launch":{"tokens":[{"name":"home","agent":"copilot"}]}}""");
+            Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+            Assert.Equal(0, await Run("remove", "work"));
+            Assert.Empty(vault.Saved);
+        }
+        finally { Directory.Delete(profileRoot, true); }
+    }
+
+    [Fact]
+    public void Every_change_is_for_a_person_and_listing_is_not()
+    {
+        foreach (var verb in new[] { "set", "remove", "use", "import-env" }) { Assert.True(AccountsCommands.Writes(["accounts", verb]), verb); }
+        Assert.False(AccountsCommands.Writes(["accounts", "list"]));
     }
 }
