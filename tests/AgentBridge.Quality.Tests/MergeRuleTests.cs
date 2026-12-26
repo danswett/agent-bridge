@@ -2068,14 +2068,18 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void Only_completed_workflow_runs_dispatch_and_start_events_fail_the_pin()
+    // Completions, and starts only so CI starting on main can sweep (the evaluate job's if admits no other start, #6326).
+    // GitHub refuses this workflow a push trigger: every push run ended in startup_failure and main's generation went
+    // unrecorded until the cron sweep (#9909).
+    public void Only_completed_and_requested_workflow_runs_dispatch_and_other_events_fail_the_pin()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        foreach (var types in new[] { "in_progress, completed", "requested, completed", "requested, in_progress, completed" })
-            Assert.Throws<Xunit.Sdk.EqualException>(() => RequireCompletionOnly($"on:\n  workflow_run:\n    types: [{types}]\n"));
-        RequireCompletionOnly(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
+        foreach (var types in new[] { "completed", "requested", "in_progress, completed", "completed, requested, in_progress" })
+            Assert.ThrowsAny<Exception>(() => RequirePinnedTriggers($"on:\n  workflow_run:\n    types: [{types}]\n"));
+        Assert.ThrowsAny<Exception>(() => RequirePinnedTriggers("on:\n  workflow_run:\n    types: [completed, requested]\n  push:\n    branches: [main]\n"));
+        RequirePinnedTriggers(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
 
-        static void RequireCompletionOnly(string yaml)
+        static void RequirePinnedTriggers(string yaml)
         {
             var stream = new YamlStream();
             stream.Load(new StringReader(yaml));
@@ -2083,7 +2087,8 @@ public partial class MergeRuleTests
             var trigger = (YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")];
             var types = ((YamlSequenceNode)trigger.Children[new YamlScalarNode("types")]).Children.Select(n => n.ToString());
 
-            Assert.Equal(["completed"], types);
+            Assert.Equal(["completed", "requested"], types);
+            Assert.False(on.Children.ContainsKey(new YamlScalarNode("push")), "GitHub refuses merge-rule.yml a push trigger (#9909)");
         }
     }
 
@@ -4249,17 +4254,20 @@ public partial class MergeRuleTests
     }
 
     // CI finishing on main must re-judge every pull request, so their verdicts follow main to red
-    // and back; main's other runs still start nothing, and nor does CI starting on main: main's verdict
-    // is its newest COMPLETED evidence, so a start changes none (#4104, the sweep backlog).
+    // and back; main's other runs still start nothing. CI starting on main (a push run) sweeps too: it is how
+    // the rule learns main moved and records its generation, once per move, since GitHub refuses this workflow
+    // a push trigger (#9909). No other start judges anything (#6326).
     [Theory]
     [InlineData("workflow_run", "completed", "CI", "main", "push", "danswett/agent-bridge", null, true)]
-    [InlineData("workflow_run", "requested", "CI", "main", "push", "danswett/agent-bridge", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "main", "push", "danswett/agent-bridge", null, true)]
+    [InlineData("workflow_run", "requested", "CI", "main", "push", "someone/fork", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "topic", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "in_progress", "CI", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "requested", "Pages", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "completed", "Pages", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "completed", "CI", "main", "workflow_dispatch", "danswett/agent-bridge", null, false)]
-    [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, true)]
-    [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, true)]
+    [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, false)]
     [InlineData("workflow_run", "in_progress", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("workflow_run", "completed", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("status", null, null, null, null, null, "merge-rule", false)]
@@ -4268,6 +4276,7 @@ public partial class MergeRuleTests
     [InlineData("status", null, null, null, null, null, "independent-review", true)]
     [InlineData("schedule", null, null, null, null, null, null, true)]
     [InlineData("workflow_dispatch", null, null, null, null, null, null, true)]
+    [InlineData("push", null, null, "main", null, null, null, true)]
     [InlineData("pull_request_target", null, null, null, null, null, null, true)]
     [InlineData("check_suite", null, null, "main", null, null, null, false)]
     [InlineData("check_suite", null, null, "topic", null, null, null, true)]
@@ -4321,7 +4330,7 @@ public partial class MergeRuleTests
             github["github.event.check_suite.head_branch"] = branch;
             github["github.event.workflow_run.head_sha"] = eventName == "workflow_run" ? head : null;
             var sweep = eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch"
-                : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
+                : eventName == "push" || eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
             // Scoped admission cancels queued jobs, while the running writer's job guard survives cancellation.

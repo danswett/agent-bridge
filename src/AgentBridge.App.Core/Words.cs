@@ -20,6 +20,17 @@ public static class Words
         return s < 10 ? "just now" : $"{Span(s)} ago";
     }
 
+    // When Ago(at, now) next reads differently (#7700): a timer waits until then, not a second.
+    public static DateTimeOffset NextChange(DateTimeOffset at, DateTimeOffset now)
+    {
+        var s = (long)Math.Floor((now - at).TotalSeconds);
+        if (s < 10) { return at.AddSeconds(10); }
+        if (s < 60) { return at.AddSeconds(s + 1); }
+        var m = s / 60;
+        if (m / 60 < 48) { return at.AddMinutes(m + 1); }
+        return at.AddDays(m / 60 / 24 + 1);
+    }
+
     public static string Duration(DateTimeOffset since, DateTimeOffset now) => Span(Math.Max(0, (long)Math.Floor((now - since).TotalSeconds)));
 
     public static string Seconds(long s) => Span(Math.Max(0, s));

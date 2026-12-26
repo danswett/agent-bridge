@@ -78,6 +78,12 @@ public interface ISessionLauncher
     event Action<Guid>? RequestNotStarted { add { } remove { } }
     // Following ended; the session, if observed, may still be live without a ready window.
     event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
+    // #7698 S2: what launch.options answers changed, with its version now. Gathered over NoticeDelay, and raised outside any lock.
+    event Action<int>? OptionsChanged { add { } remove { } }
+    // #7698 S2b: how many channels watch now; config.json is watched only while that is above zero.
+    void Watched(int count) { }
+    // Whether this launcher tells every change to launch.options, so hello may announce LaunchProtocol.Notice.
+    bool Notices => false;
 
     // The agents launches started that still run, registered or not: whatever runs inside one
     // is an agent's, and may not manage the host (§6.3 invariant 13).
@@ -86,6 +92,7 @@ public interface ISessionLauncher
     bool LaunchedSession(string session, SessionProcess? process) => false;
     // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
+    bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
     // folder-trust question a launched agent is waiting on (trust, or quit).
@@ -97,6 +104,12 @@ public interface ISessionLauncher
 
     // The devices approved at the machine to answer from (LaunchService.TrustDevices).
     IReadOnlyCollection<string> TrustDevices => [];
+
+    // launch.remoteFolderTrust as it is now (LaunchService.RemoteFolderTrust).
+    bool RemoteFolderTrust => false;
+
+    // Whether this launch request's outcome is remembered now, pending or settled: a resend of it starts nothing.
+    bool RemembersLaunch(Guid request) => false;
 }
 
 public sealed class LaunchServiceOptions
@@ -128,6 +141,8 @@ public sealed class LaunchServiceOptions
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
     public Func<bool>? HeadlessOn { get; init; }
+    // L1b: the person's agents.headless.forms, read fresh: launch.options says headlessForms false beside an offered Headless tick while it is off.
+    public Func<bool>? HeadlessFormsOn { get; init; }
     // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
     public IInputOwnership? InputOwnership { get; init; }
@@ -190,12 +205,23 @@ public sealed class LaunchServiceOptions
     // is checked one at a time and a git check can take 30 s, so without it the call outlasted a
     // client's 90 s deadline and the Launch form never loaded. Sessions not checked by then are left out.
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
+    // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
+    public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
+    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle.
+    public string? ConfigFolder { get; init; }
+    public TimeSpan ConfigSettle { get; init; } = TimeSpan.FromSeconds(1);
 
     // Test-only: runs before each folder is checked, where a test holds the pass as a stuck git would.
     internal Action<string?, CancellationToken>? BeforeFolderCheck { get; init; }
 
+    // Test-only: where git is and when it last changed, in place of the one found on PATH (#7698 S3).
+    internal Func<string?>? GitStamp { get; init; }
+
     // Test-only: runs when a pass ends, however it ends.
     internal Action? PassEnded { get; init; }
+
+    // Test-only: runs once a budgeted headless admission has its check, true where it waits on one already running (#9596 review).
+    internal Action<bool>? AdmissionChosen { get; init; }
 
     // Test-only: observes the follower and its decision before LaunchAsync's continuation.
     internal Action<Task, Task<LaunchResult>>? FollowingStarted { get; init; }
@@ -272,6 +298,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly IAgentLocator locator;
     readonly AgencyCatalog agency;
     readonly ResumableStore resumable;
+    internal ResumableStore Resumable => resumable;
     readonly LaunchProvenance provenance;
     readonly LaunchStatusLedger statusLedger;
     readonly LaunchServiceOptions options;
@@ -304,7 +331,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
-    readonly Dictionary<Guid, Started> registering = [];
+    readonly Dictionary<Guid, Pending> registering = [];
     // A headless launch's session while its RequestRegistered handlers run: the process it registered with (RegisteredLaunch).
     readonly Dictionary<Guid, SessionProcess> headlessRegistering = [];
     // Launches no longer followed whose process still runs with no session, at a question only a person at the
@@ -345,24 +372,28 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             ended: (session, process) => process.StartedAt is { } at && source.ProcessOf(session) != process && !starter.Running(new Started(process.Id, at)));
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
-        resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
+        resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome);
         var deliveryGate = gate ?? throw new ArgumentNullException(nameof(gate));
         requests = new OutcomeMemory<LaunchResult>(options.Time, options.RememberFor, deliveryGate,
             () => new LaunchResult(LaunchOutcome.Busy, "the host is preparing a departure"));
         trustAnswers = new OutcomeMemory<TrustAnswerResult>(options.Time, options.RememberFor, deliveryGate,
             () => new TrustAnswerResult(TrustAnswerOutcome.Refused, "the host is preparing a departure"));
         remoteFolderTrust = options.Config.RemoteFolderTrust;
-        TrustDevices = options.Config.RemoteFolderTrustDevices;
+        trustDevices = new HashSet<string>(options.Config.RemoteFolderTrustDevices, StringComparer.Ordinal);
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
+        if (source is not null)
+        {
+            source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+        }
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
 
-    // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
-    // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
-    // missing from it may still be live) or suspended sessions cannot be read. Protected: every live session, every one a launch
-    // here started or is starting, and every headless one suspended or inbox-owned, in any profile. Launches and discovery are
-    // checked again as each folder is decided: a pass is minutes long, and either may change meanwhile.
+    // ResumableRetention, when launch.resumableKeep turns it on; a dry run, counting only, until launch.resumableArchive. Null,
+    // deciding nothing, while discovery is held (a session missing from it may still be live) or suspended sessions cannot be read.
+    // Protected: every live session, every one a launch here started or is starting (resumes still waiting their turn included),
+    // and every headless one suspended for a keeper to resume or inbox-owned, in any profile. Launches and discovery are checked again as each
+    // folder is decided and, under pendingGate, as it moves: a pass is minutes long, and either may change meanwhile.
     public RetentionResult? RetainResumable()
     {
         if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
@@ -377,11 +408,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             suspended = read;
         }
+        var dryRun = !Config.ResumableArchive;
         try
         {
-            return new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
-                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), DryRun: true),
+            var folders = new GuardedFolders(new CopilotResumableFolders(options.CopilotHome), this);
+            var result = new ResumableRetention(folders, options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), dryRun),
                     id => live.Contains(id) || suspended.Contains(id) || RetentionProtects(id));
+            return result;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -390,6 +424,34 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // Resumes between their request and their launch's end, counted per session and held by file for other host processes
+    // (ResumableHold): ResumableRetention leaves them alone.
+    readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
+
+    // How long a resume waits out a move before it is refused (tests shorten it).
+    internal TimeSpan ResumeHoldWait { get; set; } = TimeSpan.FromSeconds(5);
+
+    // Fails closed (#8678 review): a hold that cannot be taken refuses the resume, with why, rather than starting it unheld.
+    internal async Task<(IDisposable? Hold, string? Refused)> ResumingHoldAsync(string? id, CancellationToken ct = default)
+    {
+        if (id is null) { return (null, null); }
+        lock (pendingGate) { resuming[id] = resuming.GetValueOrDefault(id) + 1; }
+        IDisposable? shared = null;
+        var release = new Release(() => { shared?.Dispose(); lock (pendingGate) { if (--resuming[id] == 0) { resuming.Remove(id); } } });
+        try { shared = await ResumableHold.ShareAsync(options.CopilotHome, id, ct, ResumeHoldWait); }
+        catch { release.Dispose(); throw; }
+        if (shared is null)
+        {
+            release.Dispose();
+            return (null, HoldRefused(id));
+        }
+        return (release, null);
+    }
+
+    internal static string HoldRefused(string id) =>
+        $"session '{id}' could not be held against resumable retention (it may be being archived); nothing was started";
+
+    sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
 
     // Discovery is read outside pendingGate: SessionSource takes its own lock for it. Get finds a session resumed since the pass's snapshot.
     bool RetentionProtects(string id) => source.Held is not null || source.Get(id) is not null || LaunchHolds(id);
@@ -398,12 +460,35 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (pendingGate)
         {
-            return launchedOn.ContainsKey(id)
+            return launchedOn.ContainsKey(id) || resuming.ContainsKey(id)
                 || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
                 || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
         }
     }
 
+    // Moves a folder only while no launch here holds it and no host process holds its file, under the lock a launch takes to claim one; the
+    // resume list is forgotten before that lock is let go, so no launch is offered the moved session.
+    sealed class GuardedFolders(IResumableFolders inner, LaunchService service) : IResumableFolders
+    {
+        public IReadOnlyList<ResumableFolder> List() => inner.List();
+        public bool Restore(string id) => inner.Restore(id);
+        public bool CanArchive(ResumableFolder seen) => inner.CanArchive(seen);
+        public bool Archive(ResumableFolder seen)
+        {
+            if (service.source.Held is not null || service.source.Get(seen.Id) is not null) { return false; }
+            lock (service.pendingGate)
+            {
+                if (service.LaunchHolds(seen.Id)) { return false; }
+                // #8678 review: held until the resume list is forgotten, so no one is offered the moved session under a hold.
+                using (var alone = ResumableHold.Alone(service.options.CopilotHome, seen.Id))
+                {
+                    if (alone is null || !inner.Archive(seen)) { return false; }
+                    service.resumable.Forget();
+                }
+                return true;
+            }
+        }
+    }
 
     public async Task RetainResumableAsync(TimeSpan first, TimeSpan every, CancellationToken ct)
     {
@@ -426,10 +511,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
         if (Guid.TryParseExact(request, "D", out var id))
-        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile, McpProfiles = result.Launched?.McpProfiles }); }
+        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), Registered(result), result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile, McpProfiles = result.Launched?.McpProfiles }); }
     }
     void PublishStatus(string principal, Guid request, string outcome, LaunchResult? result = null) =>
-        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile, McpProfiles = result?.Launched?.McpProfiles });
+        statusLedger.Publish(new(request.ToString("D"), outcome, result is null ? null : Registered(result), result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile, McpProfiles = result?.Launched?.McpProfiles });
+    // Copilot review (#8484): a still-headless refusal names a session to open, not one the launch registered; launch.status must not say it did.
+    static string? Registered(LaunchResult result) => result is { Outcome: LaunchOutcome.Refused, Code: IInputOwnership.ConsoleRetired } ? null : result.Session;
 
     public IReadOnlyList<Started> LaunchedProcesses()
     {
@@ -440,13 +527,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
     {
-        Started? launch;
+        Pending? launch;
         SessionProcess? headlessBound;
         lock (pendingGate) { launch = registering.GetValueOrDefault(request); headlessBound = headlessRegistering.GetValueOrDefault(request); }
         // A headless launch has no console starter: its session is the one its authenticated keeper named, bound to the process it registered with.
         if (headlessBound is not null) { return process == headlessBound && provenance.Matches(request, session, process); }
         return launch is not null && process is { Id: > 0, StartedAt: not null }
-            && starter.Owns(launch, process.Id) == true && provenance.Matches(request, session, process);
+            && starter.Owns(launch.Started, process.Id) == true && provenance.Matches(request, session, process);
+    }
+
+    public bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process)
+    {
+        bool first;
+        lock (pendingGate)
+        {
+            // A headless launch's first observation is the process its keeper bound before registering.
+            first = headlessRegistering.TryGetValue(request, out var bound) ? process == bound
+                : registering.TryGetValue(request, out var launch) && launch.RegisteredProcess == process;
+        }
+        return first && RegisteredLaunch(request, session, process);
     }
 
     // agent-ha-bridge's $script:BridgeResumeCacheLimit: how many of the newest sessions in
@@ -479,7 +578,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool RemoteFolderTrust
     {
         get => Volatile.Read(ref remoteFolderTrust);
-        set => Volatile.Write(ref remoteFolderTrust, value);
+        set
+        {
+            var was = Volatile.Read(ref remoteFolderTrust);
+            Volatile.Write(ref remoteFolderTrust, value);
+            if (was != value) { OptionsStale(); }
+        }
     }
 
     bool remoteFolderTrust;
@@ -491,10 +595,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public IReadOnlyCollection<string> TrustDevices
     {
         get => Volatile.Read(ref trustDevices);
-        set => Volatile.Write(ref trustDevices, new HashSet<string>(value, StringComparer.Ordinal));
+        set
+        {
+            var now = new HashSet<string>(value, StringComparer.Ordinal);
+            if (!Interlocked.Exchange(ref trustDevices, now).ToHashSet(StringComparer.Ordinal).SetEquals(now)) { OptionsStale(); }
+        }
     }
 
     IReadOnlyCollection<string> trustDevices = new HashSet<string>(StringComparer.Ordinal);
+
+    // #9076: whether a device is still a person's at this machine as a launch starts (its pin current while pins are on), so a pin
+    // revoked between the yes and the start keeps Claude's Bypass Permissions warning. Unset, every device is.
+    public Func<string, bool>? BypassPerson { get; set; }
 
     // ---- launch.options ----
 
@@ -504,25 +616,324 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         (await ResolveAsync(cancellationToken, listResumable: false)).Options;
 
     // OptionsAsync with what was left out kept on the result (client-visible disclosure is #95 S2 to S4).
+    // #7698 S3: askers at the same version share one read, which no one asker's cancellation stops; each stops waiting on its own.
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<Resolved> read;
+        lock (versionGate)
+        {
+            if (reading is not { IsCompleted: false } || readingAt != optionsVersion)
+            {
+                var before = readingAt = optionsVersion;
+                reading = Task.Run(() => ReadAsync(before), CancellationToken.None);
+                _ = reading.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            read = reading;
+        }
+        return await read.WaitAsync(cancellationToken);
+    }
+
+    Task<Resolved>? reading;
+    int readingAt;
+    // While a channel watches, the last whole read at the version it was stamped with, and the mark of what no event marks taken
+    // before it (Eng R7b, #10045): an ask whose mark differs, or whose checked sessions' ownership moved, reads in full (S2b).
+    (int Version, Scan Scan, string Mark)? held;
+
+    async Task<Resolved> ReadAsync(int before)
+    {
         using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
-        return await ResolveAsync(cancellationToken, logged: true, budget.Token);
+        (int Version, Scan Scan, string Mark)? h;
+        bool watched;
+        lock (versionGate) { (watched, h) = (watching, watching && held is { } x && x.Version == before ? x : null); }
+        var mark = watched ? await MarkAsync() : null;
+        var scan = h is { } k && k.Mark == mark && await OwnersUnmovedAsync(k.Scan, budget.Token) ? k.Scan : null;
+        if (scan is not null) { scan = await ProfilesRereadAsync(scan); }
+        var resolved = scan is null
+            ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
+            : await FinishAsync(scan, CancellationToken.None, budget.Token);
+        var version = Compared(before, resolved.Options);
+        Hold(resolved, version, mark);
+        return resolved with { Options = resolved.Options with { Version = version } };
+    }
+
+    // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept.
+    void Hold(Resolved resolved, int version, string? mark)
+    {
+        lock (versionGate)
+        {
+            if (resolved.Omitted is null && resolved.Scan is { } scan && mark is not null && watching && version == optionsVersion) { held = (version, scan, mark); }
+        }
+    }
+
+    // What a read depends on that no event marks, cheap to take: where each agent is found, the workspaces configured, the
+    // resumable candidates (each store's list is kept until its watcher sees a change), and where git is and when it last changed.
+    async Task<string> MarkAsync()
+    {
+        var mark = new System.Text.StringBuilder();
+        var executables = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var l in Launchers.All)
+        {
+            if (locator.Find(l, Config.Agent(l.Id)) is { } exe) { executables[l.Id] = exe; }
+            mark.Append(l.Id).Append('=').Append(executables.GetValueOrDefault(l.Id)).Append('\n');
+        }
+        foreach (var w in Config.Workspaces)
+        {
+            var physical = Folders.Physical(w.Path);
+            mark.Append(w.Label).Append('|').Append(w.Path).Append('|').Append(w.Isolate).Append('|').Append(physical).Append('|').Append(physical is not null && options.IsSystemDirectory(physical)).Append('\n');
+        }
+        if (Config.ResumeCount > 0)
+        {
+            // Round-trip times: a record's ToString drops the fraction of a second.
+            foreach (var e in await CandidatesAsync(executables, CancellationToken.None))
+            {
+                mark.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+            }
+        }
+        return mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString();
+    }
+
+    // The git a worktree check starts (by name, so off PATH) and its write time.
+    static string? GitStamp()
+    {
+        string[] names = OperatingSystem.IsWindows() ? ["git.exe", "git.cmd", "git.bat"] : ["git"];
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            foreach (var name in names)
+            {
+                try
+                {
+                    var path = Path.Combine(dir.Trim().Trim('"'), name);
+                    if (File.Exists(path)) { return $"{path} {File.GetLastWriteTimeUtc(path).Ticks}"; }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+            }
+        }
+        return null;
+    }
+
+    // Agency's profiles are cached by its catalog, not marked: a held scan takes them again at each ask.
+    async Task<Scan> ProfilesRereadAsync(Scan scan)
+    {
+        var agents = new List<LaunchAgent>(scan.Agents.Count);
+        foreach (var a in scan.Agents)
+        {
+            if (Launchers.Find(a.Id) is { TakesProfile: true } && scan.Executables.TryGetValue(a.Id, out var exe))
+            {
+                var (profiles, profile) = await ProfilesAsync(exe, CancellationToken.None);
+                agents.Add(a with { Profiles = profiles, Defaults = (a.Defaults ?? new LaunchTuning()) with { Profile = profile } });
+            }
+            else { agents.Add(a); }
+        }
+        return scan with { Agents = agents };
+    }
+
+    // The recheck runs off the caller so a read that blocks cannot hold the reply past its budget; one stuck recheck is waited on
+    // again by the next ask of the same scan, and any other scan reads in full rather than start a second.
+    (Task<bool> Task, Scan Scan)? ownersCheck;
+
+    async Task<bool> OwnersUnmovedAsync(Scan scan, CancellationToken budget)
+    {
+        Task<bool> check;
+        lock (versionGate)
+        {
+            if (ownersCheck is { Task.IsCompleted: false } running)
+            {
+                if (!ReferenceEquals(running.Scan, scan)) { return false; }
+                check = running.Task;
+            }
+            else
+            {
+                check = Task.Run(() => OwnersUnmoved(scan, budget), CancellationToken.None);
+                ownersCheck = (check, scan);
+            }
+        }
+        try { return await check.WaitAsync(budget); }
+        catch (OperationCanceledException) { return false; }
+    }
+
+    // The input ownership of each session the held read checked, read again; a read that fails or does not finish counts as moved.
+    bool OwnersUnmoved(Scan scan, CancellationToken budget)
+    {
+        foreach (var (id, was) in scan.Owners)
+        {
+            if (budget.IsCancellationRequested) { return false; }
+            try { if ((options.InputOwnership?.Read(id, budget) ?? default) != was) { return false; } }
+            catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+        }
+        return true;
+    }
+
+    int Compared(int before, LaunchOptions answer)
+    {
+        var content = System.Text.Json.JsonSerializer.Serialize(answer, ProtocolJson.Options);
+        lock (versionGate)
+        {
+            // Moved while this was read: stamped as it was asked, so the notice of the move makes a client ask again.
+            if (optionsVersion != before) { return before; }
+            if (answered is not null && answered != content) { OptionsStale(); }
+            answered = content;
+            return optionsVersion;
+        }
+    }
+
+    // #7698 S2b: what no event marks (an agent put on PATH, git approval, input ownership) is found when launch.options is next
+    // asked, never on a timer (#7698 bans fixed max-age rescans); config.json is read again ConfigSettle after it is written while
+    // any channel watches. A read that fails or leaves sessions out changes nothing. The watch stops with the last watcher.
+    bool watching;
+    ITimer? settle;
+    FileSystemWatcher? configWatch;
+    int rechecks;
+
+    internal bool Rechecking => Volatile.Read(ref rechecks) > 0;
+
+    internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
+
+    // Sent but not advertised (#10056 review): a resumable store's change and an input no event marks move the options with no notice.
+    public bool Notices => false;
+
+    public void Watched(int count)
+    {
+        lock (versionGate)
+        {
+            if (count > 0 && !watching)
+            {
+                watching = true;
+                configWatch = WatchConfig();
+            }
+            else if (count <= 0 && watching)
+            {
+                settle?.Dispose();
+                configWatch?.Dispose();
+                (watching, settle, configWatch, held) = (false, null, null, null);
+            }
+        }
+    }
+
+    FileSystemWatcher? WatchConfig()
+    {
+        if (options.ConfigFolder is not { } folder) { return null; }
+        try
+        {
+            var watch = new FileSystemWatcher(folder, "config.json") { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName };
+            FileSystemEventHandler written = (_, _) => Settle();
+            watch.Changed += written;
+            watch.Created += written;
+            watch.Deleted += written;
+            watch.Renamed += (_, _) => Settle();
+            watch.EnableRaisingEvents = true;
+            return watch;
+        }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            log($"launch.options: config.json is not watched ({e.GetType().Name}); its changes are found when launch.options is next asked");
+            return null;
+        }
+    }
+
+    void Settle()
+    {
+        lock (versionGate)
+        {
+            if (!watching) { return; }
+            settle?.Dispose();
+            settle = options.Time.CreateTimer(_ => _ = RecheckAsync(), null, options.ConfigSettle, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    // One read at a time; a recheck asked for during one runs once more after it, so a write it may have missed is read.
+    internal async Task RecheckAsync()
+    {
+        if (Interlocked.Increment(ref rechecks) > 1) { return; }
+        while (true)
+        {
+            try
+            {
+                using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
+                int before;
+                lock (versionGate) { before = optionsVersion; }
+                var mark = await MarkAsync();
+                var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
+                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options), mark); }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
+            if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
+            Interlocked.Exchange(ref rechecks, 1);
+        }
+    }
+
+    // #7698 S2: launch.options' version (docs/protocol/v1-launch.md, Change notice). An evented input bumps it at once; each ask
+    // also compares its answer with the last one and bumps when it differs, which catches an input not evented yet (#7698 S2b).
+    public event Action<int>? OptionsChanged;
+    readonly Lock versionGate = new();
+    int optionsVersion = 1;
+    string? answered;
+    ITimer? notice;
+    readonly Dictionary<string, string?> models = new(StringComparer.Ordinal);
+
+    internal void OptionsStale()
+    {
+        lock (versionGate)
+        {
+            optionsVersion++;
+            answered = null;
+            notice ??= options.Time.CreateTimer(_ => Notify(), null, options.NoticeDelay, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    void Notify()
+    {
+        int version;
+        lock (versionGate) { notice?.Dispose(); notice = null; version = optionsVersion; }
+        try { OptionsChanged?.Invoke(version); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a change notice failed: {e.GetType().Name}"); }
+    }
+
+    // #7698 S2b: a change no event marks, at the time it is due (a trust question stops making the machine busy after TrustBusyFor).
+    readonly List<ITimer> due = [];
+
+    void StaleAt(DateTimeOffset at)
+    {
+        lock (versionGate)
+        {
+            ITimer? timer = null;
+            timer = options.Time.CreateTimer(_ =>
+            {
+                lock (versionGate) { if (timer is not null && due.Remove(timer)) { timer.Dispose(); } }
+                OptionsStale();
+            }, null, (at - options.Time.GetUtcNow()).Add(TimeSpan.FromMilliseconds(1)) is { Ticks: > 0 } wait ? wait : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
+            due.Add(timer);
+        }
+    }
+
+    // A session that came, went or changed model: the resumable list and each agent's models follow the live sessions.
+    bool Moved(SessionChange change)
+    {
+        lock (versionGate)
+        {
+            // Any session that ends can leave the resumable list, including one live before this service was built.
+            if (change.Kind == SessionChangeKind.Removed) { models.Remove(change.Id); return true; }
+            var model = change.Session?.Model;
+            if (models.TryGetValue(change.Id, out var was) && was == model) { return false; }
+            models[change.Id] = model;
+            return true;
+        }
     }
 
     // Resumable sessions left out because their folders were not checked in time.
-    internal sealed record Omission(int Count, string Reason);
+    internal sealed record Omission(int Count, string Reason, int Unreadable = 0);
 
     // The options, with what a launch needs that a client is not sent: each launcher's
     // executable and each resumable session's entry.
-    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null);
+    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null, Scan? Scan = null);
 
     // logged: launch.options, the only call logged.
     // budget: expires the folder checks of launch.options; a launch has none.
     // listResumable: false for a launch that resumes nothing. The list is all it would be used for,
     // and building it (every store's transcripts, each folder's check) held new sessions for most
     // of a minute on a busy machine.
-    async Task<Resolved> ResolveAsync(CancellationToken ct, bool logged = false, CancellationToken budget = default, bool listResumable = true)
+    // ownership: false for a launch's resume, which checks only the session it names (Owned), so no other session's is read (#8484 review).
+    async Task<Resolved> ResolveAsync(CancellationToken ct, bool logged = false, CancellationToken budget = default, bool listResumable = true, bool ownership = true)
     {
         var clock = TimeProvider.System;
         var phase = clock.GetTimestamp();
@@ -573,11 +984,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             .ToList();
 
         Lap();
-        var (entries, omitted) = listResumable ? await ResumableAsync(executables, live, ct, budget) : ([], null);
+        var (entries, omitted, owners) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null, []);
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
-            var line = $"launch.options: left out {omitted.Count} resumable sessions whose folders were not checked within {options.OptionsBudget.TotalSeconds:0.#} s (reason: {omitted.Reason})";
+            var late = omitted.Count - omitted.Unreadable;
+            var budgetWords = $"whose folders were not checked within {options.OptionsBudget.TotalSeconds:0.#} s";
+            var line = omitted.Unreadable > 0
+                ? $"launch.options: left out {omitted.Count} resumable sessions: {omitted.Unreadable} whose input ownership could not be read ({omitted.Reason[UnreadablePrefix.Length..]}){(late > 0 ? $", {late} {budgetWords}" : "")}"
+                : $"launch.options: left out {omitted.Count} resumable sessions {budgetWords} (reason: {omitted.Reason})";
             _ = Task.Run(() => { try { log(line); } catch (Exception e) when (e is not OutOfMemoryException) { } });
         }
         var resumableMs = Lap();
@@ -592,23 +1007,43 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             UpdatedAt = e.Entry.Updated,
         }).ToList();
 
+        var resolved = await FinishAsync(new Scan(agents, workspaces, resumableList, executables, [.. entries.Select(e => e.Entry)], omitted, owners), ct, budget);
+        if (logged)
+        {
+            // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
+            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({resolved.Options.Resumable.Count} sessions)");
+        }
+        ct.ThrowIfCancellationRequested();
+        return resolved;
+    }
+
+    // #7698 S3: what a read finds by looking (agents, workspaces, resumable sessions), which a held answer keeps.
+    internal sealed record Scan(IReadOnlyList<LaunchAgent> Agents, IReadOnlyList<LaunchWorkspace> Workspaces, IReadOnlyList<ResumableSession> Resumable,
+        IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Entries, Omission? Omitted, IReadOnlyList<(string Id, OwnershipRead Read)> Owners);
+
+    // The parts read at every ask, held or not: defaults, busy, trust, agent launch and headless, then the byte budget.
+    async Task<Resolved> FinishAsync(Scan scan, CancellationToken ct, CancellationToken budget)
+    {
+        var (agents, workspaces, executables, omitted) = (scan.Agents, scan.Workspaces, scan.Executables, scan.Omitted);
         var defaultAgent = Config.DefaultAgent != "auto" && executables.ContainsKey(Config.DefaultAgent) ? Config.DefaultAgent : agents.FirstOrDefault()?.Id;
         var defaultWorkspace = workspaces.FirstOrDefault(w => w.Label == Config.DefaultWorkspace)?.Label ?? workspaces.FirstOrDefault()?.Label;
+        var headlessOffered = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && await HeadlessAdmitsAsync(options.Headless, ct, budget);
         var result = new LaunchOptions
         {
             Agents = agents,
             Workspaces = workspaces,
-            Resumable = resumableList,
+            Resumable = scan.Resumable,
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
-            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && options.Headless.Admits() is null ? true : null,
+            Headless = headlessOffered ? true : null,
+            HeadlessForms = headlessOffered && options.HeadlessFormsOn?.Invoke() == false ? false : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
-        // #8558: a headless session cannot answer permission prompts, so the tick is offered with Allow all only.
-        if (result.Headless == true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
+        // #8558: where a headless session cannot answer permission prompts, the tick is offered with Allow all only (N7c2: else with either).
+        if (result.Headless == true && options.Headless?.AnswersPermissions != true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
         // Within its budget, losing the oldest resumable sessions first, then the longest lists.
         while (ProtocolJson.ByteCount(result) > LaunchProtocol.MaxOptionsBytes && result.Resumable.Count > 0)
         {
@@ -618,13 +1053,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = result with { Agents = [.. result.Agents.Select(a => a with { Models = [.. a.Models.Take(Math.Max(8, a.Models.Count - 8))] })] };
         }
-        if (logged)
-        {
-            // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
-            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions)");
-        }
-        ct.ThrowIfCancellationRequested();
-        return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
+        return new Resolved(result, executables, scan.Entries, omitted, scan);
     }
 
     // Model, effort and context for a launcher, as agent-ha-bridge's Get-BridgeTuningOptions
@@ -694,34 +1123,43 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // store, each once and under its own agent, with the live ones left out (two CLIs on one
     // transcript would corrupt it) and only those in approved folders kept, before the list is
     // cut to resumeCount. Newest first.
-    async Task<(List<Offered> Offered, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget)
+    async Task<(List<Offered> Offered, Omission? Omitted, List<(string Id, OwnershipRead Read)> Owners)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
     {
-        if (Config.ResumeCount <= 0) { return ([], null); }
+        if (Config.ResumeCount <= 0) { return ([], null, []); }
         var candidates = await CandidatesAsync(executables, ct);
         var once = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = candidates.Where(e => once.Add(e.Id))
             .OrderByDescending(e => e.Updated ?? DateTimeOffset.MinValue)
             .ToList();
-        var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, ct, budget);
+        // Live or launching when the pass starts: never offered, so not counted towards an early stop (#8484 review).
+        var busy = new HashSet<string>(live.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        lock (pendingGate) { busy.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
+        // #8484 review: and any discovery found during the profile and transcript reads above, so none of them counts towards the stop.
+        busy.UnionWith(source.Snapshot().Select(s => s.Id));
+        var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, busy, ct, budget, ownership);
         // The live list read after the hold, not the one taken before the awaits above: a session
         // that discovery found meanwhile is listed before its hold is said to clear, so a clear
         // hold here means it is in this snapshot.
         var excluded = new HashSet<string>(live.Concat(source.Snapshot()).Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
         // And any a launch has started an agent on that has not registered yet.
         lock (pendingGate) { excluded.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
+        // #8484 review: the pass skipped the ownership reads of these, so they stay out even if one has since stopped.
+        excluded.UnionWith(busy);
         var offered = new List<Offered>();
         // The agent is named once the sessions that could be offered are of more than one kind:
         // agent-ha-bridge decides it over its cached list (the newest 200 in approved folders,
         // live ones still in it). Decided over every session found instead, one Claude session
         // in a folder nobody approved put "Agency: " on every label of a Copilot-only list.
-        var prefixed = eligible.Select(x => x.Entry.Agent).Distinct().Count() > 1;
+        var prefixed = eligible.Take(KindsAmong).Select(x => x.Entry.Agent).Distinct().Count() > 1;
         // Labels are told apart over that same list, live ones included and ignoring case, as
         // agent-ha-bridge's Get-BridgeResumableSessions does: a repeat gets its id's first eight
         // characters, and one that still repeats is not offered. Told apart over what is left
         // after the live ones, an older namesake of a running session kept a plain label here
         // and a suffixed one there (#40).
         var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (e, workspace) in eligible)
+        var unchecked_ = 0;
+        string? cause = null;
+        foreach (var (e, workspace, read) in eligible)
         {
             if (offered.Count >= Config.ResumeCount) { break; }
             var title = Title(e, prefixed);
@@ -730,19 +1168,30 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 title = Repeated(title, e.Id);
                 if (!labels.Add(title)) { continue; }
             }
-            if (!excluded.Contains(e.Id)) { offered.Add(new Offered(e, title, workspace!.Label)); }
+            if (excluded.Contains(e.Id)) { continue; }
+            // Unbudgeted (a transfer, a resume), ownership not read in the pass is read only for a session that would be offered (#8584 review).
+            var owned = read ?? (ownership ? options.InputOwnership?.Read(e.Id, ct) ?? default : default);
+            if (owned.Unreadable is { } why) { unchecked_++; cause ??= why; }
+            else if (!owned.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
-        return (offered, omitted);
+        // Eng R5 (Dec 18): an unreadable ownership gate still leaves its sessions out (fail closed), and says so rather than show a short or empty list.
+        if (unchecked_ > 0)
+        {
+            omitted = new Omission(unchecked_ + (omitted?.Count ?? 0), $"{UnreadablePrefix}{cause}", unchecked_);
+        }
+        // #7698 S3: what a held answer reads again; a live session's was not read, and its end is an event.
+        List<(string Id, OwnershipRead Read)> owners = [.. eligible.Where(x => x.Read is not null && !busy.Contains(x.Entry.Id)).Select(x => (x.Entry.Id, x.Read!.Value))];
+        return (offered, omitted, owners);
     }
 
     // Approval can ask git (a worktree's top and marker), so each folder is asked once per pass,
     // and newest first, so the older sessions past the limit are never asked about. The pass runs
     // on a worker: at the budget the caller stops waiting and takes what was checked, and the
     // worker, which checks its token before each folder and each step, starts nothing more.
-    // A session not checked is never approved. The caller's own cancellation still throws.
-    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, CancellationToken ct, CancellationToken budget)
+    // A session not checked (approved and its ownership read) is never offered. The caller's own cancellation still throws.
+    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead? Read)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, IReadOnlySet<string> busy, CancellationToken ct, CancellationToken budget, bool ownership)
     {
-        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace)>();
+        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead? Read)>();
         var gate = new object();
         var closed = false;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
@@ -756,18 +1205,32 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             var approvals = new Dictionary<string, WorkspaceConfig?>(StringComparer.Ordinal);
             var approved = 0;
+            var offerable = 0;
             foreach (var e in ordered)
             {
                 token.ThrowIfCancellationRequested();
                 options.BeforeFolderCheck?.Invoke(e.Folder, token);
                 WorkspaceConfig? w = null;
                 if (e.Folder is { Length: > 0 } folder && !approvals.TryGetValue(folder, out w)) { approvals[folder] = w = Approved(folder, token); }
+                // #8564 (Eng R7b, option c): an approved session's input ownership is read here, under the same token, so a stuck
+                // read is held to the budget too; a session whose read has not finished at the budget is left out as not checked.
+                // #9595 review: unbudgeted, it is read here only until enough could be offered, so the pass can still end early
+                // without reading past the sessions it offers; a resume (ownership: false) reads none.
+                OwnershipRead? read = w is null ? null
+                    : budget.CanBeCanceled ? (busy.Contains(e.Id) ? default(OwnershipRead) : options.InputOwnership?.Read(e.Id, token) ?? default)
+                    : !ownership ? default(OwnershipRead)
+                    : offerable < Config.ResumeCount && !busy.Contains(e.Id) ? options.InputOwnership?.Read(e.Id, token) ?? default : null;
                 lock (gate)
                 {
                     if (closed) { return; }
-                    checkedSoFar.Add((e, w));
+                    // #8484 review: a read that returned after the deadline counts as not checked, not as offered.
+                    token.ThrowIfCancellationRequested();
+                    checkedSoFar.Add((e, w, read));
                 }
-                if (w is not null && ++approved >= KindsAmong) { return; }
+                if (w is null) { continue; }
+                // The newest KindsAmong approved decide the labels; past them the walk goes on only until enough could be offered (#8484 review).
+                if (read is { Owned: false, Unreadable: null } && !busy.Contains(e.Id)) { offerable++; }
+                if (++approved >= KindsAmong && offerable >= Config.ResumeCount) { return; }
             }
         }
         var pass = Task.Run(Pass, CancellationToken.None);
@@ -776,14 +1239,43 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var expired = false;
         try { await pass.WaitAsync(token); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { expired = true; }
-        List<(ResumeEntry Entry, WorkspaceConfig? Workspace)> done;
+        List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead? Read)> done;
         lock (gate)
         {
             closed = true;
             done = [.. checkedSoFar];
         }
         var left = ordered.Count - done.Count;
-        return ([.. done.Where(x => x.Workspace is not null).Take(KindsAmong)], expired && left > 0 ? new Omission(left, "deadline") : null);
+        return ([.. done.Where(x => x.Workspace is not null)], expired && left > 0 ? new Omission(left, "deadline") : null);
+    }
+
+    // #8584 review: the admission reads the launch store, whose lock a stuck ownership read may hold, so within a budget it runs on a
+    // worker and is waited for only until the budget ends; a check that did not finish hides the Headless box. Unbudgeted, as before.
+    // #8484 review: one admission check at a time. A refresh while one is still stuck waits on that same check, so repeated
+    // refreshes behind a held lock add no blocked worker each.
+    Task<string?>? admitting;
+    readonly object admittingGate = new();
+
+    async Task<bool> HeadlessAdmitsAsync(IHeadlessLauncher headless, CancellationToken ct, CancellationToken budget)
+    {
+        if (!budget.CanBeCanceled) { return headless.Admits() is null; }
+        if (budget.IsCancellationRequested) { return false; }
+        Task<string?> probe;
+        bool reused;
+        lock (admittingGate)
+        {
+            reused = admitting is { IsCompleted: false };
+            if (!reused)
+            {
+                admitting = Task.Run(headless.Admits, CancellationToken.None);
+                _ = admitting.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            probe = admitting!;
+        }
+        options.AdmissionChosen?.Invoke(reused);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
+        try { return await probe.WaitAsync(stop.Token) is null; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { return false; }
     }
 
     // A label already offered, told apart by the start of its session's id.
@@ -977,6 +1469,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Guid.TryParseExact(request.Request, "D", out var key)
             ? requests.Read(key, new LaunchOwner(peer, RequestBinding(request))) : null;
 
+    public bool RemembersLaunch(Guid request) => requests.Knows(request);
+
     static async Task<LaunchResult> AgentResultAsync(Task<LaunchResult> remembered)
     {
         var result = await remembered;
@@ -1124,7 +1618,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null, string? BypassBy = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1156,33 +1650,33 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // An agent's launch waits for its start turn instead (TakeTurnAsync).
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
+            // Held from before the resume list is read until the start returns (#8170 read): retention must not move the folder while the
+            // list is read or a folder approval waits, or the launch would resume an entry whose folder has gone.
+            var holding = await ResumingHoldAsync(request.Resume, ct);
+            using var resumeHold = holding.Hold;
+            if (holding.Refused is { } unheld) { return Refused(unheld); }
             // Settle reads the resume list for a resume only; a transfer brings its own session.
-            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
-            // An archived session is moved back before either lookup is trusted. A restore forgets the list, so it is read again.
+            // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
+            // #8484 review: before the resume list, so a slow folder check elsewhere does not hold the refusal.
+            if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal) { return heldRefusal; }
+            // #9537: a resume resolves only the session it names, not the whole resume list, whose folder checks (git, per worktree)
+            // could hold it; Settle and StartAsync still check that session's folder and that it is not running.
+            var resolved = await ResolveAsync(ct, listResumable: false, ownership: false);
+            // An archived session is moved back before it is looked up.
             if (request.Resume is { } archivedId && CopilotLauncher(resolved.Executables) is not null
-                && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored)
+                && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored && !restored)
             {
-                if (!restored) { return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log"); }
-                resolved = await ResolveAsync(ct, listResumable: true);
+                return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log");
             }
-            // A resume not on the list while discovery is held may be of a session that is
-            // running unseen; that cannot be told until a complete pass, so it waits.
-            if (request.Resume is { } resumeId && source.Held is { } held
-                && !resolved.Resumable.Any(e => string.Equals(e.Id, resumeId, StringComparison.OrdinalIgnoreCase)))
-            {
-                return new LaunchResult(LaunchOutcome.Busy, HeldReason(held));
-            }
+            // #9541 review: and again after the list, which leaves out a session its keeper took meanwhile and Settle would call only running.
+            if (request.Resume is { } takenId && Owned(takenId) is { } takenRefusal) { return takenRefusal; }
             // Any resume is looked up among every stored session (owner, Dec 15: an agent's fleet resume as a person's).
             if (request.Resume is { } restoreId)
             {
-                // Found among every stored session, not only the newest resumeCount; Settle and
-                // StartAsync still check its folder and that it is not running.
-                if (!resolved.Resumable.Any(e => string.Equals(e.Id, restoreId, StringComparison.OrdinalIgnoreCase))
-                    && source.Get(restoreId) is null && !Starting(restoreId)
-                    && await FindAsync(resolved.Executables, restoreId, ct) is { } found)
-                {
-                    resolved = resolved with { Resumable = [.. resolved.Resumable, found] };
-                }
+                var found = source.Get(restoreId) is null && !Starting(restoreId) ? await FindAsync(resolved.Executables, restoreId, ct) : null;
+                // Not found while discovery is held, it may be running unseen; that cannot be told until a complete pass, so it waits.
+                if (found is null && source.Held is { } held) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(held)); }
+                if (found is not null) { resolved = resolved with { Resumable = [found] }; }
                 if (restoring) { request = StillOffered(request, resolved); }
             }
             var (plan, problem) = Settle(request, resolved, worker, out var problemCode);
@@ -1193,14 +1687,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (request.Headless is null && worker && !fleet && peer.StartsWith("agent:", StringComparison.Ordinal))
             {
                 if (TypedByDefault(plan, request) is { } why) { log($"launch {Short(key)}: typed, not headless by default: {why}"); }
-                else
-                {
-                    // Owner ruling (Dec 15, full default): an effort or context only the host's own defaults give is not applied (the runtime
-                    // applies only the model); one asked for keeps the launch typed (TypedByDefault).
-                    if (plan.Effort.Length > 0 || plan.Context.Length > 0)
-                    { log($"launch {Short(key)}: headless by default; the host's default effort '{plan.Effort}' and context '{plan.Context}' are not applied"); }
-                    request = request with { Headless = true };
-                }
+                // Owner P1 (#8288 headless parity): an effort or context the request asks for no longer keeps the launch typed; the
+                // keeper's runtime applies it (HeadlessAsync forwards only fields the request set, never the host's defaults).
+                else { request = request with { Headless = true }; }
             }
             // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
             string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan) : null;
@@ -1285,16 +1774,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
-        : !plan.AllowAll ? AskTyped
-        // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
-        : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
+        : !plan.AllowAll && !options.Headless.AnswersPermissions ? AskTyped
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
 
-    // #8539: a headless session's permission requests are not routed (AnswerService answers only its forms), so an Ask session would wait on
-    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask
-    // session to headless, is refused.
+    // #8539: on a headless path whose keepers do not answer permission prompts (IHeadlessLauncher.AnswersPermissions), an Ask session would
+    // wait on its first prompt for good. There Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask session to
+    // headless, is refused. N7c2: where they do, Ask runs headless and each prompt is answered by a person through the inbox (N7c1).
     const string AskTyped = "permissions are ask (a headless session cannot answer permission prompts yet)";
     const string AskCannotAnswer = "a headless session cannot answer permission prompts yet";
     const string AskRefused = AskCannotAnswer + "; launch it with permissions allowAll, or typed; nothing was started";
@@ -1314,13 +1801,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
         // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
         if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
-        if (!plan.AllowAll) { return Refused(AskRefused); }
+        if (!plan.AllowAll && !headless.AnswersPermissions) { return Refused(AskRefused); }
         var launched = new LaunchedWith
         {
             Agent = plan.Launcher.Id,
             Workspace = plan.Workspace,
             Cwd = plan.Directory,
             Model = plan.Model.Length > 0 ? plan.Model : null,
+            // As HeadlessStart below: the host's default for a field the request left out is not forwarded, so it is not reported either.
+            Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
+            Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
         };
         async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)
@@ -1406,7 +1896,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = dispatch is null ? proofFresh : () => dispatch() ?? proofFresh?.Invoke(),
-                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
+                // Only what the request named: the host's own defaults are not applied to a headless start (RunAsync, v1-launch.md).
+                Depth = agentPrincipal is not null ? 1 : 0, Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
+                Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1513,7 +2005,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
-
+        var holding = await ResumingHoldAsync(s.Session, ct);
+        using var hold = holding.Hold;
+        if (holding.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
@@ -1531,7 +2025,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
         };
         if (held?.Invoke() is { } holder)
         {
@@ -1579,8 +2073,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
-    // loads it, in the folder and with the model it ran with, with Allow all (what this host launched it with; a session started by hand
-    // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // loads it, in the folder and with the model it ran with, and its permissions (Allow all, what this host launched it with; a session
+    // started by hand asks, and one that asks is refused where the keepers cannot answer its prompts: #8539, N7c2), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
     // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
@@ -1593,12 +2087,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
         if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
-        if (!allowAll) { return AskNotConverted; }
+        if (!allowAll && !headless.AnswersPermissions) { return AskNotConverted; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
         if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
-        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
+        // The effort and context it ran with too (headless parity, #8288): the keeper sets them again after loading it.
+        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId),
+            string.IsNullOrWhiteSpace(session.Effort) ? null : session.Effort, string.IsNullOrWhiteSpace(session.Context) ? null : session.Context);
         var (waiting, held) = hold?.Invoke(sessionId) ?? (null, null);
         if (waiting is not null) { return waiting; }
         HeadlessExit exited;
@@ -1746,9 +2242,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {Short(session)}: {e.Message}"); }
         try { SessionOwned?.Invoke(session, principal); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record could not note session {Short(session)}: {e.Message}"); }
-        auditRegistered?.Invoke(session);
         lock (pendingGate) { headlessRegistering[key] = bound; }
-        try { RequestRegistered?.Invoke(key, session); }
+        try
+        {
+            // Inside the registration scope, so the terminal audit's FirstRegisteredLaunch sees the process the keeper bound.
+            auditRegistered?.Invoke(session);
+            RequestRegistered?.Invoke(key, session);
+        }
         finally { lock (pendingGate) { headlessRegistering.Remove(key); } }
         var started = new LaunchResult(LaunchOutcome.Started) { Session = session, Launched = launched };
         PublishStatus(principal, key, "started", started);
@@ -1800,6 +2300,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         else if (r.Resume is { } resumeId)
         {
             resume = resolved.Resumable.FirstOrDefault(e => string.Equals(e.Id, resumeId, StringComparison.OrdinalIgnoreCase));
+            // Checked under the resume's hold (#8616): another profile's host may have archived it since this one's list was read.
+            if (resume is { Agent: AgentKind.Copilot } && !Directory.Exists(Path.Combine(options.CopilotHome, "session-state", resume.Id)))
+            {
+                resumable.Forget();
+                resume = null;
+            }
             if (resume is null)
             {
                 return (null, source.Get(resumeId) is not null || Starting(resumeId)
@@ -1807,7 +2313,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     : $"No resumable session '{Limits.KeepStart(resumeId, 64)}' on this machine; it is not on its resume list");
             }
             launcher = Launchers.Find(r.Agent ?? resume.Launcher);
-            var title = o.Resumable.FirstOrDefault(x => x.Id == resume.Id)?.Title ?? resume.Summary;
+            // #9584 review: a resume by id lists only its own session, unlabelled, so the title is the list's bounded label, never the raw summary.
+            var title = o.Resumable.FirstOrDefault(x => x.Id == resume.Id)?.Title ?? Title(resume, prefixed: false);
             if (launcher is null || !resolved.Executables.ContainsKey(launcher.Id))
             {
                 return (null, $"{launcher?.Label ?? r.Agent} is not installed here, so that session can't be resumed");
@@ -1899,7 +2406,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces, r.BypassBy), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -2064,7 +2571,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
-
+        var holding = await ResumingHoldAsync(plan.Resume?.Id, ct);
+        using var resumingHold = holding.Hold;
+        if (holding.Refused is { } unheld) { RequestNotStarted?.Invoke(key); return Refused(unheld); }
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
@@ -2081,11 +2590,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
             // And the session to resume, which another press may have resumed while this one
             // waited: two agents on one transcript would corrupt it.
+            // Its keeper first (Copilot review, #8484): a headless session is running too, and its refusal says how to open it.
+            if (plan.Resume is { } owned && Owned(owned.Id) is { } ownedRefusal) { return ownedRefusal; }
             if (plan.Resume is { } again && (source.Get(again.Id) is not null || Starting(again.Id)))
             {
                 return Refused("that session is already running; two agents on one session would corrupt it");
             }
-            if (plan.Resume is { } owned && options.InputOwnership?.InboxOwns(owned.Id) == true) { return Refused(IInputOwnership.ConsoleRetired); }
             // Or whose agent's discovery became held meanwhile. And a new Codex session, which is
             // bound to its launch as the first new Codex session to appear: with Codex's
             // discovery held, one that was running unseen could appear first and be taken for it.
@@ -2208,9 +2718,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var prompt = plan.Prompt;
             if (claim is not null)
             {
-                if (attachments!.StagingRoot.Any(char.IsWhiteSpace)) { return Refused("the host's attachment folder has a space in its path, which an @ mention cannot carry; nothing was started"); }
                 IReadOnlyList<string> staged;
-                try { staged = attachments.Stage(claim); }
+                try { staged = attachments!.Stage(claim); }
+                catch (SpacedFolderException e) { return Refused($"{e.Message}; nothing was started"); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
                 {
                     log($"launch {Short(key)}: the attachments could not be staged privately: {e.Message}");
@@ -2229,8 +2739,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // empty prompt keeps the session idle.
             if (!restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
                 && !verifying.ContainsKey(key) && options.InboxReadAtLaunch?.Invoke(fleet) == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
+            // #1008: Claude's Bypass Permissions warning goes unasked only when the person said yes to it from their own approved device for this
+            // launch (SessionService checked the command); an agent's, a fleet or a pipe launch keeps it for a person at the machine.
+            bool StillBypasses(string device) => RemoteFolderTrust && TrustDevices.Contains(device) && BypassPerson?.Invoke(device) != false;
+            var bypassBy = plan.AllowAll && plan.Launcher.Tuning == "claude" && plan.BypassBy is { } by && by == principal && agentPrincipal is null && !fleet && !restoring
+                && StillBypasses(by) ? by : null;
+            // #9518 review: the arguments carry the yes, so a pin revoked or a device unapproved during the starter's own waits
+            // refuses the start at its final fence (Stale, below) rather than run Claude with the warning skipped.
+            Func<string?>? bypassFresh = bypassBy is null ? null
+                : () => StillBypasses(bypassBy) ? null : "Claude's Bypass Permissions yes from this device lapsed before the start; nothing was started";
+            if (bypassBy is not null) { log($"launch {Short(key)}: Claude's Bypass Permissions warning accepted from device {bypassBy[..Math.Min(8, bypassBy.Length)]}"); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
-                extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "");
+                extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "", bypassAccepted: bypassBy is not null);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
                 options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
                 ReplyUrl());
@@ -2367,7 +2887,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // The starter asks again (StartSpec.StillFresh) after its own waits, with the agent created but not yet resumed.
             LaunchResult? lapsed = null;
             Started started;
-            string? Stale() => proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
+            string? Stale() => (proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh) ?? bypassFresh?.Invoke();
             // #7492: evidence whose window passed only through this host's own waits (`unavailable`, the queue deadline still open) is
             // proved again once, by a fresh challenge, at whichever look first finds it so: here or the starter's last look, before the
             // agent runs. Never a retry of a lost reply; a kill switch, a deadline, a refusal or a second lapse still refuses.
@@ -2426,7 +2946,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     return Settle(lapsed);
                 }
                 // The bootstrap waits for registration before resuming the suspended client.
-                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
+                started = await starter.StartAsync(proofFresh is null && bypassFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
                 {
                     lock (pendingGate)
                     {
@@ -2436,7 +2956,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         pending.Add(follow);
                         preparing = follow;
                     }
-                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null);
+                }, plan.Launcher.Kind is AgentKind.Copilot or AgentKind.Claude ? processCreation : null);
                 created = null;
             }
             catch (Exception e)
@@ -2632,14 +3152,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         // A question whose root or words change is another question, under a new
                         // id: a command signed for the one shown must not answer it. The id and what
                         // it names are one value, so nobody ever sees one with the other's words.
+                        // One still unreadable is the same question: a new id on each look made every look a change (#7698 S3).
                         var was = p.Trust;
-                        p.Trust = was is not null && StartupQuestions.SameQuestion(read, was.Screen) ? was with { Screen = read } : new TrustSnapshot(Guid.NewGuid().ToString(), read);
+                        p.Trust = was is not null && (read is null && was.Screen is null || StartupQuestions.SameQuestion(read, was.Screen)) ? was with { Screen = read } : new TrustSnapshot(Guid.NewGuid().ToString(), read);
+                        if (p.Trust.Id != was?.Id) { OptionsStale(); }
                     }
                     if (question != p.Question && !p.Closed)
                     {
                         // Before the question is listed: when it first asked is what its one notice is kept by.
                         if (question == StartupQuestion.Trust) { p.TrustAt ??= now; }
                         p.Question = question;
+                        OptionsStale();
+                        if (p.TrustAt is { } asked) { StaleAt(asked + options.TrustBusyFor); }
                         if (question == StartupQuestion.Trust)
                         {
                             p.TrustAt ??= now;
@@ -2715,6 +3239,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (pendingGate)
             {
                 pending.Remove(p);
+                OptionsStale();
                 if (asking is not null) { leftAsking.Add((p, asking)); full = leftAsking.Count > options.MostLeftListed; }
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
@@ -2782,6 +3307,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (launchedOn.ContainsKey(s.Id)) { continue; }
                 launchedOn[s.Id] = p.Started;
                 p.Bound = s.Id;
+                // Keep Candidate's accepted observation, including null, before Noted reads discovery again.
+                p.RegisteredProcess = process;
+                p.RegistrationObserved = true;
             }
             return s.Id;
         }
@@ -2809,14 +3337,32 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             lock (pendingGate)
             {
-                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
-                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
-                        p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
-                            ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
+                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. Starting(AgentKind.Copilot)
+                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt, StartingUntil(p)))];
             }
         }
         finally { processCreation.Release(); }
     }
+
+    // #9142: the same for Claude (SessionSource.PendingClaudeLaunches), with the same fencing and expiry as Copilot's.
+    public IReadOnlyList<PendingClaudeLaunch> PendingClaudeLaunches()
+    {
+        processCreation.Wait();
+        try
+        {
+            lock (pendingGate)
+            {
+                return [.. Starting(AgentKind.Claude).Select(p => new PendingClaudeLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt, StartingUntil(p)))];
+            }
+        }
+        finally { processCreation.Release(); }
+    }
+
+    // Under pendingGate: the launches of a kind still followed, not yet registered, whose process runs.
+    IEnumerable<Pending> Starting(AgentKind kind) => pending.Where(p => p.Launcher.Kind == kind && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started));
+
+    DateTimeOffset StartingUntil(Pending p) => p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
+        ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor);
 
     // Whether a Codex session is new to a launch: not there when it started, and started after.
     bool Candidate(Pending p, string id, out SessionProcess? process)
@@ -2861,6 +3407,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 lost = !pending.Remove(p);
                 if (!lost)
                 {
+                    OptionsStale();
                     p.Ready = true;
                     p.RegisteredLate = true;
                     neverReady.Remove(sessionId);
@@ -2974,8 +3521,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             Noted(p, id);
-            Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));
+            WithRegistration(p, () =>
+            {
+                Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
+                RequestRegistered?.Invoke(p.Key, id);
+            });
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {
@@ -2997,7 +3547,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     void WithRegistration(Pending p, Action notify)
     {
-        lock (pendingGate) { registering[p.Key] = p.Started; }
+        lock (pendingGate) { registering[p.Key] = p; }
         try { notify(); }
         finally { lock (pendingGate) { registering.Remove(p.Key); } }
     }
@@ -3008,6 +3558,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     void Noted(Pending p, string id)
     {
         var process = source.ProcessOf(id);
+        // Grant evidence keeps the first observation, even null; ordinary provenance still refines.
+        lock (pendingGate)
+        {
+            if (!p.RegistrationObserved)
+            {
+                p.RegisteredProcess = process;
+                p.RegistrationObserved = true;
+            }
+        }
         if (process is { StartedAt: not null })
         {
             try { provenance.Bound(p.Key, id, process); }
@@ -3374,6 +3933,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // Quit can come back after this with the question it read, and set it again (#416).
                 p.Closed = true;
                 p.Question = StartupQuestion.None;
+                OptionsStale();
                 return new TrustAnswerResult(TrustAnswerOutcome.Declined, $"{label} was not trusted with {p.Where}, and closed; nothing was launched");
             }
         }
@@ -3429,6 +3989,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public volatile string? LiveId;
         // The session the restore record was told of (#780).
         public string? NotedId;
+        public bool RegistrationObserved;
+        public SessionProcess? RegisteredProcess;
         public volatile string? Declined;
         // A launcher that registers before its window is ready: whether the last look found it
         // ready, when its session registered, whether its launch has already answered for a
@@ -3458,6 +4020,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);
     static LaunchResult Refused(string reason, string code) => new(LaunchOutcome.Refused, reason) { Code = code };
+    // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in words a person reads, naming it so the form can open it.
+    public const string StillHeadlessReason = "This session is still running headless. Open it instead.";
+    static LaunchResult StillHeadless(string id) => new(LaunchOutcome.Refused, StillHeadlessReason) { Code = IInputOwnership.ConsoleRetired, Session = id };
+    // Eng R5 (Dec 18): an ownership gate that cannot be read still refuses (fail closed), but says it could not check, not that the session runs headless.
+    public const string CantCheckRunning = "Can't check running sessions: ";
+    // resumableIncomplete.reason when sessions were left out because ownership could not be read; the cause follows.
+    public const string UnreadablePrefix = "unreadable: ";
+    // Copilot review (#8484): a suspended or unrestarted keeper leaves its ownership row, so Open is offered only for a live session.
+    public const string HeadlessUnavailableReason = "This session runs headless, but it isn't running now, so there is nothing to open.";
+    // Copilot review (#8484): a session id compares lowercase, as the stores keep it; and while discovery is held, whether it runs cannot be told.
+    LaunchResult? Owned(string id) => Guid.TryParseExact(id, "D", out var g) && g.ToString("D") is var key && key != id ? Owned(key) : options.InputOwnership?.Read(id) switch
+    {
+        { Unreadable: { } cause } => Refused($"{CantCheckRunning}{cause}"),
+        { Owned: true } when source.Held is { } held => new LaunchResult(LaunchOutcome.Busy, HeldReason(held)),
+        { Owned: true } when source.Get(id) is not null => StillHeadless(id),
+        { Owned: true } => Refused(HeadlessUnavailableReason),
+        _ => null,
+    };
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
     // The fixed codes of an unconfirmed launch that did start: its session registered but its window was not seen
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
