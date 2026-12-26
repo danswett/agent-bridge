@@ -2187,7 +2187,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // The account a Copilot-family process starts under, for a console launch and every headless path alike (launch, resume, conversion):
     // launch.agents.<agent>.account when set, else COPILOT_GITHUB_TOKEN checked against launch.copilotAccount. One resolver, so a configured
     // account is never silently replaced by the user-level token on one path (Quality P1 on #7183). Login is true for a `login` source.
-    async Task<(LaunchAccount Account, bool Login)> CheckAgentAccount(Guid key, string agent, CancellationToken ct) => Config.Agent(agent).Account switch
+    // A refused launch section lost its account choice, so every path refuses rather than fall back to the user-level token (Q16 on #10114).
+    async Task<(LaunchAccount Account, bool Login)> CheckAgentAccount(Guid key, string agent, CancellationToken ct) => Config.Unread
+        ? (LaunchAccount.Refuse("this host's launch settings could not be read, so the account they choose is unknown; no Copilot session was started"), false)
+        : Config.Agent(agent).Account switch
     {
         { Token: { } name } => (await CheckNamedToken(agent, name), false),
         { Login: true } => (new LaunchAccount(null, null), true),

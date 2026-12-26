@@ -45,6 +45,9 @@ current user. Phase 1 is Windows only; elsewhere a `token` source refuses with a
 a value. A value is never logged, put in an argument or reason, shown in the UI, sent to the relay or a phone, or
 written to a file the host owns.
 
+**A launch section that cannot be read** (launching is off) has lost its account choice, so a session resumed after an
+update or a keeper refresh, or converted to headless, refuses with a plain reason rather than use the user-level token.
+
 **Per-launch override.** A launch may name `account` (a token name, or `login`) for its agent. Only a name listed
 for that agent is accepted; an unknown one refuses before any worktree or process. The launch form offers the
 agent's choices (names and logins, never values) in an Account dropdown separate from Profile, defaulting to the
