@@ -430,15 +430,9 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     public async Task A_Copilot_login_source_skips_the_check_and_clears_every_token_override_in_the_child()
     {
         var account = new FakeAccount(LaunchAccount.Refuse("should not be asked"));
-
         await Launcher(WithAccount("copilot", AgentAccount.StoredLogin), account: account).LaunchAsync(LaunchOf(), "phone");
-
         var environment = Assert.Single(starter.Specs).Environment!;
-        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" })
-        {
-            Assert.True(environment.ContainsKey(name), name);
-            Assert.Null(environment[name]);
-        }
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
         Assert.Empty(account.Asked);
         Assert.Empty(account.Named);
     }
@@ -494,15 +488,9 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     public async Task An_Agency_login_source_clears_every_token_override_in_the_child()
     {
         locator.Installed["agency"] = @"C:\fake\agency.exe";
-
         await Launcher(WithAccount("agency", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("agency"), "phone");
-
         var environment = Assert.Single(starter.Specs).Environment!;
-        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" })
-        {
-            Assert.True(environment.ContainsKey(name), name);
-            Assert.Null(environment[name]);
-        }
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
     }
 
     // An explicit login on Claude or Codex clears the variables each reads ahead of its stored login, so an inherited API key
@@ -516,9 +504,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         locator.Installed[agent] = agent == "codex" ? @"C:\fake\codex.cmd" : @"C:\fake\claude.exe";
         var config = explicitLogin ? WithAccount(agent, AgentAccount.StoredLogin) : Config();
-
         await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf(agent) with { Prompt = "go" }, "phone");
-
         var environment = Assert.Single(starter.Specs).Environment!;
         var names = agent == "claude"
             ? new[] { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY" }
@@ -532,6 +518,20 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         // Q16 on #10114: a configured provider's env_key would bill ahead of the stored login, so Codex is held to its built-in one.
         var args = string.Join(" ", starter.Specs[0].Arguments);
         Assert.Equal(explicitLogin && agent == "codex", args.Contains("-c model_provider=openai", StringComparison.Ordinal));
+    }
+
+    // Copilot review on #10114: -c overrides apply in order and --oss outranks them, so a provider switch in extraArgs is refused.
+    [Theory]
+    [InlineData("-c|model_provider=team")]
+    [InlineData("--oss")]
+    [InlineData("--local-provider|ollama")]
+    public async Task A_Codex_login_source_refuses_extraArgs_that_switch_the_provider(string extras)
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig>(c.Agents) { ["codex"] = c.Agent("codex") with { Account = AgentAccount.StoredLogin, ExtraArgs = extras.Split('|') } } });
+        var result = await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("codex") with { Prompt = "go" }, "phone");
+        Assert.Equal((LaunchOutcome.Refused, true), (result.Outcome, result.Reason?.Contains("provider") == true));
+        Assert.Empty(starter.Specs);
     }
 
     [Fact]
