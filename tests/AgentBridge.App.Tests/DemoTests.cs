@@ -182,6 +182,7 @@ public sealed class HeavyDemoTests
     // scripted one alike; else the app reads the absent mode as an older host's steer and shows
     // "can't queue a reply" under every normal reply in the self-test.
     [Fact]
+    [Trait("Category", "Network")]
     public async Task The_demo_says_the_mode_it_used_for_its_own_reply_and_a_scripted_one()
     {
         await using var demo = DemoHost.Start();
