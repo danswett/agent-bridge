@@ -69,7 +69,9 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   Built, first half (#9069): `ClaudeApprovalClient` (the proof: the server's image is the one the hook pointer's `host` names, and its owner and
   elevation are this user's; then `hello`, `agent.hello` with the inherited `AGENT_BRIDGE_TOKEN`, `approval.wait`), `claude permission` in
   `HookRunner` (not spooled; no credential, pointer or proof prints nothing), and `pipe`/`host` in the pointer. Not yet registered with Claude.
-  Not stopped: a same-user process that can rewrite the pointer or replace the host image it names.
+  The host refuses .NET startup hooks (`StartupHookSupport` off), so `DOTNET_STARTUP_HOOKS` cannot load code into the unchanged image.
+  Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or inject into it by other means
+  (a profiler, extra deps, a debugger).
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".
