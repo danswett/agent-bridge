@@ -118,7 +118,7 @@ public enum AccountKeyP1 {
         RelayWire.hex(Data(SHA256.hash(data: AccountKey.frame([Data("agent-bridge account p1 \(name) v1".utf8)] + parts))))
     }
 
-    /// The kept key's local name; its value is the 16-byte epoch then the 32-byte epoch key, as AccountKeyring.cs.
+    /// The kept key's local name; its value is the 16-byte epoch then the 32-byte epoch key, then 1 while staged, as AccountKeyring.cs.
     public static func storeName(_ account: String) -> String { "account-key-p1:\(account)" }
     public static func addHash(_ point: Data) -> String { hash("add", [point]) }
     public static func deviceID(_ point: Data) -> String { RelayWire.hex(Data(SHA256.hash(data: point).prefix(16))) }
@@ -247,10 +247,15 @@ public actor AccountKeyring {
     private func kept(_ manifest: AccountKeyManifest) async throws -> Data? {
         let name = AccountKeyP1.storeName(account)
         guard let value = try await store.get(name) else { return nil }
-        let key = Data(value.suffix(32))
-        if value.count == 48, RelayWire.hex(Data(value.prefix(16))) == manifest.epoch,
+        let bytes = [UInt8](value), staged = bytes.count == 49 && bytes[48] == 1
+        let key = Data(bytes.dropFirst(16).prefix(32))
+        if bytes.count == 48 || staged, RelayWire.hex(Data(bytes.prefix(16))) == manifest.epoch,
            let commitment = try? AccountKey.keyCommitment(epochKey: key, context: keyContext(manifest.epoch)),
-           let expected = BridgeBase64URL.decode(manifest.commitment), AccountKey.sameCommitment(commitment, expected) { return key }
+           let expected = BridgeBase64URL.decode(manifest.commitment), AccountKey.sameCommitment(commitment, expected) {
+            // A staged candidate the manifest commits to is the account's key now.
+            if staged { try await store.put(Data(bytes.prefix(48)), name: name) }
+            return key
+        }
         try await store.delete(name); return nil
     }
 
@@ -280,9 +285,20 @@ public actor AccountKeyring {
         selfWrapped = try await wrapTo(manifest, hash: hash, key: key, id: device.deviceID, point: device.publicKey)
     }
 
+    /// The candidate is kept staged before the put, so a put that commits but whose reply is lost still has its key:
+    /// a retry reuses it (same key and epoch, same manifest) and kept() promotes it, as AccountKeyring.cs.
     private func create() async throws -> AccountKeyringPull {
-        let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        let rawEpoch = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }, epoch = RelayWire.hex(rawEpoch)
+        let name = AccountKeyP1.storeName(account)
+        let candidate = try await store.get(name).map { [UInt8]($0) }
+        let key: Data, rawEpoch: Data
+        if let candidate, candidate.count == 49, candidate[48] == 1 {
+            (rawEpoch, key) = (Data(candidate.prefix(16)), Data(candidate.dropFirst(16).prefix(32)))
+        } else {
+            key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            rawEpoch = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
+            try await store.put(rawEpoch + key + Data([1]), name: name)
+        }
+        let epoch = RelayWire.hex(rawEpoch)
         let commitment = try BridgeBase64URL.encode(AccountKey.keyCommitment(epochKey: key, context: keyContext(epoch)))
         let manifest = AccountKeyManifest(account: account, epoch: epoch, commitment: commitment, holders: [device.deviceID], pending: [])
         let put = try await records.recordPut(kind: "manifest", id: AccountKeyP1.id, expectedVersion: 0, body: AccountKeyP1.encode(manifest))
@@ -292,7 +308,7 @@ public actor AccountKeyring {
         // Its own wrap (§4) before the store write, so the key is recoverable if that write fails or storage is cleared; a failed wrap is repaired on a later pull.
         let wrapped = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
         selfWrapped = wrapped == true
-        try await store.put(rawEpoch + key, name: AccountKeyP1.storeName(account))
+        try await store.put(rawEpoch + key, name: name)
         return .ready(epochKey: key, epoch: epoch)
     }
 
