@@ -2148,6 +2148,8 @@ summary {
   .reply .attachments { grid-column: 1 / -1; grid-row: 1; padding: var(--ab-space-2) var(--ab-space-1); }
   .reply-tools { display: contents; }
   .reply-box .attach { grid-column: 1; grid-row: 2; margin: 0; }
+  /* Urgent stands over Attach in the free height the three-line text leaves it, adding no row (#6850). */
+  .reply-box .reply-urgent { grid-column: 1; grid-row: 2; align-self: start; margin: 0; }
   .reply .text-wrap { grid-column: 2; grid-row: 2; margin: 0 var(--ab-space-1); }
   .reply .reply-input {
     height: var(--tap); min-height: 92px; max-height: 164px; padding: 10px 0; line-height: 24px;
@@ -2276,6 +2278,7 @@ summary {
   :root[data-platform="ios"][data-standalone="true"] .reply-box { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: end; padding: 2px var(--ab-space-1) 3px; }
   :root[data-platform="ios"][data-standalone="true"] .reply .attachments { grid-column: 1 / -1; grid-row: 1; }
   :root[data-platform="ios"][data-standalone="true"] .reply-box .attach { grid-column: 1; grid-row: 2; margin: 0; }
+  :root[data-platform="ios"][data-standalone="true"] .reply-box .reply-urgent { grid-column: 1; grid-row: 2; align-self: start; margin: 0; }
   :root[data-platform="ios"][data-standalone="true"] .reply-tools { display: contents; }
   :root[data-platform="ios"][data-standalone="true"] .reply .text-wrap { grid-column: 2; grid-row: 2; }
   :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: 92px; }
