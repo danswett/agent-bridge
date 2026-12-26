@@ -22,6 +22,19 @@ public sealed class ClaudeApprovalBrokerTests
     ClaudeApprovalBroker.Result Answer(string principal, string session, string request, string verdict, string shown = Hello, ClaudeApprovalBroker? on = null) =>
         (on ?? broker).Resolve(principal, session, request, ClaudeApprovalBroker.Digest(shown), verdict);
 
+    // #10181 (r5059845695): the hook trusts a pipe server whose image is the installed host, but a managed host
+    // would run any DOTNET_STARTUP_HOOKS assembly unchanged on disk and so could forge an allow. The shipped host
+    // must refuse startup hooks.
+    [Fact]
+    public void The_host_refuses_startup_hooks_so_an_unchanged_image_cannot_carry_injected_code()
+    {
+        var config = Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.runtimeconfig.json");
+        using var doc = JsonDocument.Parse(File.ReadAllText(config));
+        var props = doc.RootElement.GetProperty("runtimeOptions").GetProperty("configProperties");
+        Assert.True(props.TryGetProperty("System.StartupHookProvider.IsSupported", out var supported), "startup hooks not configured off");
+        Assert.False(supported.GetBoolean());
+    }
+
     [Theory]
     [InlineData("allow")]
     [InlineData("deny")]
