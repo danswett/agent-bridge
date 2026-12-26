@@ -1480,6 +1480,21 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((Id, "Copilot session", @"C:\repos\app"), (found.Id, found.Summary, found.Folder));
     }
 
+    // #8170 read: retention archived a session while a read was in flight; that read's list is not kept, so the next read omits it.
+    [Fact]
+    public void A_read_forgotten_while_in_flight_is_not_kept()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        const string Id = "00000008-0000-4000-8000-000000000000";
+        var dir = Directory.CreateDirectory(Path.Combine(copilot, "session-state", Id)).FullName;
+        File.WriteAllText(Path.Combine(dir, "workspace.yaml"), "cwd: C:\\repos\\app\nsummary: Archived meanwhile\n");
+        using var store = new ResumableStore(copilot, root, root);
+        store.Scanned = _ => { Directory.Delete(dir, true); store.Forget(); store.Scanned = null; };
+
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == Id);
+        Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == Id);
+    }
+
     // #7698: each agent's store is read once and kept until its files change, however long that is, and every asker meanwhile shares the one read.
     static string StoredSession(string copilot, int n, string summary)
     {
@@ -1889,6 +1904,15 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((keep, days, warned, 0, true), (config.ResumableKeep, config.ResumableMinAgeDays, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
     }
 
+    [Theory]
+    [InlineData("""{}""", false, false)]
+    [InlineData("""{"resumableArchive":true}""", true, false)]
+    [InlineData("""{"resumableArchive":"yes"}""", false, true)]
+    public void Resumable_retention_only_counts_until_resumableArchive_is_true(string json, bool archive, bool warned)
+    {
+        var (config, problems) = Config(json);
+        Assert.Equal((archive, warned, 0, true), (config.ResumableArchive, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
+    }
 
     [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()
