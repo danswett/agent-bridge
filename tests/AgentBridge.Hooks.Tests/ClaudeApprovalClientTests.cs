@@ -104,6 +104,18 @@ public sealed class ClaudeApprovalClientTests
         Assert.Equal("allow", await Ask("{\"re\":RE,\"ok\":true,\"result\":{\"verdict\":\"allow\"}}", ev: ev));
         Assert.Equal(ev, _heard[2].GetProperty("data").GetProperty("event").GetString());
     }
+
+    // An emoji is a surrogate pair; escaped it is 12 bytes, so an event under the cap could outgrow the frame and skip the host.
+    [WindowsFact(PipeOnly)]
+    [Trait("Category", "Network")]
+    public async Task An_emoji_event_within_the_event_cap_is_still_asked()
+    {
+        var ev = "{\"tool_name\":\"" + string.Concat(Enumerable.Repeat("😀", 8_000)) + "\\\"\t\"}";
+        Assert.True(ev.Length <= ClaudeApprovalClient.MaxEvent);
+        Assert.Equal("allow", await Ask("{\"re\":RE,\"ok\":true,\"result\":{\"verdict\":\"allow\"}}", ev: ev));
+        Assert.Equal(ev, _heard[2].GetProperty("data").GetProperty("event").GetString());
+    }
+
     [WindowsFact(PipeOnly)]
     [Trait("Category", "Network")]
     public async Task No_host_is_no_verdict()

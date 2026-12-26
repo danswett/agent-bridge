@@ -35,7 +35,10 @@ public static class ClaudeApprovalClient
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(Wait);
-        await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        // Not CurrentUserOnly: it compares the pipe's owner with this token's owner, which is Administrators when elevated, so the same user
+        // elevated was shut out (#9085, as LocalClient). ServerRefusal proves the server's image, user and elevation instead. Identification:
+        // the server may not act with this token.
+        await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
         try
         {
             await pipe.ConnectAsync(TimeSpan.FromSeconds(2), deadline.Token);
@@ -76,7 +79,7 @@ public static class ClaudeApprovalClient
             writer.WriteNumber("id", id);
             writer.WriteString("op", op);
             writer.WriteStartObject("data");
-            if (field is not null) { writer.WriteString(field, value); }
+            if (field is not null) { writer.WritePropertyName(field); writer.WriteRawValue(Literal(value ?? ""), skipInputValidation: true); }
             writer.WriteEndObject();
             writer.WriteEndObject();
         }
@@ -102,6 +105,28 @@ public static class ClaudeApprovalClient
                 && re.TryGetInt32(out var answered) && answered == id && root.TryGetProperty("ok", out _)) { return doc; }
             doc.Dispose();
         }
+    }
+
+    // A JSON string literal in raw UTF-8, escaping only what JSON requires, so an event under MaxEvent chars is at most 3 bytes a char and fits
+    // MaxFrame (the encoder writes an emoji as two 6-byte escapes). A lone surrogate becomes U+FFFD. Only control characters, which a JSON event
+    // carries escaped, grow past 3 bytes; a frame they overflow is no verdict, so Claude asks at the machine.
+    static byte[] Literal(string value)
+    {
+        var text = new StringBuilder(value.Length + 2).Append('"');
+        foreach (var c in value)
+        {
+            _ = c switch
+            {
+                '"' => text.Append("\\\""),
+                '\\' => text.Append("\\\\"),
+                '\n' => text.Append("\\n"),
+                '\r' => text.Append("\\r"),
+                '\t' => text.Append("\\t"),
+                < ' ' => text.Append("\\u").Append(((int)c).ToString("x4")),
+                _ => text.Append(c),
+            };
+        }
+        return Encoding.UTF8.GetBytes(text.Append('"').ToString());
     }
 
     static async Task<bool> FillAsync(Stream pipe, byte[] buffer, CancellationToken ct)
