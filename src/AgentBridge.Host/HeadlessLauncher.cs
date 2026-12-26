@@ -430,7 +430,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
-        if (waiting.Resume is null) { KeepSpawn(new(start.Key, "", start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort, start.Context)); }
+        if (waiting.Resume is null) { KeepSpawn(new(start.Key, "", start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort, start.Context, start.Request.Account)); }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
@@ -447,7 +447,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "launches"));
-            var json = new JsonObject { ["cwd"] = s.Directory, ["model"] = s.Model, ["allowAll"] = s.AllowAll, ["depth"] = s.Depth };
+            var json = new JsonObject { ["cwd"] = s.Directory, ["model"] = s.Model, ["allowAll"] = s.AllowAll, ["depth"] = s.Depth, ["account"] = s.Account };
             if (s.Effort is not null) { json["effort"] = s.Effort; }
             if (s.Context is not null) { json["context"] = s.Context; }
             File.WriteAllText(SpawnFile(key), json.ToJsonString());
@@ -489,7 +489,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             string? effort = Optional(json, "effort", key), context = Optional(json, "context", key);
             return json?["cwd"]?.GetValue<string>() is { } cwd && Path.IsPathFullyQualified(cwd) && json["allowAll"]?.GetValue<bool>() is { } allowAll
                 && json["depth"]?.GetValue<int>() is { } depth and (0 or 1)
-                ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth, effort, context) : null;
+                ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth, effort, context,
+                    json["account"]?.GetValue<string>() is { Length: > 0 } account ? account : null) : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
     }

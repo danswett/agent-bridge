@@ -428,6 +428,20 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         AssertAccount(source, Assert.Single(resuming.Resumed).Environment, accounts);
     }
 
+    // A launch's own account choice (persisted at its spawn) wins over copilot's configured one, here a refused source.
+    [Theory]
+    [InlineData("named", "work")]
+    [InlineData("login", "login")]
+    public void A_headless_session_resumed_after_an_update_keeps_its_own_launch_account(string source, string account)
+    {
+        var resuming = new ResumingSuspended(new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", false, 1, Account: account));
+        var accounts = new AgentAccounts();
+        Launcher(CopilotAccount("unlisted"), headless: resuming, account: accounts, tokenStore: new Tokens()).ResumeSuspended(CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => { lock (resuming.Resumed) lock (resuming.GivenUp) { return resuming.Resumed.Count + resuming.GivenUp.Count > 0; } }, TimeSpan.FromSeconds(10)));
+        Assert.Empty(resuming.GivenUp);
+        AssertAccount(source, Assert.Single(resuming.Resumed).Environment, accounts);
+    }
+
     // Q16 P1 on #10114: a launch section refused for any problem loses its account choice, so a suspended or refreshed resume
     // is refused too, never resumed under the user-level token. A repeated account, agent or agents member is such a problem
     // (Q16 FULL re-read of #10114): a later null or empty one must not hide the account the first one chose.
