@@ -150,3 +150,29 @@ test('past the 500-turn limit a person asking for more is told history stops the
   // The newest end is still held, so live turns still merge: the newest seeded turn is still drawn.
   await expect(v.locator('.history-turn', { hasText: 'Earlier prompt 700' })).toHaveCount(1);
 });
+
+// #9574: the loading button becomes hidden when the start is reached; read as the probe at the top of
+// a WebKit reader's view, its zero box must not scroll the reader a second time.
+test('reaching the start with the loading button at the top keeps the turn being read in place', async ({ page }) => {
+  await start(page, 120, 390);
+  const v = view(page, ID);
+  const scroll = v.locator('.stream-scroll');
+  const button = v.getByRole('button', { name: 'Load earlier messages' });
+  await expect(button).toBeVisible({ timeout: 20000 });
+  await page.evaluate(() => { window.agentBridgeDemo.host.historyDelayMs = 300; });
+  // Lower the view on the page: a hidden probe reads as a box at 0, so its false move is the view's offset.
+  await page.evaluate(() => { document.body.style.transform = 'translateY(120px)'; });
+  await button.evaluate((b) => b.click());
+  await expect(v.locator('.history-top button')).toHaveAttribute('aria-disabled', 'true');
+  // The loading button sits at the top of the view, under the probe point; a turn is read below it.
+  await scroll.evaluate((el) => {
+    const b = el.querySelector('.history-top button');
+    el.scrollTop += b.getBoundingClientRect().top - el.getBoundingClientRect().top - 1;
+  });
+  const markerId = await scroll.evaluate((el) => [...el.querySelectorAll('.history-turn')].find((t) => t.getBoundingClientRect().top >= el.getBoundingClientRect().top)?.dataset.turn);
+  const top = () => v.locator(`.history-turn[data-turn="${markerId}"]`).evaluate((el) => el.getBoundingClientRect().top);
+  const was = await top();
+  await expect(v.locator('.history-top')).toContainText('Start of session', { timeout: 10000 });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect.poll(async () => Math.abs((await top()) - was)).toBeLessThan(3);
+});

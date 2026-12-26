@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { arrangeRows, keyBetween, spread } from '../../js/order-rows.js';
 import { SessionOrder, orderKey } from '../../js/session-order.js';
+import { holdersFrom } from '../../js/role-seats.js';
 import { createOrderSync } from '../../js/order-sync.js';
 import { LIMITS, parseOrder } from '../../js/order-record.js';
 
@@ -36,12 +37,12 @@ function relay() {
   };
 }
 const list = [entry('a', 3), entry('b', 2), entry('c', 1)];
-function device(server) {
-  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+function device(server, storage = new MemoryStorage()) {
+  const order = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
   order.arrange(list);
   const sync = createOrderSync({ transport: server, sealer, order: order.syncStore(), clock: { now: () => 0 } });
   const view = () => { const r = order.arrange(list); return { pinned: ids(r.pinned), sessions: ids(r.sessions) }; };
-  return { order, sync, view };
+  return { order, sync, view, storage };
 }
 
 test('keyBetween is strictly between its bounds, at most 32 digits, or null', () => {
@@ -53,6 +54,8 @@ test('keyBetween is strictly between its bounds, at most 32 digits, or null', ()
   assert.equal(keyBetween('a', 'a'), null);
   assert.equal(keyBetween('b', 'a'), null);
   assert.equal(keyBetween('a', 'a0'), null, 'nothing sorts between a key and itself plus 0');
+  const a31 = 'a'.repeat(31);
+  assert.equal(keyBetween(a31, `${a31}1`), `${a31}0`, 'the 32nd digit can still split them');
   assert.equal(keyBetween('z'.repeat(32), null), null);
   let lo = '';
   for (let i = 0; i < 40; i += 1) { const k = keyBetween(lo, 'b'); if (k === null) { break; } assert.ok(k > lo); lo = k; }
@@ -132,6 +135,24 @@ test('a list with no room left between two keys is re-keyed in its drawn order',
   assert.deepEqual(ids(copy.arrange(list).sessions), ids(order.arrange(list).sessions));
 });
 
+// #8194 review: an empty or omitted host still makes an order key, and its moves roam.
+test('a move of a session with an empty or omitted host roams', () => {
+  const bare = [
+    { hostId: '', session: { id: 'a', title: 'a', updatedAt: '2026-11-01T12:00:03.000Z' } },
+    { hostId: null, session: { id: 'b', title: 'b', updatedAt: '2026-11-01T12:00:02.000Z' } },
+    entry('c', 1),
+  ];
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(bare);
+  order.place(orderKey('', 'a'), key('c'), true);
+  const rec = parseOrder(order.syncStore().read());
+  assert.equal(Object.keys(rec.r).length, 3, 'every row has a register, the host-less ones too');
+  const copy = new SessionOrder({ storage: new MemoryStorage() });
+  copy.arrange(bare);
+  copy.syncStore().applyBatch(order.syncStore().read());
+  assert.deepEqual(ids(copy.arrange(bare).sessions), ['b', 'c', 'a']);
+});
+
 // #8194 review: a store that could not keep a pin publishes nothing it may not have kept.
 test('read refuses once the store could not save', () => {
   const storage = new MemoryStorage();
@@ -184,6 +205,42 @@ test('a row pinned again after it ended and came back survives a batch', () => {
   assert.deepEqual(order.pinnedKeys, [key('b')]);
 });
 
+// #8194 review: a batch that could not be kept is not drawn, so the list never shows what a reload would lose.
+test('a batch whose save fails is refused and leaves the drawn order as it was', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  one.order.setPinned(key('b'), true);
+  one.order.place(key('c'), key('a'));
+  await one.sync.push();
+  await two.sync.pull();
+  const told = [];
+  two.order.onPinsChange((keys) => told.push(keys));
+  two.storage.setItem = () => { throw new Error('quota'); };
+  assert.throws(() => two.sync.releaseBatch(), { code: 'unavailable' });
+  assert.deepEqual(two.order.pinnedKeys, []);
+  assert.deepEqual(told, [], 'no pin was announced for a batch that was not kept');
+  assert.deepEqual(ids(two.order.arrange(list).sessions), ['a', 'b', 'c']);
+});
+
+// #8194 review: a shared register outlives any count of later endings, so its suppression does too, across a reload.
+test('an ended pinned row stays out after many more rows end and the page reloads', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  one.order.setPinned(key('b'), true);
+  await one.sync.push();
+  one.order.observe({ type: 'remove', hostId: 'h1', session: list[1].session });
+  for (let i = 0; i < 300; i += 1) { one.order.observe({ type: 'remove', hostId: 'h1', session: { id: `gone${i}`, title: 'x' } }); }
+  await two.sync.pull(); two.sync.releaseBatch();
+  two.order.place(key('c'), key('a'));
+  await two.sync.push();
+  await one.sync.pull(); one.sync.releaseBatch();
+  assert.deepEqual(one.order.pinnedKeys, []);
+  const again = new SessionOrder({ storage: one.storage, now: () => Date.UTC(2026, 11, 16) });
+  const store = again.syncStore();
+  store.applyBatch(store.read());
+  assert.deepEqual(again.pinnedKeys, []);
+});
+
 // #8194 review: a drag beside an ungrouped row leaves a group that is only staged, as well as one drawn.
 test('a row dragged beside an ungrouped one while its group move is staged stays ungrouped after the batch', async () => {
   const server = relay();
@@ -216,5 +273,88 @@ test('a group move received from another device is not dropped for the retention
   one.order.setGroup(key('c'), tests);
   await one.sync.push(); await sync.pull(); sync.releaseBatch();
   order.arrange(list);
+  assert.equal(order.groupFor(key('c')), tests);
+});
+// #9562 review: deleting a group lifts its members, and the lift is a placement a batch keeps.
+test('the members a deleted group lifts to the top stay there after a batch', () => {
+  const { order, view } = device(relay());
+  const id = order.createGroup('Builds');
+  order.setGroup(key('c'), id);
+  order.place(key('a'), key('c'), false, { join: false });
+  order.place(key('b'), key('c'), false, { join: false });
+  assert.equal(order.groupFor(key('c')), id);
+  order.deleteGroup(id);
+  assert.deepEqual(view().sessions, ['c', 'a', 'b']);
+  const store = order.syncStore();
+  store.applyBatch(store.read());
+  assert.deepEqual(view().sessions, ['c', 'a', 'b']);
+});
+
+// #9562 review: a row this device never registered still ended here, so another device's pin for it stays out.
+test('a row with no register that a machine\'s full list ends is not drawn back pinned by a batch', () => {
+  const one = device(relay()), two = device(relay());
+  two.order.setPinned(key('b'), true);
+  one.order.synced('h1', new Set(['a', 'c']));
+  const store = one.order.syncStore();
+  store.write(two.order.syncStore().read());
+  store.applyBatch(store.read());
+  assert.deepEqual(one.order.pinnedKeys, []);
+});
+
+// #9562 review: a record staged before a reload is still owed its batch.
+test('a batch staged before a reload is released after an unchanged pull', async () => {
+  const server = relay();
+  const one = device(server);
+  one.order.place(key('c'), key('a'));
+  await one.sync.push();
+  const storage = new MemoryStorage();
+  const two = device(server, storage);
+  await two.sync.pull();
+  const again = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
+  const sync = createOrderSync({ transport: server, sealer, order: again.syncStore(), clock: { now: () => 0 } });
+  assert.equal((await sync.pull()).state, 'synced');
+  assert.equal(sync.releaseBatch(), true);
+  assert.deepEqual(ids(again.arrange(list).sessions), ['c', 'a', 'b']);
+});
+
+// #9562 review: a pin a role adopts is the role's register, so another device shows it on the successor.
+test('a pin made before its seat was found roams as the role\'s, not the predecessor\'s', () => {
+  const ACCT = '1234567', ROLE = '0f1e2d3c-4b5a-4978-8a1b-2c3d4e5f6071';
+  const PRED = '11111111-1111-4111-8111-111111111111', SUCC = '22222222-2222-4222-8222-222222222222';
+  const seat = (holder) => ({ roleId: ROLE, roleClass: 'builder', state: 'open', holderEpoch: 1, binding: { state: 'active', holderSessionId: holder, activationId: 'x', expiresAt: '2026-12-16T12:00:59.000Z' } });
+  const pred = { hostId: 'h1', session: { id: PRED, title: 'p', updatedAt: '2026-11-01T12:00:04.000Z' } };
+  const succ = { hostId: 'h2', session: { id: SUCC, title: 's', updatedAt: '2026-11-01T12:00:05.000Z' } };
+  const one = device(relay()), two = device(relay());
+  one.order.arrange([...list, pred]);
+  one.order.setPinned(orderKey('h1', PRED), true);
+  one.order.setHolders(holdersFrom([seat(PRED)], ACCT));
+  one.order.arrange([...list, pred]);
+  assert.deepEqual(one.order.pinnedKeys, [orderKey('h1', PRED)]);
+  two.order.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  two.order.arrange([...list, succ]);
+  const store = two.order.syncStore();
+  store.write(one.order.syncStore().read());
+  store.applyBatch(store.read());
+  two.order.arrange([...list, succ]);
+  assert.deepEqual(two.order.pinnedKeys, [orderKey('h2', SUCC)]);
+});
+
+// #9562 review: a render between pull and batch never expires a membership newer than the one it lists.
+test('a group move staged from another device survives a render before its batch', async () => {
+  const server = relay();
+  let now = Date.UTC(2026, 11, 16);
+  const one = device(server);
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => now });
+  order.arrange(list);
+  const sync = createOrderSync({ transport: server, sealer, order: order.syncStore(), clock: { now: () => 0 } });
+  const builds = one.order.createGroup('Builds'), tests = one.order.createGroup('Tests');
+  one.order.setGroup(key('c'), builds);
+  await one.sync.push(); await sync.pull(); sync.releaseBatch();
+  order.arrange(list);
+  now += 31 * 86400000;
+  one.order.setGroup(key('c'), tests);
+  await one.sync.push(); await sync.pull();
+  order.arrange(list);
+  sync.releaseBatch();
   assert.equal(order.groupFor(key('c')), tests);
 });

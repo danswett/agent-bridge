@@ -1,4 +1,5 @@
 using System.Text;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -13,11 +14,12 @@ internal sealed partial class DeliveryLaneScheduler
             if (cursor is not null && request is not null ||
                 request is not null && !Guid.TryParseExact(request, "D", out _))
             { throw new ArgumentException("queueRequest must be a UUID and cannot accompany queueCursor"); }
-            var loaded = sessions.TryGetValue(session, out var lanes)
-                ? lanes.Urgent.Concat(lanes.Queueable).ToDictionary(i => i.Header.Id) : [];
+            // Lane order, not arrival order: Promote(through) batches by lane, so what is shown is what a choice takes.
             var pending = journal.PendingRecords(session);
-            var items = pending.Where(r => loaded.ContainsKey(r.Header.Id))
-                .Select(r => loaded[r.Header.Id]).OrderBy(i => i.Header.Priority == "urgent" ? (int)i.Sender : 3).ToArray();
+            var pendingIds = pending.Select(r => r.Header.Id).ToHashSet();
+            var items = (sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable) : [])
+                .Where(i => pendingIds.Contains(i.Header.Id))
+                .OrderBy(i => i.Header.Priority == "urgent" ? (int)i.Sender : 3).ToArray();
             var count = items.Length;
             var durable = QueueStore is not null && !uncertain && !journal.Uncertain && count == pending.Length &&
                 items.All(i => Guid.TryParse(i.Header.Id, out var id) && recoverable.Contains(id));
@@ -108,9 +110,13 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 // Owner HOLD: mail the mailbox could not file does not keep the doorbell from announcing what it did file, so a read makes room.
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null && !HeldUnfiled(session) ||
-                    parked.ContainsKey(session) ||
-                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session)) ||
-                    screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
+                    parked.ContainsKey(session)) { return null; }
+                if (mail.Owed(session) is not { } target) { unrung.Remove(session); return null; }
+                if (TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session))) { return null; }
+                // #10113: a box that cannot take the doorbell now says why, and is flagged once it stays unready (not busy) for StuckAfter.
+                var box = screen(session);
+                if (box is not { Idle: true, Empty: true }) { NoteUnrung(session, mail, SubmitGuard.Cause(box.Idle, box.Empty), box.Idle == false); return null; }
+                if (!mail.Authorized(session)) { return null; }
                 dispatching.Add(session);
                 return target;
             }

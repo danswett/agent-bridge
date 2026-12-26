@@ -14,6 +14,9 @@ export class RowMenu {
   #trigger = null;
   #sheet = null;
 
+  // Called once the menu has closed (after a chosen item has run); not when show() replaces it.
+  onClose = null;
+
   get open() { return !!this.#el; }
 
   // anchor: the element the menu is drawn in (positioned).
@@ -22,7 +25,7 @@ export class RowMenu {
   // trigger: the button that opened it, if it is one (aria-expanded follows the menu, and a press
   // on it is its own to handle, not an outside press that closes the menu just before it reopens).
   show(anchor, items, { back = null, label = 'Row actions', trigger = null, sheet = false } = {}) {
-    this.close();
+    this.#shut();
     this.#back = back;
     this.#trigger = trigger;
     trigger?.setAttribute('aria-expanded', 'true');
@@ -37,7 +40,7 @@ export class RowMenu {
         disabled: it.disabled && !it.reason ? true : null,
         'aria-disabled': it.disabled ? 'true' : null,
         'aria-describedby': [keyId, reasonId].filter(Boolean).join(' ') || null,
-        onclick: () => { if (it.disabled) { return; } this.close(); it.run(); },
+        onclick: () => { if (it.disabled) { return; } this.#shut(); try { it.run(); } finally { this.#closed(); } },
       }, it.checked === undefined ? null : designIcon('check', { cls: 'ab-icon-20' }), h('span', { class: 'row-menu-label' }, it.label));
       buttons.push(button);
       return h('div', { class: 'row-menu-entry', role: 'none' }, button,
@@ -91,7 +94,13 @@ export class RowMenu {
   }
 
   close(refocus = true) {
-    if (!this.#el) { return; }
+    if (this.#shut(refocus)) { this.#closed(); }
+  }
+
+  #closed() { try { this.onClose?.(); } catch (e) { console.error(e); } }
+
+  #shut(refocus = true) {
+    if (!this.#el) { return false; }
     this.#off?.();
     this.#off = null;
     this.#trigger?.setAttribute('aria-expanded', 'false');
@@ -106,5 +115,6 @@ export class RowMenu {
     this.#sheet = null;
     if (refocus && had && this.#back?.isConnected) { this.#back.focus({ preventScroll: true }); }
     this.#back = null;
+    return true;
   }
 }

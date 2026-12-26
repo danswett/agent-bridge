@@ -7,13 +7,15 @@ namespace AgentBridge.Quality;
 
 static class PublishPendingCommand
 {
-    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false]\n";
+    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false] [--train-pool release|hosted]\n";
     // The longest a run woken by CI may stay to see the 15-minute window open (the spacing itself, plus a minute).
     const int MaxWaitMinutes = 16;
     // The release train's cadence (validation-rings design §3.10): the release dispatch of main's newest green commit once the newest release is this old.
     internal static readonly TimeSpan TrainInterval = TimeSpan.FromHours(4);
     // How far behind main's head the train may reach for a green commit (Eng R3, Dec 17).
     static readonly TimeSpan MaxBehind = TimeSpan.FromHours(8);
+    // A compare's workflow files (#9490), or its whole list when GitHub cut it at 300 and one may hide; ci.yml's plan guard reads the same.
+    internal const string WorkflowChanges = """if (.files | length) >= 300 then "over 300 files" else ([.files[].filename | select(startswith(".github/workflows/"))] | join(" ")) end""";
     [QualityCommand("publish-pending", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
         Run(args, output, Execute, () => DateTimeOffset.Now, Thread.Sleep);
@@ -33,7 +35,7 @@ static class PublishPendingCommand
         {
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 0; i < args.Count; i++)
-                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes" or "--release-train") ||
+                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes" or "--release-train" or "--train-pool") ||
                     i + 1 == args.Count || !options.TryAdd(args[i], args[++i]))
                     throw new ArgumentException(Usage.Trim());
             if (!options.TryGetValue("--repository", out var repository) || string.IsNullOrWhiteSpace(repository))
@@ -49,10 +51,14 @@ static class PublishPendingCommand
             var prefix = options.GetValueOrDefault("--version-prefix", "0.1.");
             var train = options.GetValueOrDefault("--release-train", "");
             if (train is not ("" or "true" or "false")) throw new ArgumentException("--release-train takes true or false");
+            // Where the train's plan, Windows product shards, product-complete and light jobs run: the release pool (use_ab_ci,
+            // the default) or hosted runners. Dec 23: a Windows shard took 6.4 minutes hosted, and the pool's two runners take nine in turn.
+            var pool = options.GetValueOrDefault("--train-pool", "release");
+            if (pool is not ("release" or "hosted")) throw new ArgumentException("--train-pool takes release or hosted");
             if (train == "true")
             {
                 // On the train a push publishes nothing, so there is no deferred publish to re-run: only the train to dispatch.
-                output.WriteLine(Train(repository, workflow, execute, clock()));
+                output.WriteLine(Train(repository, workflow, pool == "release", execute, clock()));
                 return 0;
             }
             var start = clock();
@@ -153,7 +159,7 @@ static class PublishPendingCommand
         return $"re-ran run {number}'s publish job for v{version}";
     }
 
-    // With AB_CI_RELEASE_TRAIN on, the release dispatch (release=train, use_ab_ci: on the release pool) of the newest commit on main's
+    // With AB_CI_RELEASE_TRAIN on, the release dispatch (release=train; use_ab_ci, the release pool, unless --train-pool hosted) of the newest commit on main's
     // first-parent line whose R0 (the workflow's push run) and R1 (Full <sha>) passed, once the newest release is TrainInterval old
     // (validation-rings design §3.10, Fable plan 6.1; Eng R3's Dec 17 conditions). Main's head itself was green 12% of the time, so a
     // head-only train rarely left. The walk goes back from the head and stops at the latest release (nothing newer is green), past a
@@ -162,7 +168,7 @@ static class PublishPendingCommand
     // rings, its place on main and the release again, and publish checks it is still on main's first-parent line with no revert after
     // it, so this only spares a refused run. One train per commit: one whose plan passed the guard and then failed waits for a newer
     // green commit, or Quality; one the guard refused may go again, at most once an hour.
-    static string Train(string repository, string workflow, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+    static string Train(string repository, string workflow, bool releasePool, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
     {
         string Call(string[] args, string failure)
         {
@@ -250,9 +256,25 @@ static class PublishPendingCommand
                 continue;
             Call(["api", "-X", "DELETE", $"{root}/git/refs/heads/train/{sha}"], $"deleting train/{sha} failed");
         }
+        // #9490: the train runs main's workflow on the candidate's checkout, so a workflow changed since then passes options the candidate's
+        // tools don't know (8304b85: --first-classes, every shard red). The plan guard refuses it too; here the train waits instead. Checked
+        // before the #9170 fallback so a skewed older candidate can't hold back FULL for a newer FAST-green commit after the change.
+        string? skew = null;
+        if (candidate is not null && candidate != head)
+        {
+            var changed = Call(["api", $"{root}/compare/{candidate}...{head}", "--jq", WorkflowChanges], $"couldn't compare {candidate} with main's head {head}").Trim();
+            if (changed.Length > 0)
+            {
+                skew = $"the train waits: main's workflows changed after {candidate} ({changed}), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them";
+                if (untested is null || untested == candidate || (untested != head &&
+                    Call(["api", $"{root}/compare/{untested}...{head}", "--jq", WorkflowChanges], $"couldn't compare {untested} with main's head {head}").Trim().Length > 0))
+                    return skew;
+                candidate = null;
+            }
+        }
         if (candidate is null)
         {
-            var waits = $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
+            var waits = skew ?? $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
             // Main's pushed FULL runs stand down for main's newer head, so a busy main gives no commit both rings (no train Dec 19-21).
             // Start FULL by hand on train/<sha> for the newest FAST-green commit and return; a later check dispatches it once green.
             if (untested is null) return waits;
@@ -272,14 +294,16 @@ static class PublishPendingCommand
             if (plan.ValueKind != JsonValueKind.Undefined && Equal(Text(plan, "conclusion"), "success"))
                 return $"the train ran for {candidate} already (run {id}, {Text(run, "conclusion")}); it waits for a newer green commit";
         }
-        var daily = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=schedule&status=completed&per_page=1",
-            ".workflow_runs[] | {id, conclusion}", "the daily ring");
-        if (daily.Length > 0 && Text(daily[0], "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
+        var rings = Read($"{root}/actions/workflows/{workflow}/{DailyRing.Schedule}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the daily ring")
+            .Concat(Read($"{root}/actions/workflows/{workflow}/{DailyRing.Dispatch}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the Ring dispatches"));
+        var (daily, stale) = DailyRing.Newest(rings, r => Text(r, "created_at"), r => Text(r, "conclusion"), now);
+        if (stale is not null) return stale;
+        if (Text(daily!.Value, "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
         {
             // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
             // app-installer (win-arm64) failure held the train 20 hours). The plan guard reads it the same way.
             var failed = Equal(ring, "failure")
-                ? Read($"{root}/actions/runs/{Number(daily[0], "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
+                ? Read($"{root}/actions/runs/{Number(daily.Value, "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
                     .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
                 : [];
             if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))
@@ -290,7 +314,7 @@ static class PublishPendingCommand
             var ancestry = Call(["api", $"{root}/compare/{released}...{candidate}", "--jq", ".status"], $"couldn't compare {candidate} with {latest}'s commit").Trim();
             if (ancestry != "ahead") return $"{candidate} doesn't follow {latest}'s commit ({ancestry})";
         }
-        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true",
+        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", $"inputs[use_ab_ci]={(releasePool ? "true" : "false")}",
             "-f", $"inputs[commit]={candidate}"], "dispatching the release train failed");
         return $"dispatched the release train for {candidate}, {behind} commits behind main's head {head} (R0 and R1 green; newest release {newest?.Tag ?? "none"})";
     }

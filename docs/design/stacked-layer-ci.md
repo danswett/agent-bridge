@@ -9,6 +9,14 @@ offers no merge queue on a personal account's repository, as the owner first rul
 when he dropped CI lever 6). Stacks land by the top (owner, Dec 17 07:12 PT, relayed by the Chief,
 same file: "bottom-up stack landing unacceptable ... lands by top"); B4 says what that changes.
 
+Checked Dec 21, 2026 PT, against main and that day's landing: Part A and the design's limits stand. What has changed:
+- The shadow slice (#8307) is on main; `FRESHNESS_RULE` was unset when read that morning, so the rule was neither logged nor enforced.
+- D6, the automatic refresh, is built (#8560) and not yet merged; the refresh is still by hand (C6, R1).
+- The late carry (#8387) and test-after-review (#8337) are on main; `MERGE_STEP` was still unset that morning.
+- At 579 open pull requests the hand-driven waves of new heads do not keep up. [Landing at scale](landing-train.md)
+  proposes the batch landing that B3 called "another design", and with it the strict end of D3 without a commit bound.
+  If it is adopted, the age rule in Part C stays off and D6 is needed only for heads whose run failed on a red main.
+
 ## 1. The problem, measured
 
 - A stacked pull request (base: another pull request's branch) gets no CI at all. `ci.yml`
@@ -243,7 +251,8 @@ at a time, each on its own stale refusal. The Dec 16 close/reopen sweeps made du
   It replaces the Nov 15 clause and goes to the owner as an FYI with the numbers, with the trade stated: "tested on exactly the main it
   lands on" needs either a serial lane (one pull request tested and merged at a time, about 37 min
   each, some 40 merges a day against about 115 now) or an organization-owned repository with a
-  merge queue.
+  merge queue. (Dec 21: a third way, a serial lane that tests and merges a batch at a time, is
+  [Landing at scale](landing-train.md).)
   Measurement notes (Eng Lead, 11:28): the tested base is taken as main's head at the CI run's
   createdAt. GitHub computes the merge ref at the push, which can be slightly before createdAt, so
   the real base may be a little older than the estimate; seconds or minutes do not matter against
