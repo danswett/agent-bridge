@@ -22,6 +22,8 @@ public sealed class McpServerTests
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
         public string? Principal => principal;
+        public string? Reason;
+        public string? UnattributedReason => Reason;
         public bool IsOpen => Open;
         public bool Has(string capability) => caps.Contains(capability);
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
@@ -90,34 +92,52 @@ public sealed class McpServerTests
         await input.Writer.WriteAsync(Encoding.UTF8.GetBytes(List + "\n"));
         var lines = new[] { await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)), await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)) }
             .Select(l => JsonNode.Parse(l!)!).ToArray();
-        Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(lines.Single(l => l["id"] is not null)));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "read_attribution_status"], Names(lines.Single(l => l["id"] is not null)));
         var notice = lines.Single(l => l["id"] is null);
         Assert.Equal("notifications/tools/list_changed", (string?)notice["method"]);
         Assert.Equal(2, conn.Retries);
         await input.Writer.WriteAsync(Encoding.UTF8.GetBytes(List.Replace("\"id\":1", "\"id\":2") + "\n"));
-        Assert.Contains("send_to_agent_session", Names(JsonNode.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!));
+        var attributed = Names(JsonNode.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
+        Assert.Contains("send_to_agent_session", attributed);
+        Assert.Contains("read_attribution_status", attributed);
         await input.Writer.CompleteAsync();
         await server.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
-    [Fact]
-    public async Task With_no_host_it_lists_no_tools_so_agents_fall_back_and_a_call_says_the_product_is_not_running()
+    // #7429 (Eng ruling, comment 8080451703): always listed; one fixed code while unattributed, only attributed:true once attributed.
+    [Theory]
+    [InlineData("outside-session", null, "outside-session")]
+    [InlineData(null, null, "unknown")]
+    [InlineData("revoked", "agent:m/s", null)]
+    public async Task Attribution_status_returns_only_a_fixed_code_or_that_the_session_is_attributed(string? reason, string? principal, string? expected)
     {
-        var replies = await RunAsync(With(null), List, Call(2, "list_agent_sessions"));
-        Assert.Empty(Names(replies[0]));
+        var conn = new Conn(principal, "sessions.read") { Reason = reason };
+        var shown = JsonNode.Parse((string)(await RunAsync(With(conn), Call(1, "read_attribution_status")))[0]["result"]!["content"]![0]!["text"]!)!.AsObject();
+        Assert.Empty(conn.Ops);
+        if (expected is null) { Assert.Equal(["attributed"], shown.Select(p => p.Key)); Assert.True((bool)shown["attributed"]!); return; }
+        Assert.Equal(["attributed", "reason"], shown.Select(p => p.Key));
+        Assert.Equal((false, expected), ((bool)shown["attributed"]!, (string?)shown["reason"]));
+    }
+
+    [Fact]
+    public async Task With_no_host_it_lists_only_the_attribution_status_which_says_host_unavailable_and_other_calls_say_the_product_is_not_running()
+    {
+        var replies = await RunAsync(With(null), List, Call(2, "list_agent_sessions"), Call(3, "read_attribution_status"));
+        Assert.Equal(["read_attribution_status"], Names(replies[0]));
         Assert.True((bool?)replies[1]["result"]!["isError"]);
+        Assert.Equal("""{"attributed":false,"reason":"host-unavailable"}""", JsonNode.Parse((string)replies[2]["result"]!["content"]![0]!["text"]!)!.ToJsonString());
     }
 
     [Fact]
     public async Task Tools_are_listed_by_the_capabilities_the_host_names_and_the_acting_ones_need_an_accepted_principal()
     {
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "read_attribution_status"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch", "cancel_turn"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "read_attribution_status", "send_to_agent_session", "read_send_receipt", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch", "cancel_turn"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "read_attribution_status", "send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -763,8 +783,8 @@ public sealed class McpServerTests
             await send.WriteLineAsync(List);
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
-        Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], await Listed()); }
+        Assert.Equal(["read_attribution_status"], await Listed());
+        await using (Serve()) { Assert.Equal(["read_attribution_status", "send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles", "cancel_turn"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }
