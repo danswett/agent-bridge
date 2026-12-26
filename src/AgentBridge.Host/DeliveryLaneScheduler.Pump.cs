@@ -1,4 +1,5 @@
 using System.Text;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -113,9 +114,8 @@ internal sealed partial class DeliveryLaneScheduler
                 if (TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session))) { return null; }
                 // #10113: a box that cannot take the doorbell now says why, and is flagged once it stays unready (not busy) for StuckAfter.
                 var box = screen(session);
-                if (box is not { Idle: true, Empty: true }) { NoteUnrung(session, mail, box); return null; }
+                if (box is not { Idle: true, Empty: true }) { NoteUnrung(session, mail, SubmitGuard.Cause(box.Idle, box.Empty), box.Idle == false); return null; }
                 if (!mail.Authorized(session)) { return null; }
-                unrung.Remove(session);
                 dispatching.Add(session);
                 return target;
             }

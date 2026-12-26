@@ -1,4 +1,3 @@
-using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -11,17 +10,17 @@ internal sealed partial class DeliveryLaneScheduler
 {
     readonly Dictionary<string, (string Reason, DateTimeOffset Since, DateTimeOffset? Stuck, bool Logged)> unrung = new(StringComparer.Ordinal);
 
-    void NoteUnrung(string session, MailboxDelivery mail, (bool? Idle, bool? Empty) box)
+    // `reason` is SubmitGuard's screen cause, or "doorbell-width": an idle, empty box too narrow for the pointer (Doorbell.cs).
+    void NoteUnrung(string session, MailboxDelivery mail, string reason, bool busy)
     {
         var now = time.GetUtcNow();
-        var reason = SubmitGuard.Cause(box.Idle, box.Empty);
         var seen = unrung.TryGetValue(session, out var known) ? known : (Reason: reason, Since: now, Stuck: (DateTimeOffset?)null, Logged: false);
         if (seen.Reason != reason) { seen = seen with { Reason = reason, Since = now }; }
-        seen.Stuck = box.Idle == false ? null : seen.Stuck ?? now;
+        seen.Stuck = busy ? null : seen.Stuck ?? now;
         if (seen.Stuck is null) { seen.Logged = false; }
         else if (!seen.Logged && now - seen.Stuck >= StuckAfter && mail.Unread(session) is { } unread)
         {
-            (Log ?? Mailbox?.Log)?.Invoke($"typed stuck: session={session} reason=doorbell-unrung pending={unread.Count} since={seen.Stuck:O}");
+            (Log ?? Mailbox?.Log)?.Invoke($"typed stuck: session={session} reason=doorbell-unrung pending={unread.Count} since={seen.Stuck:O} cause={reason}");
             seen.Logged = true;
             QueueFlag(session, now, $"agent-bridge-host: doorbell unrung: session {session} has had {unread.Count} filed message(s) since " +
                 $"{seen.Stuck:O} and its doorbell cannot ring ({reason}). Nothing is lost; check the session at the machine.");
@@ -42,5 +41,5 @@ internal sealed partial class DeliveryLaneScheduler
             ? new("doorbell-unrung", unread.Count, since) : null;
 
     string UnrungReceipt(string session) => !unrung.TryGetValue(session, out var seen) || seen.Reason == "busy" || Mailbox?.Unread(session) is null ? ""
-        : seen.Reason == "composerNotEmpty" ? "; not rung, its input box holds text" : "; not rung, its screen cannot be read";
+        : seen.Reason switch { "composerNotEmpty" => "; not rung, its input box holds text", "doorbell-width" => "; not rung, console too narrow", _ => "; not rung, its screen cannot be read" };
 }

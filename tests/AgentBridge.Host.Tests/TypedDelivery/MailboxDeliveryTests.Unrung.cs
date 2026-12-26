@@ -46,4 +46,30 @@ public sealed partial class MailboxDeliveryTests
         Assert.Null(rig.Lane.ReadStuck(S));
         Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
     }
+
+    // #10113 (VM5 logs: "doorbell refused: reason=width" for every send to a narrow window): mail whose pointer the box is too narrow
+    // for is a doorbell-width deferral at once and, after StuckAfter, logged, flagged and mailboxStuck; still queued, never dropped.
+    [Fact]
+    public async Task Mail_too_wide_to_ring_is_a_width_deferral_and_is_flagged_stuck_after_ten_minutes()
+    {
+        var rig = Open(); var id = Guid.NewGuid(); composer.Fit = false;
+        Offer(rig, id: id);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        var since = time.GetUtcNow();
+        Assert.Equal(("doorbell-width", 1), (rig.Lane.ReadDeferral(S)?.Reason, rig.Lane.ReadDeferral(S)?.PendingCount));
+        time.Advance(DeliveryLaneScheduler.StuckAfter);
+        var later = Guid.NewGuid();
+        Offer(rig, "later words", id: later);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal("Mailbox: queued; not rung, console too narrow.", rig.Lane.Query(later, S, new("peer")).Reason);
+        Assert.Single(logged, l => l.StartsWith($"typed stuck: session={S} reason=doorbell-unrung pending=2 ", StringComparison.Ordinal));
+        Assert.Contains("doorbell-width", Assert.Single(flags).Text);
+        Assert.Equal(new MailboxStuck("doorbell-unrung", 2, since), rig.Lane.ReadStuck(S));
+
+        composer.Fit = true; time.Advance(DeliveryLaneScheduler.Reprobe);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Null(rig.Lane.ReadDeferral(S));
+        Assert.Null(rig.Lane.ReadStuck(S));
+    }
 }
