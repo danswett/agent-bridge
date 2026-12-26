@@ -154,6 +154,7 @@ if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await 
 if (command == "fleet" && args.ElementAtOrDefault(1) == "headless")
 { return await HeadlessCommands.RunAsync(arguments, Identity.DefaultRoot, () => Refused("convert a session to headless"), Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "flags") { return await FleetFlagsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "fleet" && args.ElementAtOrDefault(1) == "assign") { return await FleetAssignCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet") { return await FleetLaunchCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "meter") { return await HostMeterCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "launches")
@@ -1079,6 +1080,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // #9062 B2c: launched records whose assignment binds to the started process's activation; the agent pipe's store once open.
     var fleetLaunches = homeAssistant?.LaunchRequests;
     var fleetAssignments = new AgentBridge.Host.Fleet.FleetAssignments(identity.Folder, hostMeter.Time.For("FleetAssignments"), Log);
+    var fleetActivations = new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log);
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf, doorbell: (id, _) => { try { return laneComposition?.DoorbellOff(id); } catch (Exception) { return null; } },
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
@@ -1100,7 +1102,7 @@ async Task<int> ServeAsync(HostHandover handover)
         screen: (id, process) => laneComposition?.Screens.Proof(id, process),
         // #6398: the activation and durable-error stores; used only with a relay advertising rosterDurableErrorV1, and they
         // write nothing until then.
-        activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log),
+        activations: fleetActivations,
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log),
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
         cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
@@ -1556,7 +1558,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
     if (senderOutbox is not null) { _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log, idleSince: senderOutbox.IdleSince).RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token); }
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
-        SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
+        SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit),
+        Assign = new AgentBridge.Host.Fleet.FleetAssign(agentCredentials, fleetActivations, fleetAssignments, replyMarkers.Incarnation, agentAudit, source.ProcessOf) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))

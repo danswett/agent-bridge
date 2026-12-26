@@ -173,14 +173,20 @@ public static class LocalApi
         if (op is "scripts.add" or "scripts.revoke" or "scripts.grant-fleet" or "scripts.revoke-fleet" or "scripts.list" or "scripts.confirm")
         { return Cli.ScriptCredentialCommands.Handle(channel, op, data, callers, credentials, audit); }
         // #6873: the fleet flags are the person's, from the app or the person's own host command line; never an agent, script or credential.
+        bool FleetPerson(Caller caller) => channel is LocalChannel local && credentials?.IsCredentialed(channel) != true && (caller.Kind == CallerKind.App
+            || caller.Kind == CallerKind.HostCli && GrantCommands.PersonInvocation(local.Peer?.Ancestry ?? ProcessAncestry.Unknown,
+                () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector())));
         if (op == AgentBridge.Host.Lite.FleetFlags.SetOp)
         {
             var caller = callers.Classify(channel, fresh: true);
-            var person = channel is LocalChannel local && credentials?.IsCredentialed(channel) != true && (caller.Kind == CallerKind.App
-                || caller.Kind == CallerKind.HostCli && GrantCommands.PersonInvocation(local.Peer?.Ancestry ?? ProcessAncestry.Unknown,
-                    () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector())));
-            if (sessions.FleetFlags is not { } flags || !person) { throw Refuse(op, caller, "person-only: only the person in the app or at the host command line may set the fleet flags", log); }
+            if (sessions.FleetFlags is not { } flags || !FleetPerson(caller)) { throw Refuse(op, caller, "person-only: only the person in the app or at the host command line may set the fleet flags", log); }
             return flags.Handle(data);
+        }
+        // #9062 B2d: the same person writes any session's assignment; a session's own credential, only its own (FleetAssign).
+        if (op == AgentBridge.Host.Fleet.FleetAssign.Op)
+        {
+            return fleet?.Assign is { } assign ? assign.Handle(channel, data, FleetPerson(callers.Classify(channel, fresh: true)))
+                : throw new InvalidOperationException($"refused: {op} isn't available on this host");
         }
         // #8568 item 4: clearing ended sessions' inbox rows is the person's, from their own terminal (agent-bridge-host inbox clear-ended),
         // gated as fleet headless and session.stop: a local, uncredentialed host CLI that is not inside an agent. Not PersonInvocation, which
