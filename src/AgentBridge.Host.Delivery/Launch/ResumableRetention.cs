@@ -59,6 +59,58 @@ public sealed class ResumableRetention(IResumableFolders folders, TimeProvider t
     }
 }
 
+// A session's reservation across host processes and profiles (#8616): <home>/agent-bridge-holds/<id>.hold. A resume opens it
+// shared; retention moves a folder only while it has the file alone, so nothing another process is resuming is moved. A hold that
+// cannot be taken fails closed: the resume is refused.
+public static class ResumableHold
+{
+    static string? PathOf(string copilotHome, string id) =>
+        Guid.TryParseExact(id, "D", out var g) ? Path.Combine(copilotHome, "agent-bridge-holds", g.ToString("D") + ".hold") : null;
+
+    static readonly TimeSpan Retry = TimeSpan.FromMilliseconds(50);
+
+    // Waits out a move in progress (one rename) for up to `within` (5 s), then gives up and returns null. An id no session folder can have
+    // (not a GUID) has nothing to hold and is answered with a hold that holds nothing.
+    public static async Task<IDisposable?> ShareAsync(string copilotHome, string id, CancellationToken ct = default, TimeSpan? within = null, TimeProvider? time = null)
+    {
+        if (PathOf(copilotHome, id) is not { } path) { return Nothing.Instance; }
+        // #8678 review: one monotonic deadline, each wait only what is left of it.
+        var clock = time ?? TimeProvider.System;
+        var started = clock.GetTimestamp();
+        var wait = within ?? TimeSpan.FromSeconds(5);
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                var left = wait - clock.GetElapsedTime(started);
+                if (left <= TimeSpan.Zero) { return null; }
+                await Task.Delay(left < Retry ? left : Retry, clock, ct);
+            }
+        }
+    }
+
+    sealed class Nothing : IDisposable { public static readonly Nothing Instance = new(); public void Dispose() { } }
+
+    // Null while anyone holds it. The file is kept (#8678 review): deleting it would let a sharer that opened it as the move let go
+    // hold a file the next move no longer sees, as share modes are advisory locks on Unix.
+    public static IDisposable? Alone(string copilotHome, string id)
+    {
+        if (PathOf(copilotHome, id) is not { } path) { return null; }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+}
+
 // Copilot's own store: <home>/session-state/<id>/, archived to <home>/session-state-archive/<id>/.
 // A folder is in use while an inuse.<pid>.lock in it names a running process; an unreadable
 // folder or lock counts as in use.

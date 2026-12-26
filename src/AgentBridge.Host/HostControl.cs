@@ -405,11 +405,15 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
-                return new ChannelReply(new { stopping = true }, _ =>
+                return new ChannelReply(new { stopping = true }, async _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
                     if (replacement) { options.PrepareReplacement?.Invoke(); }
-                    options.Stop(); return Task.CompletedTask;
+                    else if (options.Lifecycle is { } lifecycle && !await lifecycle.AnnounceStopAsync())
+                    {
+                        log("stopping without the relay hearing it: the stop announce was not accepted");
+                    }
+                    options.Stop();
                 }, RunsIfUnsent: true);
             case HostOps.Restart:
                 log("restarting: asked by the app");

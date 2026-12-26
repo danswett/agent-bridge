@@ -36,10 +36,12 @@ internal static class SessionReaperNativeEvidence
                 RunningTools = !known ? null : Busy(current) ? 1 : 0,
                 AskingQuestion = !known ? null : current.Question is not null || current.WaitingOn is not null
                     || current.Status == SessionStatus.Waiting ? true : current.Attention is null ? false : null,
+                Attention = current.Attention?.Kind.ToString().ToLowerInvariant(),
             });
-            if (readHealth is not null) facts!.Add(readHealth(observed, revision, began));
+            if (readHealth is not null) facts!.Add(readHealth.Read(observed, began));
         }
         CheckDiscovery();
+        readHealth?.Commit();
         // Roles, custody, completion, git/PR, verdict and durable stop intents remain unproved.
         return new(new(machine, began, true, null, null, rows), null) { Health = facts };
 
