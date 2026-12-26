@@ -18,7 +18,7 @@ public sealed class RemoteAuthorization : IDisposable
         FleetAutoLaunch.Op, FleetRemoteLaunch.Op, FleetRemoteEnd.Op];
     static readonly HashSet<string> PersonOperations =
     [
-        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Pauses.Op, Pauses.ListOp, SessionWindows.Show, SessionInput.Clear, SessionHeadless.Op, DisplayTitles.Op,
+        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, Pauses.Op, Pauses.ListOp, SessionWindows.Show, SessionInput.Clear, SessionHeadless.Op, SessionQueueActions.Op, DisplayTitles.Op,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
         HistoryProtocol.Op, ThumbnailProtocol.Op, QuestionProtocol.Op,
@@ -132,6 +132,8 @@ public sealed class RemoteAuthorization : IDisposable
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
         if (op == SessionInput.Clear && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("clearing a session's input box requires a current person pin"); }
+        if (op == SessionQueueActions.Op && !IsPinnedPerson(channel))
+        { throw new InvalidOperationException("discarding a queued message requires a current person pin"); }
         if (op == SessionHeadless.Op && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("converting a session to headless requires a current person pin"); }
         // The person's inbox verbs (#5970): a current person pin only, whatever the role sets say or whether pins are enforced.
@@ -139,7 +141,7 @@ public sealed class RemoteAuthorization : IDisposable
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
         var ingress = audit is null ? null : new GateLaunchIngress("relay", "person-client", $"person:{channel.PeerId}", audit.ControlWriterRun);
         // question.input only to a person's device (SensitiveFields): never another host or the fleet tools on it, whatever agents.restrictions says.
-        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress, person: IsRelayPerson(channel)); }
+        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op is Ops.SessionStop or Pauses.Op or SessionQueueActions.Op ? launchAudit : audit, ingress, person: IsRelayPerson(channel)); }
         if (!Allows(channel) || !leases.TryGetValue(channel, out var lease)) { throw new InvalidOperationException("the peer is not authorized"); }
         var operations = lease.Role switch
         {
@@ -154,7 +156,7 @@ public sealed class RemoteAuthorization : IDisposable
         { throw new InvalidOperationException("the peer role does not allow this operation"); }
         ReplyIntent ReplyIntentNow() => !channel.Closed.IsCompleted && Store.Current(lease, channel.Relay.AccountId)
             ? ReplyIntent.Steer : ReplyIntent.Unknown;
-        return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress,
+        return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op is Ops.SessionStop or Pauses.Op or SessionQueueActions.Op ? launchAudit : audit, ingress,
             replyIntent: op == Ops.SessionReply && lease.Role == TrustedPeerStore.Person ? ReplyIntentNow : null, person: lease.Role == TrustedPeerStore.Person);
     };
 
@@ -180,7 +182,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     HelloResult DiagnosticsFor(SecureChannel channel, HelloResult hello) => hello with
     {
-        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or MailboxPersonCommands.Op) || IsPinnedPerson(channel))],
+        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability or SessionQueueActions.DiscardCapability or MailboxPersonCommands.Op) || IsPinnedPerson(channel))],
         Machine = hello.Machine with
         {
             DiagnosticsReason = hello.Machine.DiagnosticsReason is null ? null
