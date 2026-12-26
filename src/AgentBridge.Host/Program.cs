@@ -1082,6 +1082,8 @@ async Task<int> ServeAsync(HostHandover handover)
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf, doorbell: (id, _) => { try { return laneComposition?.DoorbellOff(id); } catch (Exception) { return null; } },
         // #4972 R4a: read fresh for each publish; only a person sets it (config set), so turning it off withdraws the next record.
         launchOrigin: launcher.LaunchOf, shareMetadata: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.RosterShareMetadata: true },
+        // #4972 R4b: the row activation's held assignment, under the same consent.
+        assignmentOf: fleetAssignments.Read,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1779,6 +1781,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsDoorbell: relay.Capabilities.Contains(RosterDoorbell.RelayCapability),
                 // #4972 R4a: the envelope and its launch group, both on this connection.
                 relaySupportsMetadataLaunch: AgentBridge.Host.Fleet.FleetPublisher.LaunchGroupOffered(relay.Capabilities),
+                relaySupportsMetadataAssignment: AgentBridge.Host.Fleet.FleetPublisher.AssignmentGroupOffered(relay.Capabilities),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
