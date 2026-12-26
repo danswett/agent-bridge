@@ -97,10 +97,14 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         new(account, Generation, m.Epoch, recipient, add, hash);
 
     // One pass: Ready with the key, Waiting for a device no holder has wrapped to yet, or Unavailable.
-    // An identity whose device id is not its key's publishes nothing.
+    // An identity whose device id is not its key's, or that cannot agree a key (public only), publishes nothing.
     public async Task<AccountKeyringPull> PullAsync()
     {
-        try { if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity"); }
+        try
+        {
+            if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity");
+            CryptographicOperations.ZeroMemory(identity.Key.DeriveRawSecretAgreement(identity.Key.PublicKey));
+        }
         catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return Unavailable("identity"); }
         return await PassAsync();
     }
