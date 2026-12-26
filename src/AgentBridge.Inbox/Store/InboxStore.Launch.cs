@@ -127,10 +127,10 @@ public sealed partial class InboxStore
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));
 
-    // #8665: each registered keeper that named its session, as (keeper identity, session); discovery links the keeper's runtime by it.
-    public IReadOnlyList<(string Keeper, string Session)> NamedKeepers() => [.. Rows("SELECT keeper FROM launches WHERE keeper LIKE '% %'",
-            r => LaunchRow.Read(Guid.Empty, r.GetString(0), default))
-        .Where(row => row is { Registered: true, Keeper: not null, Session: not null }).Select(row => (row.Keeper!, row.Session!))];
+    // #8665: each registered keeper that named its session, as (request, keeper identity, session); discovery links the keeper's runtime by it.
+    public IReadOnlyList<(Guid Request, string Keeper, string Session)> NamedKeepers() => [.. Rows("SELECT keeper, request FROM launches WHERE keeper LIKE '% %'",
+            r => (Row: LaunchRow.Read(Guid.Empty, r.GetString(0), default), Request: r.GetGuid(1)))
+        .Where(x => x.Row is { Registered: true, Keeper: not null, Session: not null }).Select(x => (x.Request, x.Row.Keeper!, x.Row.Session!))];
 
     // Persists `starting(request, nonce)` before any spawn; a known request keeps its row and nonce.
     public string? BeginLaunch(Guid requestId, Guid nonce) => Progress(() =>
@@ -214,12 +214,14 @@ public sealed partial class InboxStore
     // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
     // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends. Each is
     // held as SuspendIdle holds it, so one whose keeper then finds a turn open (#9148) is given back (Unsuspend).
-    public (string? Busy, IReadOnlyList<KeeperHold> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    // overTurns (owner, Dec 18: an update goes over a running turn): a turn in flight holds nothing back. Its receipt is left exactly as it
+    // is, for the resumed keeper to reconcile; it is never settled or sent again here.
+    public (string? Busy, IReadOnlyList<KeeperHold> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers, bool overTurns = false) => Progress(() =>
     {
         using var t = Begin();
         var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
             ? new KeeperHold(k.Request, k.Keeper, session, row.Nonce, Guid.NewGuid()) : null).OfType<KeeperHold>().ToList();
-        if (named.FirstOrDefault(k => InFlight(k.Session)) is { } busy) { return (busy.Session, (IReadOnlyList<KeeperHold>)[]); }
+        if (!overTurns && named.FirstOrDefault(k => InFlight(k.Session)) is { } busy) { return (busy.Session, (IReadOnlyList<KeeperHold>)[]); }
         foreach (var h in named)
         {
             Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", h.Request, $"{LaunchRow.SuspendedMark} {h.Session}", h.Held,

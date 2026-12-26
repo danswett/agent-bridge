@@ -91,7 +91,7 @@ public static class HostOps
     public const string EnrollFinish = "host.enroll.finish";
 }
 
-public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool PlannedReplacement = false, TimeSpan? TurnWait = null)
+public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool PlannedReplacement = false, TimeSpan? TurnWait = null, bool OverTurns = false)
 {
     // The host's refusal while a delivery or typing outlasts its stop fence: the app's updater
     // keeps the install it was carrying and tries again, rather than failing it (#6493).
@@ -111,6 +111,7 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // An unattended auto-update gets a shorter wait (#2866): without one it needed every headless session
     // idle at one instant, which a busy host never was (one VM, Dec 20: refused on 6 tries, a different session in a turn each time).
     public static readonly TimeSpan AutoTurnWait = TimeSpan.FromMinutes(3);
+    // OverTurns (Q2, #9043): a person's press goes on past TurnWait (owner, Dec 18); without it the stop is refused as above.
     public static TimeSpan? TurnWaitFor(TimeSpan? asked) =>
         asked is { } wait && wait > TimeSpan.Zero ? (wait < PersonTurnWait ? wait : PersonTurnWait) : null;
 

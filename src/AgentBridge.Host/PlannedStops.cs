@@ -87,7 +87,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
-    // An update's stop (#8864): a person's press first holds the headless sessions as their turns end (holdTurns, throwing past its bound),
+    // An update's stop (#8864): a person's press first holds the headless sessions as their turns end (holdTurns, going on past its bound, #9043),
     // before the fence, so a turn still running can be delivered to and commit; then the fence, then the keepers are suspended. Null if busy.
     public async Task<IDisposable?> PrepareUpdateStopAsync(Func<CancellationToken, Task<IDisposable>>? holdTurns,
         Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspend, CancellationToken cancellation = default)

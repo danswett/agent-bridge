@@ -607,13 +607,13 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
-    // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
-    // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
-    // A person's press first holds them as their turns end, before the fence (holdTurns, #8864).
-    Func<TimeSpan, CancellationToken, Task<IDisposable>>? holdTurns = null;
+    // An update's stop suspends the headless keepers (HeadlessLauncher.SuspendForUpdateAsync, #9043): an unattended one only when none is in a
+    // turn; a person's press first holds them as their turns end, before the fence (holdTurns, #8864), and never refuses for a turn (OverTurns; an unattended wait refuses past it, Q2). Composed
+    // once they exist. Given back (the update not stopping the host after all), those are resumed.
+    Func<TimeSpan, bool, CancellationToken, Task<IDisposable>>? holdTurns = null;
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
-    Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
-        turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, ct) : null, suspendKeepers, cancellation);
+    Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, bool overTurns, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
+        turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, overTurns, ct) : null, suspendKeepers, cancellation);
     // Composed later (the relay's lifecycle); a Ctrl+C before then stops without an announce, as there is no socket to announce on.
     LifecycleCoordinator? consoleLifecycle = null;
     Console.CancelKeyPress += (_, e) =>
@@ -963,7 +963,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: () => PrepareUpdateStop(null, default)));
+            prepareStop: () => PrepareUpdateStop(null, false, default)));
     if (hostUpdates is not null) { updateChecks = new(hostUpdates, Log); stop.Token.Register(updateChecks.Dispose); }
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
@@ -1616,6 +1616,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var attempt = new Stopwatch();
     // What ended serving, for the journal's HostStopped: nothing on a normal stop.
     Exception? stoppedBy = null;
+    // Set before serving: an update pressed at once must know which keepers are the installation's (#9043).
+    headless.InPackage = keeper => KeeperImage.InFolder(keeper, AppContext.BaseDirectory) != false;
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
@@ -1626,7 +1628,7 @@ async Task<int> ServeAsync(HostHandover handover)
         if (local is not null) { launcher.ResumeSuspended(stop.Token); }
     });
     headless.LinkLost = ResumeAfter;
-    holdTurns = async (wait, ct) => await headless.HoldTurnsAsync(wait, ct);
+    holdTurns = async (wait, overTurns, ct) => await headless.HoldTurnsAsync(wait, ct, overTurns);
     suspendKeepers = async (held, ct) =>
     {
         if (await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct) is not { } suspension) { return null; }
