@@ -667,7 +667,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 suspended = [.. holds];
                 var inTurn = keepers.Where(k => suspended.All(h => h.Request != k.Key)).ToList();
                 var inside = inTurn.Where(k => InPackage is not { } package || Process(k.Value) is not { } p || package(p)).ToList();
-                if (inside.Count > 0) { suspended.AddRange(current.SuspendAll([.. inside.Select(k => (k.Key, k.Value))], overTurns: true).Suspended); }
+                if (inside.Count > 0)
+                {
+                    // Awaited before they are suspended, as above (Q25), so no earlier keeper's recovery resumes them in this stopping host.
+                    var pre = inside.Where(k => Process(k.Value) is { } keeper && awaited.TryAdd(k.Key, keeper)).Select(k => k.Key).ToList();
+                    var over = current.SuspendAll([.. inside.Select(k => (k.Key, k.Value))], overTurns: true).Suspended;
+                    suspended.AddRange(over);
+                    foreach (var k in pre.Where(k => over.All(h => h.Request != k))) { awaited.TryRemove(k, out _); }
+                }
                 if (inTurn.Count > 0)
                 {
                     log($"stopping for the update over {inTurn.Count} headless session(s) still in a turn: {inTurn.Count - inside.Count} left running"
