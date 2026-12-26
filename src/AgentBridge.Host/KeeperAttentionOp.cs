@@ -6,9 +6,9 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host;
 
 // The keeper.attention pipe op (#7646 PR 2): a headless session's keeper says its prompts keep failing (acp-prompt-failed), a prompt has shown no
-// progress (acp-prompt-stalled), or null once a prompt goes through again (CopilotAcpAdapter.Fault). The host takes it only from the keeper
-// that named the session, identified by the pipe as for keeper.session, and shows it as the session's Error attention (KeeperAttentions), so
-// the app, a push and the fleet list see it.
+// progress (acp-prompt-stalled), a turn has shown no runtime activity (acp-turn-silent, #8493), or null once that clears (KeeperServe).
+// The host takes it only from the keeper that named the session, identified by the pipe as for keeper.session, and shows it as the session's
+// Error attention (KeeperAttentions), so the app, a push and the fleet list see it.
 public sealed class KeeperAttentionOp(Func<HeadlessLaunch?> launch, KeeperAttentions attentions, Func<IProtocolChannel, KeeperProcess?>? client = null)
 {
     public const string Op = "keeper.attention";
@@ -24,7 +24,7 @@ public sealed class KeeperAttentionOp(Func<HeadlessLaunch?> launch, KeeperAttent
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || data.TryGetProperty("code", out var c) && (c.ValueKind is not (JsonValueKind.String or JsonValueKind.Null) || (code = c.GetString()) is { } named && !KeeperAttentions.Known(named)))
         {
-            return Refused("bad-argument", "keeper.attention takes a request and a code: acp-prompt-failed, acp-prompt-stalled, or none to clear it");
+            return Refused("bad-argument", "keeper.attention takes a request and a code: acp-prompt-failed, acp-prompt-stalled, acp-turn-silent, or none to clear it");
         }
         if (client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
         if (headless.SessionOf(request, keeper.Identity) is not { } session) { return Refused("not-named", "this keeper has named no session for that request"); }
@@ -43,6 +43,7 @@ public sealed class KeeperAttentions(TimeProvider? time = null)
 {
     public const string PromptFailed = "acp-prompt-failed";
     public const string PromptStalled = "acp-prompt-stalled";
+    public const string TurnSilent = "acp-turn-silent";
 
     readonly Dictionary<string, (IProtocolChannel Channel, Attention Attention)> held = new(StringComparer.Ordinal);
     readonly TimeProvider clock = time ?? TimeProvider.System;
@@ -50,7 +51,7 @@ public sealed class KeeperAttentions(TimeProvider? time = null)
 
     public Action<string>? Changed { get; set; }
 
-    internal static bool Known(string code) => code is PromptFailed or PromptStalled;
+    internal static bool Known(string code) => code is PromptFailed or PromptStalled or TurnSilent;
 
     public Attention? Get(string session) { lock (gate) { return held.TryGetValue(session, out var h) ? h.Attention : null; } }
 
@@ -95,6 +96,7 @@ public sealed class KeeperAttentions(TimeProvider? time = null)
         Since = clock.GetUtcNow(),
         Agent = AgentKind.Copilot,
         Message = code == PromptFailed ? "Prompts to this session keep failing. They will be tried again."
+            : code == TurnSilent ? "This session's turn has shown no activity for a while."
             : "A prompt to this session has shown no progress.",
     };
 }

@@ -232,6 +232,46 @@ public sealed class KeeperServeTests
         { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
+    // #8493: a silent turn (TurnSettle) raises acp-turn-silent, cleared by its next activity or its end, each only on change. One slot per
+    // session: a prompt fault outranks it, and its recovery shows the silence still held.
+    [Fact]
+    public async Task A_silent_turn_is_raised_below_a_prompt_fault_and_cleared_by_activity_or_the_turns_end()
+    {
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(2, "fault:turn-silent", null, "t1", null, null),
+            new(3, "turn-heard", null, "t1", null, null),
+            new(4, "turn-heard", null, "t1", null, null),
+            new(5, "fault:turn-silent", null, "t1", null, null),
+            new(6, "fault:prompt-stalled", null, null, null, null),
+            new(7, "turn-heard", null, "t1", null, null),
+            new(8, "fault:turn-silent", null, "t1", null, null),
+            new(9, "recovered", null, null, null, null),
+            new(10, "turn-end:end_turn", null, "t1", null, null),
+            new(11, "turn-end:end_turn", null, "t2", null, null),
+            new(12, "fault:turn-silent", null, "t3", null, null),
+            new(13, "prompt-error", null, "t3", null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
+        Assert.Equal(["acp-turn-silent", null, "acp-turn-silent", "acp-prompt-stalled", "acp-turn-silent", null, "acp-turn-silent", null], raised);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    [Fact]
+    public async Task A_silent_turn_and_its_activity_are_logged_under_fixed_codes()
+    {
+        var lines = new List<string>();
+        await KeeperServe.LogFaultsAsync(Events(
+            new(1, "fault:turn-silent", null, "t1", null, null),
+            new(2, "turn-heard", null, "t1", null, null)), lines.Add, default, _ => [(1, "frame")]);
+        Assert.Equal(["keeper: acp-turn-silent: the turn has shown no runtime activity (t1)", "keeper: acp-trace: frame",
+            "keeper: acp-turn-heard: the turn shows runtime activity again (t1)"], lines);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
     [Fact]
     public async Task The_hosts_end_ends_the_runtime()
     {
