@@ -118,7 +118,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null, string? configFolder = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null, string? configFolder = null,
+        Func<string?>? gitStamp = null, Action<string?>? folderCheck = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -159,6 +160,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             AgentWorktreeCheck = agentWorktreeCheck,
             AgentWorktreeRefusalAudit = agentWorktreeRefusalAudit,
             FleetAdmission = () => new AgentBridge.Host.Delivery.Launch.FleetLimits(8, 6), // the host's defaults (#2770)
+            GitStamp = gitStamp,
+            BeforeFolderCheck = folderCheck is null ? null : (folder, _) => folderCheck(folder),
             InboxReadAtLaunch = inboxRead,
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
@@ -531,6 +534,21 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig>(c.Agents) { ["codex"] = c.Agent("codex") with { Account = AgentAccount.StoredLogin, ExtraArgs = extras.Split('|') } } });
         var result = await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("codex") with { Prompt = "go" }, "phone");
         Assert.Equal((LaunchOutcome.Refused, true), (result.Outcome, result.Reason?.Contains("provider") == true));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Q23 on #10114: Claude reads settings.json env and apiKeyHelper ahead of its stored login, so a login launch refuses them.
+    [Theory]
+    [InlineData("""{"env":{"ANTHROPIC_API_KEY":"x"}}""")]
+    [InlineData("""{"apiKeyHelper":"x"}""")]
+    [InlineData("{not json")]
+    public async Task A_Claude_login_source_refuses_settings_that_bill_ahead_of_it(string settings)
+    {
+        Directory.CreateDirectory(f.ClaudeHome);
+        File.WriteAllText(Path.Combine(f.ClaudeHome, "settings.json"), settings);
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var result = await Launcher(WithAccount("claude", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("claude") with { Prompt = "go" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Empty(starter.Specs);
     }
 

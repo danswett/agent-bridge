@@ -319,6 +319,8 @@ public sealed partial class AgentLiteSender(
         return await FlyAsync(from, input, input.Request!, item.Peer, item.Account, key, Open, custodial.ResendAsync, ct).ConfigureAwait(false);
     }
 
+    internal bool Overlapped(Guid id) => link is CustodialLiteLink c && c.Overlapped(id);
+
     async Task<LiteOutcome> FlyAsync(LiteSender from, LiteSendInput input, string request, string peerId, string account, (IEnvelopeSigner Sign, byte[] Point) key,
         Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText, int? retryAfter = null,
         IReadOnlyList<LiteFile>? files = null)
