@@ -329,6 +329,20 @@ public sealed class AccountKeyringTests
         Assert.Empty(records.Rows);
     }
 
+    // CCR on #9539: a public-only key could self-wrap but never unwrap, so it publishes nothing.
+    [Fact]
+    public async Task A_public_only_identity_is_unavailable_and_publishes_nothing()
+    {
+        var records = new Records();
+        using var full = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        using var publicOnly = ECDiffieHellman.Create(full.ExportParameters(false));
+        var a = Make(records, publicOnly);
+        var pull = await a.Ring.PullAsync();
+        Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        Assert.Empty(records.Rows);
+        Assert.Empty(a.Store.Values);
+    }
+
     // #8196 review: a device whose ask the relay refused is not waiting to be wrapped.
     [Fact]
     public async Task A_refused_ask_is_unavailable_with_its_reason_and_the_next_pass_asks_again()
