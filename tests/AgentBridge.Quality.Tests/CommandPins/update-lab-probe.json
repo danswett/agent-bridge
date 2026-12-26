@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":null,"Text":"update-lab-probe needs --root.","Usage":[
+  "  update-lab-probe --root DIR --profile-folder DIR --out FILE --stop FILE [--interval-ms 100] [--max-minutes 180]",
+  "      The update lab's outside probe: until the --stop file exists, appends one JSON line per",
+  "      reading to --out: whether a host of the installation under --root runs, whether the",
+  "      profile's pipe answers hello, and whether the app shows a responding window. Windows only."
+]}
