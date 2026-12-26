@@ -63,8 +63,9 @@ const stopping = new Map();
 // start's token, the fallback for when the stored hold could not be written.
 const holds = new Map();
 const held = async (floors) => !!(await floors.get())?.hold;
-const own = (floors, account, token, take) => exclusive(floors, account, async () => {
+const own = (floors, account, token, take, expect) => exclusive(floors, account, async () => {
   const s = (await floors.get()) ?? {};
+  if (take && expect !== undefined && (s.stop ?? 0) !== expect) { return s.stop ?? 0; }
   if (take) { await floors.put({ ...s, ...(s.hold ? { hold: token } : {}), last: token }); }
   else if (!s.hold && (s.last ?? token) === token) { await floors.put({ ...s, hold: token, last: token }); }
   return s.stop ?? 0;
@@ -241,7 +242,12 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   let got, failed = false;
   try {
     // A start takes over any stored hold, so an older start that a stop overtook no longer forgets the key.
-    mark = await own(floors, account, token, true);
+    // The stop mark is read before this start joins the floor queue and checked under the lock, so a stop
+    // in another window that takes the lock while an earlier floor op here delays this start wins, and this
+    // start neither takes over its hold nor recovers the key (#9559 review).
+    const baseline = await marked(floors);
+    mark = await own(floors, account, token, true, baseline);
+    if (mark !== baseline) { return stopped; }
     got = await keyring().pull();
   } catch { failed = true; }
   try {

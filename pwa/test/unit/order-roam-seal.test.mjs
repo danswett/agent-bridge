@@ -532,6 +532,26 @@ test('another window\'s stop that lands while start reads its last stop mark nev
   assert.ok(started.state !== 'ready' || key !== null, 'a ready start still held its key when it came up');
 });
 
+test('a start queued behind an earlier floor op does not adopt a later stop\'s mark from another window (#9559 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), busy = gate(), read = a.floors.get;
+  assert.equal((await a.start()).state, 'ready', 'a holds the account key and its relay wrap');
+  let hold = true;
+  a.floors.get = async () => { const v = await read(); if (hold) { hold = false; busy.reached(); await busy.held; } return v; };
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: a.deviceId, floors: a.floors, mark: 0 });
+  // An earlier floor op in this window holds the floor lock.
+  const earlier = sealer.seal(record()).catch(() => {});
+  await busy.arrived;
+  const starting = a.start();
+  // Another window's stop asks for the floor lock while this start still waits its turn on the handle.
+  const stopping = other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: { get: read, put: (x) => a.floors.put(x) } });
+  await new Promise((r) => setTimeout(r, 20));
+  busy.open();
+  await earlier; await stopping;
+  assert.notEqual((await starting).state, 'ready', 'the later stop wins');
+});
+
 test('an off, on, off in quick turn leaves roaming off (#9559 review)', async () => {
   const records = relayRecords(), a = await device(records), deleted = gate();
   assert.equal((await a.start()).state, 'ready');
