@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The blueprint pack's fleet launch brief (docs/design/shared-launch-brief.md, Option A): the standing text in
+       blueprints/fleet/briefs, embedded at build time, and the one composer every fleet launch producer uses. A library
+       only; personal and raw launches never reach it. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>AgentBridge.Blueprint</RootNamespace>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentBridge.Protocol\AgentBridge.Protocol.csproj" />
+    <EmbeddedResource Include="..\..\blueprints\fleet\briefs\*.txt" LogicalName="briefs/%(Filename)%(Extension)" />
+    <InternalsVisibleTo Include="AgentBridge.Blueprint.Tests" />
+  </ItemGroup>
+
+</Project>

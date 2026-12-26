@@ -5,7 +5,10 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 (rule 5: "anything on a timer is a candidate to be run by the host"; security section: closed refusal codes, role limits in the host) and
 [fleet-tools-migration-plan.md](https://github.com/danswett/slipgates-fleet/blob/main/docs/fleet-tools-migration-plan.md)
 (no HA fallback, one opt-in flag per tool, a cutover step, no tokens in moved tools).
-**Status: S1 (R1 only) runs in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes, with the existing dedupe and episode caps. It reads the roster only. R2-R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
+**Status: S1 runs R1 and R4 (person only) in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes and offers delivered sessions idle at least 30 minutes for ending, with the existing dedupe and episode caps. It reads the roster only and ends nothing. R2, R3, R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
+With `sessionWatch.ownerRules` on (off by default, #6584), the same loop also raises R2 and R3 to the person, never to an agent, for sessions
+whose exact process has an owner record.
+Since #6579 the same pass also runs R5 (host CPU, an update left pending, unconfirmed replies) and adds its lines to the same digest, for the person only.
 
 The later [session supervisor proposal](session-supervisor.md) places this
 notification-only work alongside role lifecycle policies, with the dry-run
@@ -57,8 +60,9 @@ so a failed clear/replacement cannot make a previous run authoritative, even aft
 reopening the store. A caller without that trusted timestamp has no owner to use.
 The writer uses discovery's session-process start when available (including handoffs),
 otherwise the starter's timestamp; reads never relax the equality check.
-This slice does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
-`LaunchOwnerLog`, or enable owner-directed notices.
+S1b does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
+`LaunchOwnerLog`, or enable owner-directed notices. #6584 wires the store, its `Ended` and a start-up `Prune` behind
+`sessionWatch.ownerRules`; off, nothing is recorded or read.
 An observation without an owner record discards R3 tracking, even while the session is live. Restoring the record alone does not
 re-arm R3: the watch must see the session live with an owner again. Any live observation ends its previous missing episode.
 
@@ -75,16 +79,21 @@ re-arm R3: the watch must see the session live with an owner again. Any live obs
 `Attention` (for example a sign-in need) is not R1: it does not set `Waiting`, and it already has its own notice.
 The watch never types into a session and never answers or approves a prompt (#1003 is the separate app path).
 
-**R3 end sources.** A session that leaves the snapshot is explained, and not "missing", by a stop-service or `fleet end` audit line, or by a
-clean process exit the session source observed. A normal exit therefore never alarms. A vanish with none of these is R3. S4 names the exact
-source for the clean exit before it builds; until then R3 stays off.
+**R3 end sources.** A session that leaves the snapshot is explained, and not "missing", by a host end of that exact process (`StopService`
+reports the pid and start of every session it ended, whoever asked: person, Home Assistant, `fleet end` or end-when-idle) or by the agent's
+own clean exit (`ISessionEnds`, as the restore record reads it). An end of another incarnation of the same id explains nothing. An explained
+end closes the owner record (`Ended`). A vanish with none of these is R3, to the person only until agent delivery exists; a kill outside the
+host reads as R3. A session gone while discovery is held raises nothing.
 
 ### "Delivered": the signal that exists
 
 The roster's `Finished` evidence has no producer today (`SessionTracker` sets `Finished = new()`, state Unknown), so the watch does NOT use it.
-A session has **delivered** when `Status` goes from `Working` or `Waiting` to `Idle` with a non-empty `Activity.Response`: the same transition
-`PushNotifier` already treats as finished (`NotificationClasses.Of`). The watch records it in its ledger and clears it when the session is
-`Working` again. So R4 fires only for delivered sessions, and R2 only for sessions that never delivered (a launched builder that never started
+A session has **delivered** when `Status` goes from `Working` or `Waiting` to `Idle` with a non-empty MAIN agent response (never delegate text),
+without `Error` or `SignInNeeded` attention. As in `PushNotifier`, a delegate wait preserves the main-turn baseline: resolving it counts only
+if the main turn was running before the wait or its own answer changed. First seeing a delegate wait is not evidence that the main turn ran.
+Delivery belongs to that `StatusSince` idle episode. A new idle episode between samples needs a changed main answer; until one arrives in
+that episode, delivery is pending. Working or failed-turn attention clears delivery; removing attention alone does not restore it.
+So R4 fires only for delivered sessions, and R2 only for sessions that never delivered (a launched builder that never started
 or stalled). After a host restart the flag is unknown until the next transition, and while it is unknown NEITHER R2 nor R4 fires (a restart
 must not alarm on 150 finished sessions). Test: a session with `Finished` Unknown and a delivered turn is R4, never R2. A later slice may add
 a real `Finished` producer; nothing here depends on it.
@@ -102,6 +111,11 @@ no agent's grant.
 - Pending update: `IHostUpdates` (`Host.Core/Updates`); one notice per pending version.
 - Online but not receiving (#4248): no host-level signal exists today (only session-level `DeafSessionWatch`). **Default taken:** notify when
   the host's own delivery counters (`PushNotifier.NoteDeliveryFailure`, `ReplyService.Measured`) show 3 unconfirmed replies in 10 min (S5).
+- Wiring (#6579): HostHealthNotices runs both decisions in the watch pass and returns person-only WatchRule.Host notices; the digest puts
+  their text after the session part, and a queued digest keeps each only while its condition (cpu, update, receive) still held at the last pass, so a host that recovered while the relay was down sends no stale warning on reconnect. While the watch runs it is a sampling consumer, so samples stay at the 5 s cadence it needs (it treats one older than 30 s as unknown). The pending release comes from
+  UpdateChecks: the pass starts `IHostUpdates.CheckAsync` every 30 min without waiting on it, one in flight, with no Home Assistant
+  dependency; a failed check means unknown (never a notice), and stopping the host cancels it. The reply counts come from
+  ReplyService.Measured only.
 
 ## Delivery
 
@@ -110,9 +124,15 @@ no agent's grant.
 existing `NoticeKind` in the `NeedsYou` notification class with watch text instead of a new wire enum (`Protocol/Push.cs`, a sensitive path);
 S2 names the exact kind and class pair, and old clients need no change. The existing question notice (2 s) and 15 min reminder stay;
 R1 adds the "waiting 5+ min" escalation and replaces neither. Person notices are on by default.
-The R1 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
-it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes. An empty digest or held discovery is
-dropped, even if subsequent watch passes were quiet. The separate "Session watch stopped" notice is not tied to a prompt.
+The R1/R4 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
+it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes or still-idle delivered episodes. An empty digest or held discovery is
+dropped, even if subsequent watch passes were quiet. Error/sign-in attention or a pending question also withdraws a finished offer on every retry.
+An observed failure invalidates its idle episode even after attention clears, including offers already retrying.
+A finished or mixed digest opens its first still-current finished session through the existing session link, clearing search and Needs you
+filters that hide it, with the existing Details > End session control and confirmation unchanged. Its link replaces subscription routing,
+including Needs-you and sign-in flags. Prompt-only digests still open Needs you.
+A digest carries no session, so the app's stale-question cleanup on a roster update leaves it shown: it is no one session's question.
+The separate "Session watch stopped" notice is not tied to a prompt.
 
 **Owner agent:** `AgentLiteSender` needs a live session or script credential, and a receiver refuses a launcher it did not launch
 (`notReplyTarget`). So there is **no new "host principal" kind** (that would change the signed envelope, a protocol and owner
@@ -188,7 +208,8 @@ session; S3 cap raised, fallback removed, 2 min gap dropped; S4 end called by th
 | S3a | `watch` credential accessor in `AgentCredentials`, expiry fallback |
 | S3b | Agent digest over `agent.send`: caps, 2 min gap, retry, person fallback |
 | S4 | R3 missing and R4 offer, loop failure notice and heartbeat |
-| S5 | R5 host health |
+| #6584 | R2 and R3 to the person behind `sessionWatch.ownerRules`: owner store wired, host-end and clean-exit end sources |
+| S5 | R5 host health (#6579 wires it into the watch pass and the one digest) |
 
 ## Defaults taken, and the owner decision still needed
 
