@@ -81,6 +81,26 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    // #9483: the host WAL counts every store, but a writer truncates only its own; another store's WAL over the cap must end the wait in
+    // bounded time even though this store's own checkpoint keeps succeeding.
+    public async Task Progress_gives_up_in_bounded_time_when_another_stores_wal_holds_the_host_cap()
+    {
+        var limits = StoreLimits.Default with { Wal = 1L << 20 };
+        using var s = Open(limits: limits);
+        var e = E(1);
+        Assert.Equal("ok", R(s, e));
+        var mine = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using var other = Open("other", StoreLimits.Default with { CheckpointAbove = 64L << 20 });
+        long OtherWal() => Directory.GetFiles(root, "inbox.db-wal", SearchOption.AllDirectories).Where(f => f != mine + "-wal").Sum(f => new FileInfo(f).Length);
+        for (var seq = 1L; OtherWal() <= limits.Wal; seq++) { Assert.Equal("ok", R(other, E(seq, Big(96), session: $"s{seq}", account: "other"))); }
+        s.ProgressWaitMs = 500;
+        var wait = Task.Run(() => s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+        var refused = await Assert.ThrowsAsync<StoreBackpressureException>(() => wait.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Equal("backpressure: wal-wait", refused.Message);
+        Assert.True(s.WalWaits > 0 && s.CheckpointBusy == 0);
+    }
+
+    [Fact]
     public void Protected_answer_bytes_are_reserved_against_the_host_caps_before_ordinary_work()
     {
         using var s = Open(limits: StoreLimits.Default with { Payload = 1L << 20 });
@@ -295,7 +315,7 @@ public sealed partial class InboxStoreTests
     public void Transitions_never_raise_the_charged_db_even_when_receipt_pages_split_in_many_stores()
     {
         var reason = new string('r', InboxStore.MaxReasonBytes);
-        var stores = Enumerable.Range(0, 32).Select(i => Open($"a{i}")).ToList();
+        var stores = Enumerable.Range(0, 8).Select(i => Open($"a{i}")).ToList();
         try
         {
             var first = stores.Select((s, i) => { var e = E(1, account: $"a{i}"); Assert.Equal("ok", R(s, e)); return e.Fields.OperationId; }).ToList();

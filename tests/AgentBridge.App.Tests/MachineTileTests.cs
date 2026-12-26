@@ -52,6 +52,21 @@ public sealed class MachineTileTests
         }
     }
 
+    // #7771 review: each card's action rows close its open diagnosis on Escape, and a card's reason is keyed by its machine (§9.1 A2).
+    [Fact]
+    public void Each_cards_actions_take_Escape_and_its_launch_reason_is_keyed_by_machine()
+    {
+        var all = MainWindow().Descendants().ToList();
+        foreach (var id in new[] { "MachineActions", "MachineButtons" })
+        {
+            var row = Assert.Single(all, e => (string?)e.Attribute("AutomationProperties.AutomationId") == id);
+            Assert.Equal("OnMachineDiagnosisKeyDown", (string?)row.Attribute("KeyDown"));
+            Assert.Equal("{x:Bind Actions, Mode=OneWay}", (string?)row.Attribute("Tag"));
+        }
+        Assert.Single(all, e => (string?)e.Attribute("AutomationProperties.AutomationId") == "{x:Bind local:Ui.LaunchWhyId(Id)}");
+        Assert.DoesNotContain(all, e => (string?)e.Attribute("AutomationProperties.AutomationId") == "LaunchWhy");
+    }
+
     [Fact]
     public void Health_not_reported_says_so_in_words_and_never_shows_zero()
     {

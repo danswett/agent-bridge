@@ -52,6 +52,8 @@ export class SessionListView {
   #selected = null;
   #grab = null;
   #held = false;
+  // The row a mouse or pen is dragging: a redraw waits for the drop, as for a grab (#9544 review).
+  #dragging = null;
   // Drawn once: what comes after is news, and may move.
   #drawn = false;
   #motionRow = null;
@@ -162,6 +164,8 @@ export class SessionListView {
       this.#grab = null;
       this.#say('Move cancelled.');
     }
+    const dragged = this.#dragging;
+    if (dragged && this.moving && this.sessions.list().some((e) => SessionListView.key(e.hostId, e.session.id) === dragged)) { this.#held = true; return; }
     this.#draw();
   }
 
@@ -903,6 +907,7 @@ export class SessionListView {
       drop?.el.classList.add(drop.into ? 'drop-into' : drop.after ? 'drop-after' : 'drop-before');
     };
     const key = this.#keyOf(card);
+    this.#dragging = key;
     const move = (ev) => {
       if (ev.pointerId !== e.pointerId) { return; }
       // Rows are a grid of columns on a wide screen: the row under the pointer, in both directions.
@@ -924,22 +929,30 @@ export class SessionListView {
       document.removeEventListener('pointerup', up);
       document.removeEventListener('pointercancel', cancel);
       document.removeEventListener('keydown', esc, true);
+      win?.removeEventListener('blur', blurred);
       el.classList.remove('dragging');
       const target = drop;
       mark(null);
+      this.#dragging = null;
+      const held = this.#held;
+      this.#held = false;
       if (commit && target?.into) { this.#setGroup(card, target.el.dataset.group); return; }
       if (commit && target && this.order.place(key, target.el.dataset.key, target.after)) {
         this.#moved(el, () => this.render());
         this.#say('Moved');
-      }
+      } else if (held) { this.render(); }
     };
     const up = (ev) => { if (ev.pointerId === e.pointerId) { finish(true); } };
     const cancel = (ev) => { if (ev.pointerId === e.pointerId) { finish(false); } };
     const esc = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } };
+    // Another window taking focus mid-drag sends no pointerup or pointercancel: the drag is put back (#9545 review).
+    const win = this.container.ownerDocument.defaultView;
+    const blurred = () => finish(false);
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up);
     document.addEventListener('pointercancel', cancel);
     document.addEventListener('keydown', esc, true);
+    win?.addEventListener('blur', blurred);
   }
 
   // Grab, move, drop (ui.md §6.1): Space or Enter on the Move button grabs its row, Up and Down
@@ -1264,7 +1277,9 @@ function updateRow(updates, id, name, now, together = false, online = true) {
   let said = updateLine(s, now);
   if (idle) {
     said = s.available ? `Update available \u00b7 ${s.available} (running ${s.current ?? 'an older release'})`
-      : Number.isFinite(Date.parse(s.checkedAt)) ? `Up to date \u00b7 ${s.current ?? 'unknown'}` : 'Not checked yet';
+      : !Number.isFinite(Date.parse(s.checkedAt)) ? 'Not checked yet'
+      : s.skipped ? `Pre-release skipped \u00b7 ${s.skipped} (running ${s.current ?? 'unknown'})`
+      : `Up to date \u00b7 ${s.current ?? 'unknown'}`;
   }
   const checking = s.phase === 'checking';
   if (checking && !s.waiting) { said = 'Checking\u2026'; }
@@ -1433,6 +1448,15 @@ function announceHealth(list, machines, healths) {
   region.textContent = said.join('. ');
 }
 
+// The account goes (SessionsPage.clear): its machines' Health words, said and remembered, go with it.
+export function forgetMachineHealth(list) {
+  if (!list) { return; }
+  saidMachineHealth.delete(list);
+  drawnMachineHealth.delete(list);
+  const region = list.parentElement?.querySelector(':scope > .machine-health-announce');
+  if (region) { region.textContent = ''; }
+}
+
 // The roster's band (fleet-card.js): its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
   healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
@@ -1475,7 +1499,7 @@ function machineHealth(health) {
 }
 
 // A session's place in the Running counts (ui.md §6.6.1 rule 5), as fleet-card.js read its roster state.
-const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['ending', 'ending', 'Ending']];
+const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['errored', 'error', 'Error'], ['ending', 'ending', 'Ending']];
 function runningState(session) {
   return RUNNING_WORDS.some(([s]) => s === session.running) ? session.running : 'idle';
 }
@@ -1491,11 +1515,12 @@ function runningCounts(sessions) {
 const RUNNING_SHOWN = 5;
 
 // One running session (the §5.1 row): its title and state, then "model · effort · context" as the
-// host sent them, the line left out when it sent none.
+// host sent them, the line left out when it sent none. Rows are text, never tab stops; tabindex -1
+// only lets Show all, and a redraw after it, put focus back on a row.
 function runningRow(session, hidden) {
   const detail = [session.model, session.effort, session.context].filter(Boolean).join(' \u00b7 ');
   const state = RUNNING_WORDS.find(([s]) => s === runningState(session))[2];
-  return h('li', { class: 'tile-running-row', hidden, tabindex: hidden ? '-1' : null },
+  return h('li', { class: 'tile-running-row', hidden, tabindex: '-1', dataset: { sessionId: String(session.id) } },
     h('span', { class: 'tile-running-head' },
       h('span', { class: 'tile-running-title' }, displayName(session)),
       h('span', { class: `tile-running-state ${runningState(session)}` }, state)),
@@ -1543,6 +1568,7 @@ function machineTile({ name, header = null, raw, health, now, bars = null, sessi
   return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
     machineHealth(health),
     h('p', { class: 'tile-measured' }, measurementAge(health, now)),
+    roster && !roster.verified ? h('p', { class: 'tile-unverified', title: 'Sessions and health from an unsigned roster record' }, 'Unverified') : null,
     // The bars' place is kept with or without them: one arriving or going never moves the buttons.
     h('div', { class: 'tile-load' }, bars ? [machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)] : null),
     h('div', { class: 'tile-running' }, toggle, contents),
@@ -1661,7 +1687,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // Every change redraws the list, so the button that had focus is replaced: Forget's first
   // press redraws it armed, and a keyboard's second press must land on the new one.
   const active = list.ownerDocument?.activeElement;
-  const had = active && list.contains(active) ? { id: active.closest('li')?.dataset.deviceId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-update-all', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'tile-running-all', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
+  const had = active && list.contains(active) ? { id: active.closest('[data-device-id]')?.dataset.deviceId, session: active.dataset.sessionId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-update-all', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'tile-running-all', 'tile-running-row', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
   const expanded = new Set([...list.querySelectorAll('.tile-running-toggle[aria-expanded="true"]')].map((el) => el.closest('li').dataset.deviceId));
   const showingAll = new Set([...list.querySelectorAll('.tile-running-list[data-all="true"]')].map((el) => el.closest('li.machine')?.dataset.deviceId));
   list.replaceChildren(...hosts.map((d) => {
@@ -1724,7 +1750,8 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     }, updating.length > 1 ? 'Check all machines for updates' : 'Check for updates'))] : []));
   if (had?.id && had.cls) {
     const row = [...list.children].find((li) => li.dataset.deviceId === had.id);
-    const again = (had.cls === 'machine' ? row : row?.querySelector(`.${had.cls}`)) ?? row?.querySelector('.machine-update-now')
+    const ran = had.cls === 'tile-running-row' ? [...(row?.querySelectorAll('.tile-running-row') ?? [])].find((li) => li.dataset.sessionId === had.session) : null;
+    const again = ran ?? (had.cls === 'machine' || had.cls === 'tile-running-row' ? row : row?.querySelector(`.${had.cls}`)) ?? row?.querySelector('.machine-update-now')
       ?? row?.querySelector('.machine-update-check') ?? row;
     if (again === row && row) { row.tabIndex = -1; }
     again?.focus();

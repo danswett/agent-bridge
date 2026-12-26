@@ -77,6 +77,9 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal("bad-record", Direct(changed));
     }
 
+    const string Long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // "o/" + Long is one past the 128-character cap
+    const string Seg100 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const string Seg101 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // one past a segment's 100
     const string U1 = "00000000-0000-4000-8000-000000000001", U2 = "00000000-0000-4000-8000-000000000002", Sha = "0123456789abcdef0123456789abcdef01234567";
     const string Launch = $$"""{"requestId":"{{U1}}","launcherKind":"agent","launcherSessionId":"{{U2}}","launcherActivationId":"{{U1}}","leadSessionId":"{{U2}}","leadActivationId":"{{U1}}"}""";
     const string Work = $$"""{"project":"agent-bridge","provider":"github","repository":"danswett_agent-bridge","refs":[{"kind":"pr","id":"8837","head":"{{Sha}}"},{"kind":"issue","id":"4969"}],"branch":"builder/roster-4969","head":"{{Sha}}","worktreeId":"wt_1","statusRef":"s1"}""";
@@ -89,6 +92,13 @@ public sealed class RegistryRoleMetadataTests
     [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"launch":[0,{"requestId":"{{U1}}","launcherKind":"person","leadSessionId":"{{U2}}","leadActivationId":"{{U1}}"}]}""")]
     [InlineData($$"""{"o":[[1,"{{At}}","person-claim","untrusted","known"]],"assignment":[0,{"project":"p","provider":"ado","repository":"r","refs":[]}]}""")]
     [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","unknown"]],"assignment":[0,null]}""")]
+    // R4b-1 (#8950): a repository is an id or an owner/name label, as the committed work claim holds it.
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"danswett/agent-bridge","refs":[]}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"my-org/x.github.io","refs":[]}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"o/{{Seg100}}","refs":[]}]}""")]
+    // #9727: a session's own assignment claim reads under session-claim, and stays dark at the relay until assignment is advertised.
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"assignment":[0,{{Work}}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","unknown"]],"assignment":[0,null]}""")]
     public void Launch_and_assignment_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
@@ -105,7 +115,19 @@ public sealed class RegistryRoleMetadataTests
     [InlineData($"\"requestId\":\"{U1}\"", "\"requestId\":\"000000000000400080000000000000001\"")]
     [InlineData("\"host-observed\",\"untrusted\"", "\"person-claim\",\"untrusted\"")]
     [InlineData("\"provider\":\"github\"", "\"provider\":\"gitlab\"")]
-    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/agent/bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"../agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/..\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/.git\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"/agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett\\\\agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"https://github.com/danswett/agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett.x\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"o/" + Long + "\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"" + Seg101 + "/x\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"x/" + Seg101 + "\"")]
+    [InlineData("\"project\":\"agent-bridge\"", "\"project\":\"danswett/agent-bridge\"")]
     [InlineData("\"kind\":\"issue\"", "\"kind\":\"commit\"")]
     [InlineData("\"id\":\"4969\"}", "\"id\":\"4969\",\"head\":\"" + Sha + "\"}")]
     [InlineData("\"id\":\"4969\"}", "\"id\":\"4969\",\"title\":\"x\"}")]
@@ -186,8 +208,10 @@ public sealed class RegistryRoleMetadataTests
     public void Usage_coverage_must_match_its_quality(string quality, string usage) =>
         Assert.Equal("bad-record", Direct($$"""{"o":[[1,"{{At}}","host-observed","untrusted","{{quality}}"]],"usage":[0,{{usage}}]}"""));
 
-    // Metadata is untrusted description: only the relay's validator and the host's fleet list touch it, and no
-    // host, relay or protocol code reads the parsed value, so no claim can authorize, route or seat anything (#4969).
+    // Metadata is untrusted description: only the relay's validator, the host's fleet list and the shard-row check (validity
+    // only, the value discarded) touch it, and no host, relay or protocol code reads the parsed value, so no claim can
+    // authorize, route or seat anything (#4969).
+    // RosterMetadataSignature (#8996) uses only group and member names, to strip metadata from a signed base.
     // The fleet publisher only builds the launch group (#4972) and may call nothing else.
     [Fact]
     public void No_metadata_claim_reaches_an_authorization_or_routing_decision()
@@ -197,11 +221,11 @@ public sealed class RegistryRoleMetadataTests
         string[] projects = ["AgentBridge.Host", "AgentBridge.Host.Core", "AgentBridge.Relay", "AgentBridge.Protocol", "AgentBridge.Roster"];
         var files = projects.SelectMany(p => Directory.EnumerateFiles(Path.Combine(root.FullName, "src", p), "*.cs", SearchOption.AllDirectories))
             .Select(f => (Name: Path.GetFileName(f), Text: File.ReadAllText(f))).ToArray();
-        Assert.Equal(["FleetList.cs", "FleetPublisher.cs", "RosterFieldCatalog.cs", "RosterMachineMetadata.cs", "RosterRoleMetadata.cs"],
+        Assert.Equal(["FleetList.cs", "FleetPublisher.cs", "RelayFleetRoster.Shards.cs", "RosterFieldCatalog.cs", "RosterMachineMetadata.cs", "RosterMetadataSignature.cs", "RosterRoleMetadata.cs"],
             files.Where(f => f.Text.Contains("RosterRoleMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.All(System.Text.RegularExpressions.Regex.Matches(files.Single(f => f.Name == "FleetPublisher.cs").Text, @"RosterRoleMetadata\.?\w*"),
             m => Assert.Equal("RosterRoleMetadata.Launch", m.Value));
-        Assert.Equal(["FleetList.cs", "RosterFields.cs", "RosterMachineMetadata.cs"],
+        Assert.Equal(["FleetList.cs", "RosterFields.cs", "RosterMachineMetadata.cs", "RosterMetadataSignature.cs"],
             files.Where(f => f.Text.Contains("RosterMachineMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
     }
@@ -213,6 +237,35 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal("bad-record", Direct(Shared, named: false));
         Assert.Equal("bad-record", Direct($$"""{"o":[[2,"{{At}}","person-claim","untrusted","known"]],"lifecycle":[0,{{Life}}]}"""));
         Assert.Equal("bad-record", Direct($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"displayRole":[0,{"role":"lead"}]}"""));
+    }
+
+    // R3b (#4971): a person's clear is a versioned tombstone, so a reconnect cannot bring the old name back. It is a person's
+    // own claim, and it describes a row that carries no name.
+    public const string Cleared = $$"""{"o":[[4,"{{At}}","person-claim","untrusted","known"]],"name":[0,{"source":"person","cleared":true}]}""";
+
+    [Fact]
+    public void A_cleared_name_is_a_persons_tombstone_on_a_row_with_no_name()
+    {
+        using var doc = JsonDocument.Parse(Cleared);
+        Assert.Equal(Cleared, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups)?.GetRawText());
+        Assert.Null(RosterFields.Check(Record(Cleared), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(Cleared, name: "builder-7"), "machine", out _, out _, out _));
+    }
+
+    [Theory]
+    [InlineData("\"cleared\":true", "\"cleared\":false")]
+    [InlineData("\"cleared\":true", "\"cleared\":1")]
+    [InlineData("\"cleared\":true", "\"cleared\":null")]
+    [InlineData("\"source\":\"person\"", "\"source\":\"launcher\"")]
+    [InlineData("\"source\":\"person\"", "\"source\":\"import\"")]
+    [InlineData("\"person-claim\"", "\"host-observed\"")]
+    [InlineData("\"person-claim\"", "\"launcher-claim\"")]
+    public void A_clear_that_is_not_a_persons_own_refuses_the_whole_record(string before, string after)
+    {
+        Assert.Null(Direct(Cleared, named: false));
+        var changed = Cleared.Replace(before, after);
+        Assert.NotEqual(Cleared, changed);
+        Assert.Equal("bad-record", Direct(changed, named: false));
     }
 
     [Theory]
@@ -290,5 +343,23 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal("bad-record", RosterFields.Check(Record(Metadata.Insert(1, new string(' ', 1024))), "machine", out _, out _, out _));
         var registry = new SessionRegistry(TimeProvider.System);
         Assert.Equal("too-large", registry.Put("account-a", "machine", Record(Metadata.Insert(1, new string(' ', RosterFields.MaxRecordBytes)))));
+    }
+    // #9727: session-claim is the session's own word: assignment only, never verified, and past ingress only where the relay advertises assignment (R2h).
+    const string SelfClaimed = $$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"assignment":[0,{{Work}}]}""";
+
+    [Theory]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"displayRole":[0,{"role":"builder"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"name":[0,{"source":"person"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"lifecycle":[0,{{Life}}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"launch":[0,{{Launch}}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","untrusted","known"]],"queue":[0,{"depth":0,"oldestAt":null}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","session-claim","verified","known"]],"assignment":[0,{{Work}}]}""")]
+    public void A_session_claim_outside_assignment_or_marked_verified_refuses_the_whole_record(string metadata)
+    {
+        Assert.Null(Direct(SelfClaimed));
+        Assert.Equal("bad-record", Direct(metadata));
+        // R2h: the relay advertises assignment, so ingress admits the self-claim and still refuses every other use.
+        Assert.Null(RosterFields.Check(Record(SelfClaimed), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(metadata, name: "builder-7"), "machine", out _, out _, out _));
     }
 }

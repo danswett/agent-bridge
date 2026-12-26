@@ -64,6 +64,10 @@ public sealed class AttachmentThumbnailsTests : IDisposable
 
         Assert.Null(result.Outcome);
         Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
+        // #9094: under the short name too, a ref not in its normal form is refused.
+        var doubled = "@" + alias + Path.DirectorySeparatorChar + Path.DirectorySeparatorChar + name;
+        Assert.Equal(ThumbnailProtocol.NotFound, (await new AttachmentThumbnails(spaced, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = doubled }, Prompts($"look at {doubled} please"))).Outcome);
+        Assert.Equal(1, codec.Calls);
     }
 
     [Fact]

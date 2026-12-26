@@ -37,10 +37,13 @@ public sealed class DeliveryBacklogTests
     {
         using var r = new Rig();
         var first = r.Clock.GetUtcNow();
+        string? firstId = null;
         for (var i = 0; i < 27; i++)
         {
             var priority = i % 3 == 2 ? "fyi" : "normal";
-            r.Scheduler.Enqueue(Session, r.Header(priority), "queued", i % 3 == 0 ? DeliveryClass.Owner : DeliveryClass.Agent);
+            var header = r.Header(priority);
+            firstId ??= header.Id;
+            r.Scheduler.Enqueue(Session, header, "queued", i % 3 == 0 ? DeliveryClass.Owner : DeliveryClass.Agent);
             r.Clock.Advance(TimeSpan.FromMinutes(1));
         }
         r.Scheduler.Enqueue("other", r.Header(), "elsewhere", DeliveryClass.Agent);
@@ -54,6 +57,7 @@ public sealed class DeliveryBacklogTests
         Assert.Equal(first, backlog.OldestAt);
         Assert.Equal(TimeSpan.FromHours(-8), backlog.OldestAt!.Value.Offset);
         Assert.Equal(TimeSpan.FromMinutes(32), backlog.OldestAge);
+        Assert.Equal(firstId, backlog.OldestId);
         Assert.Equal(r.Clock.GetUtcNow(), backlog.ObservedAt);
     }
 
@@ -68,6 +72,7 @@ public sealed class DeliveryBacklogTests
         Assert.Equal(0, backlog.Depth);
         Assert.Null(backlog.OldestAt);
         Assert.Null(backlog.OldestAge);
+        Assert.Null(backlog.OldestId);
         Assert.Null(backlog.Reason);
     }
 
