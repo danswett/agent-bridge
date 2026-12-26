@@ -113,8 +113,12 @@ private func clearAndSend(_ box: BridgeReplyBox, capabilities: Set<String> = cap
 
 @Test func aClearIsRetriedOnlyInsideItsSignature() throws {
     let operation = try clearAndSend(#require(BridgeReplyBox.input(refused())))
-    let body = try JSONDecoder().decode(JSONValue.self, from: #require(BridgeBase64URL.decode(#require(operation.data["clear"]?["body"]?.string))))
-    let signed = try #require(body["expiresAt"]?.number) - #require(body["issuedAt"]?.number)
+    let encoded = try #require(operation.data["clear"]?["body"]?.string)
+    let decoded = try #require(BridgeBase64URL.decode(encoded))
+    let body = try JSONDecoder().decode(JSONValue.self, from: decoded)
+    let expiresAt = try #require(body["expiresAt"]?.number)
+    let issuedAt = try #require(body["issuedAt"]?.number)
+    let signed = expiresAt - issuedAt
     let limit = BridgeMutationRetry.limit(op: operation.op, data: operation.data)
     #expect(limit < .seconds(signed) && limit <= .seconds(4 * 60))
     #expect(BridgeMutationRetry.limit(op: "session.reply", data: ["text": .string("go on")]) == .seconds(9 * 60))

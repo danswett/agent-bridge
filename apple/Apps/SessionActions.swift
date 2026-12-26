@@ -184,7 +184,7 @@ struct SessionActions: View {
                 Text("Only the start of the box is shown, so it can be cleared only at \(host.name).").font(.caption)
             }
             if box.clearable, !box.truncated, host.can(BridgeReplyBox.capability), attempt.operation.data["attachments"] == nil,
-               let reply = attempt.operation.data["text"]?.string, session != nil
+               !attempt.uncertain, let reply = attempt.operation.data["text"]?.string, session != nil
             {
                 Button("Clear and Send…", systemImage: "delete.left") { clearing = (box, reply, attempt.operation.requestID, host.connectionID) }
                     .disabled(busy || deliveryBlocked || !host.isLive || host.readOnlyReason != nil)
