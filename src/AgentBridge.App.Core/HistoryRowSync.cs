@@ -25,7 +25,7 @@ public static class HistoryRowSync
     // are compared by instant, so a time the history supplies later replaces the row (#4581).
     static bool Same(HistoryRow a, HistoryRow b)
     {
-        if (a.Id != b.Id || !ReferenceEquals(a.Disclosure, b.Disclosure) || a.Prompt != b.Prompt || a.Note != b.Note || a.Times?.Prompt?.At != b.Times?.Prompt?.At || a.Times?.Reply?.At != b.Times?.Reply?.At || a.Blocks.Count != b.Blocks.Count || a.Items.Count != b.Items.Count) { return false; }
+        if (a.Id != b.Id || !ReferenceEquals(a.Disclosure, b.Disclosure) || !ReferenceEquals(a.Gap, b.Gap) || a.Prompt != b.Prompt || a.Note != b.Note || a.Times?.Prompt?.At != b.Times?.Prompt?.At || a.Times?.Reply?.At != b.Times?.Reply?.At || a.Blocks.Count != b.Blocks.Count || a.Items.Count != b.Items.Count) { return false; }
         for (var i = 0; i < a.Blocks.Count; i++)
         {
             if (a.Blocks[i].Text != b.Blocks[i].Text) { return false; }
