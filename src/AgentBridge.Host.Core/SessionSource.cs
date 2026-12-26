@@ -210,6 +210,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate) { return [.. Sorted().Select(e => e.ListForm)]; }
     }
 
+    public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()
+    {
+        lock (_gate) { return (_revision, [.. Sorted().Select(e => e.ListForm)]); }
+    }
+
     public SessionList List(string? cursor = null)
     {
         var start = 0;

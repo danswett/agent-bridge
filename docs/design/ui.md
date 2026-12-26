@@ -1551,7 +1551,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   7. *Never order.* Time is a label. Order is by time sent (#1613) and no time moves a message.
 
   Closed-question and delegate lines move to the same formatter (#1601, #661).
-- **Delegate events** (#661, built in the PWA and the Windows app). A past-tense record of the main agent's own delegates starting and reporting back. The strip, the Delegates tab and
+- **Delegate events** (#661; D2 and D3 built in the PWA and the Windows app, D1 and D4 in the PWA, the Windows app's next). A past-tense record of the main agent's own delegates starting and reporting back. The strip, the Delegates tab and
   the chips (§6.3) are the present tense and the only live status, and the
   inspector holds the detail, so a line never says a delegate is working and never shows the
   working glyph. A fold's "still working" count (D3, below) is the one exception: a live count
@@ -1583,7 +1583,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     "5 delegates · 4 reported back › 1 still working". It shows no working glyph. It is closed
     until opened, and expands in
     place to its lines, indented under a rule (Disclosure, §5.3), and is remembered open or
-    closed per session for the visit, never saved to disk. The PWA and the Windows app both
+    closed per gap for the visit, never saved to disk. The PWA and the Windows app both
     draw it, with the same words and counts.
     - **The count is live, and never guessed.** Each delegate in the run is in exactly one
       count, from its entry in `subagents` ([v1-sessions](../protocol/v1-sessions.md#subagent))
@@ -2129,6 +2129,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   stands in its place (§6.7).
 - **Controls:** Attach, then Send (Bridge, icon only, with a tooltip naming the shortcut:
   Ctrl+Enter, or ⌘↩ on Apple).
+- **Normal or urgent** (#6850): a reply is normal by default and waits for the session's turn
+  (`mode: "queue"`); Urgent, with a bolt, before Attach sends it now (`mode: "steer"`, what every
+  reply did before). A normal reply a machine delivered as urgent anyway (an older host, which
+  names no mode) says "Sent as urgent: this machine can't queue it". A queued reply keeps its
+  mode once it settles, as the demo's do.
 - **Send answer shares Send's edge and receipt** (#773): a question card's Send answer, and an
   approval's Approve once, end at the same right edge as Send, and show the same in-flight and
   outcome states as Send: its ring, its check and the exception-only line, with the same quiet

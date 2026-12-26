@@ -404,7 +404,8 @@ test.describe('on a phone', () => {
     expect((await log(page))[0].fleetName).toBeUndefined();
     await page.evaluate(() => window.agentBridgeDemo.launchPanel.setTarget(null));
     await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
-    await page.waitForTimeout(300);
+    // Settled while no machine is picked: one settled after retarget opens its session instead (#10207).
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.launches.get('demo')?.state)).toBe('done');
     await page.evaluate(() => window.agentBridgeDemo.retarget());
     await field(page, 'agent').selectOption('codex');
     await expect(name).toHaveValue('Codex agent-bridge');
@@ -430,7 +431,8 @@ test.describe('on a phone', () => {
     await expect.poll(async () => (await log(page)).length).toBe(1);
     await page.evaluate(() => window.agentBridgeDemo.launchPanel.setTarget(null));
     await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
-    await page.waitForTimeout(300);
+    // Settled while no machine is picked: one settled after retarget opens its session instead (#10207).
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.launches.get('demo')?.state)).toBe('done');
     await page.evaluate(() => window.agentBridgeDemo.retarget());
     await field(page, 'agent').selectOption('codex');
     await field(page, 'agent').selectOption('copilot');

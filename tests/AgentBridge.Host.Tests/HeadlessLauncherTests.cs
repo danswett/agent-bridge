@@ -59,6 +59,32 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(launching.IsCompleted);
     }
 
+    // #8288 row 11: a launch's attachments are held with its first prompt (an empty prompt too); an inbox side that takes none, or a claim
+    // the attachments fail, refuses the launch by name before a keeper is started.
+    [Fact]
+    public async Task A_launchs_attachments_are_held_with_its_first_prompt_or_it_is_refused_before_a_keeper_starts()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = Guid.NewGuid();
+        var start = Start(key) with { Request = Start(key).Request with { Prompt = null, Attachments = [new() { Id = "a1" }] } };
+
+        Assert.Equal((LaunchOutcome.Refused, "headless copilot can't take attachments yet"),
+            (await headless.LaunchAsync(start, CancellationToken.None)) is var off ? (off.Outcome, off.Reason) : default);
+        string? why = "one of the attachments is not on this machine";
+        var asked = new List<(Guid, string, string, string)>();
+        headless.HoldAttachedFirstPrompt = (request, prompt, peer, refs) => { asked.Add((request, prompt, peer, refs.Single().Id)); return why; };
+        Assert.Equal((LaunchOutcome.Refused, why), (await headless.LaunchAsync(start, CancellationToken.None)) is var bad ? (bad.Outcome, bad.Reason) : default);
+        Assert.Empty(spawned);
+
+        why = null;
+        var launching = headless.LaunchAsync(start, CancellationToken.None);
+        Assert.Single(spawned);
+        Assert.False(launching.IsCompleted);
+        Assert.Equal([(key, "", "phone", "a1"), (key, "", "phone", "a1")], asked);
+        Assert.Empty(held); // never held as a text-only prompt
+    }
+
     HeadlessLauncher Watch(HeadlessLauncher headless, bool bind = true)
     {
         if (!bind) { return headless; }
