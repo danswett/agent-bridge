@@ -85,7 +85,12 @@ public struct BridgeEscaped: Sendable, Equatable {
         for mark in marks {
             guard let value = Self.escapeValue(String(decoding: text[mark.start ..< mark.start + mark.length], as: UTF16.self)) else { continue }
             if let scalar = Unicode.Scalar(value) {
-                hidden = hidden || ApprovalPresentation.hidden(scalar)
+                // The host escapes a combining mark only when it has no visible base, so an escaped mark is never drawn either.
+                let mark = switch scalar.properties.generalCategory {
+                case .nonspacingMark, .spacingMark, .enclosingMark: true
+                default: false
+                }
+                hidden = hidden || mark || ApprovalPresentation.hidden(scalar)
             } else {
                 hidden = true
             }
