@@ -586,13 +586,16 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             case ApnsPushRequest.Subscribe:
                 {
                     var name = Clean(request.Device) ?? Clean(peer.Name) ?? "device";
-                    apns.Put(new ApnsRegistration(peer.Device, name, request.Target!, request.Token!, request.KeyId!, request.Keys!.P256dh, request.Keys.Auth, time.GetUtcNow(), grant));
+                    // Checked again under the store's lock: a switch to another account since the
+                    // check in Handle must not keep this registration for that account.
+                    _ = apns.Put(new ApnsRegistration(peer.Device, name, request.Target!, request.Token!, request.KeyId!, request.Keys!.P256dh, request.Keys.Auth, time.GetUtcNow(), grant), peer.AccountId)
+                        ?? throw new InvalidOperationException("notifications are only for devices of this host's own account");
                     log($"native push registration from {name} ({who}, apns:{request.Target}); {apns.Count} in all");
                     return new PushSubscribeResult(true, apns.Count);
                 }
             case ApnsPushRequest.Unsubscribe:
                 {
-                    var removed = apns.Remove(peer.Device, request.Target!);
+                    var removed = apns.Remove(peer.Device, request.Target!, peer.AccountId);
                     if (removed) { log($"native push registration removed by {who} (apns:{request.Target}); {apns.Count} left"); }
                     return new PushUnsubscribeResult(removed);
                 }

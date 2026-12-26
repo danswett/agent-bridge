@@ -2474,7 +2474,7 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(("0b0b", renewed.Generation), (saved.Token, saved.Generation));
         if (!OperatingSystem.IsWindows()) { Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(ApnsPath)); }
         // Generations never repeat across a restart, so a failure from before it cannot match a renewal after.
-        Assert.True(reloaded.Put(saved with { Token = "0c0c" }).Generation > renewed.Generation);
+        Assert.True(reloaded.Put(saved with { Token = "0c0c" }, Account)!.Generation > renewed.Generation);
         Assert.True(reloaded.RemoveIfGeneration(Phone, "ios-prod", Assert.Single(reloaded.All).Generation));
         Assert.Empty(ApnsStore.Load(ApnsPath, Account).All);
         Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
@@ -2495,6 +2495,41 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(ApnsStore.Load(ApnsPath, Account).All);
         Native(ApnsPushRequest.Subscribe);
         notifier.Attach(new FakeSender("2"));
+        Assert.Empty(apns.All);
+        Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
+    }
+
+    // Holds the first clock read after Arm until Release: a request paused between its account
+    // check and its commit.
+    sealed class PausingTime(DateTimeOffset now) : TimeProvider
+    {
+        readonly ManualResetEventSlim paused = new(), release = new();
+        volatile bool armed;
+        public void Arm() => armed = true;
+        public void WaitPaused() => Assert.True(paused.Wait(TimeSpan.FromSeconds(30)));
+        public void Release() => release.Set();
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (armed) { armed = false; paused.Set(); release.Wait(TimeSpan.FromSeconds(30)); }
+            return now;
+        }
+    }
+
+    [Fact]
+    public async Task A_native_registration_authorized_before_a_switch_to_another_account_is_not_kept_for_it()
+    {
+        var clock = new PausingTime(T);
+        store = PushStore.Load(StorePath, Account);
+        apns = ApnsStore.Load(ApnsPath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, log: logs.Add, time: clock, apns: apns);
+        notifier.Attach(sender);
+        clock.Arm();
+        var request = Task.Run(() => Native(ApnsPushRequest.Subscribe));
+        clock.WaitPaused();
+        notifier.Attach(new FakeSender("2"));
+        clock.Release();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => request);
+        Assert.Equal("2", apns.Account);
         Assert.Empty(apns.All);
         Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
     }
