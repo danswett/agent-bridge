@@ -15,6 +15,8 @@ public sealed class MergeStepTests : IDisposable
     readonly List<string> made = [];
     int recomputes;
 
+    public MergeStepTests() => MergeStepCommand.Pause = () => { };
+
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
     // GitHub's whole answer to the final read, as gh hands it over unfiltered: main's commit, and its checkpoint's state,
@@ -30,7 +32,7 @@ public sealed class MergeStepTests : IDisposable
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
         string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null,
-        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null, string marks = "", string cancelOn = "", string recomputed = Generation)
+        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null, string marks = "", string cancelOn = "", string recomputed = Generation, string async = "", string polls = "")
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -45,11 +47,14 @@ public sealed class MergeStepTests : IDisposable
             var all = string.Join(' ', args);
             var kind = all.Contains("rate_limit") ? "budget" : all.Contains("baseRefName: $head") ? "stack" : all.Contains("state=closed") ? "close"
                 : all.Contains("state=open") ? "reopen" : all.Contains("--paginate") && all.Contains("/comments") ? "marks" : all.Contains("/comments") ? "comment" : all.Contains("pullRequests(states: OPEN") ? "list" : all.Contains("query=@") ? "snapshot" : all.Contains("/files?") ? "files"
-                : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : "other";
+                : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : all.Contains("/merge-async/") ? "asyncpoll" : all.Contains("/merge-async") ? "async" : "other";
             made.Add(kind + " " + all);
             if (kind == cancelOn) cancel = true;
             if (kind == "snapshot" && reread is not null && made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)) > 1) return (0, reread(JsonNode.Parse(snapshot)!), "");
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
+            // async answers "exit|json"; polls is the GET answers in order, the last repeated.
+            if (kind == "async") return (int.Parse(async.Split('|')[0]), async.Split('|')[1], "");
+            if (kind == "asyncpoll") return (0, polls.Split(' ')[Math.Min(made.Count(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)), polls.Split(' ').Length) - 1], "");
             return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n", "marks" => marks,
                 "stack" => stack.Split('|')[Math.Min(made.Count(m => m.StartsWith("stack ", StringComparison.Ordinal)), stack.Split('|').Length) - 1],
                 "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
@@ -81,6 +86,22 @@ public sealed class MergeStepTests : IDisposable
         Assert.Contains("]\npr=7\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
+    // With the landing train on (MERGE_STEP_HOLD), a pull request the rule passes is not merged, and main is not even read
+    // for it; an armed one is still disarmed, and nothing is handed on as merged.
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(true, "disable disable")]
+    public void While_it_is_held_it_merges_nothing_and_still_disarms(bool armed, string calls)
+    {
+        var run = Run(pr => pr["autoMergeRequest"] = armed ? new JsonObject() : null, list: "7\n8\n",
+            vars: new Dictionary<string, string> { ["MERGE_STEP_HOLD"] = " the landing train is on " });
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        foreach (var pr in new[] { 7, 8 }) Assert.Contains($"#{pr} not merged at {Head}: the landing train is on\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal((armed ? 2 : 0, 0), (System.Text.RegularExpressions.Regex.Matches(run.Log, "#[0-9]+ disarmed at ").Count, System.Text.RegularExpressions.Regex.Matches(run.Log, "#[0-9]+ merged at ").Count));
+        Assert.StartsWith("merged=[]\n", File.ReadAllText(outputs), StringComparison.Ordinal);
+    }
+
     static void Hold(JsonNode pr) => pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
 
     // auto-arm.yml's theory for the step, on the port: it merges only on arm-check's yes, a CLEAN or UNSTABLE state and main
@@ -96,8 +117,8 @@ public sealed class MergeStepTests : IDisposable
     [InlineData(false, "CLEAN", true, Main + " ", "main", 0, "main or its generation moved")]
     [InlineData(false, "BLOCKED", true, Judged, "", 0, "#7 waiting at " + Head + ": BLOCKED\n")]
     [InlineData(true, "BLOCKED", true, Judged, "disable", 0, "disarmed")]
-    [InlineData(false, "CLEAN", false, Judged, "", 0, "#7 arm: no reason=hold label 'hold'\n")]
-    [InlineData(true, "CLEAN", false, Judged, "disable", 0, "disarmed")]
+    [InlineData(false, "CLEAN", false, Judged, "marks comment", 0, "#7 arm: no reason=hold label 'hold'\n")]
+    [InlineData(true, "CLEAN", false, Judged, "disable marks comment", 0, "disarmed")]
     [InlineData(false, "CLEAN", true, "", "", 1, "::warning::#7 not merged at " + Head + ": the snapshot names no main commit or generation\n")]
     public void It_merges_only_on_arm_checks_yes_a_clean_state_and_mains_judged_commit_and_generation(
         bool armed, string state, bool yes, string mainNow, string calls, int exit, string logged)
@@ -162,6 +183,9 @@ public sealed class MergeStepTests : IDisposable
         Assert.Contains(" --paginate ", made[1], StringComparison.Ordinal);
         Assert.Contains("""pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor,""", made[1], StringComparison.Ordinal);
         Assert.Contains("select(.isCrossRepository | not)", made[1], StringComparison.Ordinal);
+        // A landing train's candidate is tested, never merged: its branch is no candidate of the merge step or of landing-plan.
+        Assert.Contains(" headRefName ", made[1], StringComparison.Ordinal);
+        Assert.Contains("| select(.headRefName | startswith(\"landing/\") | not) |", made[1], StringComparison.Ordinal);
     }
 
     // A green pull request GitHub won't merge is named in the job summary each run, a conflict or a refusal as a warning; the
@@ -179,6 +203,111 @@ public sealed class MergeStepTests : IDisposable
         Assert.Equal((0, calls), (run.Exit, run.Calls));
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
         Assert.Equal(named is null ? "" : Named + named + "\n", run.Summary);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // A BLOCKED pull request with unresolved review threads says how many: the ruleset requires every thread resolved, and
+    // arm-check (which only refuses a P1 thread) still says yes. Resolved threads are not counted; one thread reads singular.
+    [Theory]
+    [InlineData("true false false", "BLOCKED: 2 unresolved review threads")]
+    [InlineData("false", "BLOCKED: 1 unresolved review thread")]
+    [InlineData("true", "BLOCKED")]
+    public void A_blocked_pull_request_names_its_unresolved_review_threads(string resolved, string why)
+    {
+        var run = Run(pr =>
+        {
+            pr["mergeStateStatus"] = "BLOCKED";
+            var nodes = new JsonArray([.. resolved.Split(' ').Select(r => (JsonNode)new JsonObject { ["isResolved"] = r == "true",
+                ["comments"] = new JsonObject { ["nodes"] = new JsonArray(new JsonObject { ["body"] = "a nit" }) } })]);
+            pr["reviewThreads"] = new JsonObject { ["totalCount"] = nodes.Count, ["nodes"] = nodes };
+        });
+
+        Assert.Equal((0, ""), (run.Exit, run.Calls));
+        Assert.Contains($"#7 waiting at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal(Named + "GitHub's merge state is " + why + "\n", run.Summary);
+    }
+
+    const string StackRefused = "GraphQL: Pull request #7 is part of a stack and must be merged with the asynchronous merge REST API";
+    static readonly string Pending = "0|{\"status\":\"pending\",\"details\":{\"uuid\":\"u1\",\"expected_head_sha\":\"" + Head + "\",\"merge_method\":\"squash\",\"merge_action\":\"direct_merge\"}}";
+
+    // GitHub won't merge a native stack's member synchronously: the merge falls back to merge-async, a squash pinned to the same
+    // head, and polls its request until it is merged; its merge commit is handed on as the synchronous merge's is.
+    [Fact]
+    public void A_stack_member_GitHub_refuses_is_merged_through_merge_async()
+    {
+        var run = Run(failing: "merge", error: StackRefused, async: """0|{"status":"pending","details":{"uuid":"u1"}}""",
+            polls: """{"status":"pending","details":{"uuid":"u1"}} {"status":"merged","details":{"sha":"CCC"}}""".Replace("CCC", Commit));
+
+        Assert.Equal((0, "main merge async asyncpoll asyncpoll"), (run.Exit, run.Calls));
+        Assert.EndsWith($"api -X PUT repos/o/r/pulls/7/merge-async -f sha={Head} -f merge_method=squash -f merge_action=direct_merge", made.Single(m => m.StartsWith("async ", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.All(made.Where(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)), m => Assert.EndsWith("api repos/o/r/pulls/7/merge-async/u1", m, StringComparison.Ordinal));
+        Assert.Contains($"#7 merged at {Head} on main {Main} (merge-async", run.Log, StringComparison.Ordinal);
+        Assert.StartsWith($$"""merged=[{"pr":7,"head":"{{Head}}","main":"{{Main}}","generation":"{{Generation}}","commit":"{{Commit}}"}]""", File.ReadAllText(outputs), StringComparison.Ordinal);
+        Assert.Equal("", run.Summary);
+    }
+
+    // A merge-async GitHub refuses, fails, or leaves pending is named like any refusal: the run passes and nothing is handed on.
+    [Theory]
+    [InlineData("""1|{"status":"failed","details":{"message":"Head sha mismatch"}}""", "", "main merge async", "failed: Head sha mismatch")]
+    [InlineData("""0|{"status":"pending","details":{"uuid":"u1"}}""", """{"status":"failed","details":{"message":"conflict"}}""", "main merge async asyncpoll", "failed: conflict")]
+    [InlineData("""0|{"status":"pending","details":{"uuid":"u1"}}""", """{"status":"enqueued","details":{}}""", "main merge async asyncpoll", "enqueued")]
+    public void A_merge_async_that_does_not_merge_is_named_and_never_fails_the_run(string async, string polls, string calls, string why)
+    {
+        var run = Run(failing: "merge", error: StackRefused, async: async, polls: polls);
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Equal(Named + "GitHub refused the merge: merge-async after a stack refusal: " + why + "\n", run.Summary);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // An "already merged" that doesn't prove the head is refused, never polled or handed on; the run goes on.
+    [Fact]
+    public void A_merged_answer_that_names_no_head_is_refused_unpolled()
+    {
+        var run = Run(failing: "merge", error: StackRefused, async: """0|{"status":"merged","details":{"sha":"CCC"}}""".Replace("CCC", Commit));
+
+        Assert.Equal(0, run.Exit);
+        Assert.DoesNotContain(made, m => m.StartsWith("asyncpoll ", StringComparison.Ordinal));
+        Assert.Contains("merge-async after a stack refusal: a request that names no head", run.Summary, StringComparison.Ordinal);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // A 409's pending request is adopted only if it is this merge: the judged head, a squash, a direct merge. One that is not,
+    // or a PUT answer that can't be read, may yet merge: never polled, it stops the run with the fence kept and admits no other.
+    [Theory]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"HHH","merge_method":"squash","merge_action":"direct_merge"}}""", "u2 (a request for another head")]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"JJJ","merge_method":"merge","merge_action":"direct_merge"}}""", "u2 (a request for another method")]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2"}}""", "u2 (a request that names no head")]
+    [InlineData("1|", "unknown (its PUT answer could not be read: exit 1)")]
+    [InlineData("0|not-json", "unknown (its PUT answer could not be read: not-json)")]
+    public void A_409_not_adopted_or_an_unread_put_stops_the_run_and_admits_no_other(string async, string request)
+    {
+        var run = Run(failing: "merge", error: StackRefused, list: "7\n8\n",
+            async: async.Replace("HHH", new string('9', 40)).Replace("JJJ", Head));
+
+        Assert.Equal(1, run.Exit);
+        Assert.DoesNotContain(made, m => m.StartsWith("asyncpoll ", StringComparison.Ordinal));
+        Assert.Equal(1, made.Count(m => m.StartsWith("merge ", StringComparison.Ordinal)));
+        Assert.Contains("::error::#7 not merged at " + Head + ": merge in flight, request " + request, run.Log, StringComparison.Ordinal);
+        Assert.Contains("merge in flight, request " + request, run.Summary, StringComparison.Ordinal);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // A request still pending after its polls, or one that can't be read, may yet merge: the run stops there, failing, with the
+    // request named; no later candidate is merged (its main could move under it) and nothing is handed on.
+    [Theory]
+    [InlineData("""{"status":"pending","details":{"uuid":"u1"}}""", "", MergeStepCommand.AsyncPolls)]
+    [InlineData("""not-json""", "", 1)]
+    [InlineData("""{"status":"pending","details":{"uuid":"u1"}}""", "asyncpoll", 1)]
+    public void A_merge_async_left_in_flight_stops_the_run_and_admits_no_other(string polls, string failing, int count)
+    {
+        var run = Run(failing: "merge " + failing, error: StackRefused, list: "7\n8\n", async: Pending, polls: polls);
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal(count, made.Count(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)));
+        Assert.Contains("::error::#7 not merged at " + Head + ": merge in flight, request u1", run.Log, StringComparison.Ordinal);
+        Assert.Equal(1, made.Count(m => m.StartsWith("merge ", StringComparison.Ordinal)));
+        Assert.Contains("merge in flight, request u1", run.Summary, StringComparison.Ordinal);
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
     }
 
@@ -203,7 +332,7 @@ public sealed class MergeStepTests : IDisposable
     // Only pull requests into main are listed, and arm-check refuses any other base; a rename's previous path comes from REST
     // before arm-check judges it, which refuses a rename without one.
     [Theory]
-    [InlineData("base", "", 0, "")]
+    [InlineData("base", "", 0, "marks comment")]
     [InlineData("renamed", "", 0, "files main merge")]
     [InlineData("renamed", "files", 1, "files")]
     public void A_base_other_than_main_never_merges_and_a_rename_is_judged_with_its_previous_path(string change, string failing, int exit, string calls)
@@ -211,6 +340,70 @@ public sealed class MergeStepTests : IDisposable
         var run = Run(pr => { if (change == "base") pr["baseRefName"] = "lane/layer-1"; else pr["files"]!["nodes"]![0]!["changeType"] = "RENAMED"; }, failing: failing);
 
         Assert.Equal((exit, calls), (run.Exit, run.Calls));
+    }
+
+    // #10089 slice 2: a candidate arm-check refuses (not only as stale; the refresh tells those) is told why on the pull
+    // request once a head: one bot comment with a head marker, edited when the reasons at that head change and left alone
+    // when they don't. Nothing is posted when the earlier comments can't be read; a failed post is a warning, not a failed run.
+    const string Refusal = "<!-- merge-step-refusal head=" + Head + " -->";
+    const string Told = "The merge step did not merge this pull request at " + Head + ": arm-check refused it.\n\n```text\nhold label 'hold'\n```\n\n"
+        + "Nothing more is posted for this head; this comment is edited if the reasons change. " + Refusal;
+
+    static string Posted(string call) => call[(call.IndexOf(" -f body=", StringComparison.Ordinal) + 9)..];
+
+    [Fact]
+    public void A_refused_candidate_is_told_why_once_a_head()
+    {
+        var run = Run(Hold);
+
+        Assert.Equal((0, "marks comment", ""), (run.Exit, run.Calls, run.Summary));
+        var read = made.Single(m => m.StartsWith("marks ", StringComparison.Ordinal));
+        Assert.Contains("repos/o/r/issues/7/comments?per_page=100", read, StringComparison.Ordinal);
+        Assert.Contains($".user.type == \"Bot\" and (.body | contains(\"{Refusal}\"))) | {{id, body}}", read, StringComparison.Ordinal);
+        var post = made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal));
+        Assert.StartsWith("comment api repos/o/r/issues/7/comments -f body=", post, StringComparison.Ordinal);
+        Assert.Equal(Told, Posted(post));
+        Assert.Contains($"#7 told why it was not merged at {Head}\n", run.Log, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, "marks", "#7 was already told why it was not merged at " + Head + "\n")]
+    [InlineData(false, "marks comment", "#7 told why it was not merged at " + Head + " (its comment edited)\n")]
+    public void A_rerun_at_the_same_head_leaves_or_edits_its_one_comment(bool same, string calls, string logged)
+    {
+        var earlier = new JsonObject { ["id"] = 42, ["body"] = same ? Told : Told.Replace("hold label", "an older reason", StringComparison.Ordinal) }.ToJsonString();
+        var run = Run(Hold, marks: earlier + "\n");
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Contains(logged, run.Log, StringComparison.Ordinal);
+        if (!same)
+        {
+            var edit = made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal));
+            Assert.StartsWith("comment api -X PATCH repos/o/r/issues/comments/42 -f body=", edit, StringComparison.Ordinal);
+            Assert.Equal(Told, Posted(edit));
+        }
+    }
+
+    [Theory]
+    [InlineData("marks", "", "marks", "its earlier comments could not be read")]
+    [InlineData("", "not json\n", "marks", "its earlier comments could not be read")]
+    [InlineData("comment", "", "marks comment", "the comment could not be posted")]
+    public void A_refusal_comment_GitHub_refuses_is_a_warning_not_a_failed_run(string failing, string marks, string calls, string why)
+    {
+        var run = Run(Hold, failing: failing, marks: marks);
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Contains($"::warning::#7 not told why it was not merged at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
+    }
+
+    // A reason is quoted in a fenced block it can't close, so nothing it says is rendered or mentions anyone.
+    [Fact]
+    public void A_reason_cannot_close_its_fence()
+    {
+        var body = MergeStepCommand.Told(Head, "warning: ignored\narm: no reason=hold label 'hold```@someone'\narm: no reason=second");
+
+        Assert.Equal(2, Regex.Matches(body, "```").Count);
+        Assert.Contains("```text\nhold label 'hold'''@someone'\nsecond\n```", body, StringComparison.Ordinal);
     }
 
     // D6 refresh: a pull request refused only for a stale tested base (enforcement on), its CI done and older than the bound.
@@ -259,14 +452,14 @@ public sealed class MergeStepTests : IDisposable
     // Anything that is not the stale-only line, or a guard that fails or can't be read, is no refresh.
     // arm-check refuses running, unlisted and other-head itself; Refresh's own guards for them are defense in depth.
     [Theory]
-    [InlineData("fresh", "0\n", "", "")]
-    [InlineData("rule-off", "0\n", "", "")]
+    [InlineData("fresh", "0\n", "marks comment", "")]
+    [InlineData("rule-off", "0\n", "marks comment", "")]
     [InlineData("stack-base", "1\n", "stack", "it is the base of another open pull request")]
     [InlineData("stack-unreadable", "x", "stack", "whether it is a stack base is unreadable")]
     [InlineData("no-branch", "0\n", "", "whether it is a stack base is unreadable")]
-    [InlineData("running", "0\n", "", "")]
-    [InlineData("unlisted", "0\n", "", "")]
-    [InlineData("other-head", "0\n", "", "")]
+    [InlineData("running", "0\n", "marks comment", "")]
+    [InlineData("unlisted", "0\n", "marks comment", "")]
+    [InlineData("other-head", "0\n", "marks comment", "")]
     [InlineData("dirty", "0\n", "", "it conflicts with main (DIRTY)")]
     public void It_refreshes_nothing_it_cannot_show_is_safe(string shape, string stack, string calls, string why)
     {

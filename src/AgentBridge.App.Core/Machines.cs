@@ -530,7 +530,7 @@ public sealed class LocalAccountWatch
 // machine's host signed in to: the host hands the app its account (host.relay.account, for the
 // app alone), and the app proves its own key, so it needs no second sign-in and never shares
 // the host's identity. It serves nothing; it only opens channels, as the PWA does.
-public sealed class RelayFleetLink : IFleetLink
+public sealed class RelayFleetLink : IFleetLink, ITimingsLink
 {
     readonly Func<CancellationToken, Task<RelayAccount?>> account;
     readonly P256KeyPair key;
@@ -586,9 +586,10 @@ public sealed class RelayFleetLink : IFleetLink
 
     public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain)
     {
-        var c = current;
-        return timings.PostAsync(c?.Relay.Relay, c?.Token, drain, stop.Token);
+        return current is { } c ? timings.PostAsync(c.Relay.Relay, c.Token, drain, stop.Token) : Task.CompletedTask;
     }
+
+    public TimeSpan? TimingsDueIn => current is null ? null : timings.DueIn;
 
     public IReadOnlyList<FleetHost> Hosts => current is { } c ? HostsOf(c, c.Relay.Presence) : [];
 
@@ -800,7 +801,7 @@ public sealed class RelayFleetLink : IFleetLink
             try
             {
                 await using var ch = await OpenAsync(h.Id, ct);
-                return await Transfers.AskAsync(ch, h.Id, h.Name, SourceOptionsTimeout, ct);
+                return await Transfers.AskAsync(ch, ch is RelayClientChannel { Channel.PeerStatic: { } k } ? [.. k] : null, h.Id, h.Name, SourceOptionsTimeout, ct);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -814,9 +815,11 @@ public sealed class RelayFleetLink : IFleetLink
     // launch.options can take a minute on a slow machine (LaunchViewModel.OptionsTimeout).
     public TimeSpan SourceOptionsTimeout { get; init; } = TimeSpan.FromSeconds(90);
 
-    // Signed with this app's own device key, for the machine the session is on.
-    public SignedCommand SignTransfer(TransferSource from, string session, string to) =>
-        Transfers.Sign(key, from.Key, session, to, DateTimeOffset.UtcNow, Guid.NewGuid().ToString());
+    // Signed with this app's own device key, for the machine the session is on: only for the key its link's handshake proved for it.
+    public SignedCommand? SignTransfer(TransferSource from, string session, string to) =>
+        from.Key.Length > 0 && Wire.DeviceId(from.Key) == from.HostId
+            ? Transfers.Sign(key, from.Key, session, to, DateTimeOffset.UtcNow, Guid.NewGuid().ToString())
+            : null;
 
     // Only for the key the channel's handshake proved for that machine.
     public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) =>

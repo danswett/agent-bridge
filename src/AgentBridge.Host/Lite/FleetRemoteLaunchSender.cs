@@ -70,7 +70,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             var cause = new System.Runtime.CompilerServices.StrongBox<string?>();
             var attempted = time.GetTimestamp();
             var (receipt, sent) = await AttemptAsync(caller, input, pin, ct, cause);
-            Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            AgentPipeLaunch.Write(Log, string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} attempt={k} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} {(cause.Value is { } why ? "cause=" + why : "reason=" + (receipt.Reason ?? "none"))} ms={(long)time.GetElapsedTime(attempted).TotalMilliseconds}"));
             var refused = time.GetUtcNow();
             pin ??= sent;
@@ -97,7 +97,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             if (audit is not null)
             {
                 try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-                catch (InvalidOperationException) { Log?.Invoke($"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
+                catch (InvalidOperationException) { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
             }
             return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason), null);
         }
@@ -156,7 +156,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 }
             }
             if (unread is not null)
-            { Log?.Invoke($"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
+            { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }
@@ -320,7 +320,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             session = id.ToString("D");
         }
         if (r.Registered && (r.Result.Outcome != LaunchOutcome.Started || session is null || r.Permissions is null)) { return null; }
-        var caps = r.Caps is { } c && c.Hourly is > 0 and <= 1000 && c.Daily is > 0 and <= 5000 && c.Live is > 0 and <= 100 ? c : null;
+        var caps = r.Caps;
+        // Sanitizing invalid caps or an unknown reason must never manufacture legacy registration proof.
+        if (caps is { } c && (c.Hourly is <= 0 or > 1000 || c.Daily is <= 0 or > 5000 || c.Live is <= 0 or > 100)) { return null; }
+        // Only a granted receipt needs the legacy marker; a grantless Started receipt never carries caps or a reason.
+        if (r.Registered && input.Grant != Guid.Empty && caps is null && r.Reason != "policy") { return null; }
         var usage = r.Usage is { } u && u.Hourly >= 0 && u.Daily >= 0 && u.Live >= 0 ? u : null;
         // A reason outside the fixed codes is never shown: an unknown one becomes the generic code, "unconfirmed" for an
         // unconfirmed result and "policy" for any other.

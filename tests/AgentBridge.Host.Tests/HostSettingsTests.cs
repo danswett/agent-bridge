@@ -156,13 +156,28 @@ public sealed class HostSettingsTests : IDisposable
     [Theory]
     [InlineData("""{"sessionWatch":{"enabled":"false"}}""", "sessionWatch.enabled is not true or false")]
     [InlineData("""{"sessionWatch":false}""", "sessionWatch is not an object")]
+    [InlineData("""{"sessionWatch":{"ownerRules":1}}""", "sessionWatch.ownerRules is not true or false")]
     public void Session_watch_enabled_that_is_not_a_boolean_fails_the_load(string text, string expected)
     {
         var (settings, problem) = With(text);
         Assert.Contains(expected, problem);
         Assert.False(settings.SessionWatch);
+        Assert.False(settings.SessionWatchOwnerRules);
         Assert.False(settings.Push);
         Assert.True(settings.ReadOnly);
+    }
+
+    // #6584: R2/R3 stay off until the owner turns them on.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("""{"sessionWatch":{"enabled":true}}""", false)]
+    [InlineData("""{"sessionWatch":{"ownerRules":false}}""", false)]
+    [InlineData("""{"sessionWatch":{"ownerRules":true}}""", true)]
+    public void Session_watch_owner_rules_default_off(string? text, bool on)
+    {
+        var (settings, problem) = With(text);
+        Assert.Null(problem);
+        Assert.Equal(on, settings.SessionWatchOwnerRules);
     }
 
     [Theory]
@@ -206,6 +221,18 @@ public sealed class HostSettingsTests : IDisposable
     {
         Assert.False(HostSettings.Default.PhoneSignIn);
         Assert.Equal(on, With(text).Settings.PhoneSignIn);
+    }
+
+    [Theory]
+    [InlineData("{}", false)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":false}}", false)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true}}", true)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":\"true\"}}", false)]
+    [InlineData("{", false)]
+    public void Answering_Claudes_prompts_the_host_holds_is_off_unless_the_machine_sets_it_true(string text, bool on)
+    {
+        Assert.False(HostSettings.Default.ClaudeApproval);
+        Assert.Equal(on, With(text).Settings.ClaudeApproval);
     }
 
     [Fact]
@@ -468,6 +495,57 @@ public sealed class HostSettingsTests : IDisposable
 
         Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "49"));
         Assert.Contains("Not written", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
+    // #8629: a retention value already invalid in the file (serve ignores it) is warned about, never a reason to refuse an unrelated
+    // change; a change that sets that key, or makes another retention value invalid, is still refused, and a valid value fixes it.
+    [Fact]
+    public void An_invalid_retention_value_already_in_the_file_blocks_only_changes_to_retention()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.remoteFolderTrust", "true"));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.True(With(File.ReadAllText(path)).Settings.Launch.RemoteFolderTrust);
+
+        var before = File.ReadAllBytes(path);
+        Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "20"));
+        Assert.Contains("Not written: launch.resumableKeep", Said);
+        Assert.Equal(1, Run("config", "set", "launch.resumableMinAgeDays", "0"));
+        Assert.Contains("Not written: launch.resumableMinAgeDays", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+
+        Assert.Equal(0, Run("config", "set", "launch.resumableKeep", "60"));
+        Assert.DoesNotContain("Warning", Said);
+    }
+
+    // #8632 review: a change repairing an unrelated invalid value (which leaves the file's parse with no retention warnings at all)
+    // still finds the retention value already there, warns about it and writes.
+    [Theory]
+    [InlineData("""{"push":{"enabled":"no"},"launch":{"resumableKeep":10}}""", "push.enabled", "false")]
+    [InlineData("""{"push":{"enabled":false},"launch":{"resumableKeep":10,"permissions":"bogus"}}""", "launch.permissions", "ask")]
+    public void A_repair_elsewhere_keeps_an_invalid_retention_value_already_in_the_file_as_a_warning(string file, string key, string value)
+    {
+        With(file);
+        Assert.Equal(0, Run("config", "set", key, value));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.DoesNotContain("Not written", Said);
+    }
+
+    // #8632 review: an app workspace approval cannot show a warning, so it keeps refusing over an invalid retention value and says why.
+    [Fact]
+    public void An_app_workspace_approval_still_refuses_over_an_invalid_retention_value_and_names_it()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+        var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
+
+        var added = WorkspaceApproval.Add(folder, work, "work", false, _ => false);
+        Assert.Equal(WorkspaceApproval.Unwritable, added.Code);
+        Assert.Contains("launch.resumableKeep", added.Detail);
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
