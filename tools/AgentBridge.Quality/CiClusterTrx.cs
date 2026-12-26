@@ -21,13 +21,16 @@ static partial class CiClusterTrx
     internal const long MaxArtifactBytes = 25L << 20, MaxEntryBytes = 50L << 20, MaxTotalBytes = 100L << 20;
     const string Trx = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
 
-    /// <summary>An artifact's outcomes: refused when it lists or downloads over <see cref="MaxArtifactBytes"/>.</summary>
-    internal static Dictionary<string, string> Read(long listedBytes, Func<byte[]> download, StrongBox<long> inflated)
+    /// <summary>
+    /// An artifact's outcomes: refused when it lists or downloads over <see cref="MaxArtifactBytes"/>, or, when
+    /// <paramref name="withheld"/>, when it holds a NotPublished marker.
+    /// </summary>
+    internal static Dictionary<string, string> Read(long listedBytes, Func<byte[]> download, StrongBox<long> inflated, bool withheld = false)
     {
         if (listedBytes > MaxArtifactBytes) throw new InvalidDataException($"it lists {listedBytes} bytes, over {MaxArtifactBytes}");
         var zip = download();
         if (zip.LongLength > MaxArtifactBytes) throw new InvalidDataException($"the download is over {MaxArtifactBytes} bytes");
-        return Outcomes(zip, inflated);
+        return Outcomes(zip, inflated, withheld);
     }
 
     static int Rank(string? outcome) => outcome switch { null => 0, "Passed" => 1, "Failed" => 3, _ => 2 };
@@ -37,9 +40,12 @@ static partial class CiClusterTrx
 
     /// <summary>
     /// Each test's worst outcome across a zip's .trx entries: Passed, Failed, or another non-green outcome (Timeout,
-    /// Error, Aborted...); NotExecuted is ignored. Too many entries, or too many inflated bytes, throws.
+    /// Error, Aborted...); NotExecuted is ignored. Too many entries, or too many inflated bytes, throws. When
+    /// <paramref name="withheld"/>, a TRX stage-ci-diagnostics refused to publish throws too: a <c>not-published-N.trx</c>
+    /// entry, or any .trx whose root is <c>&lt;NotPublished /&gt;</c>. That check reads through the same bounded,
+    /// charged stream, so it can't inflate past the shared budget.
     /// </summary>
-    internal static Dictionary<string, string> Outcomes(byte[] zip, StrongBox<long> inflated)
+    internal static Dictionary<string, string> Outcomes(byte[] zip, StrongBox<long> inflated, bool withheld = false)
     {
         var outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
         using var archive = new ZipArchive(new MemoryStream(zip, writable: false), ZipArchiveMode.Read);
@@ -47,10 +53,16 @@ static partial class CiClusterTrx
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxEntryBytes };
         foreach (var entry in archive.Entries.Where(e => e.FullName.EndsWith(".trx", StringComparison.OrdinalIgnoreCase)))
         {
+            if (withheld && Path.GetFileName(entry.FullName).StartsWith("not-published-", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"it holds {entry.FullName}, a TRX withheld as NotPublished");
             using var reader = XmlReader.Create(new Bounded(entry.Open(), inflated), settings);
+            var root = true;
             while (reader.Read())
             {
-                if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "UnitTestResult" || reader.NamespaceURI != Trx) continue;
+                if (reader.NodeType != XmlNodeType.Element) continue;
+                if (root && withheld && reader.LocalName == "NotPublished") throw new InvalidDataException($"{entry.FullName} is a NotPublished marker");
+                root = false;
+                if (reader.LocalName != "UnitTestResult" || reader.NamespaceURI != Trx) continue;
                 var (name, outcome) = (reader.GetAttribute("testName") ?? "", reader.GetAttribute("outcome") ?? "");
                 if (name.Length > 0 && outcome is not ("" or "NotExecuted")) outcomes[name] = Worse(outcomes.GetValueOrDefault(name), outcome);
             }

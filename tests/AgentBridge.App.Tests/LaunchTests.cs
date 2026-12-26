@@ -403,6 +403,26 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 3", "a fresh suggestion past the name just taken");
     }
 
+    // A name this page sent is taken until the roster lists it; from then the roster alone says, so once that session ends the name is free.
+    [Fact]
+    public async Task A_sent_fleet_name_is_free_again_once_the_roster_has_listed_it_and_dropped_it()
+    {
+        ui.Post(() => { launch.FleetName = "SG Gone"; launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        ui.Post(() => launch.FleetName = "SG Gone");
+        await Wait.UntilAsync(() => launch.FleetNameError.Contains("already named SG Gone"), "the name sent is taken before the roster lists it");
+
+        // The box stays blank while the roster lists and drops the session: the roster's reads free the name, not the box's check.
+        ui.Post(() => launch.FleetName = "");
+        await RosterLists(("SG Gone", true));
+        await RosterLists();
+        ui.Post(() => launch.FleetName = "SG Gone");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
+        Assert.Equal("SG Gone", Sent().Last().GetProperty("fleetName").GetString());
+    }
+
     [Fact]
     public async Task An_edited_or_cleared_fleet_name_survives_redraws_and_blank_sends_none()
     {
@@ -1817,6 +1837,26 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     static TransferSource Laptop() => new(LaptopId, "Laptop", new byte[65],
         [new ResumableSession { Id = Brought, Agent = AgentKind.Claude, Launcher = "claude", Title = "Fix the flaky test" }]);
 
+    // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
+    [Fact]
+    public async Task A_machine_asked_over_a_short_channel_that_does_not_serve_offers_nothing_even_with_no_key()
+    {
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead]));
+        await using var ch = await LocalClient.ConnectAsync(remoteHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        Assert.Null(await Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
+    // One that serves but whose channel proved no key cannot be signed for: that is a failure to answer, never an empty offer.
+    [Fact]
+    public async Task A_serving_machine_asked_over_a_channel_that_proved_no_key_fails_rather_than_offering_nothing()
+    {
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead, TransferProtocol.ServeCapability]));
+        await using var ch = await LocalClient.ConnectAsync(remoteHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        await Assert.ThrowsAsync<IOException>(() => Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
     [Fact]
     public async Task A_session_from_a_third_machine_is_brought_to_another_with_a_command_signed_for_the_machine_it_is_on()
     {
@@ -1994,6 +2034,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         release.SetResult();
         await reading;
         Assert.Equal("", launch.FleetNameError);
+        Assert.Empty(main.FleetCards); // nor its cards (#7771 review): not the last account's machines or update status
     }
 
     [Fact]
