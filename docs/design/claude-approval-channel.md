@@ -44,7 +44,7 @@ relay or at the machine. That the asker over the pipe is that session's own hook
 
 - **B (the pipe op, this change; the hook client is C): `approval.wait`.** Request `{ "event": "<the hook's raw PermissionRequest event, JSON text, at most 16384 characters>" }`;
   reply `{ "verdict": "allow" | "deny" | "none", "reason"?: one word }`: **none means the hook shows Claude's own prompt at the machine, never an allow**. The host, not the
-  hook, derives the session, tool, input and request id (16 hex digits of SHA-256 over `session\ntool\ninput`, as `ClaudeApproval.RequestId`) and builds the text shown
+  hook, derives the session, tool, input and request id (16 hex digits of SHA-256 over `session\ntool\ninput`) and builds the text shown
   (after `ShownText.Reveal`: `tool: command` only for `Bash` or `PowerShell` whose other fields are at most a `description` and a `timeout`, each once; otherwise `tool: <raw input>`, so no field is hidden); the broker digests it. The caller check is `agent.hello`'s (#4287, #4302, #4303), reused, and the event's
   `session_id` must be that credential's session. `none` reasons: `bad-event`, `caller`, `busy`, `truncated` (at once), `timeout`. Off: the op is offered only if the host is
   handed it; nothing hands it and the setting does not exist. Still to close in C: the hook verifying the pipe server is the host.
@@ -74,6 +74,8 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   and `DOTNET_ENABLE_PROFILING` too, so the environment that starts the unchanged image cannot load code into its runtime.
   Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or write into the running host's memory,
   and code already inside the host (see the threat model below: a stated non-goal).
+  Built, second half (#9069): set up registers `PermissionRequest` (`claude permission`, timeout 120 s) only with the setting on, on Windows,
+  and not read-only, and a set up with it off removes it (set up again after changing it). The decision-file contract and its tests are deleted.
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".

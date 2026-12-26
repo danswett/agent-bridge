@@ -1245,6 +1245,25 @@ public sealed class StandaloneHooksTests : IDisposable
     }
 
     [Theory]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true}}", true)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true},\"delivery\":{\"readOnly\":true}}", false)]
+    [InlineData("{}", false)]
+    public async Task Claudes_PermissionRequest_is_registered_only_with_claudeApproval_on_and_removed_once_it_is_off(string config, bool on)
+    {
+        Write(Path.Combine(Profile, HostSettings.FileName), "{\"permissions\":{\"claudeApproval\":true}}");
+        await Setup.InstallAsync("claude", false, TextWriter.Null);
+        Write(Path.Combine(Profile, HostSettings.FileName), config);
+
+        await Setup.InstallAsync("claude", false, TextWriter.Null);
+
+        var held = Read(Registration("claude"))["hooks"]!["PermissionRequest"]?.AsArray().Single()!["hooks"]!.AsArray().Single()!;
+        Assert.Equal(on && OperatingSystem.IsWindows(), held is not null);
+        if (held is null) { return; }
+        Assert.EndsWith("' claude permission", (string)held["command"]!, StringComparison.Ordinal);
+        Assert.Equal(120, (int)held["timeout"]!);
+    }
+
+    [Theory]
     [InlineData("{broken")]
     [InlineData("{\"launch\":{\"agents\":false}}")]
     public async Task Broken_profile_settings_do_not_silently_select_a_different_CLI_or_write_hooks(string config)

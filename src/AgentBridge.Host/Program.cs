@@ -712,6 +712,7 @@ async Task<int> ServeAsync(HostHandover handover)
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
         { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
+    headless.HoldAttachedFirstPrompt = (launch, prompt, peer, refs) => inboxDelivery.Hold(launch, prompt, peer, refs);
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
         ? DateTimeOffset.UtcNow - at : null;
@@ -1149,7 +1150,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 laneComposition is null ? null : laneComposition.HoldForHeadless)
             : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
-        QueueAction = laneComposition is null ? null : laneComposition.Discard,
+        QueueAction = laneComposition is null ? null : laneComposition.ActOnQueue,
         // A session not yet kept (its keeper predates its transcript) falls back to the session's own history.
         HeadlessHistory = (id, before, limit) => Owned(id)
             && AgentBridge.Inbox.Keeper.KeeperTranscript.Read(Path.Combine(identity.Folder, "inbox", AgentBridge.Inbox.Keeper.KeeperTranscript.Folder), id, before, limit) is { Missing: not true } kept ? kept : null,

@@ -698,7 +698,7 @@ public sealed partial class StandaloneHooks(
             {
                 ("PreToolUse", "AskUserQuestion", "ask", 30), ("Notification", "", "notification", 30),
                 ("Stop", "", "stop", 30), ("SessionStart", "", "register", 15), ("UserPromptSubmit", "", "register", 15),
-            })
+            }.Concat(ClaudeApprovalOn() ? [("PermissionRequest", "", HookRunner.ClaudePermissionHook, (int)ClaudeApproval.HookTimeout.TotalSeconds)] : []))
             {
                 Add(hooks, name, new JsonObject { ["matcher"] = matcher, ["hooks"] = new JsonArray(new JsonObject
                 {
@@ -744,7 +744,11 @@ public sealed partial class StandaloneHooks(
 
     string ClaudeCommand(string name) => $"'{Hook.Replace("'", "'\\''")}' claude {name}";
 
-    bool OwnedClaudeCommand(string command) => new[] { "ask", "notification", "stop", "register" }
+    // #1003 C2: Claude's PermissionRequest is held for a person's answer only with permissions.claudeApproval on (Windows, where the hook proves the
+    // host); set up again after changing it. Off, the hook is not registered, and a set up removes one registered before.
+    bool ClaudeApprovalOn() => OperatingSystem.IsWindows() && HostSettings.Load(profile).Settings is { ClaudeApproval: true, ReadOnly: false };
+
+    bool OwnedClaudeCommand(string command) => new[] { "ask", "notification", "stop", "register", HookRunner.ClaudePermissionHook }
         .Any(n => string.Equals(command, ClaudeCommand(n), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
             || string.Equals(command, $"\"{Hook}\" claude {n}", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
 

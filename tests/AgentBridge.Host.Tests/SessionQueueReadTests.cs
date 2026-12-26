@@ -152,25 +152,29 @@ public sealed class SessionQueueReadTests
         f.CopilotSession(Id, 100); f.Processes.Run(AgentKind.Copilot, 100);
         await using var source = new SessionSource(f.Options(), f.Processes, f.Time);
         await source.RefreshAsync();
-        var asked = new List<(string, string)>();
+        var asked = new List<(string, string, string)>();
         var service = new SessionService(source, new MachineInfo("host", "Fixture", "windows", "test"))
-        { QueueAction = (id, request) => { asked.Add((id, request)); return new QueueActionResult(QueueActionOutcome.Done); } };
+        { QueueAction = (id, request, action) => { asked.Add((id, request, action)); return new QueueActionResult(QueueActionOutcome.Done); } };
         var message = Guid.NewGuid().ToString("D");
         var profile = Path.Combine(f.Root, "profile");
         var audit = new AgentAuditLog(profile, f.Time);
         Task<object?> Act(string action, string? reason, AgentAuditLog? log) => service.HandleAsync(new ReadChannel(), SessionQueueActions.Op,
             JsonSerializer.SerializeToElement(new { id = Id, request = message, action, reason }), null, log);
         await Assert.ThrowsAsync<ArgumentException>(() => Act("discard", " ", audit));
-        await Assert.ThrowsAsync<ArgumentException>(() => Act("promote", "later", audit));
+        await Assert.ThrowsAsync<ArgumentException>(() => Act("deliver", "now", audit));
         Assert.Equal(QueueActionOutcome.Refused, Assert.IsType<QueueActionResult>(await Act("discard", "stale", null)).Outcome);
         Assert.Empty(asked);
         Assert.Equal(QueueActionOutcome.Done, Assert.IsType<QueueActionResult>(await Act("discard", "stale", audit)).Outcome);
-        Assert.Equal((Id, message), Assert.Single(asked));
+        Assert.Equal((Id, message, "discard"), Assert.Single(asked));
         var rows = GateAuditProjection.Load(profile).Rows.Where(r => r.Action == SessionQueueActions.Op).ToArray();
         Assert.Equal(["attempted", "done"], rows.Select(r => r.Outcome));
         Assert.All(rows, r => Assert.Equal(("person:local", message, Id, "discard: stale"), (r.Principal, r.Request, r.Target, r.Reason)));
         var hello = Assert.IsType<HelloResult>(await service.HandleAsync(new ReadChannel(), Ops.Hello, default));
         Assert.Contains(SessionQueueActions.DiscardCapability, hello.Capabilities);
+        Assert.Contains(SessionQueueActions.PromoteCapability, hello.Capabilities);
+        Assert.Equal(QueueActionOutcome.Done, Assert.IsType<QueueActionResult>(await Act("promote", null, audit)).Outcome);
+        Assert.Equal((Id, message, "promote"), asked[^1]);
+        Assert.Equal("promote", GateAuditProjection.Load(profile).Rows.Last(r => r.Action == SessionQueueActions.Op).Reason);
     }
 
     sealed class CountingRecords : Dictionary<(string, string), DeliveryJournalRecord>,

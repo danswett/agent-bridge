@@ -23,6 +23,8 @@ public static class SessionQueueActions
     public const string Op = "session.queue.action";
     public const string Discard = "discard";
     public const string DiscardCapability = "sessions.queue.discard";
+    public const string Promote = "promote";
+    public const string PromoteCapability = "sessions.queue.promote";
 }
 
 public sealed record QueueActionRequest(string Id, string Request, string Action, string? Reason = null);
