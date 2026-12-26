@@ -954,7 +954,7 @@ completes again:
 
 `code` is `acp-prompt-failed`, `acp-prompt-stalled`, `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
 cleared by its next activity or its end; a prompt fault outranks it) or `claude-request-unshown` (#8493: a Claude turn waits on requests
-the adapter could not show as questions, cleared when none remain; both of the others outrank it); leaving it out clears the attention. The host takes it only from the keeper that named
+the adapter could not show as questions, cleared when none remain or the adapter goes down (`unknown`); its attention names the Claude agent and says to cancel the turn; both of the others outrank it); leaving it out clears the attention. The host takes it only from the keeper that named
 the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
 in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
 `{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,

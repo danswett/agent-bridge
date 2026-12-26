@@ -225,8 +225,8 @@ public sealed class KeeperServeTests
         { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
-    // #8493 S2b: requests of the open turn that could not be shown (the snapshot's Unshown, re-read on request-unopened, request-closed and the
-    // turn's end) raise claude-request-unshown while above zero, below a prompt fault and a silent turn in the one slot, and clear at zero.
+    // #8493 S2b: requests of the open turn that could not be shown (the snapshot's Unshown, re-read on request-unopened, request-closed, the
+    // turn's end and the adapter going down) raise claude-request-unshown while above zero, below a prompt fault and a silent turn in the one slot, and clear at zero.
     [Fact]
     public async Task Unshown_requests_are_raised_below_a_silent_turn_and_cleared_at_zero_or_the_turns_end()
     {
@@ -246,6 +246,22 @@ public sealed class KeeperServeTests
             new(11, "request-unopened:too-large", null, "t1", Guid.NewGuid(), null),
             new(12, "turn-end:end_turn", null, "t1", null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
         Assert.Equal(["claude-request-unshown", "acp-turn-silent", "claude-request-unshown", "acp-prompt-failed", "claude-request-unshown", null, "claude-request-unshown", null], raised);
+        Assert.Empty(counts);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // The adapter going down (unknown) zeroes the snapshot's Unshown, so it is re-read and the attention clears rather than outliving the stream.
+    [Fact]
+    public async Task An_adapter_going_down_re_reads_the_unshown_count_and_clears_it()
+    {
+        var counts = new Queue<int>([1, 0]);
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "request-unopened:too-large", null, "t1", Guid.NewGuid(), null),
+            new(2, "unknown", null, null, null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
+        Assert.Equal(["claude-request-unshown", null], raised);
         Assert.Empty(counts);
 
         static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)

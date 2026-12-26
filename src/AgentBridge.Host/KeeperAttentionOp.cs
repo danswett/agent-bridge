@@ -96,10 +96,10 @@ public sealed class KeeperAttentions(TimeProvider? time = null)
         Kind = AttentionKind.Error,
         Code = "keeper:" + code,
         Since = clock.GetUtcNow(),
-        Agent = AgentKind.Copilot,
+        Agent = code == RequestUnshown ? AgentKind.Claude : AgentKind.Copilot,
         Message = code == PromptFailed ? "Prompts to this session keep failing. They will be tried again."
             : code == TurnSilent ? "This session's turn has shown no activity for a while."
-            : code == RequestUnshown ? "This session is waiting on a request that can't be shown here; answer it at the machine or cancel the turn."
+            : code == RequestUnshown ? "This session is waiting on a request that can't be shown here; cancel the turn to go on."
             : "A prompt to this session has shown no progress.",
     };
 }
