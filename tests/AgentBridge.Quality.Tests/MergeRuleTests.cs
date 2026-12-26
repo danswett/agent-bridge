@@ -1784,6 +1784,41 @@ public partial class MergeRuleTests
             facts.Checks.Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal));
     }
 
+    // #9161: promoting a fast-ring run to full (#8337) re-runs the same workflow run, and the gate's name changes.
+    // Only a newer, green full gate on the head retires the fast-ring gate; a pending or red one, or none, leaves it standing.
+    [Theory]
+    [InlineData("FAILURE", "COMPLETED", "SUCCESS", "quality-gate success")]
+    [InlineData("CANCELLED", "COMPLETED", "SUCCESS", "quality-gate success")]
+    [InlineData("FAILURE", "IN_PROGRESS", null, "quality-gate (fast ring) failure, quality-gate pending")]
+    [InlineData("FAILURE", "COMPLETED", "FAILURE", "quality-gate (fast ring) failure, quality-gate failure")]
+    [InlineData("FAILURE", null, null, "quality-gate (fast ring) failure")]
+    public void A_green_full_gate_retires_the_fast_ring_gate_it_promoted(string fastRing, string? fullStatus, string? fullConclusion, string expected)
+    {
+        object[] jobs = fullStatus is null
+            ? [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing)]
+            : [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing), Job(401, "quality-gate", fullStatus, fullConclusion)];
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head,
+            extraSuites: [Suite("github-actions", Workflow(40, "CI"), "COMPLETED", fullConclusion ?? "FAILURE", jobs)]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(expected, string.Join(", ", facts.Checks.Where(c => c.Name.StartsWith("quality-gate", StringComparison.Ordinal)).Select(c => $"{c.Name} {c.State}")));
+    }
+
+    // #9161: a green full gate on another commit retires nothing: only the head's checks are read.
+    [Fact]
+    public void A_green_full_gate_on_another_head_does_not_retire_the_fast_ring_gate()
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, commitOid: Older,
+            extraSuites: [Suite("github-actions", Workflow(40, "CI"), "COMPLETED", "SUCCESS",
+                Job(400, "quality-gate (fast ring)", "COMPLETED", "FAILURE"), Job(401, "quality-gate", "COMPLETED", "SUCCESS"))]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.False(facts.FullyRead);
+        Assert.DoesNotContain(facts.Checks, c => c.Name == "quality-gate" && c.State == "success");
+    }
+
     // Dec 15 (#7337 and armed others held on failure): a newer CI run, cancelled, never hides an older run of the same
     // workflow that finished otherwise (here its green re-run); a newer run still going does, and with every run cancelled
     // the newest counts.
