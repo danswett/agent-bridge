@@ -88,6 +88,21 @@ public sealed class FleetAssignTests : IDisposable
             () => Op().Handle(new Chan(), Body(new { action = "release", session = "sess-9" }), person: true)).Message);
     }
 
+    // Quality P2 (#9672): a restarted Linux host re-estimates a live process's start within SessionProcess.StartSlack, as
+    // FleetActivations.Get allows (#8927); the same process keeps its activation, and a start outside the slack is another one.
+    [Theory]
+    [InlineData(400, true)]
+    [InlineData(1500, false)]
+    public void A_re_estimated_start_within_the_slack_is_the_same_activation(int offsetMs, bool same)
+    {
+        var saved = activations.Get("sess-2", new SessionProcess(200, Started));
+        running["sess-2"] = new(200, Started.AddMilliseconds(offsetMs));
+
+        var claim = () => Op().Handle(new Chan(), Body(new { action = "claim", session = "sess-2", assignment = Work }), person: true);
+
+        if (same) { claim(); Assert.Equal(FleetAssignments.Person, assignments.Read(saved)!.By); }
+        else { Assert.Contains("has no activation on this host", Assert.Throws<InvalidOperationException>(claim).Message); }
+    }
     [Fact]
     public void Another_session_a_restarted_process_or_a_bad_request_writes_nothing()
     {
