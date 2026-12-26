@@ -2465,6 +2465,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var copilotFamily = plan.Launcher.Kind == AgentKind.Copilot;
             if (accountSource is { Token: { } named } && !copilotFamily)
             { return Refused($"launch.agents.{plan.Launcher.Id}.account names token '{named}', but only Copilot and Agency take a token in this release; {plan.Launcher.Label} uses its own sign-in"); }
+            // Codex applies -c overrides in order and --oss/--local-provider outrank them, so extras switching the provider would bill
+            // another key despite the login (Copilot review on #10114).
+            if (accountSource is { Login: true } && plan.Launcher.Kind == AgentKind.Codex
+                && extras.Any(e => e.Contains("model_provider", StringComparison.OrdinalIgnoreCase) || e == "--oss" || e.StartsWith("--local-provider", StringComparison.Ordinal)))
+            { return Refused($"launch.agents.{plan.Launcher.Id}.extraArgs switch the model provider, which would bypass its `login` account source; remove them at the machine"); }
             LaunchAccount? copilotAccount = null;
             var copilotLogin = false;
             if (copilotFamily)
