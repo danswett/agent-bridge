@@ -67,6 +67,8 @@ sealed class AnswerFiles(AttachmentStore store)
 
     static AnswerResult Refused(string reason) => new(AnswerOutcome.Refused, reason);
 
+    public static Question? Whole(Question listed, Question? unbudgeted, string? digest) => listed;
+
     // Where the person's words go: a text question's answer, or a form's only text box.
     static Spot? Place(Question asked, AnswerRequest request)
     {

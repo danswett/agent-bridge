@@ -152,4 +152,96 @@ public sealed class AnswerFilesTests : IDisposable
         Assert.Empty(sent);
         Assert.Equal(1, store.Count);
     }
+
+    [Theory]
+    [InlineData("peer")]
+    [InlineData("session")]
+    [InlineData("question")]
+    public async Task A_resend_from_another_peer_session_or_question_is_refused_and_not_replayed(string other)
+    {
+        var request = Answer("Use this", Upload());
+        await Send(request, Asked());
+
+        var again = other switch
+        {
+            "peer" => await files.SendAsync("laptop", request, Asked(), r => { sent.Add(r); return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); }),
+            "session" => await Send(request with { Id = "s2" }, Asked()),
+            _ => await Send(request with { Question = "q2" }, Asked() with { Id = "q2" }),
+        };
+
+        Assert.Equal(AnswerOutcome.Refused, again.Outcome);
+        Assert.Single(sent);
+    }
+
+    [Fact]
+    public async Task A_queued_answer_uses_its_files_up_and_a_resend_replays_it()
+    {
+        var a = Upload();
+        var request = Answer("x", a);
+
+        Assert.Equal(AnswerOutcome.Queued, (await Send(request, Asked(), AnswerOutcome.Queued)).Outcome);
+        await Send(request, Asked());
+
+        Assert.Equal(0, store.Count);
+        Assert.Equal(sent[0].Text, sent[1].Text);
+        Assert.True(File.Exists(Named(sent[0].Text!)[0]));
+    }
+
+    [Fact]
+    public async Task Two_sends_of_one_request_at_once_type_the_same_words_and_neither_is_refused()
+    {
+        var request = Answer("Use this", Upload());
+        var gate = new TaskCompletionSource();
+        Task<AnswerResult> Slow() => files.SendAsync(Peer, request, Asked(), async r => { sent.Add(r); await gate.Task; return new AnswerResult(AnswerOutcome.Delivered); });
+
+        var (first, second) = (Slow(), Slow());
+        gate.SetResult();
+
+        Assert.All(await Task.WhenAll(first, second), r => Assert.Equal(AnswerOutcome.Delivered, r.Outcome));
+        Assert.Equal(2, sent.Count);
+        Assert.Equal(sent[0].Text, sent[1].Text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_answer_of_files_alone_names_them_where_the_words_would_go(bool form)
+    {
+        var a = Upload();
+        var asked = form ? Asked(QuestionKind.Form, Text("why") with { Required = true }) : Asked();
+
+        Assert.Equal(AnswerOutcome.Delivered, (await Send(Answer(form ? null : "", a), asked)).Outcome);
+
+        var typed = Assert.Single(sent);
+        var value = form ? typed.Fields!["why"].GetString()! : typed.Text!;
+        Assert.StartsWith(AnswerFiles.Line, value);
+        Assert.Single(Named(value));
+    }
+
+    [Fact]
+    public async Task Files_are_staged_under_a_folder_with_a_space_by_its_full_name()
+    {
+        var spaced = Path.Combine(staging, "with space");
+        using var spacedStore = new AttachmentStore(new AttachmentOptions { StagingRoot = spaced }, sweep: false);
+        var bytes = "# plan\n"u8.ToArray();
+        var id = Guid.NewGuid().ToString();
+        spacedStore.Start(Peer, new AttachmentStart { Attachment = id, Name = "n.txt", Size = bytes.Length, Sha256 = Attachments.Base64Url(SHA256.HashData(bytes)) });
+        spacedStore.Chunk(Peer, new AttachmentChunk { Attachment = id, Offset = 0, Data = Convert.ToBase64String(bytes) });
+
+        var result = await new AnswerFiles(spacedStore).SendAsync(Peer, Answer("x", id), Asked(), r => { sent.Add(r); return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); });
+
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.StartsWith(spaced, Named(Assert.Single(sent).Text!)[0], StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void A_cut_question_is_answered_as_the_whole_one_its_digest_names_and_another_digest_is_refused()
+    {
+        var whole = Asked(QuestionKind.Form, Text("why"));
+        var cut = whole with { Fields = [], Truncated = true };
+
+        Assert.Same(cut, AnswerFiles.Whole(cut, whole, null));
+        Assert.Equal(whole.Fields, AnswerFiles.Whole(cut, whole, QuestionProtocol.Digest(whole))!.Fields);
+        Assert.Null(AnswerFiles.Whole(cut, whole, new string('0', 64)));
+    }
 }
