@@ -772,12 +772,15 @@ Off by default. With `permissions.claudeApproval` on in [config.json](host-confi
 not on a read-only host), `agent-bridge-host hooks install claude` registers Claude's `PermissionRequest` hook;
 run setup again after changing the setting, and it removes the hook once the setting is off. The
 hook proves the pipe it reaches is this host, then waits on it (`approval.wait`) for up to 100 s,
-and the prompt is listed as the session's approval: Approve or Deny in the apps, and pushed as
-any question is. Nothing is typed into Claude: the hook prints the verdict.
+and the prompt is listed as the session's approval and pushed as any question is. The apps and Home
+Assistant offer Approve or Deny only when the message is drawn as written (no misleading reference,
+and a shape they draw as is); otherwise, as with `Bash: echo hi | cat`, it shows as answered at the
+machine. Nothing is typed into Claude: the hook prints the verdict.
 
 Only an answer from a person's device through the relay settles it. One on this machine's pipe,
-from Home Assistant or from an agent is refused, and the prompt keeps waiting. A command longer
-than 300 characters, or one that changed since it was listed, is answered at the machine. Approve
+from Home Assistant or from an agent is refused, and the prompt keeps waiting. A prompt whose
+shown message (`tool: command`, tool name and escapes included) is longer than 300 characters, or
+one that changed since it was listed, is answered at the machine. Approve
 on a prompt with escapes takes the #803 confirmation. No answer within the wait, or any failure,
 prints nothing, and Claude shows its own prompt at the machine: nothing is ever allowed by default,
 and nothing is remembered. Design: [claude-approval-channel.md](design/claude-approval-channel.md).
