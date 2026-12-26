@@ -372,7 +372,7 @@ final class BridgeStore {
         let address = relayAddress
         let name = deviceName
         relayTask = Task {
-            var delay = 1
+            var backoff = ReconnectBackoff()
             while !Task.isCancelled, token == generation {
                 do {
                     let identity: NoiseKeyPair
@@ -389,7 +389,7 @@ final class BridgeStore {
                     let events = try await connection.connect()
                     try Task.checkCancellation()
                     guard token == generation else { await connection.disconnect(); return }
-                    delay = 1
+                    backoff.reset()
                     remoteStatus = "Signed in as \(account.login)"
                     for try await event in events {
                         guard token == generation else { await connection.disconnect(); return }
@@ -409,8 +409,7 @@ final class BridgeStore {
                     hosts.filter { !$0.isLocal }.forEach { $0.stop() }
                     remoteStatus = BridgeShownError.reconnectingStatus(for: error)
                 }
-                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                delay = min(delay * 2, 30)
+                do { try await Task.sleep(for: backoff.next()) } catch { return }
             }
         }
     }

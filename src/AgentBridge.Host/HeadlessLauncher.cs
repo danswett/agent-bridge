@@ -851,22 +851,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         // #9368: given up on any outcome but a keeper still up (never exited, or a throw while it runs): that one resumes at the next host start.
                         refreshing[request] = 0;
                         var held = false;
+                        KeeperHold? open = null;
                         try
                         {
                             var (busy, suspended) = store.SuspendAll([(request, keeper)]);
                             if (busy is null && suspended.Count == 1)
                             {
                                 notIdle.TryRemove(request, out _);
-                                var resumed = false;
+                                bool? resumed = false;
                                 try { resumed = await EndRefreshedAsync(request, keeper, ct); }
                                 // A throw (a send or a wait cancelled, a failed resume) keeps the launch while its keeper is still up, so a
                                 // bulk resume never starts the session beside it; that one resumes at the next host start.
                                 catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
-                                held = !resumed;
-                                return resumed ? request : null;
+                                if (resumed is { } done) { held = !done; return done ? request : null; }
+                                // Held before the refresh lets go of it, so no bulk resume starts the session beside its open turn meanwhile.
+                                open = suspended[0];
+                                Holding([open]);
                             }
                         }
                         finally { if (!held) { refreshing.TryRemove(request, out _); } }
+                        // #9148: its keeper found a turn open; the session is given back as it was and counts as not between turns.
+                        if (open is not null) { GiveBack(store, [open]); }
                     }
                 }
                 finally { if (claimed) { Gate!.Release(session, claim); } }
@@ -879,11 +884,29 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             }
             return null;
 
-            // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's).
-            async Task<bool> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's). Null when a keeper
+            // that can be asked to end only between turns (#9148) answered that a turn is open: it is not ending. Asked or sent, the end is
+            // bounded by EndSend; unanswered or unreached, the keeper may be ending, so its exit is waited for as after keeper.end.
+            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
             {
+                async Task<KeeperEndAnswer?> AskAsync()
+                {
+                    using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    bound.CancelAfter(EndSend);
+                    try { return await Channels.EndIfBetweenAsync(request, bound.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
+                }
                 var release = Channels.ReleaseOf(request) ?? "unknown";
-                using (var bound = new CancellationTokenSource(EndSend)) { await Channels.EndAsync(request, bound.Token); }
+                if (!Channels.EndsBetween(request))
+                {
+                    using var bound = new CancellationTokenSource(EndSend);
+                    await Channels.EndAsync(request, bound.Token);
+                }
+                else if (await AskAsync() is { Answered: true, Ending: false } answer)
+                {
+                    log($"[keeper-release] launch {request:D}: its keeper found turn {answer.Turn ?? "?"} open; it is not refreshed now");
+                    return null;
+                }
                 if (Process(keeper) is { } process && alive is not null)
                 {
                     var until = clock() + RefreshExit;

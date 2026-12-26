@@ -1267,6 +1267,72 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, true, true), (Store()!.Launch(idle)!.Suspended, Store()!.Launch(busy)!.Registered, Store()!.Launch(current)!.Registered));
     }
 
+    // #9148: a refresh asks a keeper that said it can be asked to end only between turns, never sends it keeper.end. One that finds a turn
+    // open keeps its session as it was, held from any bulk resume while it is given back, and is tried again at a later refresh; one that
+    // answers ending is resumed alone as before.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_refresh_never_ends_a_keeper_that_finds_a_turn_open()
+    {
+        HeadlessLauncher headless = null!;
+        var watch = Guid.Empty;
+        bool? listed = null; // whether a bulk resume would take the session while it is given back
+        var exited = false;
+        headless = Open(alive: _ => { if (watch != Guid.Empty) { listed ??= headless.Suspended().Any(s => s.Key == watch); } return !exited; });
+        var (key, _, _) = await Named(headless);
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
+        Assert.NotNull(headless.Channels.Report(channel, ends, DateTimeOffset.UtcNow));
+        void Answer(bool ending, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(key, ending, turn))));
+        var resumed = new List<Guid>();
+        Task Resume(Guid k, CancellationToken _) { resumed.Add(k); return Task.CompletedTask; }
+        string[] asked = [AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Event];
+
+        var refresh = headless.RefreshAsync("1.0.1", Resume, CancellationToken.None);
+        await Until(() => channel.Sent.Count == 1);
+        watch = key;
+        Answer(false, "t4");
+        Assert.Null(await refresh);
+        Assert.False(listed);
+        watch = Guid.Empty;
+        exited = true; // the keeper answers ending next, and exits
+        Assert.Equal(asked, channel.Sent);
+        Assert.Empty(resumed);
+        Assert.True(Store()!.Launch(key)!.Registered);
+        Assert.True(headless.Channels.Live(key));
+
+        channel.Sent.Clear();
+        refresh = headless.RefreshAsync("1.0.1", Resume, CancellationToken.None);
+        await Until(() => channel.Sent.Count == 1);
+        Answer(true);
+        Assert.Equal(key, await refresh);
+        Assert.Equal(asked, channel.Sent);
+        Assert.Equal([key], resumed);
+    }
+
+    // #9801 review: a keeper that does not answer may be ending, so a refresh waits for its exit as after keeper.end and resumes it.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_refresh_waits_out_an_unanswered_keeper_as_after_keeper_end()
+    {
+        var up = true;
+        var headless = Open(alive: _ => up);
+        var (key, _, _) = await Named(headless);
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        Assert.NotNull(headless.Channels.Report(channel, System.Text.Json.JsonSerializer.SerializeToElement(
+            AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        var resumed = new List<Guid>();
+        Task Resume(Guid k, CancellationToken _) { resumed.Add(k); return Task.CompletedTask; }
+
+        var refresh = headless.RefreshAsync("1.0.1", Resume, CancellationToken.None);
+        await Until(() => channel.Sent.Count == 1);
+        up = false; // it ended before its answer was taken
+        channel.Closing.SetResult();
+        Assert.Equal(key, await refresh);
+        Assert.Equal([key], resumed);
+    }
+
     // A keeper never between turns past NeverIdleAfter is reported once and never ended (Eng, #8439: nothing ends an open turn until #8600).
     [Fact]
     public async Task A_keeper_never_between_turns_is_reported_once_and_never_ended()

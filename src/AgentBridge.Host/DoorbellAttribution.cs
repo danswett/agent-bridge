@@ -54,7 +54,7 @@ internal sealed class AttributedDoorbellComposer(IDoorbellComposer inner, Sessio
     {
         if (Doorbell.Parse(text) is not { } p) { return "Mailbox (first read)"; }
         var count = p.N == 1 ? "Mailbox (1 message)" : $"Mailbox ({p.N} messages)";
-        try { return senders is null || session is null ? count : Names(senders(session, p.First, p.Last)) ?? count; }
+        try { return senders is null || session is null || p.Last == 0 ? count : Names(senders(session, p.First, p.Last)) ?? count; }
         catch (Exception e) when (e is InvalidOperationException or ArgumentException or FormatException) { return count; }
     }
 

@@ -235,6 +235,13 @@ public sealed record LaunchRequest
     // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
     // while its person-set agents.headless.copilot is on.
     public bool? Headless { get; init; }
+    // #1008: with Allow all on Claude, the person's yes to its Bypass Permissions warning, signed by their device (TrustProtocol.Bypass).
+    // Only through the relay, from a device launch.remoteFolderTrustDevices lists: a bad one is refused there, and on any other path it confirms nothing.
+    [Strict(Strictness.Security)]
+    public SignedCommand? Bypass { get; init; }
+    // Set by the host only, once Bypass checks out: the device that gave it. In process only, so no client can claim it.
+    [JsonIgnore]
+    public string? BypassBy { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
@@ -340,6 +347,9 @@ public sealed record LaunchOptions
     public string? HeadlessPermissions { get; init; }
     // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
     public int? Version { get; init; }
+    // #9752: whether a launch may name a fleet name on this machine now (fleetNames.launchRule, read fresh; false when unreadable). Absent from
+    // older hosts, which means on.
+    public bool? FleetNames { get; init; }
 }
 
 // launch.options.changed: what launch.options answers changed; Version is the answer's version now.
