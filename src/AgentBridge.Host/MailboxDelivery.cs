@@ -273,12 +273,14 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal bool Authorized(string session)
     {
         var mail = journal.Mailbox(session);
+        var before = Current?.Invoke(session);
         // #6192: a committed ("read") page stays replayable, so its fence stays until the entry leaves that state or its payload is trimmed (a failed trim keeps it); the session lock waits out an in-flight replay, as Commit's does.
         lock (store.SessionLock(session)) { foreach (var e in mail.Where(e => e.State is not ("mailboxed" or "read") || store.Trimmed(e.Id))) { Forget(e.Id); } }
         var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: Known(e))).ToArray();
         var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
         if (revoked.Length == 0) { return Eligible(unread.Select(u => u.A)); }
-        try { store.Commit(session, revoked); } catch (Exception x) when (x is InvalidOperationException or IOException) { return false; }
+        // #10203 P1: a resume between judging and the drop drops nothing; the next round judges against the new incarnation.
+        try { lock (store.SessionLock(session)) { if (Current?.Invoke(session) != before) { return false; } store.Commit(session, revoked); } } catch (Exception x) when (x is InvalidOperationException or IOException) { return false; }
         // Judged once more without another drop: mail filed meanwhile has no judged authority, so it holds.
         var judged = unread.ToDictionary(u => u.Id, u => u.A);
         var rest = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToArray();

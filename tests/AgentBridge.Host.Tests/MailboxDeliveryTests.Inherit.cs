@@ -257,6 +257,21 @@ public sealed partial class MailboxDeliveryTests
         Assert.True(rig.Mail.Readable(item, () => false));
     }
 
+    // #10203 P1: `item` is judged revoked on B, then C resumes while `later` is judged; the drop is skipped, so C inherits both.
+    [Fact]
+    public void A_resume_between_judging_and_the_drop_drops_nothing()
+    {
+        var (b, c) = (new DoorbellTarget(S, 43, target.StartedAt + 1), new DoorbellTarget(S, 44, target.StartedAt + 2));
+        DoorbellTarget? now = target; var flip = Guid.Empty;
+        inherit = (e, _) => (() => true, () => { if (e.Id == flip) { now = c; return false; } return true; });
+        bound = _ => now;
+        var rig = Open(); var (item, later) = (Filed(rig), Filed(rig));
+        current = false; doors.Close(target); doors.Advertise(b); now = b;
+        flip = later.Request;
+        Assert.False(rig.Mail!.Authorized(S));
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+    }
+
     DeliveryQueueItem Filed(Rig rig, Func<bool>? isCurrent = null, Func<bool>? isRevoked = null)
     {
         var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
