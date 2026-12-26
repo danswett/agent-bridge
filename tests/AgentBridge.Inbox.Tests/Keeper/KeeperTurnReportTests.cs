@@ -161,6 +161,36 @@ public sealed class KeeperTurnReportTests
         Assert.Equal([null, 0, 2, 1, null], sent);
     }
 
+    // N6b (#8288 row 6, Eng m1040): the form the session has open rides keeper.turn as the §11.4 openQuestion, an optional additive field: its
+    // bridge question id, null when the keeper says none is open (Guid.Empty), and left out while unknown.
+    [Fact]
+    public void The_report_carries_the_open_question_null_when_none_and_leaves_it_out_while_unknown()
+    {
+        var (request, q) = (Guid.NewGuid(), Guid.NewGuid());
+        foreach (var turn in new[] { Open, null })
+        {
+            var open = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn, openQuestion: q));
+            Assert.Equal(q.ToString("D"), open.GetProperty("openQuestion").GetString());
+            var none = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn, openQuestion: Guid.Empty));
+            Assert.Equal(System.Text.Json.JsonValueKind.Null, none.GetProperty("openQuestion").ValueKind);
+            Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn)).TryGetProperty("openQuestion", out _));
+        }
+    }
+
+    [Fact]
+    public async Task A_change_in_the_open_question_alone_is_sent_with_the_question_read_for_the_decision()
+    {
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        Guid?[] asked = [null, Guid.Empty, Guid.Empty, a, a, b, Guid.Empty, null];
+        var (sent, pass) = (new List<Guid?>(), -1);
+        using var done = new CancellationTokenSource();
+        var channel = new object();
+        await KeeperTurnReport.RunAsync(() => null, () => null, () => null, () => 0, () => asked[pass],
+            () => { if (++pass == asked.Length - 1) { done.Cancel(); } return channel; },
+            (_, _, _, _, q, _) => { sent.Add(q); return Task.FromResult<string?>(null); }, () => T0, _ => { }, TimeSpan.Zero, done.Token);
+        Assert.Equal([null, Guid.Empty, a, b, Guid.Empty, null], sent);
+    }
+
     // #9148: a keeper that ends between turns on request says so in every report, open turn or not; one that does not leaves the field out.
     [Fact]
     public void The_report_says_the_keeper_ends_between_turns_only_when_it_does()

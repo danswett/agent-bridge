@@ -1421,6 +1421,7 @@ public sealed class CopilotAcpAdapterTests
         await negotiate;
         await adapter.SendAsync(Env("ask me"), default);
         await Prompted("ask me");
+        Assert.Null(adapter.OpenForm);
         AskForm();
         if (!forms)
         {
@@ -1431,6 +1432,8 @@ public sealed class CopilotAcpAdapterTests
         }
         var q = await Asked();
         Assert.Equal(CopilotAcpAdapter.FormQuestionId("sess_1", "toolu_9"), q);
+        // N6b (#8288 row 6): the form open is the session's open question (keeper.turn openQuestion) until it is answered.
+        Assert.Equal(q, adapter.OpenForm);
         var shown = adapter.Question(q)!;
         Assert.Equal(("Tea or coffee?", "form", 0), (shown.Title, shown.Kind, shown.Options.Count));
         Assert.Equal<string>(["drink"], shown.Fields!);
@@ -1447,6 +1450,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((9, "accept", "tea"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("action").GetString(),
             response.GetProperty("result").GetProperty("content").GetProperty("drink").GetString()));
         Assert.Null(adapter.Question(q));
+        Assert.Null(adapter.OpenForm);
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_9","status":"completed"}}}""");
         var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(x => x.Kind == "question-resolved").AsTask().WaitAsync(HangGuard);
         Assert.Equal((q, answer.Fields.OperationId), (resolved.QuestionId!.Value, resolved.OperationId!.Value));
