@@ -68,6 +68,8 @@ using AgentBridge.Transport;
 //                                               read known audit metadata, without changing the profile
 //   agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]
 //                                               print this session's unread mailbox page, then commit it
+//   agent-bridge-host inbox readiness [--profile <name>]
+//                                               say whether this host could turn messageDelivery.mailbox on
 //   agent-bridge-host sends list [--since <time>] [--json] [--profile <name>]
 //   agent-bridge-host doctor [--json]
 //                                               report agent.send audit records and per-outcome counts
@@ -137,6 +139,7 @@ if (command == "bundles")
 // Headless launch (L3c): the keeper the host spawns for a headless session; never run by a person.
 if (command == "keeper") { return await KeeperCommand.RunAsync(arguments, Identity.DefaultRoot, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "read") { return await InboxReadCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
+if (command == "inbox" && args.ElementAtOrDefault(1) == "readiness") { return await InboxReadinessCommand.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "wait") { return await InboxWaitCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
 if (command == "inbox" && arguments.ElementAtOrDefault(1) == "clear-ended")
 { return await InboxCommands.ClearEndedAsync(arguments, Identity.DefaultRoot, () => Refused("clear ended sessions' inbox rows"), Console.IsInputRedirected ? null : Console.In, Console.Out, Console.Error); }
@@ -272,6 +275,8 @@ var signInCopilot = settings.PhoneSignIn && OperatingSystem.IsWindows() && Launc
 // account serve signs in with. None until Trust's roster lands, so nobody is pinned.
 IPersonDeviceRoster personRoster = new NoPersonRoster();
 Func<string?> rosterAccount = () => null;
+// permissions.claudeApproval (#1003 C1, docs/design/claude-approval-channel.md): only a serving Windows host that takes answers holds Claude's prompts.
+var claudeApprovals = command == "serve" && settings.ClaudeApproval && !settings.ReadOnly && OperatingSystem.IsWindows() ? new ClaudeApprovalBroker() : null;
 var options = new SessionSourceOptions
 {
     // A migrated installation's agent homes, where its hooks were re-pointed, unless told otherwise.
@@ -286,6 +291,7 @@ var options = new SessionSourceOptions
         .OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase)],
     CopilotRemoteApproval = settings.RemoteApproval,
     EscapedApproval = settings.EscapedApproval,
+    ClaudeApprovals = claudeApprovals is null ? null : claudeApprovals.Held,
     PhoneSignIn = PhoneSignInSetup.Agents(settings, signInCopilot is not null),
     PhoneSignInPinned = () => PersonDevices.Any(personRoster, rosterAccount()),
     Log = command == "serve" ? Log : null,
@@ -632,6 +638,8 @@ async Task<int> ServeAsync(HostHandover handover)
     source.DisplayTitle = sessionTitles.Get;
     var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
     attempts.Changed += source.AnswerAttemptsChanged;
+    // A prompt held or let go is listed again at once, as an answer attempt is.
+    if (claudeApprovals is not null) { claudeApprovals.Changed = _ => source.AnswerAttemptsChanged(); }
     // L5 activation (session-adoption.md §4 and §9): each session's input owner is read from the account's inbox store, and every console
     // typist goes through one fence, so nothing typed or read acts on an inbox-owned session. A session is inbox-owned only once keeper.session
     // persists it (agents.headless.copilot on); until then no store exists and nothing changes.
@@ -696,7 +704,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 return keeper.Process;
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
-        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; })
+        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
+        gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
@@ -852,6 +861,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
     source.PendingCopilotLaunches = launcher.PendingCopilotLaunches;
+    source.PendingClaudeLaunches = launcher.PendingClaudeLaunches;
     // #8665: a headless keeper's `copilot --acp` runtime is its named session's process (a resume takes no lock to find it by).
     source.HeadlessSessions = headless.SessionsOf;
     // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
@@ -900,6 +910,8 @@ async Task<int> ServeAsync(HostHandover handover)
         typist.LaunchHeld = launcher.HeldForReply; typist.Stopping = stop.Token;
         // #6401: an interrupted paste's proof outlives a restart, so the lane can still take the host's own words back out.
         if (OperatingSystem.IsWindows()) { typist.Residues = new PasteResidueStore(folder, Log); }
+        // #8623: so does a stopped handoff's occupied mark, so a restarted host still refuses to type on the end of its words.
+        if (FragmentMarkStore.Open(folder, Log) is { } marks) { typist.UseMarks(marks); }
     }
     var ownerReplies = laneComposition is null ? null : new OwnerReplyQueue(laneComposition, source, replies,
         Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => identity.Account?.AccountId,
@@ -1150,9 +1162,11 @@ async Task<int> ServeAsync(HostHandover handover)
         Paused = new PausedSessions(identity.Folder, source, Log),
         // Said in hello so a phone shows the machine read-only and why.
         ReadOnly = OfferedReadOnly,
+        ReadOnlyNow = ServeReadOnly,
         G5 = g5,
         TrustAnswers = trustAnswers,
         EscapedApprovals = escapedApprovals,
+        ClaudeApprovals = claudeApprovals,
         ReplyClear = replyClear,
         Updates = updates,
         Restore = () => restore.Notice,
@@ -1543,6 +1557,7 @@ async Task<int> ServeAsync(HostHandover handover)
         SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit),
         Assign = new AgentBridge.Host.Fleet.FleetAssign(agentCredentials, fleetActivations, fleetAssignments, replyMarkers.Incarnation, agentAudit, source.ProcessOf) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
+        approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers,
             // Headless launch (L1a-2b): admitted while agents.headless.copilot is on; the registration is composed with the launch path (L3).
@@ -1902,6 +1917,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         HooksNotSetUp = hooksNotSetUp,
         Config = settings.Launch,
         CurrentWorkspaces = serveFolder is null ? null : new LiveWorkspaces(serveFolder, settings.Launch.Workspaces).Read,
+        ConfigFolder = serveFolder,
         // The fleet route's hourly and live caps, read fresh for each launch from the owner's config.json (#2770).
         FleetAdmission = () => serveFolder is null ? null : LimitRaise.Admission(serveFolder, DateTimeOffset.UtcNow, audit),
         // messageDelivery.mailbox, read fresh for each launch (#5942).
@@ -2067,10 +2083,13 @@ static string OsName() =>
     Log($"approving Copilot permission prompts from other devices is {(settings.RemoteApproval ? "on" : "off")} (permissions.remoteApproval)");
     var attachments = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, Log, blobs: blobs);
     inbox.Attachments = attachments;
+    var answers = new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion(),
+        // Headless ask_user Q3: an inbox-owned session's form is answered as an inbox Answer to its keeper, never typed.
+        InputOwnership = owners, InboxAnswer = inbox.AnswerAsync, InboxAnswered = inbox.Answered }, Log);
+    // #9757: Ask launches headless only while this answerer approves permission prompts (permissions.remoteApproval on).
+    headless.ApprovesPermissions = () => answers.ApprovesPermissions;
     return (
-        new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion(),
-            // Headless ask_user Q3: an inbox-owned session's form is answered as an inbox Answer to its keeper, never typed.
-            InputOwnership = owners, InboxAnswer = inbox.AnswerAsync, InboxAnswered = inbox.Answered }, Log),
+        answers,
         new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync }, Log, attachments),
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,
