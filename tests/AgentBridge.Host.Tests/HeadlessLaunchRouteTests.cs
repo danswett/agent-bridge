@@ -353,8 +353,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // Quality P1 on #7183: every headless path (launch, resume after an update, convert to headless) starts under copilot's configured
-    // launch.agents.copilot.account, as a console launch does, never silently under the user-level COPILOT_GITHUB_TOKEN.
+    // Quality P1 on #7183: every headless path starts under copilot's configured account, never the user-level COPILOT_GITHUB_TOKEN.
     sealed class AgentAccounts : ILaunchAccount
     {
         public readonly List<string> Asked = [];
@@ -394,12 +393,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var taken = new Taken();
         var accounts = new AgentAccounts();
         var result = await Launcher(CopilotAccount(source), headless: taken, account: accounts).LaunchAsync(Request(), "phone");
-        if (source == "unlisted")
-        {
-            Assert.Contains("not a token listed for copilot", result.Reason);
-            Assert.Equal((LaunchOutcome.Refused, 0, 0), (result.Outcome, taken.Seen.Count, accounts.Asked.Count));
-            return;
-        }
+        if (source == "unlisted") { Assert.Contains("not a token listed for copilot", result.Reason); Assert.Equal((LaunchOutcome.Refused, 0, 0), (result.Outcome, taken.Seen.Count, accounts.Asked.Count)); return; }
         AssertLogin(Assert.Single(taken.Seen).Environment, accounts);
         Assert.Empty(starter.Specs);
     }
@@ -413,18 +407,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var accounts = new AgentAccounts();
         Launcher(CopilotAccount(source), headless: resuming, account: accounts).ResumeSuspended(CancellationToken.None);
         Assert.True(SpinWait.SpinUntil(() => { lock (resuming.Resumed) lock (resuming.GivenUp) { return resuming.Resumed.Count + resuming.GivenUp.Count > 0; } }, TimeSpan.FromSeconds(10)));
-        if (source == "unlisted")
-        {
-            Assert.Contains("not a token listed for copilot", Assert.Single(resuming.GivenUp));
-            Assert.Equal((0, 0), (resuming.Resumed.Count, accounts.Asked.Count));
-            return;
-        }
+        if (source == "unlisted") { Assert.Contains("not a token listed for copilot", Assert.Single(resuming.GivenUp)); Assert.Equal((0, 0), (resuming.Resumed.Count, accounts.Asked.Count)); return; }
         AssertLogin(Assert.Single(resuming.Resumed).Environment, accounts);
     }
 
-    // Q16 P1 on #10114: a launch section refused for any problem loses its account choice, so a suspended or refreshed resume
-    // is refused too, never resumed under the user-level token. A repeated account, agent or agents member is such a problem
-    // (Q16 FULL re-read of #10114): a later null or empty one must not hide the account the first one chose.
+    // Q16 P1 on #10114: a refused launch section (a repeated account, agent or agents member included) loses its account choice,
+    // so a suspended or refreshed resume is refused too, never resumed under the user-level token.
     public static TheoryData<string, bool> RefusedSections => new()
     {
         { """{ "tokens": [{ "name": "bad/name", "agent": "copilot" }], "agents": { "copilot": { "account": { "source": "login" } } } }""", false },
@@ -445,10 +433,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var resuming = new ResumingSuspended(suspended);
         var accounts = new AgentAccounts();
         var launcher = Launcher(config, headless: resuming, account: accounts);
-
         if (refreshed) { await launcher.ResumeRefreshedAsync(suspended.Key, CancellationToken.None); }
         else { launcher.ResumeSuspended(CancellationToken.None); }
-
         Assert.True(SpinWait.SpinUntil(() => { lock (resuming.Resumed) lock (resuming.GivenUp) { return resuming.Resumed.Count + resuming.GivenUp.Count > 0; } }, TimeSpan.FromSeconds(10)));
         Assert.Contains("launch settings", Assert.Single(resuming.GivenUp));
         Assert.Equal((0, 0), (resuming.Resumed.Count, accounts.Asked.Count));
@@ -469,18 +455,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var accounts = new AgentAccounts();
         var exits = 0;
         var result = await Launcher(CopilotAccount(kind), headless: converting, headlessOn: () => true, account: accounts)
-            .ToHeadlessAsync(Typed, allowAll: true, (key, adopt) =>
-            {
-                exits++;
-                f.Processes.Exit(AgentKind.Copilot, 7200);
-                return Task.FromResult(new HeadlessExit(true, adopt()));
-            }, CancellationToken.None);
-        if (kind == "unlisted")
-        {
-            Assert.Contains("not a token listed for copilot", result);
-            Assert.Equal((0, 0), (exits, converting.Resumed.Count));
-            return;
-        }
+            .ToHeadlessAsync(Typed, allowAll: true, (key, adopt) => { exits++; f.Processes.Exit(AgentKind.Copilot, 7200); return Task.FromResult(new HeadlessExit(true, adopt())); }, CancellationToken.None);
+        if (kind == "unlisted") { Assert.Contains("not a token listed for copilot", result); Assert.Equal((0, 0), (exits, converting.Resumed.Count)); return; }
         Assert.Null(result);
         AssertLogin(Assert.Single(converting.Resumed).Start.Environment, accounts);
     }

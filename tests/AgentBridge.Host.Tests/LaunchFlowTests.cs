@@ -409,6 +409,21 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal(explicitLogin && agent == "codex", args.Contains("-c model_provider=openai", StringComparison.Ordinal));
     }
 
+    // Q23 on #10114: Claude reads settings.json env and apiKeyHelper ahead of its stored login, so a login launch refuses them.
+    [Theory]
+    [InlineData("""{"env":{"ANTHROPIC_API_KEY":"x"}}""")]
+    [InlineData("""{"apiKeyHelper":"x"}""")]
+    [InlineData("{not json")]
+    public async Task A_Claude_login_source_refuses_settings_that_bill_ahead_of_it(string settings)
+    {
+        Directory.CreateDirectory(f.ClaudeHome);
+        File.WriteAllText(Path.Combine(f.ClaudeHome, "settings.json"), settings);
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var result = await Launcher(WithAccount("claude", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("claude") with { Prompt = "go" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(starter.Specs);
+    }
+
     // Copilot review on #10114: -c overrides apply in order and --oss outranks them, so a provider switch in extraArgs is refused.
     [Theory]
     [InlineData("-c|model_provider=team")]

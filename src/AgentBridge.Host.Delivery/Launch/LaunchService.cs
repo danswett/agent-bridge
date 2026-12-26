@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Diagnostics;
@@ -2025,7 +2026,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var holding = await ResumingHoldAsync(s.Session, ct);
         using var hold = holding.Hold;
         if (holding.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
-        // A headless session is always Copilot's (HeadlessAsync), so it resumes under copilot's configured account, as it launched.
         var (account, login) = await CheckAgentAccount(s.Key, "copilot", ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
@@ -2440,10 +2440,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
-    // The account a Copilot-family process starts under, for a console launch and every headless path alike (launch, resume, conversion):
-    // launch.agents.<agent>.account when set, else COPILOT_GITHUB_TOKEN checked against launch.copilotAccount. One resolver, so a configured
-    // account is never silently replaced by the user-level token on one path (Quality P1 on #7183). Login is true for a `login` source.
-    // A refused launch section lost its account choice, so every path refuses rather than fall back to the user-level token (Q16 on #10114).
+    // The account every Copilot-family path starts under: launch.agents.<agent>.account, else COPILOT_GITHUB_TOKEN checked against
+    // launch.copilotAccount (P1 on #7183). An unread launch section refuses rather than fall back to the user-level token (Q16 on #10114).
     async Task<(LaunchAccount Account, bool Login)> CheckAgentAccount(Guid key, string agent, CancellationToken ct) => Config.Unread
         ? (LaunchAccount.Refuse("this host's launch settings could not be read, so the account they choose is unknown; no Copilot session was started"), false)
         : Config.Agent(agent).Account switch
@@ -2453,31 +2451,35 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         _ => (await CheckAccount(key, ct), false),
     };
 
-    // The child's account variables: the checked token, or nothing so one the host inherited never overrides the agent's stored login. A
-    // `login` source (Eng condition c) also clears every other override Copilot reads first, in the child only.
+    // The child's token, or none so an inherited one never overrides the stored login; `login` also clears GH_TOKEN and GITHUB_TOKEN.
     static void ApplyAccount(IDictionary<string, string?> environment, LaunchAccount account, bool login)
-    {
-        environment[CopilotLaunchAccount.Variable] = account.Token;
-        if (login) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
-    }
+    { environment[CopilotLaunchAccount.Variable] = account.Token; if (login) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; } }
 
-    // An explicit `login` source on Claude or Codex: clear, in the child only, what each reads ahead of its stored login, so an
-    // inherited API key or provider switch never bills instead (docs/design/agent-accounts.md). Absent, nothing is cleared.
+    // A `login` source on Claude or Codex clears, in the child only, what each reads ahead of its stored login (agent-accounts.md).
     static void ClearLoginOverrides(IDictionary<string, string?> environment, AgentKind kind)
+    { foreach (var name in kind == AgentKind.Claude ? ClaudeLoginOverrides : kind == AgentKind.Codex ? CodexLoginOverrides : []) { environment[name] = null; } }
+
+    static readonly string[] CodexLoginOverrides = ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_AUDIENCE", "OPENAI_SPIFFE_ID"];
+    static readonly string[] ClaudeLoginOverrides = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
+
+    // settings.json env or apiKeyHelper would bill ahead of a Claude `login` source (Q23 on #10114); managed settings are out of scope.
+    string? ClaudeSettingsOverride(string directory)
     {
-        string[] names = kind switch
+        foreach (var file in new[] { Path.Combine(options.ClaudeHome, "settings.json"), Path.Combine(directory, ".claude", "settings.json"),
+            Path.Combine(directory, ".claude", "settings.local.json") }.Where(File.Exists))
         {
-            AgentKind.Claude => ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
-            AgentKind.Codex => ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
-                "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_AUDIENCE", "OPENAI_SPIFFE_ID"],
-            _ => [],
-        };
-        foreach (var name in names) { environment[name] = null; }
+            string? found;
+            try { using var doc = JsonDocument.Parse(File.ReadAllText(file), new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }); var root = doc.RootElement;
+                found = root.ValueKind != JsonValueKind.Object ? "cannot be read" : root.TryGetProperty("apiKeyHelper", out _) ? "sets apiKeyHelper"
+                    : root.TryGetProperty("env", out var env) && env.ValueKind == JsonValueKind.Object && env.EnumerateObject().Select(p => p.Name)
+                        .FirstOrDefault(n => ClaudeLoginOverrides.Contains(n, StringComparer.OrdinalIgnoreCase)) is { } name ? $"sets {name}" : null; }
+            catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { found = "cannot be read"; }
+            if (found is not null) { return $"{file} {found}, which would bill ahead of the `login` account source; remove it at the machine"; }
+        }
+        return null;
     }
 
-    // launch.agents.<agent>.account names a token (docs/design/agent-accounts.md): it must be listed in launch.tokens for copilot
-    // or agency (both run the Copilot CLI). Reading and checking its value from the credential store lands next (#7720); until then a
-    // listed name refuses too, so a configured token is never silently replaced by the user-level one.
+    // A named token must be listed for copilot or agency; reading it from the credential store lands next (#7720), so it refuses until then.
     Task<LaunchAccount> CheckNamedToken(string agent, string name) =>
         Task.FromResult(Config.Tokens.FirstOrDefault(t => t.Name == name) is not { Agent: "copilot" or "agency" }
             ? LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{name}', which is not a token listed for copilot or agency in launch.tokens; no Copilot session was started")
@@ -2697,18 +2699,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
             // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
             var accountSource = Config.Agent(plan.Launcher.Id).Account;
-            // Agency wraps the Copilot CLI, so it takes the same account sources as copilot (owner, Dec 13 13:42). Claude and Codex
-            // stay login-only until an owner call on API-key billing (Eng ruling Q3).
             var copilotFamily = plan.Launcher.Kind == AgentKind.Copilot;
             if (accountSource is { Token: { } named } && !copilotFamily)
             { return Refused($"launch.agents.{plan.Launcher.Id}.account names token '{named}', but only Copilot and Agency take a token in this release; {plan.Launcher.Label} uses its own sign-in"); }
-            // Codex applies -c overrides in order and --oss/--local-provider outrank them, so extras switching the provider would bill
-            // another key despite the login (Copilot review on #10114).
+            // Extras that switch the Codex provider would bill another key despite the login (Copilot review on #10114).
             if (accountSource is { Login: true } && plan.Launcher.Kind == AgentKind.Codex
                 && extras.Any(e => e.Contains("model_provider", StringComparison.OrdinalIgnoreCase) || e == "--oss" || e.StartsWith("--local-provider", StringComparison.Ordinal)))
             { return Refused($"launch.agents.{plan.Launcher.Id}.extraArgs switch the model provider, which would bypass its `login` account source; remove them at the machine"); }
-            LaunchAccount? copilotAccount = null;
-            var copilotLogin = false;
+            if (accountSource is { Login: true } && plan.Launcher.Kind == AgentKind.Claude && ClaudeSettingsOverride(plan.Directory) is { } settingsWhy) { return Refused(settingsWhy); }
+            LaunchAccount? copilotAccount = null; var copilotLogin = false;
             if (copilotFamily)
             {
                 (copilotAccount, copilotLogin) = await CheckAgentAccount(key, plan.Launcher.Id, ct);
@@ -2829,16 +2828,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;
-            // GH_TOKEN and GITHUB_TOKEN are left alone unless the source is `login`: the CLI prefers COPILOT_GITHUB_TOKEN, and the
-            // session's own gh work needs them.
+            // GH_TOKEN and GITHUB_TOKEN stay unless the source is `login`: the session's own gh work needs them.
             if (copilotAccount is not null) { ApplyAccount(environment, copilotAccount, copilotLogin); }
-            else if (accountSource is { Login: true })
-            {
-                ClearLoginOverrides(environment, plan.Launcher.Kind);
-                // A configured provider's env_key bills ahead of the stored login; the command-line layer outranks config and profiles,
-                // and the built-in openai provider keeps its own authentication (Q16 on #10114).
-                if (plan.Launcher.Kind == AgentKind.Codex) { args = ["-c", "model_provider=openai", .. args]; }
-            }
+            else if (accountSource is { Login: true }) { ClearLoginOverrides(environment, plan.Launcher.Kind); }
+            // A configured provider's env_key would bill ahead of the login; -c outranks config and profiles (Q16 on #10114).
+            if (copilotAccount is null && accountSource is { Login: true } && plan.Launcher.Kind == AgentKind.Codex) { args = ["-c", "model_provider=openai", .. args]; }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {

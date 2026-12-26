@@ -34,6 +34,17 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal((HostSettings.Default, (string?)null), HostSettings.Load(Path.Combine(folder, "missing")));
     }
 
+    // JsonElement reads a duplicate key last-wins, so an empty second launch section dropped the account.
+    [Fact]
+    public void A_second_root_launch_section_turns_launching_off()
+    {
+        var (settings, _) = With("""{"launch":{"enabled":true,"account":"x"},"launch":{"enabled":true}}""");
+
+        Assert.False(settings.Launch.Enabled);
+        Assert.True(settings.Launch.Unread);
+        Assert.Contains(settings.LaunchProblems, p => p.Contains("launch twice"));
+    }
+
     [Fact]
     public void Remote_approval_is_on_without_a_file_or_a_setting_and_off_only_when_set_false()
     {
