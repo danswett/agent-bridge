@@ -26,13 +26,19 @@ static partial class SelfTest
             var send = view is null ? null : ById<Button>(view, "SendReply");
             foreach (var index in new[] { 1, 0 })
             {
+                // As a person does it: chosen on the Settings page, then seen back on the session (a hidden
+                // page listens to nothing, #7700).
+                window.ShowPage("settings");
                 choices.SelectedIndex = index;
+                await Until(() => settings.ReplyReturnIndex == index, TimeSpan.FromSeconds(5));
+                view = id is null ? null : await Choose(window, main, id, "SendReply");
+                send = view is null ? null : ById<Button>(view, "SendReply");
                 var expected = index == 1 ? "Send (Enter)" : "Send (Ctrl+Enter)";
                 check(await Until(() => settings.ReplyReturnIndex == index && send is not null
                     && ToolTipService.GetToolTip(send) as string == expected
                     && AutomationProperties.GetHelpText(send) == expected
                     && AutomationProperties.GetName(send) == "Send", TimeSpan.FromSeconds(5)),
-                    $"updates the existing reply button to {expected} immediately, keeping its name Send");
+                    $"updates the reply button to {expected} when the session shows again, keeping its name Send");
             }
         }
         finally

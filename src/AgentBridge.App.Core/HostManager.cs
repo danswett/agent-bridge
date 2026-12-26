@@ -78,6 +78,7 @@ public sealed class SystemProcesses : IProcesses
     {
         var start = new ProcessStartInfo(path) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(path)! };
         foreach (var a in arguments) { start.ArgumentList.Add(a); }
+        AgentBridge.Local.HostEnvironment.Scrub(start.Environment);
         var p = Process.Start(start) ?? throw new InvalidOperationException($"{path} did not start");
         started[p.Id] = p;
         return p.Id;

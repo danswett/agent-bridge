@@ -31,7 +31,7 @@ public sealed partial class DeliveryJournal
 
     internal DeliveryJournalRecord[] PendingRecords()
     {
-        lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted" && !Migrated(record.Header.Id))
+        lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted" or "promoted" && !Migrated(record.Header.Id))
             .OrderBy(record => laneOrder[(record.Session, record.Header.Id)]).ToArray(); }
     }
 
@@ -54,8 +54,8 @@ public sealed partial class DeliveryJournal
         latest[id] = record;
         laneOrder[id] = ++position;
         if (record.State == "enqueued") { firstEnqueue.TryAdd(id, record); }
-        else if (record.State != "demoted") { firstEnqueue.Remove(id); }
-        if (record.State is "enqueued" or "demoted")
+        else if (record.State is not ("demoted" or "promoted")) { firstEnqueue.Remove(id); }
+        if (record.State is "enqueued" or "demoted" or "promoted")
         {
             if (pending is null) { pendingBySession[record.Session] = pending = []; }
             pending.Add(position, record);
@@ -68,7 +68,7 @@ public sealed partial class DeliveryJournal
         lock (gate)
         {
             unavailablePayloads.Add(id);
-            if (Find(id) is { State: "enqueued" or "demoted" } record)
+            if (Find(id) is { State: "enqueued" or "demoted" or "promoted" } record)
             { unverified.Add((record.Session, record.Header.Id)); }
         }
     }
@@ -99,7 +99,7 @@ public sealed partial class DeliveryJournal
         var words = DeliveryEnvelope.NormalizeBody(body);
         if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) ||
             (handoffs.ContainsKey(key) || handoffHistory.Contains(key)) && !keysMarked.ContainsKey(key) || droppedHistory.Contains(key) ||
-            Migrated(key.Item2) || !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
+            Migrated(key.Item2) || !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted" or "promoted") ||
             unverified.Contains(key) && record.Header.N == 0 ||
             record.Capability is not null || record.PriorityReason is not null ||
             record.PriorityPrevious is not null || record.PriorityBinding is not null ||
