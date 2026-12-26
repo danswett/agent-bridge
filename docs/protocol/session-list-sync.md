@@ -3,10 +3,10 @@
 What every client (PWA, Windows, Apple) must do so a person's session order, pins and groups
 match on all their devices, and a role's successor session takes its predecessor's place.
 This page is the hand-off contract; it points at the normative specs rather than restating
-them. The PWA (`pwa/js/order-roam*.js`, `session-order.js`) is the reference implementation;
-Windows `SessionOrder.cs` keeps the local order that roaming builds on. Still in review, not in
-this tree: PWA role continuity `pwa/js/role-seats.js` (#8188) and Windows roaming
-`OrderRoaming.cs` (#8200 and the PRs stacked on it).
+them. The PWA (`pwa/js/order-roam*.js`, `session-order.js`, and `role-seats.js` for role
+continuity) is the reference implementation; Windows `SessionOrder.cs` keeps the local order
+that roaming builds on. Still in review, not in this tree: Windows roaming `OrderRoaming.cs`
+(#8200 and the PRs stacked on it).
 
 **Change control.** The #759 owner owns this protocol. A client lane does not change a record
 kind, id, field, limit or merge rule on its own: propose the change on #759 first, and it
@@ -61,14 +61,19 @@ The plaintext is order-records.md §3 canonical JSON `{v:1,d,h,r,m,g,x}`:
 A successor session with the same role ID takes its predecessor's place, pin and group.
 
 - **Key.** A role's row key uses the reserved host string `role`: the key is
-  `"role\n<roleId>"`, which on the wire is `<index of "role" in h>\n<roleId>`. This is a
-  plain v1 row; no schema change. (`r:<roleId>` is a proposed v2 key that v1 readers refuse;
-  do not write it.)
+  `"role\n<account>/<roleId>"`, which on the wire is `<index of "role" in h>\n<account>/<roleId>`
+  (design [session-order-roaming.md](../design/session-order-roaming.md) Phase 1;
+  `roleKey` in `role-seats.js`). `<account>` is the account the seat-read answered for. A role
+  ID is the same in every account, so the account part keeps one account from inheriting
+  another account's row, pin and group. This is a plain v1 row; no schema change.
+  (`r:<roleId>` is a proposed v2 key that v1 readers refuse; do not write it.) Windows
+  `RoleSeats.RoleKey` still writes `role\n<roleId>` with no account; #10307 brings it in line.
 - **Holders.** Read them from the relay's `seat-read` (capability `roleSeatsV1`): send
   `{t:'seat-read', id}`; the `seat-result` reply has `seats[]` with `roleId`, `roleClass`,
   `state`, `holderEpoch` and `binding {state, holderSessionId, activationId, expiresAt}`
   ([roster-seats-phase1.md](../design/roster-seats-phase1.md)). Ignore a binding that is not
-  `active`, a holder that is not a valid UUID, and a session said to hold two roles.
+  `active`, a holder that is not a valid UUID, a session said to hold two roles, and a role
+  said to be held by two sessions (each such session keeps its own row).
 - **Adoption.** The first time a session is seen holding a role: if the role has no row yet,
   the session's own row (place, pin, group) becomes the role's row; either way the session's
   own row is then tombstoned (written to `x`, never just deleted locally, so an older copy from
@@ -113,6 +118,6 @@ across a reconnect or reload, and is drawn as one batch.
   form, limits, refusals) and [`vectors/account-key.json`](vectors/account-key.json). Every
   client must pass both.
 - Reference tests: PWA `order-roam-seal`, `record-seal`, `marker-record`, `account-keyring`
-  and `session-order`. Pending with their PRs: PWA `role-seats` (#8188) and Windows
-  `OrderRoamingTests` (#8200).
+  and `session-order`; `role-order` and `order-roam` exercise `role-seats.js`. Pending with
+  their PRs: the PWA `role-seats` unit test (#8188) and Windows `OrderRoamingTests` (#8200).
 - A new client adds a test that A-to-B account switching uploads nothing of A's under B.
