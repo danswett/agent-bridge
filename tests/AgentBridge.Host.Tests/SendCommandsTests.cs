@@ -119,6 +119,48 @@ public sealed class SendCommandsTests
         Assert.Equal(printed ? line + Environment.NewLine : "", error.ToString());
     }
 
+    // #9085 S3f: a caller whose own session refuses typed input never sees an [ab:inbox] line typed, so after its result (and
+    // any unread line) stderr names the `inbox wait` to run; stdout and the exit are those of a normal caller, byte for byte.
+    [Theory]
+    [InlineData("wait-text")]
+    [InlineData("wait-empty")]
+    [InlineData("normal")]
+    [InlineData("refused")]
+    [InlineData("bad-id")]
+    [InlineData("wait-profile")]
+    public async Task Cli_names_inbox_wait_on_stderr_only_when_the_callers_own_session_refuses_typed_input(string unread)
+    {
+        const string id = "0f8e2c1a3b4d4e5f";
+        const string line = "[ab:inbox r=0 n=1 seq=m4-m4 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m4]";
+        const string hint = "send: typed [ab:inbox] lines cannot reach this session; run `agent-bridge-host inbox wait --session-id 0f8e2c1a3b4d4e5f` for its mail";
+        var request = Guid.NewGuid().ToString("D");
+        async Task<(int Exit, string Out, string Err)> Run(Func<Task<JsonElement>> ask)
+        {
+            using var output = new StringWriter(); using var error = new StringWriter();
+            var exit = await SendCommands.RunAsync(unread == "wait-profile" ? [.. Normal, "--profile", "other"] : Normal, "unused", output, error, "fixture-only", (_, _) =>
+                Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("queued", null, request), ProtocolJson.Options)),
+                busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry"), unread: ask);
+            return (exit, output.ToString(), error.ToString());
+        }
+        var baseline = await Run(() => Task.FromResult(JsonSerializer.SerializeToElement(new { text = "" })));
+        var got = await Run(() => Task.FromResult(unread switch
+        {
+            "wait-text" => JsonSerializer.SerializeToElement(new { text = line, wait = id }),
+            "wait-empty" or "wait-profile" => JsonSerializer.SerializeToElement(new { text = "", wait = id }),
+            "normal" => JsonSerializer.SerializeToElement(new { text = "" }),
+            "refused" => JsonSerializer.SerializeToElement(new { refused = "session-mismatch", wait = id }),
+            _ => JsonSerializer.SerializeToElement(new { text = "", wait = "0f8e2c1a 3b4d`n" }),
+        }));
+        Assert.Equal((baseline.Exit, baseline.Out), (got.Exit, got.Out));
+        Assert.Equal(unread switch
+        {
+            "wait-text" => line + Environment.NewLine + hint + Environment.NewLine,
+            "wait-empty" => hint + Environment.NewLine,
+            "wait-profile" => hint.Replace(id + "`", id + " --profile other`") + Environment.NewLine,
+            _ => "",
+        }, got.Err);
+    }
+
     [Theory]
     [InlineData("delivered", "acknowledged", 0)]
     [InlineData("refused", "refused", 1)]

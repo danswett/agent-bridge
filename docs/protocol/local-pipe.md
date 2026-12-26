@@ -922,6 +922,12 @@ it), and answers only for that session. After printing its result, `agent-bridge
 connect and 2 for the reply) and prints any line on stderr, so a sender sees its own unread mail; a refusal or failure prints nothing, and the
 send's stdout and exit code are unchanged.
 
+When the session was omitted and the bound session refuses typed input (it runs elevated, so no doorbell line is ever typed
+into it), the reply also carries `wait`, that session's id (#9085 S3f): `{ "text": "", "wait": "<id>" }`. A named session
+or a refusal never carries it. `send` then prints, after any unread line,
+``send: typed [ab:inbox] lines cannot reach this session; run `agent-bridge-host inbox wait --session-id <id>` for its mail``
+on stderr, adding `--profile <name>` when `send` used a non-default profile; stdout and the exit code are unchanged.
+
 `agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
 `inbox.unread` every 2 seconds. Once readable mail is unread it prints that line to stdout and exits 0; the agent then runs the
 `inbox read` the line names. The timeout defaults to 600 seconds (1 to 86400) and bounds each request too: a reply after it is not acted on. Exit codes are those of `inbox read`

@@ -10,9 +10,10 @@ namespace AgentBridge.Host;
 // A live session whose mailbox can be read: its agent process incarnation and delivery account.
 internal sealed record InboxSession(string Id, SessionProcess Process, string Account);
 
-// One host-pipe reply: a page, or only a closed refusal reason.
+// One host-pipe reply: a page, or only a closed refusal reason. Wait (#9085 S3f): the caller's own id when its session
+// refuses typed input, so `send` can name the `inbox wait` to run.
 internal sealed record InboxReply(string? Text = null, string? Page = null, string? Through = null, bool? More = null,
-    string? Refused = null, string? Session = null);
+    string? Refused = null, string? Session = null, string? Wait = null);
 
 // docs/design/doorbell-mailbox-delivery.md section 3, host core: bindings, fences, sections, page budget, parts, replay
 // and the commit ack; committed whole-message pages replay after a restart from their journal evidence. Part pages
@@ -57,6 +58,9 @@ internal sealed class MailboxReader
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, DeliveryQueueStore queue, Func<DeliveryQueueItem, bool> authorized,
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
 
+    // #9085 S3f: why a session refuses typed input (elevated), or null; the composition wires the delivery lane's own check.
+    internal Func<string, string?>? TypedRefusal { get; set; }
+
     // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
     internal bool Authorized(DeliveryQueueItem item) => authorized(item);
 
@@ -87,9 +91,11 @@ internal sealed class MailboxReader
         var flight = InFlight(bound.Id);
         var unread = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" &&
             (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e)) && Hold(e, bound, out _) < 0).ToArray();
-        if (unread.Length == 0) { return new(Text: ""); }
+        // #9085 S3f: send's own ask (session omitted) also learns whether typed lines can reach its caller at all.
+        var wait = session is null && TypedRefusal?.Invoke(bound.Id) is not null ? bound.Id : null;
+        if (unread.Length == 0) { return new(Text: "", Wait: wait); }
         var line = Doorbell.Format(new(0, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), bound.Id));
-        return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line);
+        return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line, Wait: wait);
     }, byAncestry: session is null);
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a

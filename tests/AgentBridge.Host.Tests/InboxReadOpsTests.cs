@@ -183,6 +183,20 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.Equal(["mailboxed"], States());
     }
 
+    // #9085 S3f: a caller whose own session refuses typed input (elevated) is told its own id to wait on, so `send` can say
+    // `inbox wait`; only for the session omitted (send's own ask), never a named one, and a refused bind stays a bare refusal.
+    [Fact]
+    public async Task Unread_with_the_session_omitted_names_the_callers_own_id_to_wait_on_only_when_its_session_refuses_typed_input()
+    {
+        var inCanon = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(44, started, "node.exe")], true);
+        var inS2 = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(43, started, "node.exe")], true);
+        reader.TypedRefusal = s => s == Canon ? "the session runs as administrator" : null;
+        Assert.Equal(new InboxReply(Text: "", Wait: Canon), await Call("inbox.unread", new { }, inCanon));
+        Assert.Equal(new InboxReply(Text: ""), await Call("inbox.unread", new { session = Canon }, inCanon));
+        Assert.Equal(new InboxReply(Text: ""), await Call("inbox.unread", new { }, inS2));
+        Assert.Equal(new InboxReply(Refused: "ancestry-unreadable"), await Call("inbox.unread", new { }, ProcessAncestry.Unknown));
+    }
+
     // #9121: unread counts only what a read would show (doorbell-mailbox-delivery.md), so held mail alone rings nothing and
     // `inbox wait` never loops on a read that exits held-only.
     [Fact]
