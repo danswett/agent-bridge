@@ -2129,6 +2129,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   stands in its place (§6.7).
 - **Controls:** Attach, then Send (Bridge, icon only, with a tooltip naming the shortcut:
   Ctrl+Enter, or ⌘↩ on Apple).
+- **Normal or urgent** (#6850): a reply is normal by default and waits for the session's turn
+  (`mode: "queue"`); Urgent, with a bolt, before Attach sends it now (`mode: "steer"`, what every
+  reply did before). A normal reply a machine delivered as urgent anyway (an older host, which
+  names no mode) says "Sent as urgent: this machine can't queue it". A queued reply keeps its
+  mode once it settles, as the demo's do.
 - **Send answer shares Send's edge and receipt** (#773): a question card's Send answer, and an
   approval's Approve once, end at the same right edge as Send, and show the same in-flight and
   outcome states as Send: its ring, its check and the exception-only line, with the same quiet

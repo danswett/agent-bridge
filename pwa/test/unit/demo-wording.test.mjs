@@ -54,3 +54,17 @@ test('a launch refused because agent-ha-bridge is running says this bridge leave
 
   assert.equal(response.result.reason, 'agent-ha-bridge is running for this user, so this bridge leaves launching to it');
 });
+
+// #6850: a reply the demo queued keeps the mode it was queued under once it settles, as a current host's
+// journal does; without it, a normal reply settling delivered read as an older host's steer.
+test('a queued reply settled later still says the mode it was queued under', async () => {
+  const host = new DemoHost({ sessions: [SESSION] }, { answerDelayMs: 0 });
+  host.capabilities.push('sessions.reply.queue');
+  host.scriptReplies([{ outcome: 'queued' }]);
+  const data = { id: 's1', request: 'r1', text: 'later', mode: 'queue' };
+
+  assert.equal((await ask(host, 'session.reply', data)).result.mode, 'queue');
+  host.settleQueued({ outcome: 'delivered' });
+
+  assert.deepEqual((await ask(host, 'session.reply', data)).result, { outcome: 'delivered', mode: 'queue' });
+});
