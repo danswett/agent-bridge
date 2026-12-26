@@ -2212,7 +2212,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         string[] names = kind switch
         {
             AgentKind.Claude => ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
-            AgentKind.Codex => ["OPENAI_API_KEY", "CODEX_API_KEY"],
+            AgentKind.Codex => ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
             _ => [],
         };
         foreach (var name in names) { environment[name] = null; }
