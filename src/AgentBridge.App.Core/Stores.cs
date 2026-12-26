@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -177,8 +178,25 @@ public sealed record AppPreferences
     public string? InstallWindowEnd { get; init; }
     public string? InstallWindowZone { get; init; }
     // A person's hold (Settings, #4468): nothing unasked installs at any hour until they turn it off; their press still does.
-    // The hours above are kept meanwhile, for when it is off.
+    // The hours above are kept meanwhile, for when it is off. Since #8409 Settings no longer offers it; one already saved
+    // reads as At once (UpdateWhenMigration), and the supervisor may still set one.
     public bool InstallHold { get; init; }
+    // The hours a person set, kept while At once is chosen (#8409) for when they choose Daily window again. The hours above
+    // are unset meanwhile, so an older app slot reading these preferences installs at any hour too (#8782 review).
+    public string? InstallWindowKeptStart { get; init; }
+    public string? InstallWindowKeptEnd { get; init; }
+    // UpdateWhenMigration has run on these preferences, so it never runs again.
+    public bool UpdateWhenMigrated { get; init; }
+    // Read, not saved: whenUpdateReady was the legacy restartToUpdate itself, for a migration Load could not save and
+    // Settings finishes with the next edit (#8782 review).
+    [JsonIgnore] public bool SavedRestartToUpdate { get; init; }
+    // Read, not saved: Load decided the migration and could not save it. Every save finishes it (Settled), whatever else
+    // it saves, so no edit writes the marker back unset (#8782 review).
+    [JsonIgnore] public bool MigrationUnsaved { get; init; }
+
+    // These preferences as they are saved: a migration Load could not save is finished.
+    public AppPreferences Settled() => MigrationUnsaved && !UpdateWhenMigrated ? UpdateWhenMigration.Apply(this, SavedRestartToUpdate) : this;
+
     // Set just before an update is applied, and cleared by the new version's first start, which
     // announces it: the version updated from, and the new one's release notes.
     public string? UpdatedFrom { get; init; }
@@ -250,25 +268,144 @@ public sealed record AppPreferences
         Converters = { new TolerantEnumConverterFactory() },
     };
 
+    // Tests only: called with the full path just before the migration's write.
+    internal static event Action<string>? BeforeMigrationSave;
+
     public static AppPreferences Load(string path)
     {
-        try { return File.Exists(path) ? JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json) ?? new() : new(); }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
+        // A bare file name is the current directory's (#8782 review).
+        if (path.Length > 0) { path = Path.GetFullPath(path); }
+        for (var attempt = 1; ; attempt++)
+        {
+            AppPreferences read;
+            string? text;
+            var explicitRestart = false;
+            try
+            {
+                text = File.Exists(path) ? File.ReadAllText(path) : null;
+                read = text is null ? new() : JsonSerializer.Deserialize<AppPreferences>(text, Json) ?? new();
+                explicitRestart = text is not null && read.WhenUpdateReady == UpdateWhenReady.RestartToUpdate && SavesRestartToUpdate(text);
+            }
+            catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new(), savedRestartToUpdate: false); }
+            var migrated = UpdateWhenMigration.Apply(read, explicitRestart);
+            // The marker is saved the moment the migration is decided, even when nothing else changed and there is no file
+            // yet: a hold set in the file after this start (the supervisor's, #8401) is then never migrated away by a later
+            // one (#8782 Q2, review).
+            if (read.UpdateWhenMigrated) { return migrated; }
+            // Not saved, not in effect: what the file holds still applies, the next save of any setting finishes the
+            // migration (Settled), and the next load tries again (#8782 review).
+            var unsaved = read with { SavedRestartToUpdate = explicitRestart, MigrationUnsaved = true };
+            try
+            {
+                // The read again, the comparison and the write are one step to every other app session's load and save
+                // (#8782 review).
+                using var exclusive = Exclusive(path);
+                if (exclusive is null) { return unsaved; }
+                BeforeMigrationSave?.Invoke(path);
+                if (text is null)
+                {
+                    // Only the marker and what the migration changed from the defaults, so a later version's defaults
+                    // still apply. A file that appeared meanwhile is read and migrated instead.
+                    if (File.Exists(path)) { if (attempt < 3) { continue; } return unsaved; }
+                    Write(path, Patched("{}", read, migrated), replace: false);
+                    return migrated;
+                }
+                // Another app session (one per Windows session, docs/app-windows.md) saved since this read: migrate what it
+                // saved rather than write over it (#8782 review).
+                if (File.ReadAllText(path) != text) { if (attempt < 3) { continue; } return unsaved; }
+                Write(path, Patched(text, read, migrated));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return unsaved; }
+            return migrated;
+        }
     }
 
+    // Only what the migration changed is written into the file as read, so a value this version does not know (a later
+    // whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for) is kept for a version that does
+    // (#8782 review). A file that is not one JSON object with distinct names is written as read by this version.
+    static byte[] Patched(string text, AppPreferences read, AppPreferences migrated)
+    {
+        try
+        {
+            if (JsonNode.Parse(text) is JsonObject file)
+            {
+                var before = JsonSerializer.SerializeToNode(read, Json)!.AsObject();
+                var after = JsonSerializer.SerializeToNode(migrated, Json)!.AsObject();
+                foreach (var name in before.Select(p => p.Key).Union(after.Select(p => p.Key)).ToList())
+                {
+                    if (JsonNode.DeepEquals(before[name], after[name])) { continue; }
+                    foreach (var same in file.Select(p => p.Key).Where(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase)).ToList()) { file.Remove(same); }
+                    if (after[name] is { } value) { file[name] = value.DeepClone(); }
+                }
+                return JsonSerializer.SerializeToUtf8Bytes(file, Json);
+            }
+        }
+        catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException) { }
+        return JsonSerializer.SerializeToUtf8Bytes(migrated, Json);
+    }
+
+    // Whether whenUpdateReady is the legacy restartToUpdate itself, not a value this version does not know, which also
+    // reads as RestartToUpdate ([UnknownAs]) and must keep waiting for a press (#8782 review). The last one wins, as it
+    // does for the reader.
+    static bool SavesRestartToUpdate(string text)
+    {
+        using var doc = JsonDocument.Parse(text);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object) { return false; }
+        string? saved = null;
+        foreach (var property in doc.RootElement.EnumerateObject())
+        {
+            if (string.Equals(property.Name, "whenUpdateReady", StringComparison.OrdinalIgnoreCase))
+            { saved = property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null; }
+        }
+        return saved == JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenReady.RestartToUpdate));
+    }
+
+    // Whole, as settled, and one at a time with every other app session's save and migration (#8782 review).
     public void Save(string path)
     {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(Settled(), Json);
+        using var exclusive = Exclusive(path);
+        Write(path, bytes);
+    }
+
+    // One writer of a preferences file at a time, across this person's app sessions (one per Windows session), by a name
+    // derived from its full path; the supervisor (#8401) can take the same name to write the file. Waited for briefly: a save
+    // that cannot have it in time still goes ahead, as every save did before; a migration then waits for the next load.
+    internal static IDisposable? Exclusive(string path)
+    {
+        var key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
+        Mutex mutex;
+        try { mutex = new Mutex(false, $@"Global\AgentBridge.Preferences.{key}"); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException) { return null; }
+        try
+        {
+            if (mutex.WaitOne(TimeSpan.FromSeconds(5))) { return new Held(mutex); }
+        }
+        catch (AbandonedMutexException) { return new Held(mutex); }
+        mutex.Dispose();
+        return null;
+    }
+
+    sealed class Held(Mutex mutex) : IDisposable
+    {
+        public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
+    }
+
+    static void Write(string path, byte[] bytes, bool replace = true)
+    {
+        path = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                stream.Write(JsonSerializer.SerializeToUtf8Bytes(this, Json));
+                stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
-            if (File.Exists(path)) { File.Replace(temp, path, null); }
-            else { File.Move(temp, path); }
+            if (replace && File.Exists(path)) { File.Replace(temp, path, null); }
+            // Not over a file that appeared meanwhile.
+            else { File.Move(temp, path, overwrite: false); }
         }
         finally { File.Delete(temp); }
     }
