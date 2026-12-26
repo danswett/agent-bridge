@@ -262,6 +262,69 @@ public partial class AgentLiteSenderTests
         Assert.Empty(custody.Held);
     }
 
+    // #6854 Done-when 3: a held message the host stops resending, refused for good or ended unconfirmed, is told to its sending session
+    // as a host notice (ids and the code, never the text); a notice not filed yet is tried again next round, and once filed never again.
+    // Pending, queued (durable or not) and busy are not non-delivery, so they are never told as "not delivered" (#10086 Q23).
+    [Theory]
+    [InlineData("refused", LiteReceiver.Target, true)]
+    [InlineData("refused", LiteReceiver.Rate, false)]
+    [InlineData("unconfirmed", "deliveryFailed", true)]
+    [InlineData("delivered", null, false)]
+    [InlineData("queued", null, false, true)]
+    [InlineData("queued", null, false)]
+    [InlineData("pending", null, false)]
+    [InlineData("refused", LiteReceiver.Busy, false)]
+    public async Task A_held_message_the_host_stops_resending_is_told_to_its_sending_session(string status, string? code, bool told, bool durable = false)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var sender = custody.Held[request].Sender;
+        var notices = new List<(string Session, string Key, string Text)>();
+        var filed = false;
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(),
+            notify: (s, k, t) => { notices.Add((s, k, t)); return filed; });
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck(status, code, request.ToString("D"), 0, Durable: durable ? true : null));
+        await resend.RunOnceAsync(default);
+        Assert.Equal(told ? 1 : 0, notices.Count);
+        if (!told) { return; }
+        Assert.Equal(sender, notices[0].Session);
+        Assert.Contains(request.ToString("D"), notices[0].Text);
+        Assert.Contains(code!, notices[0].Text);
+        Assert.DoesNotContain("held words", notices[0].Text);
+        filed = true;
+        await resend.RunOnceAsync(default);
+        await resend.RunOnceAsync(default);
+        Assert.Equal(2, notices.Count);
+        Assert.Equal(notices[0], notices[1]);
+    }
+
+    // #10086 Q23/Q29: only a before-delivery refusal (proof nothing was typed or delivered) carries "send it again";
+    // every other refusal is told as outcome unknown, check before resending.
+    [Theory]
+    [InlineData(LiteReceiver.DeliveryFailed, false)]
+    [InlineData(LiteCodes.ComposerNotEmpty, false)]
+    [InlineData(LiteCodes.NotReplyTarget, false)]
+    [InlineData(LiteCodes.NoSuchSession, false)]
+    [InlineData(LiteReceiver.NotSameAccount, false)]
+    [InlineData(LiteReceiver.Target, true)]
+    [InlineData(LiteReceiver.Malformed, true)]
+    public async Task A_refusal_after_delivery_may_have_started_is_told_as_unknown_never_send_it_again(string code, bool retry)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var notices = new List<(string Session, string Key, string Text)>();
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(),
+            notify: (s, k, t) => { notices.Add((s, k, t)); return true; });
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("refused", code, request.ToString("D"), 0));
+        await resend.RunOnceAsync(default);
+        Assert.Single(notices);
+        Assert.Contains(code, notices[0].Text);
+        Assert.Equal(retry, notices[0].Text.Contains("send it again"));
+        if (!retry) { Assert.Contains("outcome is unknown", notices[0].Text); }
+    }
+
     // #6854: the refusal code comes from the peer, so the log line names it only when it is one of the host's known refusal codes; anything
     // else (a newline, a forged log line, a plain but unknown token that may carry private text) is logged as "other".
     [Theory]
