@@ -932,6 +932,20 @@ send's stdout and exit code are unchanged.
 |---|---|
 | 32 | no unread messages before the timeout; nothing printed |
 
+**The wait's reader proof (#9085 S3d-2).** Mail for an elevated session that has not yet proven its reader is held
+unfiled, and no probe can be typed into it, so `inbox.unread` alone would never see it. `inbox wait` therefore sends its first
+request with one more field:
+
+```json
+{ "id": 7, "op": "inbox.unread", "data": { "session": "<id>", "prove": "reader" } }
+```
+
+`prove: "reader"` is the one exception to "proves nothing" above: on a CLI pipe (not an MCP reader's), a reply that is not
+refused gives the bound incarnation the same reader proof a successful `inbox.read` gives. The reply is unchanged, and still
+nothing is read, expired, committed or marked. Once proven, the host files the held mail, and a later request of the same
+wait returns its line. `prove` needs `session` (omitted, it is refused `request`), any other value is refused `request`,
+and it is refused `request` on every other op. Later requests of the wait only look.
+
 ### `keeper.register` (headless launch, L1a-2b)
 
 How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:

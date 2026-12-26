@@ -682,6 +682,20 @@ words never wait, and a granted urgent agent item, which stays typed even for a 
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.
 
+**Elevated sessions (#9085).** The host never types into a session it may not (one running as
+administrator), so such a session gets no doorbell, no probe and no recovery key. For a proven reader
+its mail is still filed, no ring is recorded or tried, nothing is pending, and the sender's status reads
+`Mailbox: queued; no doorbell: <the refusal>.` (S3c). Unproven, its agent and system mail is held in the
+lane as any unproven reader's is, but with no probe owed, no wake, no `mailbox hold:` line and no
+`reader-unproven` stuck flag, since no probe could reach it (S3d). It proves itself instead: the session
+runs `agent-bridge-host inbox wait --session-id <id>`, whose first `inbox.unread` carries
+`prove: "reader"` ([local-pipe.md](../protocol/local-pipe.md#inboxunread-and-the-inbox-wait-command-9085)).
+That gives its bound incarnation the same CLI reader proof a successful `inbox.read` gives, reading,
+acking and marking nothing; the proof wakes the lane, migration files the held mail, and a later
+`inbox.unread` of the same wait returns the line, which names the `inbox read` to run (S3d-2). Once the
+session accepts input again it is probed and rung as before. A sender's own unread line is printed on
+`agent-bridge-host send`'s stderr after its result (S3b-2), so an elevated sender sees its mail too.
+
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful
 `inbox.read` proves that session's reader, and the Copilot CLI doorbell composer types the pointer.
