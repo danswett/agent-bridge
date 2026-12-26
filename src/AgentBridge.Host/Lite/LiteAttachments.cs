@@ -1,9 +1,12 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AgentBridge.Host.Delivery.Staging;
+using Microsoft.Win32.SafeHandles;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Lite;
@@ -27,7 +30,7 @@ public interface ILiteBlobs
 // To a session here (S1) it puts each in its attachment store under the sender's principal: the peer the inbox claims it as (#7518's
 // custody). To another machine (S2) it seals each into the relay's blob store for that host, then asks that host (Op, on their end-to-end
 // channel) to fetch them into its own store under the same principal, as it fetches an owner's large upload. A typed session refuses them.
-public static class LiteAttachments
+public static partial class LiteAttachments
 {
     public const string Unsupported = "unsupported:attachments", Failed = "attachmentFailed";
     // Host to host: fetch these blobs into your attachment store for this sender, and say how far each has got.
@@ -103,6 +106,123 @@ public static class LiteAttachments
         !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path)
         && !(OperatingSystem.IsWindows() && path.Length >= 2 && path[0] is '\\' or '/' && path[1] is '\\' or '/');
 
+    // Why a full local path is still not one to open, on Windows (null when it may be): a DOS device name (CON, NUL, COM1.txt...), which
+    // opens the device whatever folder it is in; a drive letter mapped to a share; or a link on the way that leads to a share. Each would
+    // have the host open a device, or reach out over the network as the person, for a file an agent only names (#8435). `networkDrive`
+    // says whether a drive root ("Z:\") is a mapped network drive (null: cannot tell), and `attributes` reads a path's attributes; tests stand in with them.
+    public static string? Refusal(string path, Func<string, bool?>? networkDrive = null, Func<string, FileAttributes>? attributes = null)
+    {
+        if (!OperatingSystem.IsWindows()) { return null; }
+        // A stream (NUL:foo, CON::$DATA) opens the device as its extension does (COM1.txt): ':' ends the stem as '.' does.
+        var stem = Path.GetFileName(path).Split('.', ':')[0].TrimEnd(' ');
+        if (DeviceName().IsMatch(stem)) { return $"{Path.GetFileName(path)} names a Windows device, not a file"; }
+        return Remote(Path.GetFullPath(path), networkDrive ?? NetworkDrive, attributes ?? File.GetAttributes, 0);
+    }
+
+    [GeneratedRegex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9¹²³])$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DeviceName();
+
+    // Null when the drive's kind cannot be read (no such root, Unknown, or the lookup fails): it may be a share by the time it is opened.
+    static bool? NetworkDrive(string root)
+    {
+        try
+        {
+            return new DriveInfo(root).DriveType switch { DriveType.Network => true, DriveType.Unknown or DriveType.NoRootDirectory => null, _ => false };
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    const string NotLocal = "an attachment must be on this machine's own disks, not a network drive or a link to a share";
+
+    // Walks `path` from its root, following each link (at most 32), and says why it reaches a share; null when it stays on local disks.
+    // A link to a local volume (\\?\Volume{...}\, \\?\C:\) is walked like a drive: a link beneath it can still lead to a share (#8737).
+    static string? Remote(string path, Func<string, bool?> networkDrive, Func<string, FileAttributes> attributes, int hops)
+    {
+        if (hops > 32) { return "an attachment's path has too many links"; }
+        var volume = path.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase);
+        var drive = path.Length >= 6 && path.StartsWith(@"\\?\", StringComparison.Ordinal) && char.IsAsciiLetter(path[4]) && path[5] == ':';
+        if (!volume && !drive && !LocalPath(path)) { return NotLocal; }
+        var root = Path.GetPathRoot(path)!;
+        // A volume GUID (\\?\Volume{...}\) names one of this machine's own volumes; DriveInfo cannot read its kind.
+        switch (volume ? false : networkDrive(drive ? root[4..] : root))
+        {
+            case true: return NotLocal;
+            case null: return "cannot tell whether the attachment's drive is one of this machine's own disks";
+        }
+        var parts = path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+        var at = root;
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var next = Path.Combine(at, parts[i]);
+            try { if ((attributes(next) & FileAttributes.ReparsePoint) == 0) { at = next; continue; } }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; } // not there: opening it fails
+            // Any other failure (denied, in use) hides whether this part is a link to a share: refuse rather than let the open follow it.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "cannot tell whether the attachment's path stays on this machine's own disks"; }
+            if (!LinkTarget(next, out var target)) { return "cannot tell where a link on the attachment's path leads"; }
+            if (target is not null)
+            {
+                var to = Path.IsPathFullyQualified(target) ? target : Path.GetFullPath(target, at);
+                return Remote(Path.Combine([to, .. parts[(i + 1)..]]), networkDrive, attributes, hops + 1);
+            }
+            at = next;
+        }
+        return null;
+    }
+
+    // Where the link at `path` leads, as Windows stores it: false when it cannot be read; null target when the reparse point is not a link.
+    // FileInfo.LinkTarget drops the \??\ of an absolute target, so \??\Volume{...}\ and \??\GLOBALROOT\Device\Mup\... came back as names
+    // relative to the link's folder (#8737). An absolute target outside \??\ (\Device\...) is no drive path: it maps to \\?\GLOBALROOT\.
+    static bool LinkTarget(string path, out string? target)
+    {
+        target = null;
+        using var handle = CreateFile(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero); // read attributes; backup semantics, open the reparse point
+        var buffer = new byte[16 * 1024];
+        if (handle.IsInvalid || !DeviceIoControl(handle, 0x000900A8, IntPtr.Zero, 0, buffer, buffer.Length, out var read, IntPtr.Zero) || read < 8) { return false; }
+        var tag = BitConverter.ToUInt32(buffer, 0);
+        if (tag is not (0xA000000C or 0xA0000003)) { return true; } // a symlink or a junction; other reparse points open the file itself
+        var names = tag == 0xA000000C ? 20 : 16;
+        int offset = BitConverter.ToUInt16(buffer, 8), length = BitConverter.ToUInt16(buffer, 10);
+        if (read < names + offset + length) { return false; }
+        var name = Encoding.Unicode.GetString(buffer, names + offset, length);
+        target = tag == 0xA000000C && (BitConverter.ToUInt32(buffer, 16) & 1) != 0 ? name
+            : name.StartsWith(@"\??\", StringComparison.Ordinal) ? @"\\?\" + name[4..] : @"\\?\GLOBALROOT" + name;
+        return true;
+    }
+
+    // Refusal checks a path, then the path is opened: a part of it swapped for a link to a share in between would be opened anyway. So the
+    // opened handle's own final path is checked too, before a byte is read (#8705). Null when it is on one of this machine's own disks.
+    public static string? OpenedRefusal(string? final, Func<string, bool?>? networkDrive = null)
+    {
+        const string Unknown = "cannot tell whether the opened attachment is on this machine's own disks";
+        if (final is null) { return Unknown; }
+        if (final.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { return NotLocal; }
+        if (final.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)) { return null; }
+        if (final.Length < 7 || !final.StartsWith(@"\\?\", StringComparison.Ordinal) || !char.IsAsciiLetter(final[4]) || final[5] != ':' || final[6] != '\\') { return Unknown; }
+        return (networkDrive ?? NetworkDrive)(final[4..7]) switch { true => NotLocal, false => null, null => Unknown };
+    }
+
+    // The handle's final path: \\?\C:\..., \\?\UNC\server\share\... for a share, or \\?\Volume{...}\... on a volume with no drive letter; null when unreadable.
+    public static string? FinalPath(SafeFileHandle handle)
+    {
+        var buffer = new char[1024];
+        foreach (var kind in new[] { 0, 1 }) // VOLUME_NAME_DOS, then VOLUME_NAME_GUID
+        {
+            var n = GetFinalPathNameByHandle(handle, buffer, buffer.Length, kind);
+            if (n >= buffer.Length) { buffer = new char[n + 1]; n = GetFinalPathNameByHandle(handle, buffer, buffer.Length, kind); } // a long path: n was the size it needs
+            if (n > 0 && n < buffer.Length) { return new string(buffer, 0, n); }
+        }
+        return null;
+    }
+
+    [DllImport("kernel32", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern int GetFinalPathNameByHandle(SafeFileHandle file, char[] path, int size, int flags);
+
+    [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string name, uint access, int share, IntPtr security, int disposition, int flags, IntPtr template);
+
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle device, uint code, IntPtr input, int inputSize, byte[] output, int outputSize, out int returned, IntPtr overlapped);
+
     static string? Text(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     // Opens each named file, checks it may be sent (a full path, a good name, 1 byte to `max`) and hashes it, naming it as `put` does.
@@ -117,11 +237,13 @@ public static class LiteAttachments
             if (!LocalPath(path)) { throw new ArgumentException("an attachment must be a full path to a file on this machine's own disks"); }
             var name = Path.GetFileName(path);
             if (!GoodName(name)) { throw new ArgumentException($"the attachment's name must be at most {AttachmentLimits.Name} bytes, with no control characters"); }
+            if (Refusal(path) is { } why) { throw new ArgumentException(why); }
             FileStream file;
             try { file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { throw new ArgumentException($"cannot read the attachment {name} ({e.GetType().Name})"); }
             await using (file)
             {
+                if (OperatingSystem.IsWindows() && OpenedRefusal(FinalPath(file.SafeFileHandle)) is { } opened) { throw new ArgumentException(opened); }
                 if (file.Length <= 0 || file.Length > max) { throw new ArgumentException($"{name} must be a file of 1 byte to {max / (1024 * 1024)} MiB"); }
                 var size = file.Length;
                 var sha = Attachments.Base64Url(await SHA256.HashDataAsync(file, ct));

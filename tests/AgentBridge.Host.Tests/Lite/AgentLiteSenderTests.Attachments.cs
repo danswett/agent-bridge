@@ -203,6 +203,126 @@ public partial class AgentLiteSenderTests
         Assert.True(LiteAttachments.LocalPath(@"C:\a.txt"));
     }
 
+    // #8435: a DOS device name (with any extension) is refused as a device, before it is opened as one.
+    [Theory]
+    [InlineData("NUL")]
+    [InlineData("con.txt")]
+    [InlineData("COM1")]
+    [InlineData("lpt9.log")]
+    [InlineData("AUX .md")]
+    [InlineData("CONOUT$")]
+    [InlineData("NUL:foo")]
+    [InlineData("CON::$DATA")]
+    public async Task A_dos_device_name_is_refused_as_a_device_before_it_is_opened(string name)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var r = new Rig();
+        using var files = new Files();
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, deliver);
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [Path.Combine(files.Folder, name)] }, default);
+
+        Assert.Equal(LiteKind.Refused, result.Kind);
+        Assert.Contains("a Windows device", result.Code);
+        Assert.Equal(0, files.Store.Count);
+        Assert.Null(LiteAttachments.Refusal(Path.Combine(files.Folder, "console.txt")));
+    }
+
+    // #8435: a drive letter mapped to a share, or a link on a local disk to a share, is refused before anything is opened.
+    [Fact]
+    public void A_mapped_drive_or_a_link_to_a_share_is_refused_and_a_local_link_is_not()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("network", LiteAttachments.Refusal(@"Z:\notes.txt", root => root == @"Z:\"));
+        Assert.Null(LiteAttachments.Refusal(@"C:\notes.txt", root => root == @"Z:\"));
+
+        using var files = new Files();
+        var local = files.Put("a.txt", [1]);
+        string share, near;
+        try
+        {
+            share = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "share"), @"\\agent-bridge.invalid\share").FullName;
+            near = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "near"), files.Folder).FullName;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; } // no symlink privilege here
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(share, "notes.txt")));
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(near, "share", "notes.txt")));
+        Assert.Null(LiteAttachments.Refusal(Path.Combine(near, "a.txt")));
+        Assert.Null(LiteAttachments.Refusal(local));
+    }
+
+    // #8705: the open is checked by the handle it got, so a path swapped for a link to a share after Refusal is still refused before a byte is read.
+    [Fact]
+    public void An_opened_file_on_a_share_is_refused_by_its_handles_final_path()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("network", LiteAttachments.OpenedRefusal(@"\\?\UNC\agent-bridge.invalid\share\notes.txt"));
+        Assert.Contains("network", LiteAttachments.OpenedRefusal(@"\\?\Z:\notes.txt", root => root == @"Z:\"));
+        Assert.Contains("cannot tell", LiteAttachments.OpenedRefusal(null));
+        Assert.Contains("cannot tell", LiteAttachments.OpenedRefusal(@"\\?\GLOBALROOT\Device\Mup\x"));
+        Assert.Null(LiteAttachments.OpenedRefusal(@"\\?\C:\notes.txt", _ => false));
+        Assert.Null(LiteAttachments.OpenedRefusal(@"\\?\Volume{00000000-0000-0000-0000-000000000000}\notes.txt"));
+
+        using var files = new Files();
+        using var opened = File.OpenHandle(files.Put("a.txt", [1]));
+        Assert.Null(LiteAttachments.OpenedRefusal(LiteAttachments.FinalPath(opened)));
+    }
+
+    // #8737: a link to a local volume (\\?\Volume{...}\...) proves nothing about what is beneath it: a later link to a share is still
+    // refused; so is a link to a share by its NT name (\\?\GLOBALROOT\Device\Mup\...), and an extended path to a mapped drive (\\?\Z:\).
+    [Fact]
+    public void A_link_to_a_share_beneath_a_local_volume_target_is_still_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("network", LiteAttachments.Refusal(@"\\?\Z:\notes.txt", root => root == @"Z:\"));
+
+        using var files = new Files();
+        var local = files.Put("a.txt", [1]);
+        var guid = new System.Text.StringBuilder(64);
+        Assert.True(GetVolumeNameForVolumeMountPoint(Path.GetPathRoot(files.Folder)!, guid, guid.Capacity));
+        string volume, mup;
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(files.Folder, "share"), @"\\agent-bridge.invalid\share");
+            volume = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "volume"), guid + files.Folder[Path.GetPathRoot(files.Folder)!.Length..]).FullName;
+            mup = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "mup"), @"\\?\GLOBALROOT\Device\Mup\agent-bridge.invalid\share").FullName;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; } // no symlink privilege here
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(volume, "share", "notes.txt")));
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(mup, "notes.txt")));
+        Assert.Null(LiteAttachments.Refusal(Path.Combine(volume, Path.GetFileName(local))));
+    }
+
+    // A folder whose attributes cannot be read may still be passed through to a link beneath it: the path is refused, not let through
+    // unchecked. Only a part that is not there (opening it fails) ends the walk with nothing to refuse.
+    [Fact]
+    public void A_path_whose_folders_cannot_be_checked_is_refused_and_a_missing_one_is_not()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("cannot tell", LiteAttachments.Refusal(@"C:\locked\share\notes.txt", _ => false,
+            p => p == @"C:\locked" ? throw new UnauthorizedAccessException() : FileAttributes.Directory));
+        Assert.Contains("cannot tell", LiteAttachments.Refusal(@"C:\busy\notes.txt", _ => false,
+            p => p == @"C:\busy" ? throw new IOException("sharing violation") : FileAttributes.Directory));
+        Assert.Null(LiteAttachments.Refusal(@"C:\gone\notes.txt", _ => false, _ => throw new DirectoryNotFoundException()));
+        Assert.Null(LiteAttachments.Refusal(@"C:\here\notes.txt", _ => false, p => p.EndsWith(".txt") ? throw new FileNotFoundException() : FileAttributes.Directory));
+    }
+
+    // A drive whose kind cannot be read (no such root, Unknown, or the lookup fails) may be mapped to a share by the time the file is
+    // opened: it is refused, not taken as local.
+    [Fact]
+    public void A_drive_whose_kind_cannot_be_read_is_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var used = DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToHashSet();
+        // With every letter in use there is no real missing root to try; the seam below still proves the rule.
+        var free = Enumerable.Range('D', 23).Select(c => (char)c).FirstOrDefault(c => !used.Contains(c));
+        if (free != default) { Assert.Contains("cannot tell", LiteAttachments.Refusal($@"{free}:\notes.txt")); }
+        Assert.Contains("cannot tell", LiteAttachments.Refusal(@"C:\notes.txt", _ => null));
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32", EntryPoint = "GetVolumeNameForVolumeMountPointW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeNameForVolumeMountPoint(string mountPoint, System.Text.StringBuilder volume, int size);
     [Fact]
     public void Files_bind_unambiguously_and_none_bind_the_text_alone()
     {
