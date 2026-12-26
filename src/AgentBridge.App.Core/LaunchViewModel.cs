@@ -193,7 +193,7 @@ public sealed partial class LaunchViewModel : Observable
     void Rediscover()
     {
         if (!shown || machine is not { } m || sourcesBusy || SourcesKey(m) == sourcesAsked) { return; }
-        _ = SourcesAsync(m, loads);
+        _ = SourcesAsync(m, loads, fresh: false);
     }
 
     // Every machine of the account, in LaunchViewModel.Machines.cs's order; those that cannot launch now say why.
@@ -581,7 +581,9 @@ public sealed partial class LaunchViewModel : Observable
         await done.Task;
     }
 
-    async Task SourcesAsync(Machine m, int load)
+    // Fresh when the page opens or is refreshed; asked again for a change, only the machines not
+    // yet answered are asked (#7697).
+    async Task SourcesAsync(Machine m, int load, bool fresh = true)
     {
         var run = 0;
         string? key = null;
@@ -613,7 +615,7 @@ public sealed partial class LaunchViewModel : Observable
                 definitive = f.State == FleetState.Connected && (m.IsLocal ? watchedLoopback : m)?.Host.State == LinkState.Connected;
                 takes.SetResult(TakesTransfers(m));
             });
-            if (await takes.Task) { got = await f.TransferSourcesAsync(target, CancellationToken.None); }
+            if (await takes.Task) { got = await f.TransferSourcesAsync(target, CancellationToken.None, fresh); }
         }
         ui.Post(() =>
         {

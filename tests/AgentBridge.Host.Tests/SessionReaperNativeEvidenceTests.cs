@@ -65,6 +65,26 @@ public sealed class SessionReaperNativeEvidenceTests
     }
 
     [Fact]
+    public async Task Unaged_background_clearing_without_a_client_revision_still_lets_working_settle_to_idle()
+    {
+        using var fixture = new Fixture();
+        await using var source = new Source { Current = Idle with { BackgroundUnaged = new Background { Shells = 1 } } };
+        var clock = new FakeTimeProvider(Now);
+        var credentials = new AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        var health = new SessionHealthNativeEvidence("fixture", credentials);
+        var busy = Assert.Single((await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health)).Health!);
+        var working = SessionHealthState.Reduce(busy.Identity, null, busy.Observation, clock);
+        Assert.Equal(SessionHealthKind.Working, working.Kind);
+
+        clock.Advance(TimeSpan.FromSeconds(5));
+        source.Current = Idle;
+        var quiet = Assert.Single((await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health)).Health!);
+        Assert.Equal(0, source.Revision);
+        Assert.Equal(SessionHealthKind.Idle, SessionHealthState.Reduce(quiet.Identity, working, quiet.Observation, clock).Kind);
+    }
+
+    [Fact]
     public async Task Default_off_host_composition_does_not_probe_credential_processes()
     {
         using var fixture = new Fixture();
