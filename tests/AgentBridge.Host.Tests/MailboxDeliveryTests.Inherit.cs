@@ -52,9 +52,7 @@ public sealed partial class MailboxDeliveryTests
         var signedIn = "account";
         inherit = (_, _) => (() => signedIn == "account", () => signedIn != "account");
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account",
-            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        var item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(resumed);
         Assert.True(rig.Mail!.Readable(item, () => false));
         signedIn = "other";
@@ -63,40 +61,21 @@ public sealed partial class MailboxDeliveryTests
         Assert.False(rig.Mail.Readable(item, () => false));
     }
 
-    // #8824 review: a resumed session's reliable mail whose payload is briefly unreadable (a sharing lock) cannot rebuild its
-    // inherited authority; it is held, never judged on the dead incarnation's retained fence and dropped as revoked.
-    [Fact]
-    public void Inherited_mail_whose_payload_is_briefly_unreadable_is_held_not_dropped_as_revoked()
-    {
-        var (readable, resumed) = (true, new DoorbellTarget(S, 43, target.StartedAt + 1)); DoorbellTarget? now = target;
-        inherit = (_, _) => readable ? (() => true, () => false) : null;
-        bound = _ => now;
-        var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
-        current = false; doors.Close(target); doors.Advertise(resumed); now = resumed;
-        (readable, revoked) = (false, true); // the retained fence pins the replaced incarnation
-                Assert.False(rig.Mail!.Authorized(S));
-        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
-        readable = true;
-        Assert.True(rig.Mail.Readable(item, () => false));
-    }
-
     // #8824 review: a resume is any change of the bound incarnation that does not start earlier (a PID-only change included, as
     // Inherit judges it). While its payload is unreadable the read is held even though the filing fence still says readable,
     // and once rebuilt the doorbell is owed to the live incarnation, not the closed one that filed it.
     [Theory]
-    [InlineData(1)]
-    [InlineData(0)]
-    public void Inherited_mail_is_never_judged_on_the_filing_fence_and_is_owed_to_the_resume(int startedLater)
+    [InlineData(1, false)]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void Inherited_mail_is_never_judged_on_the_filing_fence_and_is_owed_to_the_resume(int startedLater, bool filingClosed)
     {
         var (readable, resumed) = (true, new DoorbellTarget(S, 43, target.StartedAt + startedLater)); DoorbellTarget? now = target;
         inherit = (_, _) => readable ? (() => true, () => false) : null;
         bound = _ => now;
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
-        doors.Close(target); doors.Advertise(resumed); now = resumed;
+        var item = Filed(rig, () => current, () => revoked);
+        current = !filingClosed; doors.Close(target); doors.Advertise(resumed); now = resumed;
         readable = false;
         Assert.False(rig.Mail!.Readable(item, () => true));
         revoked = true;
@@ -116,8 +95,7 @@ public sealed partial class MailboxDeliveryTests
         inherit = (_, _) => (() => true, () => revoked);
         bound = _ => now;
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        var item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(first); now = first;
         revoked = true;
         Assert.False(rig.Mail!.Readable(item, () => false));
@@ -139,8 +117,7 @@ public sealed partial class MailboxDeliveryTests
             return false;
         });
         rig = Open();
-        item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(new DoorbellTarget(S, 43, target.StartedAt + 1));
         Assert.True(rig.Mail!.Readable(item, () => false));
         race = true;
@@ -163,8 +140,7 @@ public sealed partial class MailboxDeliveryTests
         });
         bound = _ => now;
         rig = Open();
-        item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(first); now = first;
         race = true;
         Assert.False(rig.Mail!.Readable(item, () => false));
@@ -181,8 +157,7 @@ public sealed partial class MailboxDeliveryTests
         inherit = (_, _) => (() => true, () => revoked);
         bound = _ => now;
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        var item = Filed(rig);
         current = false; doors.Close(target); now = null;
         Assert.False(rig.Mail!.Readable(item, () => true));
         revoked = true;
@@ -201,8 +176,7 @@ public sealed partial class MailboxDeliveryTests
         inherit = (_, _) => readable ? (() => true, () => false) : null;
         bound = _ => now;
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        var item = Filed(rig);
         Assert.Equal(target, rig.Mail!.Owed(S));
         now = resumed; readable = false; // the filing incarnation's proof is still retained
         Assert.Null(rig.Mail.Owed(S));
@@ -222,8 +196,7 @@ public sealed partial class MailboxDeliveryTests
         };
         bound = _ => now;
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        var item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(first); now = first;
         race = true;
         Assert.Null(rig.Mail!.Owed(S));
@@ -246,9 +219,8 @@ public sealed partial class MailboxDeliveryTests
         inherit = (_, _) => now != target ? (() => true, () => false) : null; // a rebuild exists only for a newer incarnation
         bound = _ => now;
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
         bool Probe(bool seen) { if (resumeOnProbe) { now = resumed; return true; } return seen; }
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => Probe(current), () => Probe(revoked), durable: item).State);
+        var item = Filed(rig, () => Probe(current), () => Probe(revoked));
         resumeOnProbe = true;
         Assert.False(rig.Mail!.Authorized(S));
         Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
@@ -266,8 +238,7 @@ public sealed partial class MailboxDeliveryTests
         inherit = (_, _) => { if (rebuilt) { return (() => true, () => false); } now = null; return null; };
         bound = _ => now;
         var rig = Open();
-        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
+        var item = Filed(rig, () => current, () => revoked);
         doors.Close(target); doors.Advertise(resumed);
         (now, rebuilt) = (resumed, false);
         Assert.False(rig.Mail!.Readable(item, () => true)); // the filing fence still says readable
@@ -276,5 +247,12 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
         (now, rebuilt) = (resumed, true);
         Assert.True(rig.Mail.Readable(item, () => false));
+    }
+
+    DeliveryQueueItem Filed(Rig rig, Func<bool>? isCurrent = null, Func<bool>? isRevoked = null)
+    {
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, isCurrent ?? (() => current), isRevoked, durable: item).State);
+        return item;
     }
 }
