@@ -1,5 +1,6 @@
 @testable import AgentBridgeAppleCore
 import Foundation
+import Security
 import Testing
 
 private struct RawError: LocalizedError {
@@ -79,4 +80,16 @@ private struct RawError: LocalizedError {
 @Test func shownErrorsKeepFixedLocalSentences() {
     #expect(BridgeShownError.sentence(for: RelayError.disconnected) == "The relay connection ended.")
     #expect(BridgeShownError.sentence(for: BridgeOperationError("The session is missing.")) == "The session is missing.")
+}
+
+@Test func missingKeychainEntitlementsDoNotTellPeopleToUnlockTheirDevice() {
+    let missing = BridgeKeychain.failure(errSecMissingEntitlement)
+    let message = BridgeShownError.signInSentence(for: missing)
+    #expect(message.contains("signing"))
+    #expect(!message.contains("Unlock"))
+    #expect(BridgeShownError.sentence(for: missing) == message)
+    #expect(BridgeShownError.signInSentence(for: BridgeKeychain.failure(errSecInteractionNotAllowed)).contains("Unlock"))
+    #expect(BridgeShownError.signInSentence(for: BridgeKeychain.failure(errSecAuthFailed)).contains("denied"))
+    #expect(BridgeShownError.signInSentence(for: BridgeKeychain.failure(errSecUserCanceled)).contains("denied"))
+    #expect(BridgeShownError.signInSentence(for: BridgeKeychain.failure(errSecParam)) == "Keychain access failed. Try again.")
 }
