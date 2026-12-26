@@ -45,12 +45,12 @@ struct ApprovalMessage: View {
                     Text(verbatim: presentation.text)
                 }
             }
-                .font(.body.monospaced())
-                .lineLimit(nil)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .environment(\.layoutDirection, .leftToRight)
-                .textSelection(.enabled)
+            .font(.body.monospaced())
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .environment(\.layoutDirection, .leftToRight)
+            .textSelection(.enabled)
         }
     }
 }
