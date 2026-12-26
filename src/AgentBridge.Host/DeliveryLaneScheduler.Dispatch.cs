@@ -230,9 +230,9 @@ internal sealed partial class DeliveryLaneScheduler
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
                 // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated; #9085 S3c: so does one never rung (its target
                 // refuses a doorbell). A ring still in flight is neither: queued mail names no width refusal until it is sighted or closes unsighted (Q12,
-                // #8822); expired mail keeps it.
+                // #8822); expired mail keeps it. A refusal seen after a ring was submitted names no "no doorbell" either while that ring is pending.
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked"
-                    : mailed == DeliveryOfferState.Queued && TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses
+                    : mailed == DeliveryOfferState.Queued && !journal.Rings(target).Any(r => r.Pending) && TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses
                     : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow"
                     : mailed == DeliveryOfferState.Queued ? UnrungReceipt(target) : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
