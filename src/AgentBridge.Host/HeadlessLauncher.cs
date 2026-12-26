@@ -53,6 +53,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         public volatile bool SpawnFailed;
         // The launch's slot proof went stale before its keeper was spawned: refused with the proof's words, nothing started.
         public volatile string? Refusal;
+        // A resume's session was held at the spawn (HeadlessStart.Holder): nothing started, the launch left suspended.
+        public volatile string? Held;
         // A resume's: the suspended session its keeper loads.
         public string? Resume { get; init; }
         // Commit and give-up both take this (CommitClaimed, Abandon): one launch is either accepted or given up, never both.
@@ -428,6 +430,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             log($"launch {request.ToString("D")[..8]}: its slot proof is no longer fresh; no headless keeper was started");
             throw new InvalidOperationException("the launch's slot proof is no longer fresh");
         }
+        if (start.Holder?.Invoke() is { } holder && pending.TryRemove(new(request, waiting)))
+        {
+            waiting.Held = holder;
+            log($"launch {request.ToString("D")[..8]}: its session is held ({holder}); no headless keeper was started and it stays suspended");
+            throw new InvalidOperationException("the launch's session is held");
+        }
         KeeperProcess keeper;
         try { keeper = startKeeper(start, arguments.ToArguments()); }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -474,14 +482,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // Convert to headless (inbox-contract §7.6): a typed session whose console has exited becomes a launch born suspended, its input the
     // inbox's, with s kept as its spawn settings for the resume that follows. Null, or why not: then nothing is kept and its input is unchanged.
-    public string? Adopt(HeadlessSuspended s)
+    public string? Adopt(HeadlessSuspended s) => Adopt(s, null, null);
+
+    string? Adopt(HeadlessSuspended s, AdoptSource? from, Func<string?>? holder)
     {
         string? refused;
         try
         {
             if (Compose() is null || Existing() is not { } current) { return "no inbox store is open"; }
             refused = KeepSpawn(s)
-                ? current.Adopt(s.Key, Guid.NewGuid(), s.Session) : "its spawn settings could not be kept";
+                ? current.Adopt(s.Key, Guid.NewGuid(), s.Session, from, holder) : "its spawn settings could not be kept";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { refused = $"the inbox store could not adopt it ({e.GetType().Name})"; }
         if (refused is not null)
@@ -489,6 +499,46 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             try { File.Delete(SpawnFile(s.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
         return refused;
+    }
+
+    // #10076: an ended headless session's kept spawn settings, or a fixed code why not.
+    public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session)
+    {
+        try
+        {
+            var (why, from) = ResumeSource(session);
+            return why is not null ? (null, why) : ReadSpawn(from.Request, session) is { } kept ? (kept, null) : (null, "spawn-not-kept");
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: session {session[..Math.Min(8, session.Length)]} could not be read ({e.GetType().Name})"); return (null, "keeper-unknown"); }
+    }
+
+    // #10076: adopts it as a suspended launch, its ended launch given up atomically (InboxStore.Adopt).
+    public string? Reopen(Guid key, HeadlessSuspended kept, Func<string?>? holder = null)
+    {
+        try
+        {
+            var (why, from) = ResumeSource(kept.Session);
+            // A known key is refused before its spawn file is written.
+            why ??= from.Request != kept.Key ? "stale-source" : key == from.Request || Existing()?.Launch(key) is not null ? "known-request" : null;
+            if ((why ?? Adopt(kept with { Key = key }, from, holder)) is { } refused) { return refused; }
+            try { File.Delete(SpawnFile(from.Request)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            return null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return $"the inbox store could not adopt it ({e.GetType().Name})"; }
+    }
+
+    // The one launch naming an ended session whose keeper is proven gone; else a fixed code.
+    (string? Refusal, AdoptSource Source) ResumeSource(string session)
+    {
+        if (Compose() is null || Existing() is not { } current) { return ("no-store", default); }
+        if (current.LaunchOf(session) is not { } request || current.Launch(request) is not { Keeper: { } column, Session: { } named } row || named != session)
+        { return ("not-headless", default); }
+        if (current.OwnerOf(session) != InputOwner.Inbox) { return ("session-released", default); }
+        if (row.ResumeFailed) { return (LaunchRow.ResumeFailedCode, default); }
+        if (!row.Registered || pending.ContainsKey(request)) { return ("resuming", default); }
+        if (Stored(request) is not { } keeper || gone is null) { return ("keeper-unknown", default); }
+        if (!gone(keeper)) { return (alive?.Invoke(keeper) == true ? "live" : "keeper-unknown", default); }
+        return (null, new(request, $"{column} {named}"));
     }
 
     HeadlessSuspended? ReadSpawn(Guid key, string session)
@@ -567,10 +617,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
-        if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        if (!pending.TryAdd(start.Key, waiting)) { return IHeadlessLauncher.AlreadyStarting; }
         var nonce = Guid.NewGuid();
         bool started;
-        try { started = await headless.ResumeAsync(start.Key, nonce, ct); }
+        string? held = null;
+        try { started = await headless.ResumeAsync(start.Key, nonce, ct, start.Holder, h => held = h); }
         catch
         {
             // The row was not changed (or only its nonce): it stays suspended, for the next host start.
@@ -580,6 +631,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!started)
         {
             pending.TryRemove(new(start.Key, waiting));
+            // Held, stale or cancelled at the spawn: nothing started, the row stays suspended.
+            if ((held ?? waiting.Held) is { } holder) { return holder; }
+            if (waiting.Refusal is { } stale) { return stale; }
+            ct.ThrowIfCancellationRequested();
             return Failed("its keeper could not be started", nonce);
         }
         var until = clock() + ResumeWait;
