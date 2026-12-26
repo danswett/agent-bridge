@@ -1269,11 +1269,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
 
     // #9085 S3d-2: once its own `inbox wait` proves the reader (no read), a session refusing input has its held mail filed, so the
     // unread line can wake it; still nothing is typed into it and no ring is recorded.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("the payload store protects each held body with DPAPI")]
     public async Task Held_mail_of_a_target_refusing_input_is_filed_once_its_reader_is_proven_with_nothing_typed()
     {
-        // The payload store protects each held body with DPAPI.
-        if (!OperatingSystem.IsWindows()) { return; }
         var queues = Path.Combine(folder, "queue");
         Directory.CreateDirectory(queues);
         doors.Close(target); bound = _ => target;
