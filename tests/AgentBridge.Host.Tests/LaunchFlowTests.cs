@@ -522,12 +522,16 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var environment = Assert.Single(starter.Specs).Environment!;
         var names = agent == "claude"
             ? new[] { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY" }
-            : new[] { "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN" };
+            : new[] { "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_AUDIENCE", "OPENAI_SPIFFE_ID" };
         foreach (var name in names)
         {
             Assert.Equal(explicitLogin, environment.ContainsKey(name));
             if (explicitLogin) { Assert.Null(environment[name]); }
         }
+        // Q16 on #10114: a configured provider's env_key would bill ahead of the stored login, so Codex is held to its built-in one.
+        var args = string.Join(" ", starter.Specs[0].Arguments);
+        Assert.Equal(explicitLogin && agent == "codex", args.Contains("-c model_provider=openai", StringComparison.Ordinal));
     }
 
     [Fact]
