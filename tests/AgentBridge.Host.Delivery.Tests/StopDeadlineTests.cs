@@ -109,6 +109,26 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         Assert.Equal((StopOutcome.Ended, true, 0, 1, 0), (result.Outcome, result.Forced, injector.Writes, control.Terminations, voids));
     }
 
+    // #10242: the person's End on a headless session (no console box they can see) ends it untyped, as fleet end does, never refused.
+    [Theory, InlineData("draft"), InlineData("unreadable")]
+    public async Task A_person_end_of_a_headless_session_with_an_occupied_or_unverified_box_is_terminated_without_keys(string composer)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = composer == "draft" ? StalledInjector.Draft : null };
+        var (control, voids) = (new Control(f), 0);
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, control,
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound })
+            { AgentLaunched = _ => false, Headless = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true,
+            personConfirmation: true, voidDispatch: () => voids++);
+        Assert.Equal((StopOutcome.Ended, true, 0, 1, 0), (result.Outcome, result.Forced, injector.Writes, control.Terminations, voids));
+    }
+
     // Chief (Dec 15): an end that leaves a draft untyped keeps its text for the person to recover, never submitted; nothing is kept when the box
     // could not be read.
     [Theory, InlineData("draft"), InlineData("unreadable")]
@@ -129,6 +149,25 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         var kept = Directory.Exists(drafts) ? Directory.GetFiles(drafts) : [];
         if (composer == "draft") { Assert.Equal("person's draft", File.ReadAllText(Assert.Single(kept))); Assert.EndsWith($"-{Id}.txt", kept[0]); }
         else { Assert.Empty(kept); }
+    }
+
+    // Session watch S3 (#6584): an end tells the watch which incarnation the host ended, so its vanish is not R3; a refused end tells it nothing.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Only_an_end_reports_the_ended_incarnation_to_the_watch(bool agentLaunched)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var ended = new List<(string, int, DateTimeOffset)>();
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), new StalledInjector { Keys = true, Screen = StalledInjector.Draft }, new Control(f),
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound })
+        { AgentLaunched = _ => agentLaunched, SessionEnded = (id, pid, started) => ended.Add((id, pid, started)) };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal(agentLaunched ? StopOutcome.Ended : StopOutcome.Refused, result.Outcome);
+        Assert.Equal(agentLaunched ? [(Id, Pid, Started)] : [], ended);
     }
 
     // Self-review (Dec 15): only the main box over its footer is a draft; a box-shaped block with anything drawn below it may be the agent's output.

@@ -308,7 +308,8 @@ export function stopOrderRoam({ account, kept, floors }) {
       if (local !== undefined && !mine && holds.get(account) === local) { holds.delete(account); }
       keep = !!s?.hold || mine;
       if (!keep) { await kept.delete(); }
-      await floors.put({ ...(s?.next ? { next: s.next } : {}), ...(keep ? { hold: s?.hold || local } : {}), stop: (s?.stop ?? 0) + 1 });
+      // The stop keeps last, so an older start still never reclaims a hold a later one released (#9560 review).
+      await floors.put({ ...(s?.next ? { next: s.next } : {}), ...(keep ? { hold: s?.hold || local } : {}), ...(s?.last ? { last: s.last } : {}), stop: (s?.stop ?? 0) + 1 });
     }, { lockless: true });
     if (keep) { throw Object.assign(new Error('kept'), { code: 'kept' }); }
   })();

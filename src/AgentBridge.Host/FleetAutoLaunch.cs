@@ -133,12 +133,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (reserved)
             {
                 try { requests!.Refuse(key, reason); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its fence was not settled ({e.GetType().Name})"); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AgentPipeLaunch.Write(log, $"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its fence was not settled ({e.GetType().Name})"); }
             }
             // Owner (Dec 14): nothing is sent either way, so an unwritten record or refusal row is logged and the refusal keeps its own reason.
             try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch,
                 JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-            catch (InvalidOperationException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
+            catch (InvalidOperationException) { AgentPipeLaunch.Write(log, $"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
             return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason)
                 with { Target = target, PlacementReason = placement };
         }

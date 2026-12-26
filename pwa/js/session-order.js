@@ -79,11 +79,12 @@ function read(raw) {
   };
 }
 
-// What adoption took from a session's own row: given back if the row is its own again (#8188).
+// What adoption took from a session's own row: given back if the row is its own again (#8188). The load keeps
+// every backup; #place bounds them, never dropping a live holder's.
 function adoptedFrom(v) {
   const out = Object.create(null);
   if (!v || typeof v !== 'object') { return out; }
-  for (const [k, r] of Object.entries(v).slice(-MAX_KEYS)) {
+  for (const [k, r] of Object.entries(v)) {
     if (r && typeof r.role === 'string') {
       out[k] = { role: r.role, pinned: r.pinned === true, listed: r.listed === true, group: typeof r.group === 'string' ? r.group : null };
     }
@@ -104,6 +105,7 @@ export class SessionOrder {
   // each role held by a session shown. A held role's row is the role's, so its successor inherits
   // its place, pin and group. Every method here takes a row's own key (host, line feed, session).
   #holders = new Map();
+  #staged = null;
   #holding = new Map();
   // Session ids the last arrange() showed on two or more machines: two sessions (host-session.js),
   // and a seat names a session, not its machine, so neither row is the role's.
@@ -143,9 +145,10 @@ export class SessionOrder {
   #keyOf(e) { return this.#k(keyOf(e)); }
 
   // holders: Map(sessionId -> roleId), from holdersFrom(seat-read).
+  // Copilot review (#9544): a read can land while a grab holds off arrange(), and rows on screen must keep resolving as
+  // they were arranged, so the holders wait for the next arrange() to take them with adoption.
   setHolders(holders) {
-    this.#holders = holders instanceof Map ? new Map(holders) : new Map();
-    this.#tellPins();
+    this.#staged = holders instanceof Map ? new Map(holders) : new Map();
   }
 
   isPinned(key) { return this.#state.pinned.includes(this.#k(key)); }
@@ -326,6 +329,7 @@ export class SessionOrder {
   // Returns { pinned, sessions, ended }: the first two are entries, in order; ended is
   // [{ hostId, session, endedAt }], the most recently ended first.
   arrange(entries, { nameOf = () => '', shows = () => true, settled = () => true } = {}) {
+    if (this.#staged) { this.#holders = this.#staged; this.#staged = null; this.#tellPins(); }
     const hostOf = new Map();
     this.#twice = new Set();
     for (const e of entries) {
@@ -381,7 +385,12 @@ export class SessionOrder {
     // Past MAX_ROLES roles' rows, the vacant ones placed lowest go: a role new to the list is placed at the top.
     let roles = s.order.filter((k) => k.startsWith(`${ROLE_HOST}\n`)).length;
     for (let i = s.order.length - 1; i >= 0 && roles > MAX_ROLES; i--) {
-      if (s.order[i].startsWith(`${ROLE_HOST}\n`) && !live.has(s.order[i])) { s.order.splice(i, 1); roles--; changed = true; }
+      if (!s.order[i].startsWith(`${ROLE_HOST}\n`) || live.has(s.order[i])) { continue; }
+      // Its group goes with it, as an aged-out session's does, so group records stay bounded too.
+      if (groupOf(s.groupRecords, s.order[i]) !== null) { this.#writeGroup('membership', s.order[i], null); }
+      delete s.groupListed[s.order[i]];
+      delete s.seenTurns[s.order[i]];
+      s.order.splice(i, 1); roles--; changed = true;
     }
     // The oldest backups go past the cap, never one of a session shown: its row may yet be its own.
     const backups = Object.keys(s.adopted);

@@ -109,3 +109,28 @@ static class NativeInputSetup
 
     static string Quote(string? value) => System.Text.Json.JsonSerializer.Serialize(string.IsNullOrEmpty(value) ? "unknown" : value);
 }
+
+// When a growing reply's follow has finished: every stored turn drawn again, no correction of ours on its way to the
+// end, and the offset the same one step apart. A still offset alone is not enough: the pinned view holds still for a
+// layout pass while its correction to the end is pending, and older history keeps drawing in batches after a reopen.
+static class GrowthSettle
+{
+    public static bool Ready(int? drawn, int turns, bool moving, double before, double after) =>
+        drawn == turns && !moving && Math.Abs(after - before) < 0.5;
+
+    public static async Task<bool> Wait(Func<int?> drawn, int turns, Func<bool> moving, Func<double> offset,
+        Func<TimeSpan, Task> delay, Func<TimeSpan> elapsed, TimeSpan step, TimeSpan timeout)
+    {
+        // Elapsed time, not requested delays: a busy dispatcher resumes a step late, and counted steps would overrun the cap.
+        var deadline = elapsed() + timeout;
+        while (elapsed() < deadline)
+        {
+            var before = offset();
+            await delay(step);
+            // A delay that resumes past the cap would read a state sampled after the timeout.
+            if (elapsed() >= deadline) { break; }
+            if (Ready(drawn(), turns, moving(), before, offset())) { return true; }
+        }
+        return false;
+    }
+}

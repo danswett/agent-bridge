@@ -21,9 +21,12 @@ public sealed class AdoptSessionViewModel(string session, bool isLocal, Func<boo
     public bool CanConfirm => State == AdoptSessionState.Confirming && Available;
     public ConfirmChoice DefaultChoice => ConfirmChoice.Cancel;
     public DateTimeOffset? ExpiresAt { get; private set; }
-    public string ConfirmText => scope == AgentProtocol.ScopeReadReply
-        ? "Let this session read and reply to other sessions? It cannot launch sessions. The host gives it a credential only when it asks from inside this session."
-        : "Let this session read other sessions? It cannot reply or launch sessions. The host gives it a credential only when it asks from inside this session.";
+    public string ConfirmText => scope switch
+    {
+        AgentProtocol.ScopeReadReplyLaunch => "Let this session read, reply to and launch sessions? The host gives it a credential only when it asks from inside this session.",
+        AgentProtocol.ScopeReadReply => "Let this session read and reply to other sessions? It cannot launch sessions. The host gives it a credential only when it asks from inside this session.",
+        _ => "Let this session read other sessions? It cannot reply or launch sessions. The host gives it a credential only when it asks from inside this session.",
+    };
 
     public string StatusText => State switch
     {
@@ -39,7 +42,7 @@ public sealed class AdoptSessionViewModel(string session, bool isLocal, Func<boo
     {
         if (!Available || State is AdoptSessionState.Confirming or AdoptSessionState.Adopting or AdoptSessionState.Waiting) { return; }
         if (!AgentProtocol.AdoptableScopes.Contains(requestedScope, StringComparer.Ordinal))
-        { throw new ArgumentException("Only read or read+reply can be adopted.", nameof(requestedScope)); }
+        { throw new ArgumentException("Only read, read+reply or read+reply+launch can be adopted.", nameof(requestedScope)); }
         scope = requestedScope;
         ExpiresAt = null;
         Change(AdoptSessionState.Confirming);

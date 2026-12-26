@@ -72,7 +72,7 @@ test('two devices of one person roam one sealed order record', async () => {
 
   await stopOrderRoam(b);
   assert.equal(await b.kept.get(), null);
-  assert.deepEqual(Object.keys(await b.floors.get()).filter((k) => k !== 'stop'), ['next'], 'only the counter reservation stays');
+  assert.deepEqual(Object.keys(await b.floors.get()).filter((k) => k !== 'stop' && k !== 'last'), ['next'], 'only the counter reservation and ownership fence stay');
 });
 
 test('the sealer spends a counter per object and refuses an older object from a writer', async () => {
@@ -195,7 +195,8 @@ test('a stop during start leaves nothing kept and no ready engine (#9057)', asyn
   const [started] = await Promise.all([starting, stopping]);
   assert.notEqual(started.state, 'ready', 'a start that a stop overtook does not come up');
   assert.equal(await a.kept.get(), null);
-  assert.deepEqual(await a.floors.get(), { stop: 1 }, 'only the stop mark stays');
+  const { last, ...left } = await a.floors.get();
+  assert.deepEqual(left, { stop: 1 }, 'only the stop mark and ownership fence stay');
 });
 
 test('a sealer from before a stop writes no floors after it (#9057)', async () => {
@@ -714,6 +715,36 @@ test('an older start\'s late failed probe never reclaims a hold a later start to
   probe.open();
   await starting;
   assert.notEqual(await a.kept.get(), null, 'the later ready start keeps its key');
+});
+
+test('a stop after a later start released the hold still fences an older start\'s late failed probe (#9560 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), put = records.put, get = records.get, probe = gate();
+  let failing = true, failed = 0, armed = true;
+  records.put = async (...args) => {
+    if (failing && args[0] === 'keywrap' && args[1] === a.deviceId) { failed++; return { error: 'transport', version: 0, body: null }; }
+    return put(...args);
+  };
+  records.get = async (...args) => {
+    const v = await get(...args);
+    if (armed && failed === 2 && args[0] === 'keywrap' && args[1] === a.deviceId) { armed = false; probe.reached(); await probe.held; }
+    return v;
+  };
+  const floors = a.floors, puts = [];
+  a.floors = { get: floors.get, put: async (x) => { puts.push(x); return floors.put(x); }, delete: floors.delete };
+  const starting = startOrderRoam({ records, account: ACCOUNT, identity: a.identity, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } });
+  await probe.arrived;
+  failing = false;
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).catch(() => {});
+  assert.equal((await other.startOrderRoam({ records, identity: a.identity, account: ACCOUNT, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } })).state, 'ready');
+  const last = (await a.floors.get())?.last;
+  assert.ok(last, 'the later start names itself the last owner');
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).catch(() => {});
+  assert.equal((await a.floors.get())?.last, last, 'a stop keeps the last owner');
+  const before = puts.length;
+  probe.open();
+  await starting;
+  assert.ok(puts.slice(before).every((x) => !x.hold), 'the older start reclaims no hold');
 });
 
 test('a stop after another tab recovered the key drops this tab\'s own stale hold (#9560 review)', async () => {

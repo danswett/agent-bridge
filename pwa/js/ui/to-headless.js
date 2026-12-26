@@ -45,14 +45,18 @@ const shown = new Map(); // key -> the live ToHeadless showing it
 
 export class ToHeadless {
   #pending = false;
+  #converted = false;
   #offered = false;
   #held = null;
   #key = null;
   #gone = new AbortController();
   // convert(): the machine's ToHeadlessResult. confirm(signal): whether the person said yes. key(): the machine and session, or null.
-  constructor({ convert, confirm, machineName, key = () => null }) {
+  // report(text, tone, speak): the page's notice, which outlives this card: a conversion ends the session's console, and its
+  // card goes with it, so the outcome is said there too, and spoken there (speak) only when no card for the session shows it.
+  constructor({ convert, confirm, machineName, report = null, key = () => null }) {
     this.convert = convert;
     this.confirm = confirm;
+    this.report = report;
     this.key = key;
     this.machineName = machineName ?? 'the machine';
     this.button = h('button', { type: 'button', class: 'button secondary', onclick: () => this.press() }, 'Convert to headless');
@@ -67,7 +71,7 @@ export class ToHeadless {
     this.#draw();
   }
   get pressable() {
-    return this.#offered && !this.#gone.signal.aborted && !this.#pending && !(this.#key !== null && converting.has(this.#key))
+    return this.#offered && !this.#gone.signal.aborted && !this.#pending && !this.#converted && !(this.#key !== null && converting.has(this.#key))
       && !this.#held?.text && !this.#held?.updating && !this.#held?.offline;
   }
   destroy() {
@@ -82,19 +86,40 @@ export class ToHeadless {
     this.#key = key;
     shown.set(key, this);
     const kept = outcomes.get(key);
+    this.#converted = kept?.converted ?? false;
     if (kept) { this.#show(kept.text, kept.tone); }
   }
-  #draw() { this.button.disabled = !this.pressable; }
+  // In flight (here or on another card for the session) or converted, the button keeps focus (ui.md A4): aria-disabled, never
+  // disabled, so the confirmation sheet can give focus back to it. A press does nothing meanwhile. Once the action itself is
+  // unavailable (no longer offered, or the card is gone), the button is natively disabled whatever the conversion state.
+  #draw() {
+    const busy = this.#pending || (this.#key !== null && converting.has(this.#key));
+    const unavailable = !this.#offered || this.#gone.signal.aborted;
+    const kept = !unavailable && (busy || this.#converted);
+    this.button.disabled = !kept && !this.pressable;
+    if (kept) { this.button.setAttribute('aria-disabled', 'true'); } else { this.button.removeAttribute('aria-disabled'); }
+    this.button.setAttribute('aria-busy', String(busy));
+  }
   #show(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
-  // Said under the key the press was for: the card may have been rebound to another session meanwhile.
-  #say(text, tone, key = this.#key) {
-    if (key === null) { this.#show(text, tone); return; }
-    outcomes.delete(key);
-    outcomes.set(key, { text, tone });
-    if (outcomes.size > MAX_KEPT) { outcomes.delete(outcomes.keys().next().value); }
-    const view = shown.get(key);
-    (view ?? (key === this.#key ? this : null))?.#show(text, tone);
-    if (view && view !== this) { view.#draw(); }
+  // Says text under the key the press was for (the card may have been rebound to another session meanwhile), on the live card
+  // for that session (this one, or the one that replaced it); returns whether a live card shows it.
+  #say(text, tone, key = this.#key, converted = false) {
+    if (key !== null) {
+      outcomes.delete(key);
+      outcomes.set(key, { text, tone, converted });
+      if (outcomes.size > MAX_KEPT) { outcomes.delete(outcomes.keys().next().value); }
+    }
+    const view = (key === null ? null : shown.get(key)) ?? (key === this.#key ? this : null);
+    if (!view) { return false; }
+    const live = !view.#gone.signal.aborted;
+    view.#show(live ? text : '', tone);
+    view.#converted = converted;
+    if (view !== this) { view.#draw(); }
+    return live;
+  }
+  #end(text, tone, key, converted = false) {
+    const live = this.#say(text, tone, key, converted);
+    this.report?.(text, tone, !live);
   }
   async press() {
     this.#bind();
@@ -106,16 +131,17 @@ export class ToHeadless {
     try {
       if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#say('Not converted.', 'ok', key); return; }
       // The sheet named one session; convert() acts on whichever the card holds now, so refuse if that changed.
+      // Kept under the session asked about, not reported: nothing was sent, and the page's notice names the last session converted.
       if ((this.key() ?? null) !== key || this.#key !== key) { this.#say('Not converted: the card moved to another session; open it again.', 'warn', key); return; }
       this.#say(`Converting on ${this.machineName}...`, 'progress', key);
       const result = await this.convert();
       const reason = typeof result?.reason === 'string' ? headlessReason(result.reason) : null;
-      if (result?.outcome === 'converted') { this.#say(`Converted to headless on ${this.machineName}.`, 'ok', key); }
-      else { this.#say(`Not converted: ${reason ?? 'the machine refused'}.`, 'warn', key); }
+      if (result?.outcome === 'converted') { this.#end(`Converted to headless on ${this.machineName}.`, 'ok', key, true); }
+      else { this.#end(`Not converted on ${this.machineName}: ${reason ?? 'the machine refused'}.`, 'warn', key); }
     } catch (error) {
       const why = error?.reason ?? error?.message ?? 'the connection failed';
       const lost = error?.fromHost === false; // no answer came back, so the console may have gone
-      this.#say(lost ? `Not confirmed: ${why}; look at the session on ${this.machineName}.` : `Not converted: ${why}.`, lost ? 'warn' : 'bad', key);
+      this.#end(lost ? `Not confirmed: ${why}; look at the session on ${this.machineName}.` : `Not converted on ${this.machineName}: ${why}.`, lost ? 'warn' : 'bad', key);
     } finally {
       this.#pending = false;
       if (key !== null) { converting.delete(key); shown.get(key)?.#draw(); }
