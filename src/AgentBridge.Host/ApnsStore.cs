@@ -82,11 +82,13 @@ public sealed class ApnsStore
     }
 
     // One per device and target, and one per OS token: an app that registers again from a new
-    // device id is still the same phone. Returns the registration with its new generation.
-    public ApnsRegistration Put(ApnsRegistration r)
+    // device id is still the same phone. Returns the registration with its new generation, or null
+    // when the store is no longer bound to the account the request was authorized for.
+    public ApnsRegistration? Put(ApnsRegistration r, string authorizedAccount)
     {
         lock (gate)
         {
+            if (account != authorizedAccount) { return null; }
             r = r with { Generation = ++generation };
             foreach (var key in entries.Where(e => e.Value.Token == r.Token && e.Value.Target == r.Target).Select(e => e.Key).ToList()) { entries.Remove(key); }
             entries[(r.Device, r.Target)] = r;
@@ -99,11 +101,11 @@ public sealed class ApnsStore
         }
     }
 
-    public bool Remove(string device, string target)
+    public bool Remove(string device, string target, string authorizedAccount)
     {
         lock (gate)
         {
-            if (!entries.Remove((device, target))) { return false; }
+            if (account != authorizedAccount || !entries.Remove((device, target))) { return false; }
             Save();
             return true;
         }
