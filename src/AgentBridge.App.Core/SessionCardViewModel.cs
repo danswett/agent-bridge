@@ -90,6 +90,20 @@ public sealed partial class SessionCardViewModel : Observable
     IReadOnlyList<string> lastCaps = [];
     ReplyViewModel? parkedReply;
     bool synced;
+    // #1010: the question as listed that the question view model was built from, and the whole of a
+    // listed question cut to fit (session.question): its digest, or why it could not be had.
+    Question? shownListed;
+    string wholeShown = "|";
+    Question? wholeListed;
+    Question? wholeQuestion;
+    string? wholeDigest;
+    string? wholeWhy;
+    long wholeAskedOn = -1;
+    // The connection the whole or its failure came on: another one may be another host process.
+    long wholeOn = -1;
+    // The whole question's form as it was when a reconnect dropped back to the cut listing, which may
+    // have no fields at all: its draft goes back on when the same question comes whole again (#9122).
+    QuestionViewModel? heldDraft;
 
     public SessionCardViewModel(Session session, CardContext ctx)
     {
@@ -407,7 +421,7 @@ public sealed partial class SessionCardViewModel : Observable
     // Whether a quit would lose anything typed on this card (#7004): its reply or answer, a reply
     // parked while the host took none, words kept from a question that went, or an unsaved fleet label.
     public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true
-        || fleetName?.HasDraft == true;
+        || heldDraft?.HasDraft == true || fleetName?.HasDraft == true;
     public void DismissOrphan() { OrphanText = null; OrphanNote = null; }
 
     // What became of an answer whose question has gone from the card.
@@ -594,6 +608,9 @@ public sealed partial class SessionCardViewModel : Observable
     // row says, and whether its question, reply and End session can be used.
     internal void CurrentChanged()
     {
+        // A connection that came ready with the capabilities already known is the only news a cut
+        // question gets: it is asked for whole now (#9122).
+        if (session.Question is { Truncated: true }) { Sync(); }
         Queue.RefreshAvailability();
         question?.Refresh();
         reply?.Refresh();
@@ -603,6 +620,73 @@ public sealed partial class SessionCardViewModel : Observable
         fleetName?.Refresh();
         RaiseAll();
     }
+
+    // A question the listed session cut to fit (truncated) is asked for whole, once per connection,
+    // from a host that offers it; until it comes, or when it cannot, the cut one shows as it is.
+    (Question? Question, string? Digest, string? Why) WholeOf(Question? listed)
+    {
+        if (listed is not { Truncated: true })
+        {
+            wholeListed = wholeQuestion = null;
+            wholeDigest = wholeWhy = null;
+            return (listed, null, null);
+        }
+        if (wholeListed is null || wholeListed.Id != listed.Id || !QuestionViewModel.SaysTheSame(listed, wholeListed)
+            // The digest covers Waiting, so a change there makes the whole asked for again.
+            || listed.Waiting != wholeListed.Waiting)
+        {
+            wholeListed = listed;
+            wholeQuestion = null;
+            wholeDigest = wholeWhy = null;
+            wholeAskedOn = -1;
+        }
+        if ((wholeQuestion is not null || wholeWhy is not null) && ctx.Host is { } now && now.ConnectionNumber != wholeOn)
+        {
+            wholeQuestion = null;
+            wholeDigest = wholeWhy = null;
+        }
+        if (wholeQuestion is not null)
+        {
+            return (wholeQuestion with { Waiting = listed.Waiting, AnswerAtMachine = listed.AnswerAtMachine, AnswerAtMachineReason = listed.AnswerAtMachineReason }, wholeDigest, null);
+        }
+        if (wholeWhy is null && ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
+        {
+            wholeAskedOn = host.ConnectionNumber;
+            _ = FetchWholeAsync(host, wholeListed, wholeAskedOn);
+        }
+        return (listed, null, wholeWhy);
+    }
+
+    async Task FetchWholeAsync(HostConnection host, Question listed, long on)
+    {
+        QuestionResult? result;
+        try { result = await host.ReadAsync<QuestionResult>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return; }
+        (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
+        {
+            // A reply on a connection since replaced is dropped: the next one asks again.
+            if (!ReferenceEquals(wholeListed, listed) || result is null || host.ConnectionNumber != on) { return; }
+            // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
+            // The digest covers Waiting, so a whole for another Waiting is a different answer target (#9122).
+            if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
+                && whole.Waiting == listed.Waiting
+                && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
+            { wholeQuestion = whole; wholeDigest = digest; }
+            else if (result.Outcome == QuestionProtocol.TooLarge && result.Bytes is { } bytes && result.MaxBytes is { } max)
+            { wholeWhy = $"Whole, this question is {Kb(bytes)}, more than the {Kb(max)} one message from the machine can carry, so it can't be answered from here."; }
+            else if (result.Outcome == QuestionProtocol.Cut)
+            { wholeWhy = "The machine itself gave only part of this question, so it can't be answered from here."; }
+            else { return; }
+            wholeOn = on;
+            Sync();
+            RaiseAll();
+        });
+    }
+
+    static string Joined(string? first, string second) =>
+        string.IsNullOrEmpty(first) ? second : second.Length == 0 || second == first ? first : $"{first}\n{second}";
+
+    static string Kb(long bytes) => ((bytes + 1023) / 1024).ToString("N0", System.Globalization.CultureInfo.InvariantCulture) + " KB";
 
     void Sync()
     {
@@ -616,14 +700,18 @@ public sealed partial class SessionCardViewModel : Observable
         capabilitiesSeen = capsKey;
         var name = ctx.MachineName();
 
-        var q = session.Question;
+        var listed = session.Question;
+        var (q, digest, why) = WholeOf(listed);
+        var wholeKey = $"{digest}|{why}";
+        var wholeChanged = wholeKey != wholeShown;
         QuestionViewModel? rebuilt = null;
         var carried = "";
         // The same question can come back saying something else, or answerable differently: a host
         // updated to refuse what it used to offer (#220). Its controls are rebuilt from what it says
-        // now, never kept from what it said.
-        var reworded = question is not null && q is not null && q.Id == question.Id && !QuestionViewModel.SaysTheSame(q, question.Question);
-        if (question is not null && (q is null || q.Id != question.Id || capsChanged || reworded))
+        // now, never kept from what it said. Compared as listed: its whole arriving (#1010) is not a
+        // rewording, only a rebuild.
+        var reworded = question is not null && listed is not null && shownListed is not null && listed.Id == question.Id && !QuestionViewModel.SaysTheSame(listed, shownListed);
+        if (question is not null && (q is null || q.Id != question.Id || capsChanged || reworded || wholeChanged))
         {
             // The question changed or went: text typed and not sent stays on the card, and an
             // answer that went keeps saying what became of it. The same question rebuilt for new
@@ -632,6 +720,9 @@ public sealed partial class SessionCardViewModel : Observable
             if (q is not null && q.Id == question.Id) { rebuilt = question; carried = draft; }
             else
             {
+                // Words typed into a whole question held across a reconnect go with it (#9122 review).
+                draft = Joined(heldDraft?.UnsentText(), draft);
+                heldDraft = null;
                 if (draft.Length > 0)
                 {
                     OrphanText = draft;
@@ -644,13 +735,26 @@ public sealed partial class SessionCardViewModel : Observable
         }
         if (q is not null && question is null)
         {
-            var next = new QuestionViewModel(q, session.Id, session.Agent, caps, ctx.Deliveries, name, ctx.Current) { SignEscaped = ctx.SignEscaped, SessionTitle = session.Title };
+            var next = new QuestionViewModel(q, session.Id, session.Agent, caps, ctx.Deliveries, name, ctx.Current) { SignEscaped = ctx.SignEscaped, SessionTitle = session.Title, Whole = digest, WholeWhy = why };
+            shownListed = listed;
+            wholeShown = wholeKey;
             // Only the same question rebuilt for new capabilities takes its draft along. One that came
             // back saying something else takes nothing chosen for what it said: an option kept by its
             // value could now be "Delete files" where it was "Keep files". What was typed stays on the
             // card instead, and an answer that failed to go is not sent again (Reworded).
-            if (rebuilt is not null && !reworded) { next.TakeDraft(rebuilt); }
-            if (reworded)
+            // A held whole draft is taken only by the whole question it was typed for: one that came back
+            // saying something else (its options relabelled behind an unchanged listing) is treated as
+            // reworded, and its typed words are kept on the card (#9122 review).
+            var heldChanged = digest is not null && heldDraft is not null && !QuestionViewModel.SaysTheSame(heldDraft.Question, q);
+            if (rebuilt is null || reworded || heldChanged) { carried = Joined(heldDraft?.UnsentText(), reworded ? carried : ""); heldDraft = null; }
+            if (rebuilt is not null && !reworded)
+            {
+                if (digest is not null && heldDraft is not null) { next.TakeDraft(heldDraft); heldDraft = null; }
+                // Taken after the held one: what was typed since the drop is the latest.
+                next.TakeDraft(rebuilt);
+                if (digest is null && rebuilt.Whole is not null) { heldDraft = rebuilt; }
+            }
+            if (reworded || heldChanged)
             {
                 next.Reworded();
                 if (carried.Length > 0)
@@ -864,6 +968,7 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void Detach()
     {
+        wholeListed = null;
         Queue.PropertyChanged -= OnQueueChanged;
         Queue.Dispose();
         if (stored is not null) { stored.Changed -= OnStoredChanged; }
