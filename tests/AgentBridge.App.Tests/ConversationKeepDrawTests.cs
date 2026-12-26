@@ -81,6 +81,26 @@ public sealed class ConversationKeepDrawTests
         Assert.Equal([18477.0, 19475.0], view.Scroller.Targets);
     }
 
+    // #10103 (Q16 P1): the row anchor the second restore keeps was noted at the offset the view had, not the one it was going to, so once the view landed at 19475 the next layout
+    // pulled it back 1040 px to 18435. The kept top is counted from where the view lands.
+    [Fact]
+    public void After_the_second_prepend_lands_the_next_layout_keeps_the_turn_where_it_landed()
+    {
+        var view = ViewedAt17437();
+        double shifted = 0;
+        view.RealizeRowsForProbe(_ => new Microsoft.UI.Xaml.FrameworkElement { Top = 100 + shifted - (view.Scroller.VerticalOffset - 17437) });
+        var extentAfter = ExtentAfterNextRows(view, () => shifted = view.Scroller.ScrollableHeight - 18000);
+
+        extentAfter(19040);
+        view.DrawEarlierForProbe();
+        extentAfter(20038);
+        view.DrawEarlierForProbe();
+        view.Moved(19475);                     // the corrections land: the turn is back at 100
+        view.LaidOutForProbe();
+
+        Assert.Equal([18477.0, 19475.0], view.Scroller.Targets);       // the old row anchor went on to 18435
+    }
+
     // Only a prepend adds height above the view, so only a prepend counts a correction in flight: a restore for any other reason keeps the turn where it was, from the offset it has now.
     [Fact]
     public void A_restore_that_is_not_a_prepend_still_counts_from_the_offset_the_view_has()
