@@ -19,18 +19,15 @@ public sealed class HaRunning : IAsyncDisposable
     HaRunning(HaConnector connector, HttpClient http, Mutex claim) { this.connector = connector; this.http = http; this.claim = claim; }
 
 
-    // The one name the connector's audit rows carry (launch and answer; stop rows from before #7686 too): path legacy-ha, actorKind ha-component. Rows
+    // The one name the connector's audit rows carry (launch; answer and stop rows from before #7686 too): path legacy-ha, actorKind ha-component. Rows
     // written before this carried "ha-component:local" for launches; they still read as the connector's.
     internal const string Principal = "ha:connector";
 
-    // What the connector is given for each action, composed here only (tests drive these very delegates, and a source scan keeps
-    // every other call to the answer, stop and launch services out of the HA files). OWNER DECISION (b), via the chief: send anyway
-    // and log the failure. Each is audited; when its audit row cannot be written the action is STILL performed and recorded as
+    // What the connector is given for a launch, composed here only (tests drive this very delegate, and a source scan keeps every
+    // other call to the answer, stop and launch services out of the HA files). OWNER DECISION (b), via the chief: send anyway and log
+    // the failure. It is audited; when its audit row cannot be written the launch is STILL performed and recorded as
     // audit_write_failed, which the gate counts as an unaudited HA dispatch (design/ha-gate-counters.md). Only a host with no audit log
-    // at all (never so in production) takes the two plain lines below, which the source scan allows by their exact text.
-    internal static Func<AgentBridge.Protocol.AnswerRequest, CancellationToken, Task<AgentBridge.Protocol.AnswerResult>>? AnswerDelegate(ISessionAnswerer? answers, AgentAuditLog? audit) =>
-        answers is null or UnsupportedPlatformAnswerer ? null : audit is not null ? HaAnswerAudit.Wrap(answers, audit)
-            : (request, ct) => answers.AnswerAsync(request, ct, sender: "home-assistant");
+    // at all (never so in production) takes the one plain line below, which the source scan allows by its exact text.
 
     internal static Func<AgentBridge.Protocol.LaunchRequest, CancellationToken, Task<AgentBridge.Protocol.LaunchResult>> LaunchDelegate(
         AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, AgentAuditLog? audit,
@@ -81,7 +78,7 @@ public sealed class HaRunning : IAsyncDisposable
     }
 
     public static HaRunning? Start(HostSettings settings, string folder, ISessionSource source, UsageMonitor? usage,
-        Func<string?>? agentHaBridge, bool devBuild, string version, Action<string> log, ISessionAnswerer? answers = null,
+        Func<string?>? agentHaBridge, bool devBuild, string version, Action<string> log,
         AgentBridge.Host.Delivery.Launch.ISessionLauncher? launcher = null, IHostUpdates? updates = null, SessionDrivers? drivers = null,
         HaAuthGuard? auth = null, Func<AgentBridge.Host.Core.Load.ProcessLoadReport?>? load = null, AgentAuditLog? launchAudit = null)
     {
