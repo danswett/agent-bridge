@@ -573,6 +573,25 @@ A person's own lane reply is typed as written, one reply per turn, never in the 
 Restart-recovered durable offers retain that kernel frame without restoring the
 memory-only driver arm; clients do not promote them to trusted agent prompts from text.
 
+**One expectation per send ([#6845](https://github.com/danswett/agent-bridge/issues/6845), Part B of #5309):**
+each arm returns the send it made (`SessionDriver.ArmDriver`/`ArmAgent`), and the
+exact words that send expects are kept under that send, for 24 h, presentation only.
+- **Words known after the arm** (a reply-card press arms before the box is read):
+  `Expect(text, send)` gives them to that send's own expectation. If another arm
+  replaced it meanwhile, the newer arm keeps its own words and the older send still
+  claims only its own prompt.
+- **A send that fails before its words reach the agent** (refused, or a throw
+  in the HA reply path) is retired with `Retire(send)`. Its words go, so a retry's
+  identical words are not read as ambiguous, and they cannot claim a later prompt.
+  While it is still the armed send, its arm and any turn already awaiting it (Codex
+  `task_started`) go too. A newer arm is left as it is.
+- **A delivered reply** stamps the arm's window only while the arm is still the
+  reply's own (`ours` in `HaConnector.ReplyDoneAsync`), so a retried completion pass
+  never extends it again. No separate `CompleteReply` step exists.
+- **A busy session typing a batch** keeps each agent member's sender mark. A
+  person's prompt is never marked as an agent's. A prompt with no matching
+  expectation is the person's.
+
 `[ab:from=<sender>|id=<id>|seq=<lane><n>|at=<time>|pri=<urgent|normal|fyi>|n=<chars>] <text>`, one line. No target field: delivery is to the session the host already resolved by ID.
 - **Audit formatter and parser** in `AgentBridge.Protocol` (`DeliveryEnvelope`).
   Production Lite framing is shared by its legacy and lane dispatch paths.
