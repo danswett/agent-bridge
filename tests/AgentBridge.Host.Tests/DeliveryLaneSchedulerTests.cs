@@ -228,7 +228,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.All(f.Records.Where(r => r.State == "promoted"), r => Assert.Equal("delivered now by the person", r.Reason));
         Assert.Equal(QueueActionOutcome.Gone, f.Scheduler.Promote("target", Guid.NewGuid().ToString("D"), through: true).Outcome);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(a.ToString(), f.Sent[0].Id);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal([a.ToString(), b.ToString()], f.Sent.Take(2).Select(h => h.Id));
+        Assert.Equal([c.ToString()], f.Scheduler.ReadQueue("target").Messages.Select(m => m.Request));
     }
 
     [Fact]
