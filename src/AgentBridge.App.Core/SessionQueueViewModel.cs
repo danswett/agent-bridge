@@ -9,9 +9,11 @@ public sealed record QueueMessageRow(string Sender, string QueuedTime, string Me
 {
     // The host marks the owner's own messages; every other sender is the envelope's display text only.
     public string SenderLabel { get; init; } = "Sender (unverified)";
-    // The queued item's id, which session.queue.action names; Discardable when this host offers the discard.
+    // The queued item's id, which session.queue.action names; each flag is set when this host offers that action.
     public string Request { get; init; } = "";
     public bool Discardable { get; init; }
+    public bool Promotable { get; init; }
+    public bool Deliverable { get; init; }
 
     public static QueueMessageRow From(PendingMessage message) => new(message.Sender,
         $"Queued {message.QueuedAt.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)}",
@@ -106,7 +108,7 @@ public sealed class SessionQueueViewModel(
                     snapshotConnection = Version;
                     attempted = Current && Version == version;
                     messages = snapshot is { Available: true } s
-                        ? s.Messages.Select(m => QueueMessageRow.From(m) with { Discardable = discarder is not null }).ToArray() : [];
+                        ? s.Messages.Select(m => Offer(QueueMessageRow.From(m))).ToArray() : [];
                     note = !Current || Version != version ? "Queue unavailable: the connection changed."
                         : failure ?? (snapshot is null ? "Queue not supported by this host."
                         : !snapshot.Available ? "Queue unavailable on this host."
@@ -125,43 +127,74 @@ public sealed class SessionQueueViewModel(
     }
 
     Func<QueueMessageRow, string, Task<QueueActionResult>>? discarder;
-    bool discarding;
+    Func<QueueMessageRow, string?, Task<QueueActionResult>>? promoter, deliverer;
+    bool acting;
     const int MaxReason = 200;
     string actionStatus = "";
     Tone actionTone;
     public string ActionStatus => actionStatus;
     public Tone ActionTone => actionTone;
 
-    // Set by the card from the host's sessions.queue.discard capability; null hides every row's Discard.
+    // Set by the card from the host's sessions.queue.* capabilities; null hides that button on every row.
     public Func<QueueMessageRow, string, Task<QueueActionResult>>? Discarder
     {
         get => discarder;
-        set
-        {
-            if (discarder == value) { return; }
-            discarder = value;
-            var offered = value is not null;
-            if (messages.Any(m => m.Discardable != offered)) { messages = messages.Select(m => m with { Discardable = offered }).ToArray(); }
-            RaiseAll();
-        }
+        set { if (discarder != value) { discarder = value; Reoffer(); } }
+    }
+    public Func<QueueMessageRow, string?, Task<QueueActionResult>>? Promoter
+    {
+        get => promoter;
+        set { if (promoter != value) { promoter = value; Reoffer(); } }
+    }
+    // Deliver now names the row the person picked: the host moves it and every message waiting before it to urgent.
+    public Func<QueueMessageRow, string?, Task<QueueActionResult>>? Deliverer
+    {
+        get => deliverer;
+        set { if (deliverer != value) { deliverer = value; Reoffer(); } }
     }
 
-    public async Task<string> DiscardAsync(QueueMessageRow row, Func<Task<string?>> askReason)
+    QueueMessageRow Offer(QueueMessageRow m) =>
+        m with { Discardable = discarder is not null, Promotable = promoter is not null, Deliverable = deliverer is not null };
+
+    void Reoffer()
     {
-        if (discarder is not { } discard) { return Say(Tone.Warn, "Not discarded: this host has not offered discard."); }
-        if (discarding) { return Say(Tone.Warn, "Not discarded: a discard is already being sent."); }
-        discarding = true;
+        if (messages.Any(m => Offer(m) != m)) { messages = messages.Select(Offer).ToArray(); }
+        RaiseAll();
+    }
+
+    sealed record Verb(string Name, string Not, string Progress, string Done);
+    static readonly Verb Discard = new("discard", "Not discarded", "Discarding...", "Discarded: it will not be typed.");
+    static readonly Verb Promote = new("promote", "Not promoted", "Promoting...", "Promoted: it is urgent now, typed next.");
+    static readonly Verb Deliver = new("deliver now", "Not delivered now", "Delivering now...",
+        "Delivering now: this message and every one waiting before it are urgent.");
+
+    public Task<string> DiscardAsync(QueueMessageRow row, Func<Task<string?>> askReason) =>
+        ActAsync(Discard, discarder is { } d ? (r, why) => d(r, why!) : null, row, askReason, reasonRequired: true);
+
+    // Promote and deliver now take no reason; a cancelled confirm sends nothing.
+    public Task<string> PromoteAsync(QueueMessageRow row, Func<Task<bool>> confirm) =>
+        ActAsync(Promote, promoter, row, async () => await confirm().ConfigureAwait(false) ? "" : null, reasonRequired: false);
+
+    public Task<string> DeliverAsync(QueueMessageRow row, Func<Task<bool>> confirm) =>
+        ActAsync(Deliver, deliverer, row, async () => await confirm().ConfigureAwait(false) ? "" : null, reasonRequired: false);
+
+    async Task<string> ActAsync(Verb verb, Func<QueueMessageRow, string?, Task<QueueActionResult>>? act, QueueMessageRow row,
+        Func<Task<string?>> askReason, bool reasonRequired)
+    {
+        if (act is null) { return Say(Tone.Warn, $"{verb.Not}: this host has not offered {verb.Name}."); }
+        if (acting) { return Say(Tone.Warn, $"{verb.Not}: a queue action is already being sent."); }
+        acting = true;
         try
         {
             var asked = await askReason().ConfigureAwait(false);
-            if (asked is null) { return Say(Tone.None, "Not discarded."); }
+            if (asked is null) { return Say(Tone.None, $"{verb.Not}."); }
             var reason = asked.Trim();
-            if (reason.Length is 0 or > MaxReason)
-            { return Say(Tone.Warn, $"Not discarded: give a reason of 1 to {MaxReason} characters."); }
-            Say(Tone.Progress, "Discarding...");
+            if (reason.Length > MaxReason || (reasonRequired && reason.Length == 0))
+            { return Say(Tone.Warn, $"{verb.Not}: give a reason of 1 to {MaxReason} characters."); }
+            Say(Tone.Progress, verb.Progress);
             QueueActionResult result;
-            try { result = await discard(row, reason).ConfigureAwait(false); }
-            catch (HostErrorException e) { return Say(Tone.Bad, $"Not discarded: {e.Message.TrimEnd('.')}."); }
+            try { result = await act(row, reason.Length == 0 ? null : reason).ConfigureAwait(false); }
+            catch (HostErrorException e) { return Say(Tone.Bad, $"{verb.Not}: {e.Message.TrimEnd('.')}."); }
             catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or ObjectDisposedException or JsonException or MalformedRecordException)
             {
                 await RefreshAsync().ConfigureAwait(false);
@@ -170,10 +203,10 @@ public sealed class SessionQueueViewModel(
             switch (result.Outcome)
             {
                 case QueueActionOutcome.Refused:
-                    return Say(Tone.Warn, result.Reason is { Length: > 0 } why ? $"Not discarded: {why.TrimEnd('.')}." : "Not discarded: the host refused.");
+                    return Say(Tone.Warn, result.Reason is { Length: > 0 } why ? $"{verb.Not}: {why.TrimEnd('.')}." : $"{verb.Not}: the host refused.");
                 case QueueActionOutcome.Done:
                     await RefreshAsync().ConfigureAwait(false);
-                    return Say(Tone.Ok, "Discarded: it will not be typed.");
+                    return Say(Tone.Ok, verb.Done);
                 case QueueActionOutcome.Gone:
                     await RefreshAsync().ConfigureAwait(false);
                     return Say(Tone.Ok, "Already gone: it was typed or removed first.");
@@ -182,9 +215,8 @@ public sealed class SessionQueueViewModel(
                     return Say(Tone.Bad, $"Not confirmed: {(result.Reason is { Length: > 0 } r ? r.TrimEnd('.') : "the host failed")}. The queue was read again.");
             }
         }
-        finally { discarding = false; }
+        finally { acting = false; }
     }
-
     string Say(Tone tone, string text)
     {
         ui.Post(() =>

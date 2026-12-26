@@ -115,11 +115,14 @@ public sealed partial class SessionCardViewModel : Observable
         { throw new IOException("the session ended"); }
         return Received.Read<Session>(result).Queue;
     }
-    async Task<QueueActionResult> DiscardAsync(QueueMessageRow row, string reason)
+    Task<QueueActionResult> DiscardAsync(QueueMessageRow row, string reason) => QueueActAsync(row, SessionQueueActions.Discard, reason);
+    Task<QueueActionResult> PromoteAsync(QueueMessageRow row, string? reason) => QueueActAsync(row, SessionQueueActions.Promote, reason);
+    Task<QueueActionResult> DeliverAsync(QueueMessageRow row, string? reason) => QueueActAsync(row, SessionQueueActions.Deliver, reason);
+    async Task<QueueActionResult> QueueActAsync(QueueMessageRow row, string action, string? reason)
     {
         if (ctx.Host is not { } host) { throw new IOException("the machine is not connected"); }
         var result = await host.CallAsync(SessionQueueActions.Op,
-            new { id = session.Id, request = row.Request, action = SessionQueueActions.Discard, reason }, TimeSpan.FromSeconds(15));
+            new { id = session.Id, request = row.Request, action, reason }, TimeSpan.FromSeconds(15));
         return Received.Read<QueueActionResult>(result);
     }
     void OnQueueChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => Raise(nameof(RowLabel));
@@ -726,6 +729,12 @@ public sealed partial class SessionCardViewModel : Observable
         var discards = caps.Contains(SessionQueueActions.DiscardCapability);
         if (discards && Queue.Discarder is null) { Queue.Discarder = DiscardAsync; }
         else if (!discards && Queue.Discarder is not null) { Queue.Discarder = null; }
+        var promotes = caps.Contains(SessionQueueActions.PromoteCapability);
+        if (promotes && Queue.Promoter is null) { Queue.Promoter = PromoteAsync; }
+        else if (!promotes && Queue.Promoter is not null) { Queue.Promoter = null; }
+        var delivers = caps.Contains(SessionQueueActions.DeliverCapability);
+        if (delivers && Queue.Deliverer is null) { Queue.Deliverer = DeliverAsync; }
+        else if (!delivers && Queue.Deliverer is not null) { Queue.Deliverer = null; }
         var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
         if (enrollment && fleetName is null && ctx.Host is { } localHost)
         {

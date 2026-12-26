@@ -32,6 +32,31 @@ public sealed partial class SessionQueueView : UserControl
         if (sender is Button { DataContext: QueueMessageRow row } && Card?.Queue is { } queue) { await queue.DiscardAsync(row, () => AskReasonAsync(queue)); }
     }
 
+    async void OnPromote(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: QueueMessageRow row } && Card?.Queue is { } queue)
+        { await queue.PromoteAsync(row, () => ConfirmAsync(queue, "Move this message to urgent?", "It is typed next, ahead of normal messages.", "Move to urgent")); }
+    }
+    async void OnDeliver(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: QueueMessageRow row } && Card?.Queue is { } queue)
+        { await queue.DeliverAsync(row, () => ConfirmAsync(queue, "Deliver now?", "This message and every one waiting before it become urgent, in order. Later messages keep waiting.", "Deliver now")); }
+    }
+
+    // #4891: promote and deliver reorder typing, so they confirm with Cancel as the default.
+    async Task<bool> ConfirmAsync(SessionQueueViewModel pressed, string title, string body, string verb)
+    {
+        if (XamlRoot is null || !ReferenceEquals(Card?.Queue, pressed)) { return false; }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = title, Content = body, PrimaryButtonText = verb, CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(dialog, "Person confirmation: " + verb.ToLowerInvariant());
+        try { return await dialog.ShowAsync() == ContentDialogResult.Primary && ReferenceEquals(Card?.Queue, pressed); }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { return false; }
+    }
+
     // #4891: discarding drops a message nobody has read yet, so the default is Cancel and a reason is required.
     async Task<string?> AskReasonAsync(SessionQueueViewModel pressed)
     {
