@@ -1621,6 +1621,30 @@ public sealed class RestoreTests : IDisposable
         Assert.Equal(["q1"], a.Interrupted!);
     }
 
+    // A row dropped and rediscovered (a stale refresh before a reopen) keeps its held boundary:
+    // the recorder owns it, so the interrupted question must not come back.
+    [Fact]
+    public async Task A_dropped_and_rediscovered_session_keeps_its_held_restore_boundary()
+    {
+        const string Id = "99999999-9999-4999-8999-999999999979";
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", new { message = "?" }, 3));
+        await using var source = f.Source();
+        source.Hold(Id, new SessionRestored { At = Fixture.T0.AddSeconds(20), Cause = RestoreCause.Reboot, QuestionLost = true });
+        await source.RefreshAsync();
+        Assert.NotEqual(SessionStatus.Waiting, source.Get(Id)!.Status);
+
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await source.RefreshAsync();
+
+        Assert.NotEqual(SessionStatus.Waiting, source.Get(Id)!.Status);
+        Assert.Single(source.Interrupted(Id)!);
+    }
+
     // Engineering, cr2-837g: restored, then a new question a clock set back dated before the restore,
     // then only the host started again. Replayed by identity, the new question is shown and the
     // interrupted run's stays set aside. Copilot here, Claude below.
