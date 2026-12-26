@@ -222,23 +222,7 @@
                     </ScrollViewer.Resources>
                     <Grid>
                         <StackPanel Padding="24,20,24,24" Spacing="12">
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Style="{StaticResource AbTypeTitle}" AutomationProperties.HeadingLevel="Level1" Text="Fleet" />
-                                <!-- Every machine listed, this one included (#51). -->
-                                <Button
-                                    Grid.Column="1"
-                                    VerticalAlignment="Center"
-                                    AutomationProperties.AutomationId="CheckAllUpdates"
-                                    AutomationProperties.Name="Check every machine for updates, this one included"
-                                    Content="Check all"
-                                    IsEnabled="{x:Bind ViewModel.CanCheckAll, Mode=OneWay}"
-                                    Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMachineUpdates), Mode=OneWay}"
-                                    Click="{x:Bind ViewModel.CheckAll}" />
-                            </Grid>
+                            <TextBlock Style="{StaticResource AbTypeTitle}" AutomationProperties.HeadingLevel="Level1" Text="Fleet" />
                             <Button x:Name="FleetGrantsButton" Content="Grants" AutomationProperties.AutomationId="FleetGrants" AutomationProperties.Name="Show fleet grants" Click="OnGrants" />
                             <TextBlock
                                 Style="{StaticResource AbTypeMeta}"
@@ -583,6 +567,14 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
+                            <!-- Every machine listed, this one included (#51), under the grid (ui.md 6.6.1). -->
+                            <Button
+                                AutomationProperties.AutomationId="CheckAllUpdates"
+                                AutomationProperties.Name="Check every machine for updates, this one included"
+                                Content="Check all"
+                                IsEnabled="{x:Bind ViewModel.CanCheckAll, Mode=OneWay}"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMachineUpdates), Mode=OneWay}"
+                                Click="{x:Bind ViewModel.CheckAll}" />
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>

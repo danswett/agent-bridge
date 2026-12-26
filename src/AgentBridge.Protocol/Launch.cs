@@ -347,6 +347,9 @@ public sealed record LaunchOptions
     public string? HeadlessPermissions { get; init; }
     // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
     public int? Version { get; init; }
+    // #9752: whether a launch may name a fleet name on this machine now (fleetNames.launchRule, read fresh; false when unreadable). Absent from
+    // older hosts, which means on.
+    public bool? FleetNames { get; init; }
 }
 
 // launch.options.changed: what launch.options answers changed; Version is the answer's version now.

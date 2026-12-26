@@ -28,6 +28,7 @@ public sealed class SessionService
     readonly ISessionReplier? replies;
     readonly PushNotifier? push;
     readonly AttachmentStore? attachments;
+    readonly AnswerFiles? answerFiles;
     readonly ISessionStopper? stops;
     readonly UsageService? usage;
     readonly ISessionLauncher? launcher;
@@ -340,6 +341,7 @@ public sealed class SessionService
         this.replies = replies;
         this.push = push;
         this.attachments = attachments;
+        answerFiles = attachments is null ? null : new AnswerFiles(attachments);
         this.stops = stops;
         this.usage = usage;
         this.launcher = launcher;
@@ -725,6 +727,8 @@ public sealed class SessionService
         var request = data.Deserialize<AnswerRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.answer needs an id, a question and a request");
         var (watch, progress) = Watch(request.Progress);
         if (answers is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take answers; answer at the machine"); }
+        var withFiles = request.Attachments is { Count: > 0 };
+        if (withFiles && answerFiles is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take files with an answer; send them with a reply"); }
         Action<AnswerOutcome>? Prepare(Guid operation, Session session, Question question)
         {
             if (AnswerGate(session, question, operation, "person-client") is not { } gate) { return null; }
@@ -744,6 +748,7 @@ public sealed class SessionService
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
         if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
         {
+            if (withFiles) { return new AnswerResult(AnswerOutcome.Refused, AnswerFiles.NoText); }
             if (channel is SecureChannel && byPerson?.Invoke() != true) { return new AnswerResult(AnswerOutcome.Refused, "a Claude permission prompt is answered only by a person"); }
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
             var asked = source.Get(request.Id);
@@ -757,8 +762,13 @@ public sealed class SessionService
             return held;
         }
         var sender = untraced?.Invoke() == true ? AnswerService.Untraced(channel.PeerId) : channel.PeerId;
-        var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: sender)
-            : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: sender);
+        Task<AnswerResult> Answer(AnswerRequest r) => audit is null ? answers.AnswerAsync(r, watch: watch, confirmed: confirmed, sender: sender)
+            : answers.AnswerAuditedAsync(r, Prepare, watch: watch, confirmed: confirmed, sender: sender);
+        var listedNow = withFiles ? source.Get(request.Id)?.Question : null;
+        // Files are checked against the whole question a digest names, not the listing's cut one, as AnswerService checks the answer.
+        var wholeAsked = listedNow is null ? null : AnswerFiles.Whole(listedNow, source.GetUnbudgeted(request.Id)?.Question, request.Whole);
+        if (listedNow is not null && wholeAsked is null) { return new AnswerResult(AnswerOutcome.Refused, AnswerService.WholeChanged); }
+        var result = withFiles ? await answerFiles!.SendAsync(channel.PeerId, request, wholeAsked, Answer) : await Answer(request);
         // Typed from this device: it needs no notification that the question was answered.
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
@@ -1046,6 +1056,7 @@ public sealed class SessionService
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
         if (offered.Contains(Capabilities.SessionsAnswer) || offered.Contains(Capabilities.SessionsReply)) { offered.Add(Capabilities.SessionsProgress); }
         if (attachments is not null && replies?.TakesAttachments == true) { offered.Add(Capabilities.SessionsAttach); }
+        if (attachments is not null && offered.Contains(Capabilities.SessionsAnswer)) { offered.Add(Capabilities.SessionsAnswerAttach); }
         // Large files come through the blob store of the relay this channel came through; an app on
         // this machine has no use for it, and sends them in chunks over its own pipe instead.
         if (attachments is not null && replies?.TakesAttachments == true && channel is SecureChannel && attachments.BlobBytes > 0) { offered.Add(Capabilities.SessionsAttachBlob); }

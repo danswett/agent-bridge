@@ -339,6 +339,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.progress` | `session.reply` and `session.answer` take `"progress": true`, and then report `received` and `typed` before their result, which carries `timings` ([Progress](#progress)). Offered with `sessions.reply` or `sessions.answer` |
 | `sessions.attach` | `attachment.start`, `attachment.chunk`, `attachment.discard`, and `attachments` on `session.reply` ([Attachments](#attachments)). Offered only with `sessions.reply`, by a host that can stage files for the agent. Without it a client offers no way to attach |
 | `sessions.attach.blob` | `attachment.start` takes a `blob`: files over 256 KiB, up to 100 MiB, through the relay's blob store ([Large files](#large-files-through-the-blob-store)). Offered with `sessions.attach` on a channel through a relay, while the host is connected to one that has a blob store. Without it a client keeps to 256 KiB |
+| `sessions.answer.attach` | `session.answer` takes `attachments` ([Files with an answer](#files-with-an-answer)). Offered with `sessions.answer` by a host with an attachment store |
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
@@ -768,6 +769,7 @@ Answers a session's pending question. Request `data`:
 | `progress` | Optional, `true` from a client that saw `sessions.progress`: it hears the answer's progress before its result ([Progress](#progress)). Absent, nothing changes |
 | `confirm` | With `{ "decision": "approve" }` on a question with `escaped`, and nowhere else: the command the person's device signed when they pressed the confirmation ([Escaped approvals](#escaped-approvals)) |
 | `inputShown` | With `{ "decision": "approve" }` on a question with `input`: the lower-case hex SHA-256 of the UTF-8 bytes of `input` exactly as the host sent it (the JSON string decoded, with no Unicode normalisation, trimming or line-ending change). Approve on such a question without it (every client before this) is refused with `refused` and the reason "…which this app does not show: deny it, update the app, or answer at the machine", which the client shows on the question; with another digest, including upper-case hex, it is refused as changed, checked again before any key. Deny needs none, and so does a question without `input` (none was produced, or a restart lost it), whatever `inputShown` says. No client sends it yet: the App, PWA and CLI take it up in P9a. A client computes it as `QuestionInputs.Shown` does, which is tested against these vectors: `git push --force origin main` → `d20c97f7d0825f2f93cb4052cd7e62799a2f731d5cecc35b5e6e21910362d940`; `rm -rf ./café` with U+00E9 → `d965088457130f3543b16c2c4b5558399499ba6a1577ae4ca5d30afd0919d567`; the same with `e` + U+0301 → `cb8e8990ed5fd80898c0d79a0cf1c62d132dc1d61e1348cb8141f8711d0cc21d` |
+| `attachments` | Optional, only to a host offering `sessions.answer.attach`: files the person sent with this answer, as a reply's `attachments` ([Attachments](#attachments)), at most 10. See [Files with an answer](#files-with-an-answer) |
 | `whole` | Optional: the `digest` from [`session.question`](#sessionquestion) for a question listed `truncated`. When it matches the question as the agent asked it, the host checks the answer against that whole question instead of refusing it as truncated |
 
 A field's value, by type:
@@ -793,6 +795,22 @@ nothing records no answer, and blank text might be recorded trimmed to nothing.
 An empty array for a `required` `multi` is `refused` as needing an answer: a required multi-select needs at least one
 choice, for every agent (owner decision, Nov 23). An optional `multi` may be empty, where its `minItems` allows it.
 `Answers.Check` in C# is the validation every host applies before typing anything.
+
+#### Files with an answer
+
+A host offering `sessions.answer.attach` takes `attachments` on a written answer, uploaded first as a reply's are. It checks the
+answer as above, then claims and stages the files exactly as a reply's, and appends one line per file, in order, after the
+person's words: a line break, then `Attached: <path>`, the staged file's full path. That text is what the host types, so the
+answer is checked again with the lines in it. Line breaks are typed as spaces, so in a one-line box the lines follow the words
+on one line. The words go in the question's one free-text place: `text` for a question with no fields, or the value of the
+form's only `text` field, a string when given. Words may be left out: files alone are named by their lines. Any other question (an approval, a form with no `text` field or
+with more than one) is `refused` with "files go only with a written answer, and this question has no one box to write in;
+send them with a reply", and its files stay held for a reply. A file another device sent, or one already sent, is `refused`
+as for a reply. Files are used up only by a `delivered`, `unconfirmed` or `queued` answer; any other outcome leaves them for another
+try. A repeat under the same `request` from the same device, for the same session, question and files types the same text and
+claims nothing again, waiting for the first when it is still going; anything else under that `request` is `refused`. An answer
+naming `whole` has its files checked against the whole question that digest names. A host from before this ignores `attachments` and types the answer without the files, so a client sends them
+only to a host that offers `sessions.answer.attach`, and a host without an attachment store refuses an answer that has them.
 
 Result: `{ "outcome": "<outcome>", "reason": "<text>", "stage": "<stage>", "code": "<code>" }`,
 with `reason` present for anything but `delivered`, `stage` only on `unconfirmed` (below),
