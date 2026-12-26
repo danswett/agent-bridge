@@ -668,11 +668,12 @@ export class ReplyBox {
   }
 
   // The note under an accepted reply comes from the entry, the mode it went with, so a rebuilt box
-  // shows it too (Q12 on #9990).
+  // shows it too (Q12 on #9990). It is a live region, so only changed words are written.
   #note(entry) {
     if (entry?.state !== 'done' || !['delivered', 'queued'].includes(entry.outcome)) { return; }
-    this.els.urgentNote.textContent = urgentNote(entry.detail, entry.answer?.mode === 'steer');
-    this.els.urgentNote.hidden = !this.els.urgentNote.textContent;
+    const text = urgentNote(entry.detail, entry.answer?.mode === 'steer');
+    if (this.els.urgentNote.textContent !== text) { this.els.urgentNote.textContent = text; }
+    this.els.urgentNote.hidden = !text;
   }
 
   #show(entry) {
