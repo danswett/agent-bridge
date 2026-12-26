@@ -30,6 +30,7 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.RestoreOnStart);
         Assert.False(settings.RemoteApproval);
         Assert.True(settings.ReadOnly);
+        Assert.True(settings.Launch.Unread);
         Assert.Equal((HostSettings.Default, (string?)null), HostSettings.Load(Path.Combine(folder, "missing")));
     }
 
