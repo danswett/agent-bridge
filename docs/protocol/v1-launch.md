@@ -264,7 +264,16 @@ While a launch's agent runs, the session it was started on is not resumable: it 
 A session still running headless (its keeper holds its input) is likewise left out of `resumable`.
 A resume of it is `refused` with `code` `unsupported:console-retired`, `session` set to its id, and
 the reason "This session is still running headless. Open it instead.", so a client offers to open
-it. A host from before this sent `unsupported:console-retired` as the reason, with no `code`, for a
+it. A headless session whose keeper is gone (an app update, a crash or a reboot ended it) while the
+inbox still owns its input is not opened in a console either (#10076): a resume of it, from a
+person's launch or a restore, is reopened headless. A new keeper loads it, keeping its id, its
+roles and the inbox's hold on its input, in the folder and with the model and permissions its launch
+kept; the answer is `started` with that `session`. This needs headless on and its folder still
+approved (and not excluded for an agent's resume). One that asks for permissions also needs keepers
+that can answer them. The resume's prompt is not typed; send it once the session runs. Its keeper is
+resumed only once it is proven gone, and only once. When the keeper may still run, or the host
+cannot tell, the resume is `refused` as before with "This session runs headless, but it isn't
+running now", and no `code`. A host from before this sent `unsupported:console-retired` as the reason, with no `code`, for a
 stale keeper row or an unreadable store too; a client says only "Couldn't resume this session. If
 it's still in the session list, open it from there." The session id is compared lowercase. While
 session discovery is held, a resume of a session whose keeper holds its input is `busy` with the
