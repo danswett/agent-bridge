@@ -10,14 +10,14 @@ static partial class SelfTest
     // The owner's recording (#1756, Dec 16, 0.1.14443): an idle session, the last reply taller than the view, the wheel turned down
     // through it. On crossing the line where the stored turns (the list's header) end and the reply's blocks begin, the view was
     // thrown back 244 to 450 px in one frame, 26 times in 26 s, always from that line and always to the same place; up was smooth.
-    // REPORT-ONLY: what was drawn moving back while the wheel turns down, whether it stayed there or the next frame undid it, and
-    // which of the offset, the extent and the header's height changed with it, so the cause can be named before anything is changed.
+    // What was drawn moving back while the wheel turns down, whether it stayed there or the next frame undid it, and which of the
+    // offset, the extent and the header's height changed with it. A move left there fails: what is read must not be thrown back.
     // A stage and a session of its own, after every other check of the transcript: as a phase of the wheel-notch stage it made the
     // scroll-preserve check that follows that stage fail its setup in four runs of four (CI 49857429392, 49862325284, 49869115588,
     // 49874986458), wherever in the stage it ran.
     static async Task CheckHistoryLine(MainWindow window, MainViewModel main, DemoHost demo, Action<bool, string> check)
     {
-        const string what = "wheel down across the stored/live line (report-only)";
+        const string what = "wheel down across the stored/live line";
         window.ShowPage("sessions");
         Resize(window, 1000, 700);
         const string id = "demo-history-line";
@@ -111,12 +111,14 @@ static partial class SelfTest
             CompositionTarget.Rendering += observe;
             try
             {
+                // Still first, older turns drawn in above as the session opens; then the wheel down across the line.
+                await Frames(30);
                 for (var n = 0; n < 12; n++) { await Notch(1); }
                 await Frames(30);
             }
             finally { CompositionTarget.Rendering -= observe; }
             var asked = Requests(view.PinState()) == requestsBefore ? "none" : "some";
-            check(true, $"{what}: drawn moving back on {backs} of {frames} frames, by up to {worstBack:0.#} ({undone} undone by the next frame, {stayed} left there)"
+            check(stayed == 0, $"{what}: drawn moving back on {backs} of {frames} frames, by up to {worstBack:0.#} ({undone} undone by the next frame, {stayed} left there)"
                 + $"; started with the first block at {start:0.#} of a {scroll.ViewportHeight:0.#} view; offset {startOffset:0.#} to {scroll.VerticalOffset:0.#}, moved back by up to {worstRetreat:0.#}"
                 + $"; header height {headerLow:0.#} to {headerHigh:0.#} (was {startHeader:0.#}); stored rows realised {rowsLow} to {rowsHigh} (was {startRows})"
                 + $"; moves of the app's own asked for meanwhile: {asked}; first {(jumps.Count == 0 ? "none" : string.Join("; ", jumps))}"

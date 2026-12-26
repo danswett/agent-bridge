@@ -98,7 +98,7 @@ public sealed partial class SessionView
         // Nothing moved when no row or header line changed, and a scroller left from another session says nothing of where this one is.
         // A failed page or a start reached moves only the header above the turns, and the reader stays where they were (#1593).
         if ((changed || opening) && session == shownHistory && releases == pinReleases)
-        { if (atEnd) { anchor = null; } KeepPlace(atEnd, offset, reading, opening: opening); }
+        { if (atEnd) { anchor = null; rowAnchor = null; } KeepPlace(atEnd, offset, reading, opening: opening); }
         if (from > 0)
         {
             if (historyDraw is null)
@@ -173,7 +173,7 @@ public sealed partial class SessionView
         var extent = scroll?.ScrollableHeight ?? 0;
         var reading = atEnd ? null : ReadingHistory();
         var (session, releases) = (shownHistory, pinReleases);
-        if (atEnd) { SetEndPin(true); anchor = null; }
+        if (atEnd) { SetEndPin(true); anchor = null; rowAnchor = null; }
         DuringConversationLayout(() =>
         {
             for (var i = rows.Count - 1; i >= 0; i--) { historyShown.Insert(0, rows[i]); }
@@ -268,6 +268,8 @@ public sealed partial class SessionView
                 if (start is { } to)
                 {
                     ReleasePin();
+                    // An anchor taken before the reply arrived would pull the view back off its start on the next layout.
+                    (rowAnchor, anchor, anchorHeld) = (null, null, false);
                     if (double.IsNaN(to)) { ScrollProgrammatically(() => ConversationList.ScrollIntoView(blocks[0], ScrollIntoViewAlignment.Leading)); }
                     else if (Math.Abs(scroll.VerticalOffset - to) > 0.5) { Anchoring(scroll, to); }
                     return;
@@ -284,6 +286,9 @@ public sealed partial class SessionView
                     // For a prepend, from where the view is going when an earlier correction is still on its way: this offset is the animation's, and counting from it loses that correction's height.
                     var from = earlierExtent is not null ? ConversationKeep.PrependBaseline(anchoring, scroll.VerticalOffset) : scroll.VerticalOffset;
                     target = Math.Clamp(from + Top(row, scroll) - kept.Top, 0, scroll.ScrollableHeight);
+                    // The anchor a shown reply took before this ran holds the row where the shift left it; keep the restored place instead.
+                    // Landing at target leaves the row at kept.Top less what the pending correction (from - offset) still has to move.
+                    (rowAnchor, anchor, anchorHeld, anchorAt) = ((kept.Id, kept.Top - (from - scroll.VerticalOffset)), null, false, target);
                 }
             }
             var off = reading is not null || atEnd || pinEnd ? Math.Abs(scroll.VerticalOffset - target) > 0.5 : scroll.VerticalOffset < target - 0.5;
