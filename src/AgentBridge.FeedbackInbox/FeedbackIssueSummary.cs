@@ -80,7 +80,7 @@ internal static partial class FeedbackIssueSummary
             if (hresult is { } hr) { lines.Add($"**HResult:** `0x{hr:X8}`{(HResults.TryGetValue(hr, out var name) ? $" ({name})" : "")}"); }
             if (kind == "hang") { lines.Add($"**Hang seen:** {Show(Time(r, "HangAt"))}"); }
             if (r.TryGetProperty("UncleanExits", out var u) && u.ValueKind == JsonValueKind.Number && u.TryGetInt32(out var exits))
-            { lines.Add($"**Unclean exits in a row:** {exits}"); }
+            { lines.Add($"**Unclean exits of this version on this profile:** {exits}"); }
             detail = exception is { } shown ? " · " + shown[(shown.LastIndexOf('.') + 1)..] + (hresult is { } hr2 ? $" 0x{hr2:X8}" : "")
                 : hresult is { } hr3 ? $" · 0x{hr3:X8}" : "";
             // #7765: the app's own methods the crash passed through. Two crashes of one type and code used to read the same here,
