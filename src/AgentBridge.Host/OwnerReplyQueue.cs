@@ -100,9 +100,23 @@ internal sealed class OwnerReplyQueue
         var fence = Recovery(saved);
         var accepting = true;
         bool Current() => fence.Current() && (!accepting || ingress());
-        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved, composerFit: fit)));
-        try { return replier is ReplyService { History: { } history }
-            ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit(); }
+        // #6850: the owner's queue mode asks for the normal lane, which waits for the turn; steer (or none) stays urgent.
+        var admitted = false;
+        Task<ReplyResult> Admit()
+        {
+            admitted = true;
+            return Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked,
+                priority: request.Mode == ReplyMode.Queue ? new DeliveryPriorityRequest() : null, durable: saved, composerFit: fit)));
+        }
+        try
+        {
+            var result = replier is ReplyService { History: { } history }
+                ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit();
+            // #6850 review: an overlapping retry in another mode claimed the UUID first (the claim binds the mode). Its lane offer is
+            // this reply's answer; the lane itself still refuses another sender, target or body.
+            return !admitted && result.Outcome == AnswerOutcome.Refused
+                && lane.Replay(id, request.Id, sender, request.Text ?? "") is { } recorded ? Result(recorded) : result;
+        }
         finally { accepting = false; }
     }
 
@@ -113,17 +127,24 @@ internal sealed class OwnerReplyQueue
         DeliveryOfferState.Unconfirmed or DeliveryOfferState.Pending => AnswerOutcome.Unconfirmed,
         _ => AnswerOutcome.Refused,
     }, status.Reason) { KeyDisposition = status.State is DeliveryOfferState.Queued or DeliveryOfferState.Refused
-        ? ReplyKeyDisposition.NoKeysSent : ReplyKeyDisposition.MayHaveBeenSent };
+        ? ReplyKeyDisposition.NoKeysSent : ReplyKeyDisposition.MayHaveBeenSent,
+        // #6850: the lane it was journaled in, so a retry with another mode still reports the original.
+        Mode = status.State == DeliveryOfferState.Refused ? null
+            : status.Priority switch { "urgent" => ReplyMode.Steer, "normal" => ReplyMode.Queue, _ => null } };
 
     internal (Func<bool> Current, Func<bool> Revoked) Recovery(DeliveryQueueItem item)
     {
+        // The queued incarnation is still the target across a restart that re-estimates its start within StartSlack (#8939).
+        bool Same(SessionProcess? live) => live is not null && live.Is(item.Process.Id, item.Process.StartedAt?.UtcTicks);
         bool Revoked() => item.Owner is null || !authorized(item.Owner) ||
             account() is { Length: > 0 } signedIn && signedIn != item.Account ||
-            source.ProcessOf(item.Target) is { Id: > 0, StartedAt: not null } process && process != item.Process;
+            // Copilot review (#9653): only another process revokes; the same pid at a start outside the slack is held, never
+            // dropped (#8939 design note), and Current's Same keeps it from typing.
+            source.ProcessOf(item.Target) is { Id: > 0, StartedAt: not null } process && process.Id != item.Process.Id;
         // A discovery hold is no fence: the item pins its process incarnation, and typing proves that process live again.
         bool Current() => !Revoked() && item.Sender.Owner && item.Owner?.Peer == item.Sender.Id &&
             readOnly() is null && launchHeld(item.Target) is null &&
-            account() == item.Account && source.ProcessOf(item.Target) == item.Process &&
+            account() == item.Account && Same(source.ProcessOf(item.Target)) &&
             source.GetForDelivery(item.Target) is { Agent: AgentKind.Copilot, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } live &&
             live.ProcessId == item.Process.Id && item.Address == item.Target;
         return (Current, Revoked);

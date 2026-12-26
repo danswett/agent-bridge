@@ -271,12 +271,12 @@ public actor RelayBridge {
         }
     }
 
-    /// The person's seat read (roster-seats-phase1.md "Wire"): session id to role id, or nil when the
+    /// The person's seat read (roster-seats-phase1.md "Wire"): session id to `account/roleId`, or nil when the
     /// relay doesn't offer it. A refused read throws, and the caller keeps the holders it had.
     public func seatRead(timeout: Duration = .seconds(15)) async throws -> [String: String]? {
         guard seatsOffered else { return nil }
         let result = try await control(expected: "seat-result", timeout: timeout) { RoleSeats.readMessage(id: $0) }
-        guard let holders = RoleSeats.holders(result: result) else { throw RelayError.invalidMessage }
+        guard let holders = RoleSeats.holders(result: result, account: account.accountId) else { throw RelayError.invalidMessage }
         return holders
     }
 

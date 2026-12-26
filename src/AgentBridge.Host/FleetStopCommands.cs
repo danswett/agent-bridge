@@ -63,7 +63,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     static string Short(string? id) => id is null ? "-" : id.Length > 8 ? id[..8] : id;
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
-    readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
+    readonly GrantStore store = new(folder, key, new(folder) { LockTiming = stopAudit?.LockTiming }, new([], [], [], [], [], [], [], []));
     readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -151,6 +151,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 // The stop journal reads a refusal naming its own request as its target as unbound (SessionReaperStopIntents).
                 || input.Request.ToString("N").StartsWith(input.Session.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
             { input = null; return Refused("bad-argument"); }
+            // #10240: ending another session by record needs read+reply+launch whether restrictions are on or off, here or sent on.
+            if (caller.Credential is { } cc && input.Grant == Guid.Empty && cc.Scope != AgentProtocol.ScopeReadReplyLaunch)
+            { return Refused(Policy("caller-scope")); }
             // Owner (Dec 15): another host of this account is sent the end, signed by this host for its caller; the target's own rule (the
             // same as here: any session, only a working one needs force), switches and audit then decide.
             if (caller.Credential is { } sender && RemoteEnd is { } remoteEnd && IsRemote?.Invoke(input.Target) == true)
@@ -182,10 +185,10 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (problem is not null || settings.SectionProblems.Any()) { return Policy("settings"); }
                 if (caller.Credential is { } live && !credentials.IsLive(live)) { return Policy("caller-credential"); }
                 // The restrictions-off opening for a nested caller is rechecked at dispatch, so turning restrictions on refuses one already admitted.
-                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
+                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch && c.Scope != AgentProtocol.ScopeReadReplyLaunch)) { return Policy("restrictions-caller"); }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
-            var (rows, complete) = GateAuditProjection.Load(folder);
+            var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
             if (!complete) { return Refused("audit-unavailable"); }
             // The request id is bound by its durable intent row, so a restart (an empty in-memory memory) never
             // dispatches it again, and a retry after the stop ended returns what was recorded instead of

@@ -20,6 +20,7 @@ import { byActivity } from './sessions-store.js';
 import { groupOf, mergeOrder, nextCounter } from './order-merge.js';
 import { sessionStatus } from './status.js';
 import { validateGroupName } from './groups.js';
+import { ROLE_HOST, roleKey } from './role-seats.js';
 
 const KEY = 'agent-bridge.app.order';
 export const SORTS = Object.freeze(['yours', 'recent', 'machine']);
@@ -29,6 +30,8 @@ export const YOUR_ORDER_NAME = 'Your order, on this device';
 // Rows remembered whose sessions aren't shown now (another machine's, one offline): enough for
 // every session of a few busy machines, and bounded so the record never grows without end.
 const MAX_KEYS = 300;
+// Vacant roles' rows, kept apart from that trim for their successors, are bounded on their own.
+const MAX_ROLES = 100;
 const MAX_ENDED = 20;
 const GROUP_RETENTION = 30 * 86400000;
 
@@ -63,7 +66,21 @@ function read(raw) {
     groupListed: Object.assign(Object.create(null), v?.groupListed),
     groupDeviceTag: typeof v?.groupDeviceTag === 'string' && /^[0-9a-f]{32}$/.test(v.groupDeviceTag) ? v.groupDeviceTag : null,
     collapsedGroups: strings(v?.collapsedGroups).filter((id) => groupRecords.groups[id] && !groupRecords.groups[id].tombstone),
+    adopted: adoptedFrom(v?.adopted),
   };
+}
+
+// What adoption took from a session's own row: given back if the row is its own again (#8188). The load keeps
+// every backup; #place bounds them, never dropping a live holder's.
+function adoptedFrom(v) {
+  const out = Object.create(null);
+  if (!v || typeof v !== 'object') { return out; }
+  for (const [k, r] of Object.entries(v)) {
+    if (r && typeof r.role === 'string') {
+      out[k] = { role: r.role, pinned: r.pinned === true, listed: r.listed === true, group: typeof r.group === 'string' ? r.group : null };
+    }
+  }
+  return out;
 }
 
 export class SessionOrder {
@@ -75,6 +92,15 @@ export class SessionOrder {
   // What the last arrange() showed, by group: moves are among the rows on screen, not among
   // rows remembered for sessions that aren't shown.
   #shown = { pinned: [], sessions: [], pending: new Set() };
+  // Role continuity (#4977 R9, role-seats.js): which session holds which role now, and the row of
+  // each role held by a session shown. A held role's row is the role's, so its successor inherits
+  // its place, pin and group. Every method here takes a row's own key (host, line feed, session).
+  #holders = new Map();
+  #staged = null;
+  #holding = new Map();
+  // Session ids the last arrange() showed on two or more machines: two sessions (host-session.js),
+  // and a seat names a session, not its machine, so neither row is the role's.
+  #twice = new Set();
 
   constructor({ storage = globalThis.localStorage, now = () => Date.now() } = {}) {
     this.storage = storage;
@@ -85,7 +111,7 @@ export class SessionOrder {
       raw = storage.getItem(KEY);
     } catch { this.#usable = false; }
     this.#state = read(raw);
-    this.#told = JSON.stringify(this.#state.pinned);
+    this.#told = JSON.stringify(this.pinnedKeys);
   }
 
   // Whether the order can be kept on this device. When it can't, the list is Most recent.
@@ -99,11 +125,31 @@ export class SessionOrder {
     this.#save();
   }
 
-  isPinned(key) { return this.#state.pinned.includes(key); }
+  // A row's key as kept: its role's, if its session holds one and is shown on one machine at most.
+  #k(key) {
+    const at = key.indexOf('\n');
+    const id = key.slice(at + 1).toLowerCase();
+    const role = at > 0 && key.slice(0, at) !== ROLE_HOST && !this.#twice.has(id) ? this.#holders.get(id) : undefined;
+    return role ? roleKey(role) : key;
+  }
+
+  #keyOf(e) { return this.#k(keyOf(e)); }
+
+  // holders: Map(sessionId -> roleId), from holdersFrom(seat-read).
+  // Copilot review (#9544): a read can land while a grab holds off arrange(), and rows on screen must keep resolving as
+  // they were arranged, so the holders wait for the next arrange() to take them with adoption.
+  setHolders(holders) {
+    this.#staged = holders instanceof Map ? new Map(holders) : new Map();
+  }
+
+  isPinned(key) { return this.#state.pinned.includes(this.#k(key)); }
 
   // The pinned keys now, and a listener for when that set changes (a device's notification filters
   // carry it to the machines, push-filters.js). Returns what removes the listener.
-  get pinnedKeys() { return [...this.#state.pinned]; }
+  // A role's pin is told as its holder's row, while one is shown.
+  get pinnedKeys() {
+    return this.#state.pinned.flatMap((k) => (k.startsWith(`${ROLE_HOST}\n`) ? (this.#holding.has(k) ? [this.#holding.get(k)] : []) : [k]));
+  }
 
   onPinsChange(fn) { this.#pinListeners.add(fn); return () => this.#pinListeners.delete(fn); }
 
@@ -113,7 +159,7 @@ export class SessionOrder {
       .map(([id, r]) => ({ id, name: r.value }));
   }
 
-  groupFor(key) { return groupOf(this.#state.groupRecords, key); }
+  groupFor(key) { return groupOf(this.#state.groupRecords, this.#k(key)); }
 
   isGroupCollapsed(id) { return this.#state.collapsedGroups.includes(id); }
 
@@ -177,18 +223,19 @@ export class SessionOrder {
   setGroup(key, id) {
     if (typeof key !== 'string' || !key) { throw new RangeError('A session key is required.'); }
     if (id !== null) { this.#requireGroup(id); }
-    if (this.groupFor(key) === id) { return; }
+    key = this.#k(key);
+    if (groupOf(this.#state.groupRecords, key) === id) { return; }
     this.#writeGroup('membership', key, id);
     if (id === null) { delete this.#state.groupListed[key]; }
     else { this.#state.groupListed[key] = this.now(); }
-    if (!this.isPinned(key)) { this.#drop(key); this.#state.order.unshift(key); }
+    if (!this.#state.pinned.includes(key)) { this.#drop(key); this.#state.order.unshift(key); }
     this.#save();
   }
 
   deleteGroup(id) {
     this.#requireGroup(id);
     const s = this.#state;
-    const members = new Set(Object.keys(s.groupRecords.membership).filter((k) => this.groupFor(k) === id));
+    const members = new Set(Object.keys(s.groupRecords.membership).filter((k) => groupOf(s.groupRecords, k) === id));
     const moved = s.order.filter((k) => members.has(k));
     s.order = [...moved, ...s.order.filter((k) => !members.has(k))];
     for (const k of members) {
@@ -202,12 +249,13 @@ export class SessionOrder {
 
   #rememberGroups(entries) {
     const s = this.#state;
-    const live = new Set(entries.map(keyOf));
+    const live = new Set(entries.map((e) => this.#keyOf(e)));
     const now = this.now();
     let changed = false;
     for (const k of Object.keys(s.groupRecords.membership)) {
-      if (this.groupFor(k) === null) { continue; }
-      if (Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
+      if (groupOf(s.groupRecords, k) === null) { continue; }
+      // A role's group is a stable preference: it outlasts a vacancy (session-order-roaming.md §13).
+      if (!k.startsWith(`${ROLE_HOST}\n`) && Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
         this.#writeGroup('membership', k, null);
         delete s.groupListed[k];
         changed = true;
@@ -227,21 +275,30 @@ export class SessionOrder {
   // Returns { pinned, sessions, ended }: the first two are entries, in order; ended is
   // [{ hostId, session, endedAt }], the most recently ended first.
   arrange(entries, { nameOf = () => '', shows = () => true, settled = () => true } = {}) {
+    if (this.#staged) { this.#holders = this.#staged; this.#staged = null; this.#tellPins(); }
+    const hostOf = new Map();
+    this.#twice = new Set();
+    for (const e of entries) {
+      const id = String(e.session?.id ?? '').toLowerCase();
+      if (!hostOf.has(id)) { hostOf.set(id, e.hostId); } else if (hostOf.get(id) !== e.hostId) { this.#twice.add(id); }
+    }
     this.#place(entries.filter((e) => settled(e.hostId)), entries);
     const s = this.#state;
     const placed = new Set([...s.pinned, ...s.order]);
-    const pending = entries.filter((e) => !placed.has(keyOf(e))).sort(newer).map(keyOf);
-    const rank = new Map([...pending, ...s.pinned, ...s.order].map((k, i) => [k, i]));
-    const yours = (a, b) => rank.get(keyOf(a)) - rank.get(keyOf(b));
+    const waiting = entries.filter((e) => !placed.has(this.#keyOf(e))).sort(newer);
+    const rank = new Map([...waiting.map((e) => this.#keyOf(e)), ...s.pinned, ...s.order].map((k, i) => [k, i]));
+    const yours = (a, b) => rank.get(this.#keyOf(a)) - rank.get(this.#keyOf(b));
     const by = {
       yours,
       recent: newer,
       machine: (a, b) => (nameOf(a.hostId) ?? '').localeCompare(nameOf(b.hostId) ?? '') || (a.hostId < b.hostId ? -1 : a.hostId > b.hostId ? 1 : 0) || yours(a, b),
     }[this.sort];
     const pins = new Set(s.pinned);
-    const pinned = entries.filter((e) => pins.has(keyOf(e))).sort(by);
-    const sessions = entries.filter((e) => !pins.has(keyOf(e))).sort(by);
-    this.#shown = { pinned: pinned.map(keyOf), sessions: sessions.map(keyOf), pending: new Set(pending) };
+    const pinned = entries.filter((e) => pins.has(this.#keyOf(e))).sort(by);
+    const sessions = entries.filter((e) => !pins.has(this.#keyOf(e))).sort(by);
+    this.#shown = { pinned: pinned.map(keyOf), sessions: sessions.map(keyOf), pending: new Set(waiting.map(keyOf)) };
+    this.#holding = new Map(entries.filter((e) => this.#keyOf(e) !== keyOf(e)).map((e) => [this.#keyOf(e), keyOf(e)]));
+    this.#tellPins();
     const live = new Set(entries.map(keyOf));
     const ended = this.#ended.filter((e) => shows(e.hostId) && !live.has(keyOf(e)));
     return { pinned, sessions, ended };
@@ -251,21 +308,93 @@ export class SessionOrder {
   // first time starts read. all: every session shown, which the trim never forgets.
   #place(entries, all) {
     const s = this.#state;
+    let changed = false;
+    for (const e of entries) {
+      const own = keyOf(e);
+      if (this.#keyOf(e) !== own) { changed = this.#adopt(own, this.#keyOf(e)) || changed; } else if (s.adopted[own]) { this.#unadopt(own); changed = true; }
+    }
     const placed = new Set([...s.pinned, ...s.order]);
-    const fresh = entries.filter((e) => !placed.has(keyOf(e))).sort(newer).map(keyOf);
-    let changed = this.#rememberGroups(all) || fresh.length > 0;
+    const fresh = [...new Set(entries.filter((e) => !placed.has(this.#keyOf(e))).sort(newer).map((e) => this.#keyOf(e)))];
+    changed = this.#rememberGroups(all) || fresh.length > 0 || changed;
     if (fresh.length) { s.order.unshift(...fresh); }
     for (const e of all) {
       const k = keyOf(e);
       if (s.seenTurns[k] === undefined) { s.seenTurns[k] = e.session.activity?.responseTurn ?? null; changed = true; }
     }
+    const live = new Set(all.map((e) => this.#keyOf(e)));
     if (s.order.length + s.pinned.length > MAX_KEYS) {
-      const live = new Set(all.map(keyOf));
       for (let i = s.order.length - 1; i >= 0 && s.order.length + s.pinned.length > MAX_KEYS; i--) {
-        if (!live.has(s.order[i])) { delete s.seenTurns[s.order[i]]; s.order.splice(i, 1); }
+        // A role's row outlasts that trim, for its successor (session-order-roaming.md §13); MAX_ROLES bounds those below.
+        if (!live.has(s.order[i]) && !s.order[i].startsWith(`${ROLE_HOST}\n`)) { delete s.seenTurns[s.order[i]]; s.order.splice(i, 1); }
+      }
+    }
+    // Past MAX_ROLES roles' rows, the vacant ones placed lowest go: a role new to the list is placed at the top.
+    let roles = s.order.filter((k) => k.startsWith(`${ROLE_HOST}\n`)).length;
+    for (let i = s.order.length - 1; i >= 0 && roles > MAX_ROLES; i--) {
+      if (!s.order[i].startsWith(`${ROLE_HOST}\n`) || live.has(s.order[i])) { continue; }
+      // Its group goes with it, as an aged-out session's does, so group records stay bounded too.
+      if (groupOf(s.groupRecords, s.order[i]) !== null) { this.#writeGroup('membership', s.order[i], null); }
+      delete s.groupListed[s.order[i]];
+      delete s.seenTurns[s.order[i]];
+      s.order.splice(i, 1); roles--; changed = true;
+    }
+    // The oldest backups go past the cap, never one of a session shown: its row may yet be its own.
+    const backups = Object.keys(s.adopted);
+    if (backups.length > MAX_KEYS) {
+      const live = new Set(all.map(keyOf));
+      let over = backups.length - MAX_KEYS;
+      for (const k of backups) {
+        if (over <= 0) { break; }
+        if (!live.has(k)) { delete s.adopted[k]; over--; changed = true; }
       }
     }
     if (changed) { this.#save(); }
+  }
+
+  // A session seen holding a role: the row it had becomes the role's, once, if the role has none
+  // (its first holder seen here). A role that has a row keeps it, and the session's own goes.
+  #adopt(own, role) {
+    const s = this.#state;
+    const had = s.pinned.includes(role) || s.order.includes(role);
+    let changed = false;
+    const i = s.pinned.indexOf(own);
+    const j = s.order.indexOf(own);
+    const group = groupOf(s.groupRecords, own);
+    if ((i >= 0 || j >= 0 || group !== null) && !s.adopted[own]) {
+      s.adopted[own] = { role, pinned: i >= 0, listed: i >= 0 || j >= 0, group };
+    }
+    if (i >= 0 || j >= 0) {
+      if (had) { this.#drop(own); } else if (i >= 0) { s.pinned[i] = role; } else { s.order[j] = role; }
+      changed = true;
+    }
+    if (group !== null) {
+      if (!had && groupOf(s.groupRecords, role) === null) {
+        this.#writeGroup('membership', role, group);
+        s.groupListed[role] = s.groupListed[own] ?? this.now();
+      }
+      this.#writeGroup('membership', own, null);
+      delete s.groupListed[own];
+      changed = true;
+    }
+    return changed;
+  }
+
+  // A row adopted that is its own again (its session id now on two machines, or holding no role):
+  // its pin, place beside the role's row, and group come back. The role's row keeps its own.
+  #unadopt(own) {
+    const s = this.#state;
+    const r = s.adopted[own];
+    delete s.adopted[own];
+    if (r.listed && !s.pinned.includes(own) && !s.order.includes(own)) {
+      const list = r.pinned ? s.pinned : s.order;
+      const at = list.indexOf(r.role);
+      if (at >= 0) { list.splice(at, 0, own); } else { list.unshift(own); }
+    }
+    const g = r.group !== null ? s.groupRecords.groups[r.group] : null;
+    if (g && !g.tombstone && groupOf(s.groupRecords, own) === null) {
+      this.#writeGroup('membership', own, r.group);
+      s.groupListed[own] = this.now();
+    }
   }
 
   #group(key) {
@@ -304,7 +433,7 @@ export class SessionOrder {
     const g = this.#group(key);
     const shown = this.#shown[g];
     const neighbour = shown[shown.indexOf(key) + delta];
-    this.#insert(key, neighbour, delta > 0);
+    this.#insert(this.#k(key), this.#k(neighbour), delta > 0);
     return true;
   }
 
@@ -344,12 +473,13 @@ export class SessionOrder {
     const step = this.#across(key, delta);
     if (!step) { return false; }
     this.#join(key, step.group);
-    if (step.target === null) { this.#save(); } else { this.#insert(key, step.target, step.after); }
+    if (step.target === null) { this.#save(); } else { this.#insert(this.#k(key), this.#k(step.target), step.after); }
     return true;
   }
 
   #join(key, id) {
     if (id === this.groupFor(key)) { return; }
+    key = this.#k(key);
     this.#writeGroup('membership', key, id);
     if (id === null) { delete this.#state.groupListed[key]; } else { this.#state.groupListed[key] = this.now(); }
   }
@@ -362,7 +492,7 @@ export class SessionOrder {
     const { pending } = this.#shown;
     if (this.sort !== 'yours' || key === target || !this.#group(key) || !this.#group(target) || pending.has(key) || pending.has(target)) { return false; }
     if (join && this.#group(target) === 'sessions') { this.#join(key, this.groupFor(target)); }
-    this.#insert(key, target, after);
+    this.#insert(this.#k(key), this.#k(target), after);
     return true;
   }
 
@@ -385,6 +515,7 @@ export class SessionOrder {
   // the top of the rest.
   setPinned(key, pinned) {
     if (this.isPinned(key) === pinned) { return; }
+    key = this.#k(key);
     this.#drop(key);
     if (pinned) { this.#state.pinned.push(key); } else { this.#state.order.unshift(key); }
     this.#save();
@@ -422,6 +553,8 @@ export class SessionOrder {
     s.pinned = s.pinned.filter((k) => !gone(k));
     let changed = s.order.length + s.pinned.length !== before;
     for (const k of Object.keys(s.seenTurns)) { if (gone(k)) { delete s.seenTurns[k]; changed = true; } }
+    // An ended session's row is never its own again: what adoption took from it goes too.
+    for (const k of Object.keys(s.adopted)) { if (gone(k)) { delete s.adopted[k]; changed = true; } }
     if (changed) { this.#save(); }
   }
 
@@ -429,6 +562,7 @@ export class SessionOrder {
     const key = orderKey(hostId, session.id);
     this.#drop(key);
     delete this.#state.seenTurns[key];
+    delete this.#state.adopted[key];
     this.#save();
     this.#ended = [{ hostId, session, endedAt: new Date(this.now()).toISOString() }, ...this.#ended.filter((e) => keyOf(e) !== key)].slice(0, MAX_ENDED);
   }
@@ -437,7 +571,7 @@ export class SessionOrder {
   clearEnded() { this.#ended = []; }
 
   #tellPins() {
-    const now = JSON.stringify(this.#state.pinned);
+    const now = JSON.stringify(this.pinnedKeys);
     if (now === this.#told) { return; }
     this.#told = now;
     for (const fn of this.#pinListeners) {
