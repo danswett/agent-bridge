@@ -611,8 +611,6 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // #10076 (owner P1): a session whose keeper an update, a crash or a reboot ended is reopened from the launch that named it, with that
-    // launch's kept settings, only once its keeper is proven gone: adopted under a new launch born suspended, its input still the inbox's,
-    // and only once. A keeper that runs, or that cannot be told, is never resumed again.
     [Fact]
     public async Task A_session_whose_keeper_is_proven_gone_is_reopened_once_under_a_new_launch()
     {
@@ -649,7 +647,6 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // #10078 review (P1): a holder that appeared after the caller's check is read again in the adoption, last before it commits; it refuses
-    // the reopen there with its words, the ended launch and its spawn settings left as they were (still reopenable once it is gone).
     [Fact]
     public async Task A_reopen_whose_session_is_held_at_the_adoption_leaves_its_ended_launch_reopenable()
     {
@@ -675,7 +672,6 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // #10078 review (P1): a resume's holder (HeadlessStart.Holder), in the store's resume or at the keeper's spawn, starts no keeper and gives
-    // nothing up: the launch stays suspended (never resume-failed) and its spawn settings kept, for a later resume.
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
@@ -700,7 +696,6 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // #10078 review (P1, r5059932119): a stale slot proof (HeadlessStart.StillFresh) at a resume's spawn starts no keeper and gives nothing up:
-    // the launch stays suspended (never resume-failed) and keeps its spawn settings, for a later resume.
     [Fact]
     public async Task A_resume_whose_slot_proof_went_stale_stays_suspended_and_is_not_given_up()
     {
@@ -768,7 +763,6 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // #10078 review (P1): a resume cancelled at its spawn (the lower Spawn turns the cancellation into false) is not given up: it throws,
-    // the row stays suspended and its spawn settings stay, so the next start can resume it.
     [Fact]
     public async Task A_resume_cancelled_at_its_spawn_stays_suspended()
     {

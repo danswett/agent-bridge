@@ -405,8 +405,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10076 (owner P1): an update, a crash or a reboot ended a headless session's keeper; its input is still the inbox's. A resume from
-    // Launch or from a restore reopens it headless (a new keeper loads it under a launch adopted from its ended one, with the settings that
-    // launch kept) instead of refusing it; never into a console, and never while its keeper may still run.
     [Theory]
     [InlineData("launch", null)]
     [InlineData("restore", null)]
@@ -432,8 +430,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         if (how is "running" or "listed-live" or "listed-stale" or "listed-stale-restore") { Live(Session, 7400); await source.RefreshAsync(); }
         if (how.StartsWith("listed-stale", StringComparison.Ordinal)) { f.Processes.Exit(AgentKind.Copilot, 7400); }
         // #10078 review: a runtime holding it is refused before its ended launch is adopted, so that launch stays resumable; one that
-        // appears after that check is refused in the adoption (nothing adopted) or, once adopted, in the resume (left suspended): never
-        // given up as resume-failed.
         void Hold() => f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Session}", DateTimeOffset.UtcNow);
         if (how == "held") { Hold(); }
         var ended = Guid.NewGuid();
@@ -530,7 +526,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10078 review: a reopen whose resume throws leaves its launch suspended, so its launch record stays unfinished and a later start
-    // resumes it fenced by its holder rather than as an ordinary update resume.
     [Fact]
     public async Task A_reopen_whose_resume_throws_keeps_its_record_unfinished()
     {
@@ -546,7 +541,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10078 review (r5059932119): a reopen whose slot proof goes stale before the keeper spawns leaves the launch suspended, with its
-    // record and retry settings, rather than giving it up.
     [Fact]
     public async Task A_reopen_whose_slot_proof_went_stale_keeps_its_record_and_settings()
     {
@@ -565,7 +559,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes
-    // nothing (an unfenced resume of a held reopen could start a second keeper); each stays suspended for the next start.
     [Fact]
     public async Task A_suspended_launch_is_not_resumed_while_launch_provenance_is_unreadable()
     {
@@ -1019,8 +1012,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         public bool Composed => true;
         public bool OwnsIt = true;
+        public Action? OnSuspended;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
-        public IReadOnlyList<HeadlessSuspended> Suspended() => [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)];
+        public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)]; }
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             var started = at ?? DateTimeOffset.UtcNow;
@@ -1058,6 +1052,19 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
         // The restore record keeps its first launch's settings: a resume is not told to it as a start.
         Assert.Equal(0, started);
+    }
+
+    // #10078 review (r5060602358): a reopen accepted while recovery runs is fenced, not resumed as an update's.
+    [Fact]
+    public void A_reopen_recorded_after_recovery_starts_is_not_resumed_as_an_update()
+    {
+        var key = Guid.NewGuid();
+        var resuming = new Resuming(f, key, true);
+        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        resuming.OnSuspended = () => launcher.Provenance.Preparing(key, "", "fleet", headless: true);
+        launcher.ResumeSuspended(CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => logged.ToArray().Any(l => l.Contains("reopened after its keeper ended") || l.Contains("not resumed")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
+        Assert.DoesNotContain(logged.ToArray(), l => l.Contains("after an app update"));
     }
 
     // #9502: the same resume through the host's own composition (LiteComposition.Create's SessionResumed subscription), not a test
