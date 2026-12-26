@@ -245,7 +245,7 @@ private let fullSeats = JSONValue.array((0 ..< 64).map { (index: Int) -> JSONVal
     let events = try await relay.connect()
     let holders = try #require(try await relay.seatRead())
     #expect(holders.count == 64)
-    #expect(holders["11111111-0000-4000-8000-00000000003f"] == "00000000-0000-4000-8000-00000000003f")
+    #expect(holders["11111111-0000-4000-8000-00000000003f"] == "fixture-account/00000000-0000-4000-8000-00000000003f")
     #expect(await socket.controls.map { $0["t"]?.string } == ["seat-read"])
     #expect(await socket.closed == false)
     withExtendedLifetime(events) {}
