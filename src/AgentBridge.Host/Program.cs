@@ -953,6 +953,10 @@ async Task<int> ServeAsync(HostHandover handover)
     // Clear and send (#804): the same approved devices, and off unless replies.clearAndSend is confirm.
     // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
+    // The launch-request index (launchIndexV1): this host's remote launches, opened as caller and published as target.
+    using var launchIndex = new AgentBridge.Host.Fleet.LaunchIndexPublisher(() => launcher.LaunchStatuses(), () => Wire.DeviceId(identity.Key.Public), log: Log);
+    launcher.StatusAccount = () => launchIndex.Account;
+    launchIndex.Bind(identity.Account?.AccountId);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1387,6 +1391,7 @@ async Task<int> ServeAsync(HostHandover handover)
             // Before anything says the new account: other machines' readings kept for the one before
             // are never served under it, even while the relay reconnects.
             peerUsage?.Bind(result.AccountId);
+            launchIndex.Bind(result.AccountId);
             // An enrollment attempt for the account before ends first; a Finish already writing completes before it.
             lock (enrollmentGate) { enrollment?.Dispose(); enrollment = null; }
             liveRoster.Clear();
@@ -1456,7 +1461,7 @@ async Task<int> ServeAsync(HostHandover handover)
         var slotResponder = new AgentBridge.Host.Lite.LaunchSlotResponder(grantCredentials, liteMode, hostSigner) { Log = Log };
         service.LaunchSlotResponder = slotResponder;
         remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteMode, hostSigner, audit: agentAudit)
-            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log, RosterRefused = rosterStats.RosterRefused };
+            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log, RosterRefused = rosterStats.RosterRefused, IndexOpen = launchIndex.OpenAsync };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, hostMeter.Time.For("LaunchRequestStore"), Log);
         fleetLaunches = grantRequests;
@@ -1727,6 +1732,7 @@ async Task<int> ServeAsync(HostHandover handover)
             escapedApprovals.Attach(relay);
             replyClear.Attach(relay);
             roleSeats.Attach(relay);
+            launchIndex.Attach(relay);
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
@@ -1844,6 +1850,7 @@ async Task<int> ServeAsync(HostHandover handover)
             escapedApprovals.Attach(null);
             replyClear.Attach(null);
             roleSeats.Attach(null);
+            launchIndex.Attach(null);
             updates.Attach(null);
             manage.Attach(null);
         }
@@ -1876,6 +1883,8 @@ async Task<int> ServeAsync(HostHandover handover)
                     samePcPin.AccountChanged(() =>
                     {
                         peerUsage?.Bind(identity.Account!.AccountId);
+                        // Review (#9551): a sign-in from another process changes the account too.
+                        launchIndex.Bind(identity.Account!.AccountId);
                         signedInRelay = SavedRelay(identity) ?? signedInRelay;
                         PublishCredential();
                         Log($"signed in as {identity.Account!.Login} by another process");
