@@ -135,7 +135,7 @@ private func clearAndSend(_ box: BridgeReplyBox, capabilities: Set<String> = cap
     #expect(BridgeMutationRetry.settles(op: "session.reply", data: ["text": .string("go on")], result: refusal, isRetry: true))
 }
 
-// A replayed receipt that says what the clear deleted is the host's own record, so it settles and the deleted text is shown.
+/// A replayed receipt that says what the clear deleted is the host's own record, so it settles and the deleted text is shown.
 @Test func aRefusedRetryThatSaysWhatWasClearedSettles() throws {
     let operation = try clearAndSend(#require(BridgeReplyBox.input(refused())))
     let receipt: JSONValue = .object(["outcome": .string("refused"), "cleared": .object(["text": .string(boxText)])])
