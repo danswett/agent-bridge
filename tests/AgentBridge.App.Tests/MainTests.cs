@@ -462,7 +462,7 @@ public sealed class MainTests : IAsyncLifetime
         try
         {
             var cards = new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection };
-            var other = TestUi.Read(() => new MainViewModel(connection, cards, new UsageViewModel(), order: new SessionOrder(file)));
+            var other = TestUi.Read(() => new MainViewModel(connection, cards, new UsageViewModel(), order: new SessionOrder(file)) { Time = clock });
             var told = 0;
             other.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(MainViewModel.SortIndex)) { told++; } };
             File.Delete(file);
@@ -476,7 +476,8 @@ public sealed class MainTests : IAsyncLifetime
             Assert.Equal((int)SessionSort.Yours, TestUi.Read(() => other.SortIndex));
             Assert.Equal(["asking", "old"], TestUi.Read<string[]>(() => [.. other.Sessions.Select(c => c.Id)]));
 
-            for (var i = 0; i < 5; i++) { ui.Post(other.Tick); }
+            // Through the next sweep, five seconds on (#7700).
+            for (var i = 0; i < 6; i++) { TestUi.Read(() => { clock.Advance(TimeSpan.FromSeconds(1)); other.Tick(); return 0; }); }
 
             TestUi.Read(() =>
             {
@@ -648,7 +649,8 @@ public sealed class MainTests : IAsyncLifetime
 
         TestUi.Read(() => { main.OnScreen = true; return 0; });
         Assert.Equal($"updated {Words.Ago(Make.T0, clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
-        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
+        // The next sweep, five seconds on (#7700).
+        Assert.Equal(TimeSpan.FromSeconds(5), TestUi.Read(() => main.NextDue));
     }
 
     // Idle off screen the timer is stopped; a catch-up that throws on the way back must still re-arm it.
@@ -670,7 +672,42 @@ public sealed class MainTests : IAsyncLifetime
 
         Assert.Throws<InvalidOperationException>(() => TestUi.Read(() => { main.OnScreen = true; return 0; }));
         Assert.Equal(1, TestUi.Read(() => told));
-        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
+        Assert.Equal(TimeSpan.FromSeconds(5), TestUi.Read(() => main.NextDue));
+    }
+
+    // Idle on screen the app wakes for each job's due time, not every second (#7700): the 1 s tick woke it
+    // 60 times a minute; the sweep is every five seconds.
+    [Fact]
+    public async Task Idle_on_screen_the_app_wakes_for_the_sweep_not_every_second()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var wakes = 0;
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(1);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+            wakes++;
+        }
+        Assert.InRange(wakes, 11, 13);
+    }
+
+    // A last-seen or card time is redrawn when its words next change, not on a guess (#7700).
+    [Fact]
+    public void A_times_words_change_next_when_NextChange_says()
+    {
+        var at = Make.T0;
+        foreach (var gone in new[] { 3, 9, 10, 45, 59, 60, 61, 3599, 3600, 47 * 3600 + 30, 48 * 3600, 5 * 86400 + 7 })
+        {
+            var now = at.AddSeconds(gone);
+            var next = Words.NextChange(at, now);
+            Assert.True(next > now, $"{gone}s");
+            Assert.Equal(Words.Ago(at, now), Words.Ago(at, next - TimeSpan.FromTicks(1)));
+            Assert.NotEqual(Words.Ago(at, now), Words.Ago(at, next));
+        }
     }
 
     [Fact]

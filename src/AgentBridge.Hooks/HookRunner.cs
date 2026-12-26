@@ -171,6 +171,23 @@ public static class HookRunner
         }
     }
 
+    // The host's pipe and image the pointer names (written by the host that last started serving), or null.
+    public static (string Pipe, string Host)? HostPipe(string? executableDirectory)
+    {
+        if (string.IsNullOrEmpty(executableDirectory)) { return null; }
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(executableDirectory, PointerFile)));
+            var root = doc.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("pipe", out var p) && p.ValueKind == JsonValueKind.String && p.GetString() is { Length: > 0 } pipe
+                && root.TryGetProperty("host", out var h) && h.ValueKind == JsonValueKind.String && h.GetString() is { Length: > 0 } host
+                && Path.IsPathFullyQualified(host) && string.Equals(Path.GetFileName(host), "agent-bridge-host.exe", StringComparison.OrdinalIgnoreCase)
+                ? (pipe, host) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
+    }
+
     // The runtime root the pointer beside the program names, or null with why.
     public static (string? Root, string? Problem) RuntimeRoot(string? executableDirectory)
     {
@@ -194,8 +211,9 @@ public static class HookRunner
         return (null, $"{PointerFile} is not valid");
     }
 
-    // The pointer's content, for the host to write when a machine migrates.
-    public static byte[] Pointer(string runtimeRoot)
+    // The pointer's content, for the host to write when a machine migrates. pipe and host, when given, let Claude's permission hook prove the
+    // pipe's server is that host before it asks (#1003 C2).
+    public static byte[] Pointer(string runtimeRoot, string? pipe = null, string? host = null)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
@@ -203,6 +221,11 @@ public static class HookRunner
             writer.WriteStartObject();
             writer.WriteNumber("version", 1);
             writer.WriteString("runtimeRoot", runtimeRoot);
+            if (pipe is not null && host is not null)
+            {
+                writer.WriteString("pipe", pipe);
+                writer.WriteString("host", host);
+            }
             writer.WriteEndObject();
         }
         return buffer.WrittenSpan.ToArray();

@@ -55,6 +55,14 @@ internal sealed class SupervisorActionAdapter
         if (!Valid(intent)) return Finish(SupervisorActionOutcome.Refused, "invalid-intent");
         if (boundary is null) return Finish(SupervisorActionOutcome.Refused, "boundary-unavailable");
         if (!Write("attempted", "intent")) return Unavailable(SupervisorActionOutcome.Refused);
+        // A switch turned off while the attempt was audited still refuses, under the same request.
+        try { config = settings(); }
+        catch
+        {
+            Finish(SupervisorActionOutcome.Refused, "settings-unavailable");
+            throw;
+        }
+        if (!config.SupervisorActions) return Finish(SupervisorActionOutcome.Refused, "disabled");
         SupervisorActionOutcome outcome;
         try
         {

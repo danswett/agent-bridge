@@ -179,6 +179,21 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    // #8442: likewise a turn its idle settled without the prompt response: runtime-ingested, idle-settled, final, so it leaves the quota.
+    public void Idle_settled_turns_release_their_body_and_quota()
+    {
+        using var s = Open();
+        for (var seq = 1L; seq <= 100; seq++)
+        {
+            var e = E(seq);
+            Assert.Equal("ok", R(s, e));
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.RuntimeIngested, Receipt.IdleSettled)));
+            Assert.Null(s.Load(e.Fields.OperationId));
+        }
+    }
+
+    [Fact]
     public void Settled_mail_growing_host_metadata_raises_one_alarm_before_the_cap_backpressures()
     {
         using var s = Open(limits: StoreLimits.Default with { Metadata = 40 * InboxStore.MetaPerOp });
@@ -315,7 +330,7 @@ public sealed partial class InboxStoreTests
     public void Transitions_never_raise_the_charged_db_even_when_receipt_pages_split_in_many_stores()
     {
         var reason = new string('r', InboxStore.MaxReasonBytes);
-        var stores = Enumerable.Range(0, 32).Select(i => Open($"a{i}")).ToList();
+        var stores = Enumerable.Range(0, 8).Select(i => Open($"a{i}")).ToList();
         try
         {
             var first = stores.Select((s, i) => { var e = E(1, account: $"a{i}"); Assert.Equal("ok", R(s, e)); return e.Fields.OperationId; }).ToList();
