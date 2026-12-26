@@ -1036,6 +1036,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
+            FleetNames = FleetNamesOn?.Invoke(),
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
             Headless = headlessOffered ? true : null,
             HeadlessForms = headlessOffered && options.HeadlessFormsOn?.Invoke() == false ? false : null,
@@ -1451,6 +1452,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> verifying = new();
 
     public Func<LaunchRequest, string, Func<Task<LaunchResult>>, Task<LaunchResult>>? NamedLaunch { get; set; }
+    // #9752: whether NamedLaunch takes a fleet name now, read fresh for each launch.options. Null: not said, as an older host.
+    public Func<bool>? FleetNamesOn { get; set; }
 
     sealed record LaunchOwner(string Principal, string Hash);
 
