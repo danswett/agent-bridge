@@ -271,6 +271,33 @@ func undeliveredOrUncertainReceiptsKeepTheWholeDraft(outcome: String) async thro
     #expect(again.unconfirmedReplies.isEmpty)
 }
 
+// #8944: a notification reply is not the composer's, so it leaves the draft and attachments alone,
+// but its receipt still sets the repeat warning (unconfirmed) and clears it (delivered).
+@MainActor @Test func notificationReplyReceiptsUpdateTheUnconfirmedMarkWithoutTouchingTheComposer() async throws {
+    let fixture = ReplyDraftHost(.held)
+    let host = try await connectedDraftHost(fixture)
+    defer { host.stop() }
+    let file = UUID()
+    host.replyDrafts["s1"] = "Continue and keep typing"
+    host.attachmentDrafts["s1"] = [(file, "draft.txt")]
+    let notified = try BridgeSessionOperations.reply(sessionID: "s1", text: "Continue", hasQuestion: false,
+                                                     capabilities: host.capabilities, requestID: UUID())
+    let sending = Task { await host.perform(notified, slot: "session:s1") }
+    try await awaitDraftState { await fixture.isPending }
+    await fixture.finish("unconfirmed", reason: "Enter was not confirmed.")
+    await sending.value
+    #expect(host.repeatsUnconfirmedReply("Continue", sessionID: "s1"))
+    #expect(host.unconfirmedReplies["s1"]?.reason == "Enter was not confirmed.")
+    #expect(host.replyDrafts["s1"] == "Continue and keep typing")
+    #expect(host.attachmentDrafts["s1"]?.map(\.0) == [file])
+
+    let delivered = try BridgeSessionOperations.reply(sessionID: "s1", text: "Different", hasQuestion: false,
+                                                      capabilities: host.capabilities, requestID: UUID())
+    await host.perform(delivered, slot: "session:s1")
+    #expect(host.unconfirmedReplies["s1"] == nil)
+    #expect(host.replyDrafts["s1"] == "Continue and keep typing")
+}
+
 @MainActor @Test(arguments: ["A replacement draft", "Cafe\u{301}"])
 func deliveredReplyLeavesAChangedOrMerelyCanonicallyEquivalentDraft(draft: String) async throws {
     let fixture = ReplyDraftHost()

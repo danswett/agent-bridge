@@ -2,7 +2,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Core.Watch;
 
-public enum WatchRule { Prompt, Idle, Missing, Finished }
+// Host is R5 (#6579): about the machine, not a session, so it has no session, no owner and host-built Text.
+public enum WatchRule { Prompt, Idle, Missing, Finished, Host }
 
 // One notice for the person (always) and for Owner (the agent that launched the session), when the host has an owner record.
 // Final is the one last "still stuck, no further reminders" notice after the episode cap.
@@ -10,6 +11,9 @@ public sealed record WatchNotice(WatchRule Rule, string Session, string? Owner, 
 {
     public string? Question { get; init; }
     public DateTimeOffset Since { get; init; }
+    public string? Text { get; init; }
+    // Host (R5) only: which host condition the notice is about, so a queued one is dropped once that condition has cleared.
+    public string? Condition { get; init; }
 }
 
 public sealed record WatchSettings
@@ -34,9 +38,11 @@ public sealed record WatchSettings
 // end is explained (a stop or `fleet end` on record, or a clean exit); with no end source (null) R3 stays off.
 public sealed class SessionWatch(WatchSettings settings, Func<string, string?> ownerOf, Func<string, bool>? ended = null)
 {
-    enum Delivery { Unknown, No, Yes }
+    // Pending: a new idle episode first seen with the previous answer; unlike Unknown (a restart), a later answer resolves it.
+    enum Delivery { Unknown, No, Yes, Pending }
 
-    readonly Dictionary<string, (SessionStatus Status, Delivery Delivery)> seen = [];
+    sealed record Tracked(bool DelegateWait, Delivery Delivery, DateTimeOffset IdleSince, string MainResponse, bool MainRunning);
+    readonly Dictionary<string, Tracked> seen = [];
     readonly Dictionary<(WatchRule, string), (DateTimeOffset Since, DateTimeOffset Last, int Count)> ledger = [];
     readonly HashSet<string> owned = [];
     readonly Dictionary<string, DateTimeOffset> missingSince = [];
@@ -111,18 +117,30 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
         return true;
     }
 
-    // "Delivered" is the transition PushNotifier already treats as finished: Working or Waiting to Idle with the MAIN agent's own answer (never a delegate's text).
-    // Seen first as Idle (a host restart) the answer is unknown, and then neither R2 nor R4 may fire.
+    // Keep the main-turn baseline across delegate waits, as PushNotifier does. Delivery belongs
+    // to one idle episode: a turn entirely between samples must not inherit the previous answer.
     Delivery Track(Session s)
     {
+        var response = NotificationClasses.MainResponse(s) ?? "";
         var known = seen.TryGetValue(s.Id, out var was);
-        var delivery = !known
-            ? s.Status == SessionStatus.Idle ? Delivery.Unknown : Delivery.No
-            : s.Status == SessionStatus.Working ? Delivery.No
-            : s.Status == SessionStatus.Idle && was.Status is SessionStatus.Working or SessionStatus.Waiting
-                ? string.IsNullOrWhiteSpace(NotificationClasses.MainResponse(s)) ? Delivery.No : Delivery.Yes
-            : was.Delivery;
-        seen[s.Id] = (s.Status, delivery);
+        was ??= new(false, s.Status == SessionStatus.Idle ? Delivery.Unknown : Delivery.No, s.StatusSince, response, false);
+        var changed = known && response != was.MainResponse;
+        var turnRan = known && (was.MainRunning || was.DelegateWait && changed);
+        var delivery = was.Delivery;
+        var failed = s.Attention is { Kind: AttentionKind.Error or AttentionKind.SignInNeeded };
+        if (s.Status == SessionStatus.Working || failed)
+            delivery = Delivery.No;
+        else if (s.Status == SessionStatus.Idle && turnRan)
+            delivery = string.IsNullOrWhiteSpace(response) ? Delivery.No : Delivery.Yes;
+        else if (s.Status == SessionStatus.Idle && known && s.StatusSince != was.IdleSince)
+            delivery = changed && !string.IsNullOrWhiteSpace(response) ? Delivery.Yes : Delivery.Pending;
+        else if (s.Status == SessionStatus.Idle && was.Delivery == Delivery.Pending && changed && !string.IsNullOrWhiteSpace(response))
+            delivery = Delivery.Yes;
+        var mainVisible = s.WaitingOn is null;
+        seen[s.Id] = new(s.Status == SessionStatus.Waiting && !mainVisible, delivery,
+            s.Status == SessionStatus.Idle ? s.StatusSince : was.IdleSince,
+            mainVisible || !known || failed ? response : was.MainResponse,
+            !failed && (mainVisible ? s.Status is SessionStatus.Working or SessionStatus.Waiting : was.MainRunning));
         return delivery;
     }
 }

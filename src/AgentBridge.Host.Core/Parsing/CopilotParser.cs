@@ -768,7 +768,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
         var agent = stamped ?? (prompt.ToolCallId is { } call ? S.Tools.Find(call)?.Agent ?? S.Background.CallAgent(call) : null);
         // An agent asking is working, though a cold read may have seen nothing else of its run.
         if (agent is not null) { S.Background.AgentActive(agent, at); }
-        S.Ask(QuestionMapper.Approval(id, prompt.Message, at, atMachine: !remoteApproval || prompt.AtMachine is not null, approve: escapedApproval, marks: prompt.Marks) with { Agent = agent });
+        S.Ask(QuestionMapper.Approval(id, prompt.Message, at, atMachine: !remoteApproval || prompt.AtMachine is not null, approve: escapedApproval, marks: prompt.Marks) with { Agent = agent, ToolCall = prompt.ToolCallId });
     }
 
     void Context(JsonElement? context)

@@ -221,6 +221,37 @@ public sealed class DeliveryJournalTests : IDisposable
         Assert.Equal(DeliveryState.Acked, second.Write("s", final!, "secret words", DeliveryState.Acked));
     }
 
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_promotion_changes_only_priority_and_keeps_pre_key_lineage_through_replay(bool typed)
+    {
+        var lines = new List<byte[]>();
+        var header = Header with { Id = Guid.NewGuid().ToString("D"), Seq = null, Priority = "normal" };
+        var urgent = header with { Priority = "urgent" };
+        DeliveryJournal Replay() => new(new byte[32], lines.Add, _ => { },
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray());
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", header, "secret words", DeliveryState.Enqueued);
+            writer.ReserveHandoff("s", header, "secret words", 'q', marked: true);
+        }
+        DeliveryHeader final;
+        using (var first = Replay())
+        {
+            Assert.True(first.RecoverPending("s", Guid.Parse(header.Id), "secret words", out _));
+            Assert.Throws<InvalidOperationException>(() => first.Write("s", urgent, "other words", DeliveryState.Promoted, reason: "promoted"));
+            Assert.Throws<InvalidOperationException>(() => first.Write("s", urgent with { From = "agent:other" }, "secret words", DeliveryState.Promoted, reason: "promoted"));
+            Assert.Throws<InvalidOperationException>(() => first.Write("s", header, "secret words", DeliveryState.Promoted, reason: "promoted"));
+            first.Write("s", urgent, "secret words", DeliveryState.Promoted, reason: "promoted");
+            final = first.ReserveHandoff("s", urgent, "secret words", 'u', marked: true);
+            if (typed) { first.Write("s", final, "secret words", DeliveryState.Typed); }
+        }
+        using var second = Replay();
+        Assert.Equal(!typed, second.RecoverPending("s", Guid.Parse(header.Id), "secret words", out var pending));
+        if (!typed) { Assert.Equal(urgent, pending); return; }
+        Assert.True(second.VerifyHandoff("s", final, "secret words"));
+        Assert.Equal(DeliveryState.Delivered, second.Write("s", final, "secret words", DeliveryState.Delivered));
+    }
+
     [Fact]
     public void A_restored_pre_key_crash_keeps_its_lane_position_and_its_original_enqueue_for_migration()
     {

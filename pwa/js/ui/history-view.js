@@ -5,7 +5,7 @@ import { designIcon, drivenBadge, glyph } from './glyph.js';
 import { setFacts } from './meta.js';
 import { disclosureName, envelopeMachineName, historyPromptOrigin } from '../prompt-origin.js';
 import { renderMarkdown } from '../markdown.js';
-import { timeButton, timeRow, timeTicker } from './message-time-view.js';
+import { setTime, timeButton, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage } from './sent-message.js';
 import { renderResolved } from './question-view.js';
 import { closedQuestionIds } from '../history.js';
@@ -146,16 +146,55 @@ export function shownParts(t) {
   return [...t.parts, { kind: 'response', text: t.live.response, truncated: t.live.responseTruncated === true }];
 }
 
-export function currentReply(snapshot, session) {
+// The live turn's replies, each { id, text, at } (id and at null when not known).
+export function currentReplies(snapshot, session) {
   const voice = liveVoice(session);
-  if (!voice.response) { return ''; }
+  if (!voice.response) { return []; }
   const turn = snapshot?.turns.find((t) => t.id === session.activity.responseTurn);
-  if (!turn) { return voice.response; }
+  const only = [{ id: null, text: voice.response, at: null }];
+  if (!turn) { return only; }
+  const replies = (parts) => parts.filter((p) => p.kind === 'response' && p.text).map((p) => ({ id: p.id ?? null, text: p.text, at: p.at ?? null }));
   // Replies kept as parts by id read together. With no id (#3649) they read together only up to the last id-less live part the store held: a stored
   // part after it is deferred, and a lone id-less reply is just the live words.
-  if (session.activity.responseId) { return shownParts(turn).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n'); }
+  if (session.activity.responseId) { return replies(shownParts(turn)); }
   const live = turn.parts.findLastIndex((p) => p.live);
-  return live < 0 ? voice.response : turn.parts.slice(0, live + 1).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n');
+  return live < 0 ? only : replies(turn.parts.slice(0, live + 1));
+}
+
+export const currentReply = (snapshot, session) => currentReplies(snapshot, session).map((r) => r.text).join('\n\n');
+
+// The live replies, each earlier one ended by its time and a rule (#4581): a turn the agent went on
+// with after a notice, which is no prompt, would otherwise read as one reply. Drawn into parent in
+// place: a reply whose words are unchanged keeps its nodes, and a rule keeps its time button, so a
+// time the person focused while a later reply streams stays focused with its popover open. Both
+// follow a reply by its id, not its place: the oldest kept reply can drop (#8836 review).
+const drawnReplies = new WeakMap();
+const replyId = (r, i) => (r.id == null ? `#${i}` : `id:${r.id}`);
+export function drawReplies(parent, replies) {
+  const was = drawnReplies.get(parent) ?? [];
+  const texts = new Map(was.map((w) => [w.key, w]));
+  const rules = new Map(was.filter((w) => w.rule).map((w) => [w.after, w.rule]));
+  const now = replies.map((r, i) => {
+    const key = replyId(r, i);
+    const held = texts.get(key);
+    const nodes = held?.text === r.text ? held.nodes : [...renderMarkdown(r.text).childNodes];
+    let rule = null;
+    let after = null;
+    if (i) {
+      after = replyId(replies[i - 1], i - 1);
+      rule = rules.get(after) ?? h('div', { class: 'reply-break msg-time-row' });
+      setTime(rule, replies[i - 1].at);
+    }
+    return { key, text: r.text, nodes, rule, after };
+  });
+  drawnReplies.set(parent, now);
+  const nodes = now.flatMap((r) => (r.rule ? [r.rule, ...r.nodes] : r.nodes));
+  const wanted = new Set(nodes);
+  for (const n of [...parent.childNodes]) { if (!wanted.has(n)) { n.remove(); } }
+  let at = parent.firstChild;
+  for (const n of nodes) {
+    if (n === at) { at = at.nextSibling; } else { parent.insertBefore(n, at); }
+  }
 }
 
 // The key PacedReplies holds a reply under: its turn and its part's id, or its place when it has none. Encoded
@@ -286,6 +325,23 @@ export class HistoryView {
   // onLoadEarlier(): the person asked for the page before the oldest turn (the button, or Try again).
   onLoadEarlier = null;
 
+  // gapNode(turnId) -> what the card draws after that turn, or null; leadNode() -> what it draws
+  // above the oldest turn, or null (its delegate lines, ui.md §6.4 D1/D4). arrange() puts them
+  // where they now go.
+  gapNode = () => null;
+  leadNode = () => null;
+  #noteShown = false;
+
+  arrange() {
+    const turns = [...this.element.children].filter((n) => n.classList.contains('history-turn'));
+    const lead = this.leadNode();
+    const nodes = [this.#top, this.#noteShown ? this.#noteNode : null, lead, ...turns.flatMap((n) => [n, this.gapNode(n.dataset.turn)])].filter(Boolean);
+    this.anchor(() => {
+      syncChildren(this.element, nodes);
+      this.element.hidden = !turns.length && !this.#noteShown && !lead && this.#top.hidden;
+    });
+  }
+
   // Draws the line above the oldest turn; the turns below stay where they are on screen.
   #drawTop(plan) {
     if ((plan?.kind ?? null) === this.#topKind && (plan?.text ?? null) === this.#topText) { return; }
@@ -327,6 +383,8 @@ export class HistoryView {
   // turns are put in above it. onSettled(): the older turns held are all drawn.
   anchor = (change) => change();
   onSettled = () => {};
+  // onSliced(): a slice of older turns, and their gaps, was just put in place.
+  onSliced = () => {};
 
   // True while older turns held are waiting to be drawn.
   get pending() { return this.#backlog.length > 0; }
@@ -379,6 +437,7 @@ export class HistoryView {
     const keep = new Map();
     const nodes = [this.#top];
     this.hosted = false;
+    this.#noteShown = !!note;
     const replies = new Set();
     const reply = (key, text) => { replies.add(key); return this.#replies.reply(key, text); };
     let rebuiltLatest = false;
@@ -386,6 +445,9 @@ export class HistoryView {
       if (this.#noteNode?.textContent !== note) { this.#noteNode = h('p', { class: 'history-meta history-state' }, note); }
       nodes.push(this.#noteNode);
     }
+    const lead = this.leadNode();
+    if (lead) { nodes.push(lead); }
+    let count = 0;
     for (const t of turns.slice(from)) {
       // Turns are replaced when they change, so the same object is the same drawing.
       const { placements, keptQuestions } = questionPlaces(t, inline);
@@ -419,6 +481,9 @@ export class HistoryView {
       }
       keep.set(t.id, { turn: t, sender, node, placements, keptQuestions });
       nodes.push(node);
+      count += 1;
+      const gap = this.gapNode(t.id);
+      if (gap) { nodes.push(gap); }
     }
     this.#drawn = keep;
     // A latest turn not rebuilt keeps the replies it has.
@@ -429,9 +494,9 @@ export class HistoryView {
     // drawn stay where they are; only turns that are gone (or rebuilt) are taken out, and the new
     // ones put in their place.
     syncChildren(this.element, nodes);
-    const shown = nodes.length > 1;
+    const shown = count > 0 || !!note;
     this.#drawTop(this.onLoadEarlier ? topPlan(snapshot) : null);
-    this.element.hidden = !shown && this.#top.hidden;
+    this.element.hidden = !shown && !lead && this.#top.hidden;
     this.#ticker.refresh();
     if (this.#backlog.length) { this.#schedule(); }
     return shown;
@@ -459,10 +524,11 @@ export class HistoryView {
       this.#drawn.set(t.id, { turn: t, sender: senderOf(t, this.machineName), node: turnView(t, this.#inline, this.machineName), ...places });
     }
     if (batch.length) {
-      const nodes = batch.map((t) => this.#drawn.get(t.id).node);
+      const nodes = batch.flatMap((t) => [this.#drawn.get(t.id).node, this.gapNode(t.id)]).filter(Boolean);
       const top = this.element.querySelector(':scope > .history-turn');
       this.anchor(() => { if (top) { top.before(...nodes); } else { this.element.append(...nodes); } this.element.hidden = false; });
             this.#ticker.refresh();
+      this.onSliced();
     }
     if (this.#backlog.length) { this.#schedule(); } else { this.onSettled(); }
   }
