@@ -39,6 +39,28 @@ public sealed class LaunchStatusFlowTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
         Assert.Empty(screens.Typed);
     }
+    // #9570: every fact of a launch keeps the account it was accepted under: past row retention, and under another caller's alias.
+    [Fact]
+    public async Task A_launch_keeps_its_accepted_account_after_a_sign_in_and_past_retention()
+    {
+        var account = "account-b";
+        var launcher = Launcher(Config(), statusFolder: Path.Combine(f.Root, "status"));
+        launcher.StatusAccount = () => account;
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App" };
+        // Signed in to B before the first fact: the caller's verified account A is the one kept.
+        var first = Guid.NewGuid().ToString("D");
+        launcher.PublishAlias("fixture", first, request, new LaunchResult(LaunchOutcome.Unconfirmed), "account-a");
+        var result = await launcher.LaunchAsync(request, "fixture");
+        Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
+        Assert.All(launcher.LaunchStatuses(), r => Assert.Equal("account-a", r.Account));
+        var other = Guid.NewGuid().ToString("D");
+        launcher.PublishAlias("agent:other", other, request, result);
+        Assert.Equal("account-a", launcher.LaunchStatuses().Single(r => r.Request == other).Account);
+        clock.Advance(LaunchStatusLedger.Retention + TimeSpan.FromMinutes(1));
+        var late = Guid.NewGuid().ToString("D");
+        launcher.PublishAlias("fixture", late, request, result);
+        Assert.Equal("account-a", launcher.LaunchStatuses().Single(r => r.Request == late).Account);
+    }
     [Fact]
     public async Task Unconfirmed_is_retained_without_claiming_registration()
     {
