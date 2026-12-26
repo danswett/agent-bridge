@@ -39,7 +39,7 @@ public static class AccountsCommands
                         error.Write($"Token for '{args[2]}' (masked; or pipe it in): ");
                         var value = readSecret()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine("Nothing was entered; nothing changed."); return 1; }
-                        return await Save(path, vault!, args[2], agent, options.GetValueOrDefault("--expected-login"), options.GetValueOrDefault("--note"), value, check, output, error, profile, saveConfig ?? ConfigCommands.Save);
+                        return await Save(path, vault!, args[2], agent, options.GetValueOrDefault("--expected-login"), options.GetValueOrDefault("--note"), value, check, output, error, profile, saveConfig ?? ((path, root, error) => ConfigCommands.Save(path, root, error)));
                     }
                 default:
                     return Usage(error);

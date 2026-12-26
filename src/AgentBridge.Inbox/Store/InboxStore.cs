@@ -10,7 +10,7 @@ using static AgentBridge.Inbox.Contract.ReceiptState;
 namespace AgentBridge.Inbox.Store;
 
 // a2a store core (§3, §4); capacity enforcement (a2b) lives in InboxStore.Budget.cs. INERT: nothing references it yet. Narrowest readings, open until decided: one DB per account at
-// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 6 (a version 1 store gains the keeper journal, a version 2 one the launch rows, a version 3 one the update-generation row, a version 4 one the sessions gate, a version 5 one the transport-owner lease, in place), any other version refused (no migration policy yet); the AES-GCM
+// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 6 (a version 1 store gains the keeper journal, a version 2 one the launch rows, a version 3 one the update-generation row, a version 4 one the sessions gate, a version 5 one the transport-owner lease, in place; the schedule ledger and the journal's hold column are added in place at 6), any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
 // every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
@@ -155,7 +155,7 @@ public sealed partial class InboxStore : IDisposable
             MaintenanceGate(fresh);
             using var t = Begin();
             Exec("CREATE TABLE IF NOT EXISTS transport_lease(id INTEGER PRIMARY KEY CHECK (id = 1), owner TEXT NOT NULL, epoch INTEGER NOT NULL," +
-                " state INTEGER NOT NULL, successor TEXT); PRAGMA user_version=6;");
+                " state INTEGER NOT NULL, successor TEXT); CREATE TABLE IF NOT EXISTS ended(session TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; PRAGMA user_version=6;");
             Commit();
         }
         else if (version != 6) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
@@ -167,8 +167,31 @@ public sealed partial class InboxStore : IDisposable
         {
             Progress(() => { using var t = Begin(); Exec("ALTER TABLE keeper_submissions ADD COLUMN hold INTEGER"); Commit(); return 0; });
         }
+        // #8306: sessions whose ended launch row was pruned (InboxStore.Launch.cs), so Admit still fences them. A new store gets it in the
+        // step to 6 (no extra WAL transaction); a store already at 6 gets it in place like `hold`.
+        if (Scalar<long>("SELECT count(*) FROM sqlite_master WHERE name = 'ended'") == 0)
+        {
+            Progress(() => { using var t = Begin(); Exec("CREATE TABLE IF NOT EXISTS ended(session TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID"); Commit(); return 0; });
+        }
+        // #8288 N1b: the schedule ledger (InboxStore.Schedules.cs), a row per runtime schedule, created in place at version 6 like the
+        // `hold` column above, for the same reason: no bump, so older keepers still open the store (they never name this table). One B-tree
+        // (WITHOUT ROWID on the natural key), so BootstrapDb still covers the schema; a small progress write that waits for WAL headroom.
+        if (Scalar<long>("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'keeper_schedules'") == 0)
+        {
+            Progress(() =>
+            {
+                using var t = Begin();
+                Exec("CREATE TABLE IF NOT EXISTS keeper_schedules(session TEXT NOT NULL, epoch BLOB NOT NULL, runtime_id INTEGER NOT NULL, id BLOB NOT NULL," +
+                    " prompt BLOB NOT NULL, interval_ms INTEGER, recurring INTEGER NOT NULL, created_at INTEGER NOT NULL, last_fired_at INTEGER," +
+                    " PRIMARY KEY(session, epoch, runtime_id)) WITHOUT ROWID");
+                Commit();
+                return 0;
+            });
+        }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
+        // A new store's schema chain is durable once written: truncate its WAL so the bootstrap growth is returned before any admission.
+        if (fresh) { Checkpoint(); }
     }
 
     // 2: the f1 keeper journal (InboxStore.Keeper.cs), added in place to a new or a version 1 store, whose rows take its charge and whose
@@ -207,9 +230,12 @@ public sealed partial class InboxStore : IDisposable
         { throw new StoreBackpressureException("backpressure: migration"); }
     }
 
+    // A send to a session the inbox does not own: refused, as HostInboxDelivery refuses one before it appends.
+    public const string NotOwned = "inbox:not-owned";
+
     // §2 admission: dedup first, then bounds and the a1 sequence rules, then the §4 reservations (InboxStore.Budget.cs), in one transaction
     // under the host gate.
-    public (Receipt? Receipt, string? Refused) Admit(Envelope env)
+    public (Receipt? Receipt, string? Refused) Admit(Envelope env, bool owned = false)
     {
         var (f, id) = (env.Fields, env.Fields.OperationId);
         using (new HostGate(host))
@@ -226,6 +252,13 @@ public sealed partial class InboxStore : IDisposable
             if (f.Payload.Length > MaxPayloadBytes) { return (null, "payload-too-large"); }
             if (f.Verb == Verb.CancelTurn && f.Payload.Length > 0) { return (null, "cancel-body"); }
             if (Sequence(env) is { } closed) { return (null, closed); }
+            // #7791: an append that saw the session inbox-owned before its keeper's end committed is refused as a send to it now is (HostInboxDelivery),
+            // never queued with no keeper to settle it. A retry of one admitted before the end found its receipt above. An owned admission
+            // (a reply's append, InboxReplies) needs the session inbox-owned now, so it holds after the bounded ended memory evicts the session.
+            if (OwnerOf(f.Destination.LogicalSessionId) != InputOwner.Inbox
+                && (owned || Scalar<long>("SELECT count(*) FROM launches WHERE keeper = $0", $"{LaunchRow.EndedMark} {f.Destination.LogicalSessionId}") > 0
+                    || Scalar<long>("SELECT count(*) FROM ended WHERE session = $0", f.Destination.LogicalSessionId) > 0))
+            { return (null, NotOwned); }
             var body = f.Verb == Verb.CancelTurn ? [] : Crypt(id, f.Payload.Span, true, 0); // §4: a cancel is a metadata-only record
             if (Refusal(f, body.Length) is { } refused) { return (null, refused); }
             Exec("INSERT INTO operations VALUES($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", id, env.Fingerprint, f.Destination.LogicalSessionId, f.StreamId,
@@ -284,7 +317,7 @@ public sealed partial class InboxStore : IDisposable
             if (current.Receipt is { State: Queued, Reconciling: false } && next is { State: Queued, Reconciling: true } && ClaimHeld(operationId)) { return LaunchRow.SuspendedCode; }
             if (expectedRevision >= MaxRevisions || expectedRevision + 1 == MaxRevisions && !next.IsTerminal) { return "revision-limit"; }
             Record(operationId, next, expectedRevision + 1);
-            if (next.IsTerminal) { Exec("DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0", operationId); }
+            if (next.IsTerminal) { Exec($"DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0; {RealMeta} WHERE id = $0", operationId); }
             Commit();
             return (string?)null;
         });
@@ -347,7 +380,7 @@ public sealed partial class InboxStore : IDisposable
         List<(Guid Id, string Fingerprint, long Revision)> settled;
         lock (gate)
         {
-            settled = Rows($"SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE r.acked = 0 AND r.state NOT IN ({Live})",
+            settled = Rows($"SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE r.acked = 0 AND NOT {LiveRow()}",
                 r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)));
         }
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
@@ -408,6 +441,19 @@ public sealed partial class InboxStore : IDisposable
             if (Rows("SELECT envelope FROM operations WHERE id = $0", r => (byte[])r[0], operationId) is not [var meta]) { return null; }
             var stored = JsonSerializer.Deserialize(Crypt(operationId, meta, false, 1), StoreJson.Default.StoredEnvelope)!;
             return (stored.Fields with { Payload = default }, stored.Origin);
+        }
+    }
+
+    // Sent and its receipt in one read, so a sweep or clear-ended between two reads cannot leave one without the other (#8174 review).
+    public (EnvelopeFields Fields, Origin Origin, Receipt Receipt)? SentOutcome(Guid operationId)
+    {
+        lock (gate)
+        {
+            if (Rows("SELECT o.envelope, r.state, r.reconciling, r.reason FROM operations o JOIN receipts r ON r.op = o.id WHERE o.id = $0",
+                r => ((byte[])r[0], new Receipt((ReceiptState)r.GetInt32(1), r.GetBoolean(2), r.IsDBNull(3) ? null : r.GetString(3))), operationId)
+                is not [var (meta, receipt)]) { return null; }
+            var stored = JsonSerializer.Deserialize(Crypt(operationId, meta, false, 1), StoreJson.Default.StoredEnvelope)!;
+            return (stored.Fields with { Payload = default }, stored.Origin, receipt);
         }
     }
 
