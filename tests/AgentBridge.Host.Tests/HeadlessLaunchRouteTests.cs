@@ -405,8 +405,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10076 (owner P1): an update, a crash or a reboot ended a headless session's keeper; its input is still the inbox's. A resume from
-    // Launch or from a restore reopens it headless (a new keeper loads it under a launch adopted from its ended one, with the settings that
-    // launch kept) instead of refusing it; never into a console, and never while its keeper may still run.
     [Theory]
     [InlineData("launch", null)]
     [InlineData("restore", null)]
@@ -427,8 +425,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         if (how == "running") { Live(Session, 7400); await source.RefreshAsync(); }
         // #10078 review: a runtime holding it is refused before its ended launch is adopted, so that launch stays resumable; one that
-        // appears after that check is refused in the adoption (nothing adopted) or, once adopted, in the resume (left suspended): never
-        // given up as resume-failed.
         void Hold() => f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Session}", DateTimeOffset.UtcNow);
         if (how == "held") { Hold(); }
         var ended = Guid.NewGuid();
@@ -487,7 +483,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10078 review: a reopen whose resume throws leaves its launch suspended, so its launch record stays unfinished and a later start
-    // resumes it fenced by its holder rather than as an ordinary update resume.
     [Fact]
     public async Task A_reopen_whose_resume_throws_keeps_its_record_unfinished()
     {
@@ -503,7 +498,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10078 review (r5059932119): a reopen whose slot proof goes stale before the keeper spawns leaves the launch suspended, with its
-    // record and retry settings, rather than giving it up.
     [Fact]
     public async Task A_reopen_whose_slot_proof_went_stale_keeps_its_record_and_settings()
     {
@@ -522,7 +516,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes
-    // nothing (an unfenced resume of a held reopen could start a second keeper); each stays suspended for the next start.
     [Fact]
     public async Task A_suspended_launch_is_not_resumed_while_launch_provenance_is_unreadable()
     {
