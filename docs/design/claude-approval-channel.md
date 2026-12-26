@@ -70,8 +70,9 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   elevation are this user's; then `hello`, `agent.hello` with the inherited `AGENT_BRIDGE_TOKEN`, `approval.wait`), `claude permission` in
   `HookRunner` (not spooled; no credential, pointer or proof prints nothing), and `pipe`/`host` in the pointer. Not yet registered with Claude.
   The host refuses .NET startup hooks (`StartupHookSupport` off), so `DOTNET_STARTUP_HOOKS` cannot load code into the unchanged image.
-  Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or inject into it by other means
-  (a profiler, extra deps, a debugger).
+  The proof also reads the server's start environment from its PEB and refuses a debugged server, or one whose environment loads code
+  into the runtime (any `CORECLR_`, `COR_` or `COMPlus_` variable, or a `DOTNET_` one beyond the SDK's few); an unreadable one is refused.
+  Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or write into the running host's memory.
   Built, second half (#9069): set up registers `PermissionRequest` (`claude permission`, timeout 120 s) only with the setting on, on Windows,
   and not read-only, and a set up with it off removes it (set up again after changing it). The decision-file contract and its tests are deleted.
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
