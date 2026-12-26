@@ -131,6 +131,36 @@ public sealed class KeeperTurnReportTests
         Assert.Equal([null, "compact", "compact,model", null], sent);
     }
 
+    // N9 (#8288 row 9, Eng m1040): how much background work the session still runs rides keeper.turn as the §11.4 backgroundWork, an optional
+    // additive field: 0 is said (none), unknown is left out.
+    [Fact]
+    public void The_report_carries_the_background_work_and_leaves_it_out_while_unknown()
+    {
+        var request = Guid.NewGuid();
+        foreach (var turn in new[] { Open, null })
+        {
+            foreach (var n in new[] { 0, 3 })
+            {
+                var with = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn, backgroundWork: n));
+                Assert.Equal(n, with.GetProperty("backgroundWork").GetInt32());
+            }
+            Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn)).TryGetProperty("backgroundWork", out _));
+        }
+    }
+
+    [Fact]
+    public async Task A_change_in_the_background_work_alone_is_sent_with_the_count_read_for_the_decision()
+    {
+        int?[] counts = [null, 0, 0, 2, 1, null];
+        var (sent, pass) = (new List<int?>(), -1);
+        using var done = new CancellationTokenSource();
+        var channel = new object();
+        await KeeperTurnReport.RunAsync(() => null, () => null, () => null, () => counts[pass],
+            () => { if (++pass == counts.Length - 1) { done.Cancel(); } return channel; },
+            (_, _, _, b, _) => { sent.Add(b); return Task.FromResult<string?>(null); }, () => T0, _ => { }, TimeSpan.Zero, done.Token);
+        Assert.Equal([null, 0, 2, 1, null], sent);
+    }
+
     // #9148: a keeper that ends between turns on request says so in every report, open turn or not; one that does not leaves the field out.
     [Fact]
     public void The_report_says_the_keeper_ends_between_turns_only_when_it_does()
