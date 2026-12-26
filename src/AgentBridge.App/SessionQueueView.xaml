@@ -26,6 +26,10 @@
                                 AutomationProperties.Name="Copy text (preview only)" AutomationProperties.AutomationId="CopyQueuePreview" />
                         <Button Content="Discard..." Click="OnDiscard" Visibility="{x:Bind Discardable}"
                                 AutomationProperties.Name="Discard this queued message" AutomationProperties.AutomationId="DiscardQueueMessage" />
+                        <Button Content="Move to urgent..." Click="OnPromote" Visibility="{x:Bind Promotable}"
+                                AutomationProperties.Name="Move this queued message to urgent" AutomationProperties.AutomationId="PromoteQueueMessage" />
+                        <Button Content="Deliver now (this and earlier)..." Click="OnDeliver" Visibility="{x:Bind Deliverable}"
+                                AutomationProperties.Name="Deliver this and every earlier queued message now" AutomationProperties.AutomationId="DeliverQueueMessage" />
                     </StackPanel>
                 </DataTemplate>
             </ItemsControl.ItemTemplate>
