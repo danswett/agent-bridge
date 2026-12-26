@@ -243,6 +243,27 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal((expected, off ? 1 : 0), (receipt.Reason ?? receipt.Outcome, sent));
     }
 
+    // #10240: ending by record (an empty grant, as MCP sends) needs read+reply+launch, with restrictions off or on, here, forwarded or sent.
+    [Theory]
+    [InlineData(AgentProtocol.ScopeRead, false)]
+    [InlineData(AgentProtocol.ScopeRead, true)]
+    [InlineData(AgentProtocol.ScopeReadReply, false)]
+    [InlineData(AgentProtocol.ScopeReadReply, true)]
+    public async Task A_lower_scope_caller_cannot_end_another_session_by_record(string scope, bool on)
+    {
+        if (on) { File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), File.ReadAllText(Path.Combine(Folder, HostSettings.FileName)).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",")); }
+        var low = credentials.Check(credentials.Mint(Guid.NewGuid().ToString(), "person-launch", 101, started, scope, depth: 0, []), new([new PeerProcess(101, started, "agent.exe")], true)).Accepted!;
+        FleetStopInput? forwarded = null;
+        var handler = Provenance((_, _) => false, remote: (_, input) => { forwarded = input; return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null)); });
+        var here = await handler.HandleAsync(low, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Device), ProtocolJson.Options));
+        var there = await handler.HandleAsync(low, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Peer), ProtocolJson.Options));
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var sent = 0;
+        var direct = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true)).SendEndAsync(low, input, null, default, () => !on);
+        Assert.Equal(("policy", "policy", "policy", 0, 0), (here.Reason, there.Reason, direct.Reason, injector.Calls, sent));
+        Assert.Null(forwarded);
+    }
+
     // Gpt reader on c7aa4de9: a lite kill while the relay opens or the answer is awaited cancels the end, which is then unconfirmed, never ended;
     // gpt self-review: so is one the link completes anyway after the kill.
     [Theory]
@@ -1252,6 +1273,27 @@ public sealed partial class FleetStopTests : IDisposable
         source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Waiting };
         var receipt = await EndByRecord(Provenance((_, _) => false));
         Assert.Equal(("ended", null, 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    // #6783: a finished session whose row still carries a stale error, or whose attention the end does not recognise,
+    // is ended by the record and never refused on that state; a working one stays under the recovery rule above.
+    // Item 4: an idle row with attention and no question is what `fleet list` shows as attention.kind=unknown (FleetPublisher
+    // Evidence), the shape of the nine Dec 10 sessions; each kind is ended and nothing is refused, so no "refused: state (Agent error)".
+    [Theory]
+    [InlineData(SessionStatus.Idle, AttentionKind.Error)]
+    [InlineData(SessionStatus.Idle, AttentionKind.SignInNeeded)]
+    [InlineData(SessionStatus.Idle, AttentionKind.NotResponding)]
+    [InlineData(SessionStatus.Errored, null)]
+    [InlineData(SessionStatus.Errored, AttentionKind.Error)]
+    public async Task A_finished_session_with_stale_or_unknown_attention_is_ended_not_refused_on_its_state(SessionStatus status, AttentionKind? kind)
+    {
+        source.Sessions[0] = source.Sessions[0] with
+        { Status = status, Attention = kind is { } k ? new Attention { Kind = k, Since = started, Agent = AgentKind.Copilot } : null };
+        control.ExitOnTyping = false;
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs));
+        Assert.Equal(("ended", null), (receipt.Outcome, receipt.Reason));
+        Assert.True(control.Opens > 0);
+        Assert.Empty(logs);
     }
     // Self-review (Dec 15): the rule is rechecked at every fence. A session that turns working once authorized is refused (only an
     // explicit force ends it), and one that stops being idle just before /exit is ended without a key typed.

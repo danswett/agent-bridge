@@ -319,6 +319,9 @@ internal sealed class FakeProcesses : IProcessInspector
         return Holders.TryGetValue(path, out var pids) ? pids : [];
     }
 
+    // On Windows the list stays Known with an unidentified runtime in it (its command line was not read this time).
+    public bool KnownWithUnidentified { get; set; }
+
     // An unidentified runtime makes the observation not Known, as the real one does off Windows.
     public AgentProcessObservation Observe(AgentKind agent)
     {
@@ -329,7 +332,7 @@ internal sealed class FakeProcesses : IProcessInspector
             unidentified = _unidentified.TryGetValue(agent, out var u) ? u.ToList() : [];
             launchers = [.. _launchers];
         }
-        return new(GetAgentProcesses(agent), !_unreadable.Contains(agent) && unidentified.Count == 0)
+        return new(GetAgentProcesses(agent), !_unreadable.Contains(agent) && (KnownWithUnidentified || unidentified.Count == 0))
         {
             Listed = !_unreadable.Contains(agent),
             Unidentified = unidentified,
