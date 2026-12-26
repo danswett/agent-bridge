@@ -20,6 +20,8 @@ public sealed class EndWhenIdleServiceTests
         public DiscoveryHeld? Held;
         public bool NoSessions;
         public int FailSnapshots;
+        // How long a pass takes after it reads the clock (a slow veto, say).
+        public TimeSpan SlowPass;
         public string? Veto;
         // What StopService's dispatch callback sees when it differs from the snapshot.
         public Session? AtDispatch;
@@ -64,7 +66,7 @@ public sealed class EndWhenIdleServiceTests
         public event EventHandler<SessionChange>? Changed;
         public int Listeners => Changed?.GetInvocationList().Length ?? 0;
         public void Change() => Changed?.Invoke(this, null!);
-        public IReadOnlyList<Session> Snapshot() { rig.Passes.Release(); if (rig.FailSnapshots > 0 && rig.FailSnapshots-- > 0) { throw new InvalidOperationException("snapshot"); } return rig.NoSessions ? [] : [rig.Row]; }
+        public IReadOnlyList<Session> Snapshot() { rig.Time.Advance(rig.SlowPass); rig.Passes.Release(); if (rig.FailSnapshots > 0 && rig.FailSnapshots-- > 0) { throw new InvalidOperationException("snapshot"); } return rig.NoSessions ? [] : [rig.Row]; }
         public DiscoveryHeld? Held => rig.Held;
         public SessionProcess? ProcessOf(string id) => null;
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
@@ -423,6 +425,23 @@ public sealed class EndWhenIdleServiceTests
         await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
         Assert.Single(rig.Stops);
+        await stop.CancelAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // PR #10112 review: the grace is counted from the pass's start, so a slow pass never pushes the end past its deadline.
+    [Fact]
+    public async Task A_slow_pass_still_wakes_at_the_grace_deadline()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        Assert.True(rig.Passes.Wait(0));
+        rig.Row = Make(SessionStatus.Idle);
+        rig.SlowPass = TimeSpan.FromSeconds(10);
+        using var stop = new CancellationTokenSource();
+        var run = rig.Service.RunAsync(stop.Token);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Grace - rig.SlowPass, await rig.Time.NextTimer());
         await stop.CancelAsync();
         await run.WaitAsync(TimeSpan.FromSeconds(10));
     }

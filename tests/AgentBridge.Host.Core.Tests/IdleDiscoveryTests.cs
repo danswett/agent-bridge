@@ -136,6 +136,27 @@ public class IdleDiscoveryTests
         Assert.Null(source.Held);
     }
 
+    // PR #10112 review: an explicit refresh is a wake too (E1 plan), so it starts the settled wait again at 15 s.
+    [Fact]
+    public async Task An_explicit_refresh_resets_the_settled_back_off()
+    {
+        using var f = new Fixture();
+        var time = new CountingClock();
+        await using var source = Source(f, time);
+        await source.StartAsync();
+        foreach (var wait in new[] { 15, 30, 60 })
+        {
+            Assert.Equal(TimeSpan.FromSeconds(wait), await time.NextTimer());
+            time.Advance(TimeSpan.FromSeconds(wait));
+        }
+        Assert.Equal(TimeSpan.FromSeconds(60), await time.NextTimer());
+        time.Advance(TimeSpan.FromSeconds(10));
+
+        await source.RefreshAsync();
+
+        Assert.Equal(TimeSpan.FromSeconds(15), await time.NextTimer());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
