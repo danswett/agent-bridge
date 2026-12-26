@@ -212,7 +212,7 @@ public sealed class RegistryRoleMetadataTests
     // only, the value discarded) touch it, and no host, relay or protocol code reads the parsed value, so no claim can
     // authorize, route or seat anything (#4969).
     // RosterMetadataSignature (#8996) uses only group and member names, to strip metadata from a signed base.
-    // The fleet publisher only builds the launch and assignment groups (#4972) and may call nothing else.
+    // The fleet publisher only builds the launch, assignment and lifecycle groups (#4972, #8951) and may call nothing else.
     [Fact]
     public void No_metadata_claim_reaches_an_authorization_or_routing_decision()
     {

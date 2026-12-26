@@ -5,6 +5,9 @@ using System.Text.Json.Nodes;
 
 namespace AgentBridge.Roster;
 
+// A session's lifecycle group (#8951 R4c): the launcher's recorded claim under the person's approved policy.
+public readonly record struct RosterLifecycle(string Class, string PolicyRef, bool Protected, bool KeepAlive, bool EndWhenIdle);
+
 // The session metadata envelope (fleet-registry-extension.md): displayRole, name, lifecycle, launch, assignment, queue and usage.
 // A valid host claim is still descriptive and untrusted. Any problem refuses the whole record.
 public static class RosterRoleMetadata
@@ -44,10 +47,11 @@ public static class RosterRoleMetadata
 
     static int Text(string s) => 2 + Encoding.UTF8.GetByteCount(s) + s.Sum(c => c is '"' or '\\' or '\b' or '\f' or '\n' or '\r' or '\t' ? 1 : c < ' ' ? 5 : 0);
 
-    // The launch (#4972 R4a) and assignment (R4b) groups, from the host's committed records; null with neither. A launch record is
+    // The launch (#4972 R4a) and assignment (R4b) groups, from the host's committed records, and the lifecycle group (#8951 R4c), the
+    // recorded claim under the person's policy; null with none. A launch record is
     // re-read for each publish, which revalidates it, so the observation carries the publish time; a bound record never changes,
     // so its revision is fixed. Assignment names who wrote it and its store revision; no provider is observed yet, so it is unknown.
-    public static JsonElement? Session((Guid Request, string LauncherKind)? launch, (string Source, long Revision)? assignment, string observedAt)
+    public static JsonElement? Session((Guid Request, string LauncherKind)? launch, (string Source, long Revision)? assignment, RosterLifecycle? lifecycle, string observedAt)
     {
         var o = new JsonArray();
         var envelope = new JsonObject { ["o"] = o };
@@ -60,6 +64,14 @@ public static class RosterRoleMetadata
         {
             o.Add(new JsonArray(a.Revision, observedAt, a.Source, "untrusted", "unknown"));
             envelope["assignment"] = new JsonArray(o.Count - 1, null);
+        }
+        if (lifecycle is { } c)
+        {
+            o.Add(new JsonArray(1, observedAt, "launcher-claim", "untrusted", "known"));
+            envelope["lifecycle"] = new JsonArray(o.Count - 1, new JsonObject
+            {
+                ["class"] = c.Class, ["policyRef"] = c.PolicyRef, ["protected"] = c.Protected, ["keepAlive"] = c.KeepAlive, ["endWhenIdle"] = c.EndWhenIdle,
+            });
         }
         if (o.Count == 0) { return null; }
         using var doc = JsonDocument.Parse(envelope.ToJsonString());

@@ -16,6 +16,7 @@ public sealed class FleetLaunchMetadataTests
     readonly List<JsonElement> sent = [];
     bool consent;
     int consentReads;
+    FleetLifecyclePolicy? policy;
 
     Task Put(JsonElement record, CancellationToken ct)
     {
@@ -30,7 +31,8 @@ public sealed class FleetLaunchMetadataTests
         var launched = source.Sessions[0].Id;
         return new FleetPublisher(source, "machine", time: time,
             launchOrigin: (id, _) => id == launched ? new LaunchOrigin(Request, "agent") : null,
-            shareMetadata: () => { consentReads++; return consent; });
+            shareMetadata: () => { consentReads++; return consent; },
+            recordedLifecycle: (id, _) => id == launched ? new LaunchLifecycle("builder-assignment", true) : null, lifecyclePolicy: () => policy);
     }
 
     Dictionary<string, JsonElement> Rows() =>
@@ -58,6 +60,8 @@ public sealed class FleetLaunchMetadataTests
     {
         IReadOnlySet<string> offered = new HashSet<string> { AgentBridge.Protocol.RegistryStreamProtocol.MetadataCapability, AgentBridge.Protocol.RegistryStreamProtocol.LaunchCapability };
         Assert.False(FleetPublisher.LaunchGroupOffered(offered));
+        // #8951 R4c: today's relay advertises the lifecycle group too; it is held the same way.
+        Assert.False(FleetPublisher.LifecycleGroupOffered(new HashSet<string>(offered) { AgentBridge.Protocol.RegistryStreamProtocol.LifecycleCapability }));
     }
 
     [Theory]
@@ -99,5 +103,39 @@ public sealed class FleetLaunchMetadataTests
         time.Advance(TimeSpan.FromSeconds(20));
         Assert.True(await publisher.PublishAsync(Put, relaySupportsMetadataLaunch: true));
         Assert.Equal("2026-12-19T09:00:25Z", Rows()[HaContract.NodeId(source.Sessions[0].Id)].GetProperty("metadata").GetProperty("o")[0][1].GetString());
+    }
+
+    // #8951 R4c-2: the lifecycle group rides beside the launch group under the same consent, only with its own group offered and a
+    // policy the person wrote; protection comes from that policy, the claim and the reaper's keep list, and endWhenIdle from the record.
+    [Fact]
+    public async Task With_a_policy_and_the_group_offered_the_launched_row_carries_its_lifecycle_beside_its_launch()
+    {
+        consent = true;
+        var publisher = Publisher();
+        policy = new FleetLifecyclePolicy("fleet-dec-0123456789ab", [source.Sessions[0].Id], null);
+        Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsMetadataLaunch: true, relaySupportsMetadataLifecycle: true));
+        var metadata = Rows()[HaContract.NodeId(source.Sessions[0].Id)].GetProperty("metadata");
+        Assert.Equal("""{"o":[[1,"2026-12-19T09:00:00Z","host-observed","untrusted","known"],[1,"2026-12-19T09:00:00Z","launcher-claim","untrusted","known"]],"launch":[0,{"requestId":"5e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b","launcherKind":"agent"}],"lifecycle":[1,{"class":"builder-assignment","policyRef":"fleet-dec-0123456789ab","protected":true,"keepAlive":false,"endWhenIdle":true}]}""",
+            metadata.GetRawText());
+        Assert.False(Rows()[HaContract.NodeId(source.Sessions[1].Id)].TryGetProperty("metadata", out _));
+
+        policy = new FleetLifecyclePolicy("fleet-dec-0123456789ab", [], null);
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsMetadataLifecycle: true));
+        Assert.Equal("""{"o":[[1,"2026-12-19T09:00:01Z","launcher-claim","untrusted","known"]],"lifecycle":[0,{"class":"builder-assignment","policyRef":"fleet-dec-0123456789ab","protected":false,"keepAlive":false,"endWhenIdle":true}]}""",
+            Rows()[HaContract.NodeId(source.Sessions[0].Id)].GetProperty("metadata").GetRawText());
+    }
+
+    [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public async Task Without_consent_the_group_offered_or_a_policy_no_lifecycle_is_published(bool consented, bool offered, bool written)
+    {
+        consent = consented;
+        policy = written ? new FleetLifecyclePolicy("fleet-dec-0123456789ab", [], null) : null;
+        var publisher = Publisher();
+        Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsMetadataLifecycle: offered));
+        Assert.All(Rows().Values, r => Assert.False(r.TryGetProperty("metadata", out _)));
     }
 }

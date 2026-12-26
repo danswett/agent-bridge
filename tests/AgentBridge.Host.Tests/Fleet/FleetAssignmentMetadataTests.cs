@@ -18,7 +18,7 @@ public sealed class FleetAssignmentMetadataTests : IDisposable
 
     public void Dispose() { try { Directory.Delete(folder, true); } catch (DirectoryNotFoundException) { } }
 
-    async Task<JsonElement> Row(Action<FleetAssignments, string> write, bool offered = true, LaunchOrigin? origin = null)
+    async Task<JsonElement> Row(Action<FleetAssignments, string> write, bool offered = true, LaunchOrigin? origin = null, LaunchLifecycle? claim = null)
     {
         Directory.CreateDirectory(folder);
         source.Sessions = [FleetPublisherTests.NewSession(1)];
@@ -28,11 +28,12 @@ public sealed class FleetAssignmentMetadataTests : IDisposable
         var publisher = new FleetPublisher(source, "machine", time: time,
             activations: new FleetActivations(folder, time), errors: new DurableSessionErrors(folder, time),
             activated: (_, _, activation) => { write(store, activation); return true; },
-            launchOrigin: (_, _) => origin, shareMetadata: () => consent, assignmentOf: store.Read);
+            launchOrigin: (_, _) => origin, shareMetadata: () => consent, assignmentOf: store.Read,
+            recordedLifecycle: (_, _) => claim, lifecyclePolicy: () => new FleetLifecyclePolicy("fleet-dec-0123456789ab", [], null));
         JsonElement? row = null;
         Assert.True(await publisher.PublishAsync((r, _) => { row = r.GetProperty("sessions")[0].Clone(); return Task.CompletedTask; },
             force: true, relaySupportsEvidence: true, relaySupportsLaneErrors: true, relaySupportsDurableErrors: true,
-            relaySupportsMetadataLaunch: true, relaySupportsMetadataAssignment: offered));
+            relaySupportsMetadataLaunch: true, relaySupportsMetadataAssignment: offered, relaySupportsMetadataLifecycle: claim is not null));
         return row!.Value;
     }
 
@@ -86,6 +87,21 @@ public sealed class FleetAssignmentMetadataTests : IDisposable
         var metadata = (await Row((store, activation) => store.Bind(activation, Work), origin: new LaunchOrigin(request, "agent"))).GetProperty("metadata");
         var o = metadata.GetProperty("o");
         Assert.Equal(("host-observed", "launcher-claim"), (o[metadata.GetProperty("launch")[0].GetInt32()][2].GetString(), o[metadata.GetProperty("assignment")[0].GetInt32()][2].GetString()));
+        RosterRoleMetadata.Read(metadata, named: false);
+    }
+
+    // #8951 R4c: with a lifecycle claim too, each of the three groups points at its own observation, so the unknown assignment
+    // never borrows the lifecycle claim's known quality.
+    [Fact]
+    public async Task A_launched_row_carries_all_three_groups_each_with_its_own_observation()
+    {
+        var metadata = (await Row((store, activation) => store.Bind(activation, Work), origin: new LaunchOrigin(Guid.NewGuid(), "agent"),
+            claim: new LaunchLifecycle("builder-assignment", true))).GetProperty("metadata");
+        var o = metadata.GetProperty("o");
+        string Quality(string group) => o[metadata.GetProperty(group)[0].GetInt32()][4].GetString()!;
+        Assert.Equal(3, o.GetArrayLength());
+        Assert.Equal(("known", "unknown", "known"), (Quality("launch"), Quality("assignment"), Quality("lifecycle")));
+        Assert.Equal(3, new[] { "launch", "assignment", "lifecycle" }.Select(g => metadata.GetProperty(g)[0].GetInt32()).Distinct().Count());
         RosterRoleMetadata.Read(metadata, named: false);
     }
 }
