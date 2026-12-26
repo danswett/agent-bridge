@@ -156,7 +156,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         try
         {
             if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity");
-            CryptographicOperations.ZeroMemory(identity.Key.DeriveRawSecretAgreement(identity.Key.PublicKey));
+            CryptographicOperations.ZeroMemory(identity.Agree(Point));
         }
         catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return Unavailable("identity"); }
         var (gate, leave) = Enter(store.Scope, account);
