@@ -405,7 +405,7 @@ final class HostStore: Identifiable {
     }
 
     private func run(generation token: UUID) async {
-        var delay = 1
+        var backoff = ReconnectBackoff(cap: ReconnectBackoff.hostCap)
         while !Task.isCancelled, token == generation {
             var opened: HostTransport?
             do {
@@ -485,7 +485,7 @@ final class HostStore: Identifiable {
                         snapshotTimer?.cancel()
                         isConnecting = false
                         isLive = true
-                        delay = 1
+                        backoff.reset()
                         let previous = sessions
                         let latest = state.orderedSessions
                         if previous != latest {
@@ -519,8 +519,7 @@ final class HostStore: Identifiable {
                 status = Task.isCancelled ? "Disconnected" : BridgeShownError.reconnectingStatus(for: error)
                 connectionID = UUID()
             }
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            delay = min(delay * 2, 15)
+            do { try await Task.sleep(for: backoff.next()) } catch { return }
         }
     }
 

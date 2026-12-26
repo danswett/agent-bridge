@@ -16,3 +16,19 @@ public sealed record SessionQueue(bool Available, int Count, IReadOnlyList<Pendi
     public string? Next { get; init; }
     public static SessionQueue Unavailable { get; } = new(false, 0, []);
 }
+
+// #4891: a person acts on one message waiting in a session's host lane. Each action has its own capability; discard is the first.
+public static class SessionQueueActions
+{
+    public const string Op = "session.queue.action";
+    public const string Discard = "discard";
+    public const string DiscardCapability = "sessions.queue.discard";
+    public const string Promote = "promote";
+    public const string PromoteCapability = "sessions.queue.promote";
+}
+
+public sealed record QueueActionRequest(string Id, string Request, string Action, string? Reason = null);
+public sealed record QueueActionResult(QueueActionOutcome Outcome, string? Reason = null);
+
+[UnknownAs(Failed)]
+public enum QueueActionOutcome { Done, Gone, Refused, Failed }
