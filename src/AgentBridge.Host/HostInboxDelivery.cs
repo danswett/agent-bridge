@@ -340,6 +340,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             {
                 if (files is not null) { files.Store.Release(files.Claim); }
                 log($"inbox: launch {launch:D}'s first prompt was not held: {full}");
+                why = full;
                 return false;
             }
             held.TryAdd(launch, (prompt, peer, owner, now, null, bytes, files));

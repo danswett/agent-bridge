@@ -135,6 +135,16 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Contains(logged, l => l.Contains($"launch {launch:D}'s first prompt was not held: backpressure: metadata", StringComparison.Ordinal));
     }
 
+    // #9988 review: a launch refused for room is told why (the store's component), not the generic NotHeld.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_first_prompt_refused_for_room_names_the_component_to_the_launcher()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = OneSession };
+        using var delivery = Open(inbox);
+        Assert.Null(Admit(inbox.OrCreate()!, "s0").Refused);
+        Assert.Equal("backpressure: metadata", delivery.Hold(Guid.NewGuid(), "start", "phone", []));
+    }
+
     // #8585 review: room for one new session must not let two held prompts through before either keeper appends; the second would answer
     // Started while its append is refused. Each hold counts the prompts already held for the account.
     [WindowsFact("the inbox store is DPAPI-sealed")]
