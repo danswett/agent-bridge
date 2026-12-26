@@ -1078,7 +1078,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     public async Task A_session_resumed_after_an_update_is_a_launch_of_this_host_once_its_keeper_registers(bool allowAll, bool owned)
     {
         var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned, RegisterAfter = TimeSpan.FromMilliseconds(600) };
-        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        // #10126: an owned resume waits as long as its keeper takes to register; a short follow raced the first refresh.
+        var launcher = Launcher(Config(), headless: resuming, follow: owned ? TimeSpan.FromSeconds(30) : TimeSpan.FromMilliseconds(300));
         var resumed = new List<(string Session, LaunchedWith With)>();
         var started = 0;
         launcher.SessionResumed += (s, w) => { lock (resumed) { resumed.Add((s, w)); } };
@@ -1087,7 +1088,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         launcher.ResumeSuspended(CancellationToken.None);
 
         var settled = owned ? "resumed session" : "was not seen registering";
-        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains(settled) && (owned ? l.Contains("registered (pid 7100)") : true)), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+        Assert.True(SpinWait.SpinUntil(() => logged.ToArray().Any(l => l.Contains(settled) && (owned ? l.Contains("registered (pid 7100)") : true)), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
         await Task.Delay(50);
         lock (resumed)
         {
@@ -1139,7 +1140,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         f.CopilotSession(Session, 7099, lockWrite: DateTimeOffset.UtcNow.AddMinutes(-5));
         f.Processes.Run(AgentKind.Copilot, 7099, "copilot --acp", DateTimeOffset.UtcNow.AddMinutes(-10));
         await source.RefreshAsync();
-        var launcher = Launcher(Config(), headless: new Resuming(f, Guid.NewGuid(), allowAll, self.Id, live), follow: TimeSpan.FromMilliseconds(300));
+        var launcher = Launcher(Config(), headless: new Resuming(f, Guid.NewGuid(), allowAll, self.Id, live), follow: TimeSpan.FromSeconds(30));
         var folder = Directory.CreateDirectory(Path.Combine(f.Root, "lite")).FullName;
         using var key = P256KeyPair.Generate();
         var typist = new Typist();
