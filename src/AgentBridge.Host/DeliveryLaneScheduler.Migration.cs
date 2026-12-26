@@ -48,7 +48,7 @@ internal sealed partial class DeliveryLaneScheduler
             // any not moved (or all, if the move throws) are forgotten again.
             var ids = items.Select(i => i.Item1.Request).ToArray();
             foreach (var id in ids)
-            { if (fences.TryGetValue((session, id.ToString("D")), out var a)) { Mailbox?.Remember(id, a.Current, a.Revoked); } }
+            { if (fences.TryGetValue((session, id.ToString("D")), out var a)) { Mailbox?.Remember(id, a.Current, a.Revoked, a.Trust); } }
             IReadOnlyList<Guid>? moved = null;
             try { moved = store.Migrate(session, items, out deferred); }
             finally

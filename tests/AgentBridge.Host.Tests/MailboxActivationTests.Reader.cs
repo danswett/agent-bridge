@@ -188,6 +188,100 @@ public sealed partial class MailboxActivationTests
         Assert.False(reader.Authorized(owned));
     }
 
+    // QL R11b, #6760: the production fences pin the incarnation that filed a message, so a resume's next judgement dropped its
+    // unread reliable mail as revoked. It is the newer incarnation's, judged on that one; mail with a TTL still goes.
+    [WindowsTheory("mailbox reader composition uses Windows process attribution")]
+    [InlineData("urgent")]
+    [InlineData("normal")]
+    [InlineData("fyi")]
+    public async Task A_resumed_session_keeps_its_unread_reliable_mail_on_the_production_fences(string priority)
+    {
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "config.json"), """{"messageDelivery":{"mailbox":"all"}}""");
+        var deliveryGate = new DeliveryGate(time);
+        var launcher = new LaunchService(deliveryGate, source, null!, console, null!, null!, null!,
+            new LaunchServiceOptions { CopilotHome = folder, ClaudeHome = folder, CodexHome = folder });
+        using var key = P256KeyPair.Generate();
+        var lite = LiteComposition.Create(source, typed, console, () => new() { LaneDelivery = true, Remote = AgentBridge.Host.Core.AgentMessaging.AgentMessagingSettings.OwnAccount, RemoteSet = true, RestrictionsOff = true }, () => true,
+            () => "account", launcher, folder, key, logs.Add, gate: deliveryGate);
+        using var lane = lite.Composition!;
+        await using var pump = lite.Pump!;
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time);
+        var mailbox = lane.OpenMailbox!(journal, () => true)!;
+        using var sweep = mailbox.Sweep;
+        var store = new MailboxStore(folder, journal, new DeliveryQueueStore(folder), logs.Add, time);
+        var filed = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(filed, "agent", priority));
+        mailbox.Authorized(S);
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+
+        source.Process = new(43, Started.AddSeconds(1));
+        source.Change();
+        mailbox.Authorized(S);
+
+        Assert.Equal(priority == "fyi" ? "dropped" : "mailboxed", Assert.Single(journal.Mailbox(S)).State); // only an fyi notice expires (#6415)
+        if (priority != "fyi") { Assert.True(lite.Inbox!.Reader!.Authorized(filed)); } // the reader's fence reads it too (#8824 Q17)
+    }
+
+    // #8824: a resume judges inherited mail on the production Mailbox wiring: a live person reply keeps its session authority (no Lite
+    // grant, here refused), and a sender revocation the rebuilt fence reports latches though its cause clears.
+    [Fact]
+    public async Task Inherited_mail_keeps_a_person_reply_s_own_authority_and_latches_its_fence_s_revocation()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var authorized = false;
+        recovery = _ => (() => authorized, () => !authorized);
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var person = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("person", Owner: true), "person words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(person.Request, S, person.Sender, person.Body, () => true, durable: person, trust: () => true).State);
+        authorized = true;
+        var agent = await Send(lane, pump, "agent words");
+        var filed = journal!.Mailbox(S).Single(e => e.Id == agent);
+        Assert.Equal(["mailboxed", "mailboxed"], journal.Mailbox(S).Select(e => e.State));
+        source.Process = new(43, Started.AddSeconds(1)); source.Change();
+        authorized = false;
+        Assert.True(opened!.Authorized(person));
+        var item = person with { Request = agent, Sender = new("peer"), Body = "agent words" };
+        Assert.False(opened.Authorized(item));
+        authorized = true;
+        Assert.False(opened.Authorized(item));
+    }
+
+    // #8824 Q19 P1: a person reply a resumed incarnation inherits keeps the lane's live switch, as its offer's authority did.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task An_inherited_person_reply_is_unreadable_while_the_lane_is_off()
+    {
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var person = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("person", Owner: true), "person words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(person.Request, S, person.Sender, person.Body, () => true, durable: person, trust: () => true).State);
+        await pump.WhenIdleAsync();
+        Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
+        source.Process = new(43, Started.AddSeconds(1)); source.Change();
+        Assert.True(opened!.Authorized(person));
+        laneOn = false;
+        Assert.False(opened.Authorized(person));
+        laneOn = true;
+        Assert.True(opened.Authorized(person));
+    }
+
+    // #8824 review: inherited authority keeps the reader's same-offer rule, so a queue payload replaced after the offer never inherits it.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_replaced_queue_payload_never_inherits_the_offer_s_authority()
+    {
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var person = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("person", Owner: true), "person words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(person.Request, S, person.Sender, person.Body, () => true, durable: person, trust: () => true).State);
+        await pump.WhenIdleAsync();
+        source.Process = new(43, Started.AddSeconds(1)); source.Change();
+        // A session change wakes the pump (#7784), which reads the queue file: let it settle before the file is replaced.
+        await pump.WhenIdleAsync();
+        Assert.True(opened!.Authorized(person));
+        var queue = new DeliveryQueueStore(folder);
+        queue.Remove(person.Request);
+        Assert.True(queue.Save(person with { Sender = new("other", Owner: true) }));
+        Assert.False(opened.Authorized(person));
+    }
+
     // #7699: the host asks a waiting MCP server to register once more, at most once for each incarnation it can now bind to.
     [WindowsFact("mailbox reader composition uses Windows process attribution")]
     public async Task A_pipe_refused_before_the_mailbox_opens_is_signalled_once_to_register_again()
