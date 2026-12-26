@@ -648,6 +648,57 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((null, "resuming"), headless.Reopenable(session));
     }
 
+    // #10078 review (P1): a holder that appeared after the caller's check is read again in the adoption, last before it commits; it refuses
+    // the reopen there with its words, the ended launch and its spawn settings left as they were (still reopenable once it is gone).
+    [Fact]
+    public async Task A_reopen_whose_session_is_held_at_the_adoption_leaves_its_ended_launch_reopenable()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var launcher = Open();
+        var (key, _, launching) = await Begin(launcher);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(launcher.Launch()!.CommitSession(key, Keeper.Identity, session));
+        launcher.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+        var headless = Open(gone: _ => true);
+        var (kept, _) = headless.Reopenable(session);
+
+        var reopened = Guid.NewGuid();
+        Assert.Equal("it is running again", headless.Reopen(reopened, kept!, () => "it is running again"));
+        Assert.Null(Store()!.Launch(reopened));
+        Assert.False(Store()!.Launch(key)!.GivenUp);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        Assert.False(File.Exists(Path.Combine(root, "launches", reopened.ToString("N") + ".json")));
+        Assert.Equal((kept, (string?)null), headless.Reopenable(session));
+        Assert.Null(headless.Reopen(reopened, kept!, () => null));
+        Assert.True(Store()!.Launch(reopened)!.Suspended);
+    }
+
+    // #10078 review (P1): a resume's holder (HeadlessStart.Holder), in the store's resume or at the keeper's spawn, starts no keeper and gives
+    // nothing up: the launch stays suspended (never resume-failed) and its spawn settings kept, for a later resume.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_resume_whose_session_is_held_stays_suspended_and_is_not_given_up(int heldAtRead)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        var spawns = spawned.Count;
+        var reads = 0;
+
+        var why = await headless.ResumeAsync(Start(key) with { Holder = () => ++reads >= heldAtRead ? "held by pid 7300" : null }, session, CancellationToken.None);
+        Assert.Equal("held by pid 7300", why);
+        Assert.Equal(heldAtRead, reads);
+        Assert.Equal(spawns, spawned.Count);
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {

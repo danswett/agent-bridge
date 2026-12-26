@@ -367,15 +367,25 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool Composed => true;
         public bool AnswersPermissions { get; init; }
         public string? Refusal, ReopenAnswer, ResumeAnswer;
-        public readonly List<string> Asked = [];
+        // #10078 review: run as the adoption begins and as the resume reaches the store (a holder that appears after the precheck).
+        public Action? AtReopen, AtResume;
+        public readonly List<string> Asked = [], GivenUp = [];
         public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
         public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) { Asked.Add(session); return Refusal is null ? (kept, null) : (null, Refusal); }
-        public string? Reopen(Guid key, HeadlessSuspended k) { Reopened.Add((key, k)); return ReopenAnswer; }
+        public string? Reopen(Guid key, HeadlessSuspended k, Func<string?>? holder = null)
+        {
+            Reopened.Add((key, k));
+            AtReopen?.Invoke();
+            return holder?.Invoke() ?? ReopenAnswer;
+        }
+        public void GiveUpResume(Guid key, string session, string reason) => GivenUp.Add(reason);
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             Resumed.Add((start, session));
+            AtResume?.Invoke();
+            if (start.Holder?.Invoke() is { } held) { return Task.FromResult<string?>(held); }
             if (ResumeAnswer is null)
             {
                 // The new keeper's Copilot loads it and registers, as Playing's does.
@@ -404,11 +414,16 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("running", LaunchService.StillHeadlessReason)]
     [InlineData("no-account", "no account (test)")]
     [InlineData("held", "held: ")]
+    [InlineData("held-at-adopt", "held: ")]
+    [InlineData("held-at-resume", "held: ")]
     public async Task A_headless_session_whose_keeper_ended_is_reopened_headless(string how, string? expected)
     {
         if (how == "running") { Live(Session, 7400); await source.RefreshAsync(); }
-        // #10078 review: a runtime holding it is refused before its ended launch is adopted, so that launch stays resumable.
-        if (how == "held") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Session}", DateTimeOffset.UtcNow); }
+        // #10078 review: a runtime holding it is refused before its ended launch is adopted, so that launch stays resumable; one that
+        // appears after that check is refused in the adoption (nothing adopted) or, once adopted, in the resume (left suspended): never
+        // given up as resume-failed.
+        void Hold() => f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Session}", DateTimeOffset.UtcNow);
+        if (how == "held") { Hold(); }
         var ended = Guid.NewGuid();
         var kept = new HeadlessSuspended(ended, Session, how == "unapproved" ? @"C:\elsewhere" : app, "gpt-6.1-sol", how is not ("ask" or "ask-answered"), 2, "xhigh");
         var reopening = new Reopening(kept, f)
@@ -417,6 +432,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Refusal = how == "live" ? "live" : null,
             ReopenAnswer = how == "not-adopted" ? "stale-source" : null,
             ResumeAnswer = how == "resume-fails" ? expected : null,
+            AtReopen = how == "held-at-adopt" ? Hold : null,
+            AtResume = how == "held-at-resume" ? Hold : null,
         };
         var launcher = Launcher(Config(), headless: reopening, headlessOn: () => how != "off", inputOwnership: new OwnedByInbox(Session),
             account: new Account(how == "no-account" ? LaunchAccount.Refuse("no account (test)") : LaunchAccount.Allowed("fake-pat-headless")));
@@ -429,7 +446,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
         Assert.Empty(starter.Specs);
         Assert.Equal(how is "off" or "running" ? 0 : 1, reopening.Asked.Count);
-        Assert.Equal(how is "launch" or "restore" or "ask-answered" or "not-adopted" or "resume-fails" ? 1 : 0, reopening.Reopened.Count);
+        Assert.Equal(how is "launch" or "restore" or "ask-answered" or "not-adopted" or "resume-fails" or "held-at-adopt" or "held-at-resume" ? 1 : 0, reopening.Reopened.Count);
+        if (how.StartsWith("held", StringComparison.Ordinal)) { Assert.Empty(reopening.GivenUp); }
         if (expected is null)
         {
             Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
@@ -445,7 +463,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         {
             Assert.Equal(kept, reopened);
             Assert.NotEqual(ended, key);
-            Assert.Equal(how == "not-adopted" ? 0 : 1, reopening.Resumed.Count);
+            Assert.Equal(how is "not-adopted" or "held-at-adopt" ? 0 : 1, reopening.Resumed.Count);
         }
         if (reopening.Resumed is [var (start, session)])
         {
@@ -458,7 +476,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Assert.Equal(expected is null ? [(start.Key, Session)] : [], registered);
             Assert.False(bound.Unfinished(start.Key));
         }
-        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running" or "no-account" or "held", how); }
+        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running" or "no-account" or "held" or "held-at-adopt", how); }
     }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
