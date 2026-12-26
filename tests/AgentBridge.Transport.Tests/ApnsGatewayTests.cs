@@ -111,4 +111,32 @@ public class ApnsGatewayTests
         Assert.Equal(ApnsOutcome.Invalid, gateway.Prepare("acct", "h1", Frame(token: "zz")).Status);
         Assert.Equal(ApnsOutcome.Ready, gateway.Prepare("acct", "h1", Frame()).Status);
     }
+
+    [Fact]
+    public void Wall_clock_adjustments_neither_reset_nor_extend_the_minute_budget()
+    {
+        var clock = new SteppedClock();
+        var gateway = new ApnsGateway(Options(perAccount: 1, perHost: 1), clock);
+        Assert.Equal(ApnsOutcome.Ready, gateway.Prepare("acct", "h1", Frame()).Status);
+
+        // A forward correction after one real second must not refill the budget.
+        clock.Wall += TimeSpan.FromMinutes(2);
+        clock.Ticks += TimeSpan.FromSeconds(1);
+        Assert.Equal(ApnsOutcome.RateLimited, gateway.Prepare("acct", "h1", Frame()).Status);
+
+        // A backward correction must not hold the budget past a real minute.
+        clock.Wall -= TimeSpan.FromMinutes(10);
+        clock.Ticks += TimeSpan.FromSeconds(60);
+        Assert.Equal(ApnsOutcome.Ready, gateway.Prepare("acct", "h1", Frame()).Status);
+    }
+
+    // Wall time and monotonic time move independently, as they do when the system clock is corrected.
+    sealed class SteppedClock : TimeProvider
+    {
+        public DateTimeOffset Wall { get; set; } = new(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        public TimeSpan Ticks { get; set; } = TimeSpan.FromHours(1);
+        public override DateTimeOffset GetUtcNow() => Wall;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Ticks.Ticks;
+    }
 }
