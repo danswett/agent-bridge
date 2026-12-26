@@ -134,6 +134,8 @@ public final class SessionOrder {
     /// role's row is the role's, so its successor inherits its place, pin and group. Every public
     /// method takes a row's own key (machine, line feed, session).
     private var holders: [String: String] = [:]
+    /// Each held role shown at the last arrange, to the own key of the row showing it.
+    private var holding: [String: String] = [:]
     /// Holders read since the last arrange: rows on screen keep resolving as they were arranged
     /// until the next arrange takes them, with adoption (#9544).
     private var staged: [String: String]?
@@ -234,6 +236,14 @@ public final class SessionOrder {
 
     public func isPinned(_ key: String) -> Bool {
         state.pinned.contains(kept(key))
+    }
+
+    /// The pinned rows' own keys, as pwa/js/session-order.js pinnedKeys: a role's pin is told as its
+    /// holder's row while one is shown, and not at all while none is.
+    public var pinnedKeys: [String] {
+        state.pinned.flatMap { (key: String) -> [String] in
+            key.hasPrefix(RoleSeats.roleHost + "\n") ? holding[key].map { [$0] } ?? [] : [key]
+        }
     }
 
     /// holders: session id to `account/roleId`, from RoleSeats.holders. Takes effect at the next
@@ -404,6 +414,8 @@ public final class SessionOrder {
         let rest = entries.filter { !pins.contains(kept($0.key)) }.sorted(by: precedes)
         shownPinned = pinned.map(\.key)
         shownSessions = rest.map(\.key)
+        let held = entries.map { (entry: SessionOrderEntry) -> (String, String) in (kept(entry.key), entry.key) }
+        holding = Dictionary(held.filter { $0.0 != $0.1 }, uniquingKeysWith: { (_: String, last: String) in last })
         return SessionArrangement(pinned: pinned, sessions: rest)
     }
 
