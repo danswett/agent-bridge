@@ -171,6 +171,31 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.Equal(0, composed.RoutingHeld);
     }
 
+    // #6894 P2c: the review-claim escalation's own route: the host's lite sender as Program composes it, checked by the real credential
+    // store. The host's review-sweeper caller puts as its own agent principal; a copy of it (all a pipe or relay caller could present) is
+    // refused before anything is put.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task The_host_review_sweeper_puts_through_the_composed_sender_and_a_copy_of_it_puts_nothing()
+    {
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts());
+        var credentials = new AgentCredentials(folder, Self);
+        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, new Link(Self), credentials, key.Public);
+        var socket = new Socket(Self);
+        await composed!.AttachAsync(socket, CancellationToken.None);
+        var host = credentials.HostCaller(ReviewClaimHostActions.Principal);
+        LiteSendInput Input() => new(Wire.DeviceId(target.Public), TargetSession, "A reader is needed.");
+        int Puts() { lock (socket.Sent) { return socket.Sent.Count(f => f.GetProperty("t").GetString() == "message-put"); } }
+
+        Assert.Equal(LiteKind.Queued, (await lite.SendAsync(host, Input(), CancellationToken.None)).Kind);
+        Assert.Equal(1, Puts());
+        Assert.Contains($"agent:{Self}/{ReviewClaimHostActions.Principal}", socket.Sent.Select(f => f.GetRawText()).Single(f => f.Contains("message-put")));
+
+        var copy = await lite.SendAsync(host with { }, Input(), CancellationToken.None);
+        Assert.Equal((LiteKind.Refused, AgentLiteSender.NoCredential), (copy.Kind, copy.Code));
+        Assert.Equal(1, Puts());
+    }
+
     // R2b (#6866): a role send's seat goes on the put only to a relay that offers roleSendV1, and a retry of the same request re-puts
     // the seat its first attempt held, never one resolved again; a put without a seat is today's frame exactly.
     [Theory, InlineData(true), InlineData(false)]

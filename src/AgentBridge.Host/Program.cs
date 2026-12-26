@@ -1448,6 +1448,7 @@ async Task<int> ServeAsync(HostHandover handover)
     FleetStopCommands? fleetStop = null;
     FleetResumeCommands? fleetResume = null;
     AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null;
+    ReviewClaimHostActions? reviewActions = null;
     if (agentCredentials is { } grantCredentials)
     {
         // Gated like AgentLiteSender: ILiteMode.On (the agentMessaging.remote setting and any lite kill) before and after signing, and the source host audits its own refusals.
@@ -1477,14 +1478,16 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here. P2b: one
             // released claim is relaunched once as the reader-<family> class, as this host's review-sweeper caller; the ledger is the fence.
+            // P2c: a second death is one seat-fenced send to the escalateRole holder; the sender is set once it is built below.
             var reviewHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            reviewActions = new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
+                identity.Folder) { Seats = roleSeats, Roster = liteFleetRoster, Log = Log };
             _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
                 () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
                     ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
                 hostMeter.Time.For("ReviewClaimSweeper"), Log,
                 new ReviewRelaunchLedger(Path.Combine(identity.Folder, ReviewRelaunchLedger.FileName), hostMeter.Time.For("ReviewRelaunchLedger")),
-                new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
-                    identity.Folder)).RunAsync(stop.Token);
+                reviewActions).RunAsync(stop.Token);
         }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
@@ -1552,6 +1555,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Peers = new AgentBridge.Host.Lite.OwnLitePeers(new OwnPeers(identity.Folder, () => liteMode.On, () => identity.Account?.AccountId)) });
     var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox,
         files: () => attachments, blobs: relayBlobs);
+    if (reviewActions is not null) { reviewActions.Sender = liteSender; }
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
     if (senderOutbox is not null) { _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log).RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token); }
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,

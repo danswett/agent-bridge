@@ -53,6 +53,8 @@ public sealed record AgentPolicy
     public string? ReviewVerdictFolder { get; init; }
     // agents.reviewClaims.relaunchWorkspace (#6894 P2b): the workspace a released claim's reader is relaunched in; unset, none is.
     public string? ReviewRelaunchWorkspace { get; init; }
+    // agents.reviewClaims.escalateRole (#6894 P2c): the catalog role whose seat holder is told of a claim that died twice; unset, none is.
+    public string? ReviewEscalateRole { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -237,6 +239,9 @@ public sealed record AgentPolicy
                         else if (r.Name == "relaunchWorkspace" && r.Value.ValueKind == JsonValueKind.String && r.Value.GetString() is { Length: > 0 } relaunchIn)
                         { policy = policy with { ReviewRelaunchWorkspace = relaunchIn }; }
                         else if (r.Name == "relaunchWorkspace") { problems.Add("agents.reviewClaims.relaunchWorkspace is not a workspace name; no reader is relaunched"); }
+                        else if (r.Name == "escalateRole" && r.Value.ValueKind == JsonValueKind.String && r.Value.GetString() is { } escalateTo && !string.IsNullOrWhiteSpace(escalateTo))
+                        { policy = policy with { ReviewEscalateRole = escalateTo }; }
+                        else if (r.Name == "escalateRole") { problems.Add("agents.reviewClaims.escalateRole is not a role name; no review claim is escalated"); }
                         else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
                     }
                     break;
