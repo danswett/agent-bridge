@@ -489,8 +489,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return refused;
     }
 
-    // #10076: an ended headless session (its keeper proven gone by an update, a crash or a reboot, its input still the inbox's) with the
-    // spawn settings its launch kept; else why not, as a fixed code (ResumeSource).
+    // #10076: an ended headless session's kept spawn settings, or a fixed code why not.
     public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session)
     {
         try
@@ -501,15 +500,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: session {session[..Math.Min(8, session.Length)]} could not be read ({e.GetType().Name})"); return (null, "keeper-unknown"); }
     }
 
-    // #10076: that session made a launch born suspended under key with its kept settings, its ended launch given up in the same transaction
-    // (InboxStore.Adopt with from, compared with the keeper column read again now), so its input never leaves the inbox. Null, or why not.
+    // #10076: adopts it as a suspended launch, its ended launch given up atomically (InboxStore.Adopt).
     public string? Reopen(Guid key, HeadlessSuspended kept, Func<string?>? holder = null)
     {
         try
         {
             var (why, from) = ResumeSource(kept.Session);
-            // #10078 review: a key already known (the source's own, or any launch's) is refused before its spawn file is written, which would
-            // overwrite (and, refused, delete) that launch's.
+            // A known key is refused before its spawn file is written.
             why ??= from.Request != kept.Key ? "stale-source" : key == from.Request || Existing()?.Launch(key) is not null ? "known-request" : null;
             if ((why ?? Adopt(kept with { Key = key }, from, holder)) is { } refused) { return refused; }
             try { File.Delete(SpawnFile(from.Request)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
@@ -518,8 +515,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is not OutOfMemoryException) { return $"the inbox store could not adopt it ({e.GetType().Name})"; }
     }
 
-    // Where an ended headless session's resume comes from: the one launch that names it, read as the store holds it, and only once its
-    // keeper is proven gone; else why not, as a fixed code.
+    // The one launch naming an ended session whose keeper is proven gone; else a fixed code.
     (string? Refusal, AdoptSource Source) ResumeSource(string session)
     {
         if (Compose() is null || Existing() is not { } current) { return ("no-store", default); }
@@ -623,11 +619,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!started)
         {
             pending.TryRemove(new(start.Key, waiting));
-            // #10078 review: held (in the store's resume, or at the spawn): nothing was started and the row stays suspended, not given up.
+            // Held, stale or cancelled at the spawn: nothing started, the row stays suspended.
             if ((held ?? waiting.Held) is { } holder) { return holder; }
-            // #10078 review (P1): a stale slot proof at the spawn started nothing: the row stays suspended and keeps its settings.
             if (waiting.Refusal is { } stale) { return stale; }
-            // #10078 review (P1): a cancelled spawn (Spawn swallows the OCE as false) is not a failure: the row stays suspended.
             ct.ThrowIfCancellationRequested();
             return Failed("its keeper could not be started", nonce);
         }
