@@ -2212,7 +2212,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         string[] names = kind switch
         {
             AgentKind.Claude => ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
-            AgentKind.Codex => ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
+            AgentKind.Codex => ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_AUDIENCE", "OPENAI_SPIFFE_ID"],
             _ => [],
         };
         foreach (var name in names) { environment[name] = null; }
@@ -2558,7 +2559,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // GH_TOKEN and GITHUB_TOKEN are left alone unless the source is `login`: the CLI prefers COPILOT_GITHUB_TOKEN, and the
             // session's own gh work needs them.
             if (copilotAccount is not null) { ApplyAccount(environment, copilotAccount, copilotLogin); }
-            else if (accountSource is { Login: true }) { ClearLoginOverrides(environment, plan.Launcher.Kind); }
+            else if (accountSource is { Login: true })
+            {
+                ClearLoginOverrides(environment, plan.Launcher.Kind);
+                // A configured provider's env_key bills ahead of the stored login; the command-line layer outranks config and profiles,
+                // and the built-in openai provider keeps its own authentication (Q16 on #10114).
+                if (plan.Launcher.Kind == AgentKind.Codex) { args = ["-c", "model_provider=openai", .. args]; }
+            }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
