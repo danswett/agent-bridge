@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.Host;
@@ -197,6 +198,8 @@ sealed class QuestionHost(Func<string, object?>? answer = null) : IClientChannel
 {
     readonly List<string> sent = [];
     public volatile bool Fails;
+    // A request waits here after the host has it, for a test to do something while it is on its way.
+    public volatile TaskCompletionSource? Hold;
     public string PeerId => "host";
     public string PeerName => PeerId;
     public string PeerKind => PeerId;
@@ -206,13 +209,14 @@ sealed class QuestionHost(Func<string, object?>? answer = null) : IClientChannel
     public Exception? CloseReason => null;
     public string[] About(Guid question) { lock (sent) { return [.. sent.Where(s => s.Contains(question.ToString("D"), StringComparison.Ordinal))]; } }
     public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
-    public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
+    public async Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
     {
         if (Fails) { throw new IOException("the host went"); }
         Assert.Equal(KeeperQuestionOp.Op, op);
         var text = JsonSerializer.Serialize(data, ProtocolJson.Options);
         lock (sent) { sent.Add(text); }
-        return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result = answer?.Invoke(text) ?? new { result = "recorded" } }));
+        if (Hold is { } held) { await held.Task.WaitAsync(TimeSpan.FromSeconds(10), ct); }
+        return JsonSerializer.SerializeToElement(new { ok = true, result = answer?.Invoke(text) ?? new { result = "recorded" } });
     }
     public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
         throw new NotSupportedException();
@@ -231,13 +235,29 @@ sealed class QuestionKeeper : IDisposable
     readonly Channel<RuntimeEvent> events = Channel.CreateUnbounded<RuntimeEvent>();
     readonly CancellationTokenSource stop = new();
     readonly List<string> log = [], marks = [];
-    long cursor;
+    long cursor, handled;
     QuestionKeeper(QuestionHost host, IInboxAdapter? adapter)
     {
         Current = host;
         reports = new(Guid.Parse("11111111-1111-1111-1111-111111111111"), () => "sess_1", Guid.Parse("33333333-3333-3333-3333-333333333333"), () => Current,
             line => { lock (log) { log.Add(line); } }, adapter: adapter ?? Adapter) { Retry = TimeSpan.FromMilliseconds(10) };
-        _ = reports.RunAsync(events.Reader.ReadAllAsync(), stop.Token);
+        _ = reports.RunAsync(Counted(), stop.Token);
+    }
+
+    // Counts each event once RunAsync has handled it (asked for the next), so a test can act only after an event has taken effect.
+    async IAsyncEnumerable<RuntimeEvent> Counted([EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await foreach (var e in events.Reader.ReadAllAsync(ct))
+        {
+            yield return e;
+            Interlocked.Increment(ref handled);
+        }
+    }
+    // Everything said so far has been handled, without sending anything to a host (Settled needs a host that answers).
+    public Task Consumed()
+    {
+        var said = Interlocked.Read(ref cursor);
+        return Until(() => Interlocked.Read(ref handled) >= said);
     }
 
     // A keeper whose session was named on that host, which answered the naming with that ack.

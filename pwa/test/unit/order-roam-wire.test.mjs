@@ -247,7 +247,7 @@ test('turned off during its first manifest read, a start publishes nothing and k
   await settle();
   assert.deepEqual(puts, []);
   assert.deepEqual([...kv.keys()], ['order-roam.floors.12345'], 'no key is kept');
-  assert.deepEqual(Object.keys(kv.get('order-roam.floors.12345')), ['stop'], 'only the stop mark stays');
+  assert.deepEqual(Object.keys(kv.get('order-roam.floors.12345')).filter((k) => k !== 'last'), ['stop'], 'only the stop mark and ownership fence stay');
 });
 // #8195 review (r5021618507): a first create's manifest may commit once sent, so turning it off
 // while that PUT awaits its reply still lets the create keep its key and publish its own wrap
