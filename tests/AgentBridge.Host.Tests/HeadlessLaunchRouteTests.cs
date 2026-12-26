@@ -369,6 +369,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public string? Refusal, ReopenAnswer, ResumeAnswer;
         // #10078 review: run as the adoption begins and as the resume reaches the store (a holder that appears after the precheck).
         public Action? AtReopen, AtResume;
+        // #10078 review: a resume that throws, as HeadlessLauncher's does when it keeps the launch suspended.
+        public bool ResumeThrows;
         public readonly List<string> Asked = [], GivenUp = [];
         public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
@@ -385,6 +387,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         {
             Resumed.Add((start, session));
             AtResume?.Invoke();
+            if (ResumeThrows) { throw new InvalidOperationException("resume threw (test)"); }
             if (start.Holder?.Invoke() is { } held) { return Task.FromResult<string?>(held); }
             if (ResumeAnswer is null)
             {
@@ -517,6 +520,22 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
         Assert.Empty(reopening.GivenUp);
         Assert.Equal(2, reopening.Resumed.Count);
+    }
+
+    // #10078 review: a reopen whose resume throws leaves its launch suspended, so its launch record stays unfinished and a later start
+    // resumes it fenced by its holder rather than as an ordinary update resume.
+    [Fact]
+    public async Task A_reopen_whose_resume_throws_keeps_its_record_unfinished()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f) { ResumeThrows = true };
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session),
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        try { await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Prompt = "carry on" }, "phone"); }
+        catch (InvalidOperationException) { }
+        var key = reopening.Reopened[0].Key;
+        Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(key));
+        Assert.Empty(reopening.GivenUp);
     }
 
     // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes
