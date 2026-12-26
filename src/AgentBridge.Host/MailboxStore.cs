@@ -203,6 +203,18 @@ internal sealed partial class MailboxStore
         }
     }
 
+    // #6697: mail the inbox now holds keeps no retained blob: it goes once its close is durable, not after Trim's 7 days. A failed delete
+    // stays counted, for Trim to retry; an uncertain journal keeps it, as Trim does not run then either.
+    internal void HandedOver(Guid id)
+    {
+        lock (store)
+        {
+            if (journal.Uncertain || trimmed.Contains(id)) { return; }
+            try { remove(id); trimmed.Add(id); }
+            catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log($"mailbox blob removal failed ({x.GetType().Name}); trim retries it"); }
+        }
+    }
+
     long Total() => checked(journal.Mailbox().Where(e => !trimmed.Contains(e.Id)).Sum(e => e.Size) +
         scratchDebt() + TransactionScratch.Debt(indexFolder));
 
