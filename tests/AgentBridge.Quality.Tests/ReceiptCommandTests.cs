@@ -335,6 +335,33 @@ public sealed class ReceiptCommandTests
         Assert.Contains("nothing carried", output.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
+    // PR #10091 review: a structured receipt names its head, so a carry rebinds it to the new head; arm-check then counts it there
+    // and still refuses it anywhere else.
+    [Theory]
+    [InlineData("FULL")]
+    [InlineData("DELTA")]
+    public void A_carried_structured_receipt_names_the_new_head_and_passes_arm_check_there(string tier)
+    {
+        var earlier = new string('e', 40);
+        string Read(string model) => tier == "FULL" ? $"{model}: CLEAN FULL {Old}" : $"{model}: CLEAN DELTA {earlier}..{Old}";
+        Assert.Equal(0, Carry(oldStatuses: [Status("independent-review", "success", Read("gpt-6.1-sol"), Comment),
+            Status("independent-review-2", "success", Read("claude-sonnet-5.5"), Comment)]));
+        var posted = calls.Where(c => c.Method == "POST" && c.Path == "/repos/danswett/agent-bridge/statuses/" + Head)
+            .Select(c => JsonSerializer.Deserialize<JsonElement>(c.Body))
+            .Select(b => new StatusFact(b.GetProperty("context").GetString()!, "success", b.GetProperty("description").GetString(), "danswett", DateTimeOffset.UnixEpoch))
+            .ToList();
+        Assert.Equal(2, posted.Count);
+        var arm = new AutoArmConfig();
+        List<(string, StatusFact)> pair = [(earlier, new("independent-review", "success", $"gpt-6.1-sol: CLEAN FULL {earlier}", "danswett", DateTimeOffset.UnixEpoch)),
+            (earlier, new("independent-review-2", "success", $"claude-sonnet-5.5: CLEAN FULL {earlier}", "danswett", DateTimeOffset.UnixEpoch))];
+        Assert.All(posted, p =>
+        {
+            Assert.EndsWith(" (carried from bbbbbbbb)", p.Description, StringComparison.Ordinal);
+            Assert.True(arm.Clean(p, Head, pair, [earlier, Old]));
+            Assert.False(arm.Clean(p, Old, pair, [earlier, Old]));
+        });
+    }
+
     [Fact]
     public void A_bottom_layer_whose_old_base_is_the_trunk_fork_point_carries_without_base_receipts()
     {
