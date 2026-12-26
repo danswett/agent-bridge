@@ -1398,6 +1398,8 @@ test('rows kept for a machine that left stay listed but are not counted as live,
 test('with Home Assistant blocked, an ended session leaves the list at once and a silent machine\'s rows stay, offline', async ({ page }) => {
   const asked = [];
   await page.route(/\/api\/(states|websocket)|:8123\//, (route) => { asked.push(route.request().url()); return route.abort(); });
+  // page.route sees HTTP only; Home Assistant's live feed is a WebSocket.
+  await page.routeWebSocket(/\/api\/websocket|:8123\//, (ws) => { asked.push(ws.url()); ws.close(); });
   await openDemo(page, { machines: 2 });
   const ENDED = '6f1c2b7e-claude-example';
   await expect(card(page, 'demo', ENDED)).toHaveCount(1);
