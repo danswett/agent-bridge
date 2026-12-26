@@ -177,7 +177,7 @@ internal sealed class SessionState
         if (!visible) { return; }
         if (at is { } t && (UpdatedAt is null || t > UpdatedAt)) { UpdatedAt = t; }
         if (Effective != before || EffectiveSince is null) { EffectiveSince = at ?? EffectiveSince; }
-        if (Effective != before && at is not null) { StatusDated = true; }
+        if (Effective != before) { StatusDated = at is not null; }
     }
 
     public void SetStatus(SessionStatus status) => Status = status;

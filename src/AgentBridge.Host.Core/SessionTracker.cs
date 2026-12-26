@@ -201,6 +201,7 @@ internal sealed class SessionTracker
             // the parser has moved though the read says it failed. A transcript that stays
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
+            var datedBefore = _state.StatusDated;
             var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
             _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
@@ -209,7 +210,8 @@ internal sealed class SessionTracker
             TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
             TranscriptAnchor = !TranscriptRead || !TranscriptComplete ? null
                 : outcome == TailOutcome.Unchanged && _anchor is { } kept ? kept : _anchor = _tail.Anchor;
-            _undated |= _tail.Epoch != _epoch;
+            // An undated event that moved a dated status: its idle is no evidence until a dated one follows.
+            _undated |= _tail.Epoch != _epoch || datedBefore && !_state.StatusDated;
             _epoch = _tail.Epoch;
             // A replay that reset the parser and then failed: its default Idle is no evidence, and a running turn shown idle can be
             // cancelled (StuckTurnCancelService reads the snapshot). The last build stands until a replay parses through.

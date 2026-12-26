@@ -633,7 +633,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                 {
                     var id = Json.Str(data, "toolCallId");
                     var name = Json.Str(data, "toolName");
-                    if (id is null || name is null) { break; }
+                    if (id is null || name is null) { MarkMalformed(); break; }
                     var arguments = Json.Get(data, "arguments");
                     var agent = sub ? Json.Str(e, "agentId") : null;
                     S.Tools.Start(id, name, ToolSummary.From(arguments), Now(at), agent);
