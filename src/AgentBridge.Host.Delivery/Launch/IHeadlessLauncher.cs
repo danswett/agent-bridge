@@ -46,9 +46,8 @@ public interface IHeadlessLauncher
     // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
     // inbox's. Null, or why not (then nothing is kept).
     string? Adopt(HeadlessSuspended s) => "unsupported";
-    // #10076: an ended headless session's kept spawn settings, or a fixed code why not.
+    // #10076: an ended session's kept settings (or why not); Reopen adopts them under key, giving the old launch up atomically.
     (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) => (null, "unsupported");
-    // #10076: adopts it as a suspended launch under key, its ended launch given up atomically; holder is read last.
     string? Reopen(Guid key, HeadlessSuspended kept, Func<string?>? holder = null) => "unsupported";
 }
 
