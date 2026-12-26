@@ -854,10 +854,12 @@ export class DemoHost {
       files.push(f);
     }
     const { outcome } = scripted;
+    // A host that can queue says how the reply went: as sent, or steer when the person left it unsaid (#6850).
+    const mode = this.capabilities.includes('sessions.reply.queue') ? { mode: data.mode === 'queue' ? 'queue' : 'steer' } : {};
     if (outcome === 'stale') { return { outcome, reason: scripted.reason ?? 'the session has ended' }; }
     if (outcome === 'busy') { return { outcome, reason: scripted.reason ?? 'another answer or reply to this session is being delivered' }; }
     if (outcome === 'refused') { return { outcome, reason: scripted.reason ?? 'the session is running elevated' }; }
-    if (outcome === 'queued') { return { outcome }; }
+    if (outcome === 'queued') { return { outcome, ...mode }; }
     // Typed: the session has a new message from you, and works on it. Files lead as the host
     // types them, @ and the path it staged them at.
     for (const f of files) { f.used = true; }
@@ -867,7 +869,8 @@ export class DemoHost {
     this.typedReplies.push({ id: s.id, request: data.request, said, files: files.map(({ name, type, size }) => ({ name, type, size })) });
     this.upsert({ ...s, status: 'working', statusSince: now(), updatedAt: now(), activity: { ...s.activity, userMessage: said } });
     this.onReplied?.(s.id, said);
-    if (outcome === 'delivered') { return { outcome }; }
+    // A scripted stage stands for an agent that queued the reply itself: it says the stage, no mode.
+    if (outcome === 'delivered') { return scripted.stage ? { outcome, stage: scripted.stage } : { outcome, ...mode }; }
     return { outcome, reason: scripted.reason ?? (outcome === 'unconfirmed' ? 'the session did not record the reply within 60 seconds' : 'from a newer host') };
   }
 

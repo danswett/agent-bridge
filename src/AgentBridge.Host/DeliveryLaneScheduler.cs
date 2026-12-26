@@ -7,7 +7,7 @@ namespace AgentBridge.Host;
 internal enum DeliveryClass { Owner, System, Agent }
 internal enum LaneResult { Waiting, HandedOff, Unconfirmed }
 // Why the lane is telling anyone: a closed set, so a consumer never reads the reason text to decide (S5).
-internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded, TooLargeToVerify, Expired, Superseded, Reoffered, RecoveryPending }
+internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded, TooLargeToVerify, Expired, Superseded, Reoffered, RecoveryPending, Discarded }
 
 // Again: the fresh request id a Reoffered item went out under (an id, never message text).
 internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Reason, DeliveryNoticeCause Cause = DeliveryNoticeCause.Unknown) { public string From => "system"; public Guid? Again { get; init; } }
@@ -20,7 +20,8 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
 {
     internal TargetTypingRate TypingRate { get; } = typingRate ?? new(time);
     readonly DeliveryJournal priorities = priorityJournal ?? journal;
-    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null, string Preview = "", string? Topic = null);
+    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null, string Preview = "", string? Topic = null,
+        bool PersonUrgent = false);
     sealed class Lanes { public readonly List<Item> Urgent = []; public readonly List<Item> Queueable = []; }
     readonly object sync = new();
     readonly Dictionary<string, Lanes> sessions = new(StringComparer.Ordinal);

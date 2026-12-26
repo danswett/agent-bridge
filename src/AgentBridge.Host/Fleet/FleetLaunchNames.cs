@@ -104,7 +104,7 @@ public sealed class FleetLaunchNames
         }
     }
 
-    bool Enabled()
+    public bool Enabled()
     {
         try
         {

@@ -30,6 +30,25 @@ public sealed class ObserverHostsTests : IDisposable
         Assert.Equal((false, true, root), (info.UseShellExecute, info.CreateNoWindow, info.WorkingDirectory));
     }
 
+    // #10181 C2: a host is never started with a profiler or startup hook inherited from the caller's environment.
+    [Fact]
+    public void The_root_alias_starts_without_profiler_or_startup_hook_variables()
+    {
+        string[] keys = ["CORECLR_ENABLE_PROFILING", "COR_PROFILER", "COMPlus_ab10181", "DOTNET_STARTUP_HOOKS", "DOTNET_PROFILER_PATH"];
+        try
+        {
+            foreach (var key in keys) Environment.SetEnvironmentVariable(key, "1");
+            var info = ObserverHosts.RootAliasStart(root, "p");
+
+            Assert.All(keys, key => Assert.False(info.Environment.ContainsKey(key), key));
+            Assert.Equal("switch", info.Environment[HostLauncherContract.StableEntryVariable]);
+        }
+        finally
+        {
+            foreach (var key in keys) Environment.SetEnvironmentVariable(key, null);
+        }
+    }
+
     [Fact]
     public void A_switchs_hosts_find_its_slots_pair_and_start_its_root_alias()
     {

@@ -383,7 +383,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
         if (source is not null)
         {
-            source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+            // Changed is raised async, so a session live before this service can arrive late as an Upserted: seed the
+            // models from a snapshot so it is not seen as moved. Under the gate, no change is handled before the seed,
+            // and one at or before the revision the snapshot was taken at is already in it (#10179). The two are read
+            // together, so discovery cannot commit a change between them.
+            lock (versionGate)
+            {
+                source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+                var (revision, sessions) = source.RevisedSnapshot();
+                seeded = revision;
+                foreach (var live in sessions) { models[live.Id] = live.Model; }
+            }
         }
     }
 
@@ -870,6 +880,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     string? answered;
     ITimer? notice;
     readonly Dictionary<string, string?> models = new(StringComparer.Ordinal);
+    // The source revision the models were seeded at: a change at or before it is already in them.
+    long seeded;
 
     internal void OptionsStale()
     {
@@ -911,6 +923,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (versionGate)
         {
+            // Already in the seed; a source that numbers no changes (revision 0) is never skipped.
+            if (change.Revision > 0 && change.Revision <= seeded) { return false; }
             // Any session that ends can leave the resumable list, including one live before this service was built.
             if (change.Kind == SessionChangeKind.Removed) { models.Remove(change.Id); return true; }
             var model = change.Session?.Model;
@@ -1036,6 +1050,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
+            FleetNames = FleetNamesOn?.Invoke(),
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
             Headless = headlessOffered ? true : null,
             HeadlessForms = headlessOffered && options.HeadlessFormsOn?.Invoke() == false ? false : null,
@@ -1451,6 +1466,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> verifying = new();
 
     public Func<LaunchRequest, string, Func<Task<LaunchResult>>, Task<LaunchResult>>? NamedLaunch { get; set; }
+    // #9752: whether NamedLaunch takes a fleet name now, read fresh for each launch.options. Null: not said, as an older host.
+    public Func<bool>? FleetNamesOn { get; set; }
 
     sealed record LaunchOwner(string Principal, string Hash);
 
