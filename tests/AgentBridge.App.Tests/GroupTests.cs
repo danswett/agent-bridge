@@ -154,7 +154,7 @@ public sealed class GroupTests : IDisposable
         var records = json.RootElement.GetProperty("groupRecords");
         static string Keys(JsonElement r) => string.Join(",", r.EnumerateObject().Select(p => p.Name).Order());
         Assert.Equal("counter,deviceTag,value", Keys(records.GetProperty("groups").GetProperty(work)));
-        Assert.Equal("counter,deviceTag,tombstone", Keys(records.GetProperty("groups").GetProperty(gone)));  // a tombstone has no value
+        Assert.Equal("counter,day,deviceTag,tombstone", Keys(records.GetProperty("groups").GetProperty(gone)));  // a tombstone has a day, no value
         var removal = records.GetProperty("membership").GetProperty(K("a"));
         Assert.Equal("counter,deviceTag,value", Keys(removal));  // a removal is a null value, not a tombstone
         Assert.Equal(JsonValueKind.Null, removal.GetProperty("value").ValueKind);
