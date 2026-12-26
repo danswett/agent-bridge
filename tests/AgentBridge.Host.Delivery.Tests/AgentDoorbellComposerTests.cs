@@ -112,6 +112,22 @@ public sealed class AgentDoorbellComposerTests
         Assert.Empty(screen.Submitted);
     }
 
+    // #6401 / #6694: a person's key lands right after a ring's paste, and then another agent's ring arrives. The first ring gets no Enter,
+    // the second types nothing into the box the person is now editing, and no recovery submits it: the box keeps both and nothing is sent.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_persons_key_after_the_paste_and_a_second_agents_ring_send_nothing_and_type_nothing_more(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        screen.AfterPaste = () => { screen.Input += "k"; screen.AfterPaste = null; };
+        Assert.NotEqual(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        const string Second = "[ab:inbox n=1 run: agent-bridge-host inbox read --session-id y]";
+        Assert.False(composer.CanType(S, Second));
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Second, () => true, () => true));
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Equal((Ring + "k", 0), (screen.Input, screen.Submitted.Count));
+    }
+
     // A refused Enter keeps the pasted words owned, so the doorbell's own recovery may submit exactly them once, and nothing else.
     [Fact]
     public void A_refused_Enter_keeps_the_words_owned_for_one_exact_recovery_Enter()
