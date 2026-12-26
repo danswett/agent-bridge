@@ -121,6 +121,22 @@ public partial class ClaudeAndCodexPlannerTests
         var box = ClaudeComposer.Find([rule, ">\u00A0" + lines[0], .. lines.Skip(1).Select(line => "  " + line), rule])!;
         Assert.Equal(exact, box.HoldsExactly(AgentKind.Claude, words));
     }
+    // #8742 review: Codex's continuation rows were read trimmed, so a person's newline and space inside an owned word read
+    // back as a wrap and the Clear keys would erase that edit. With no proven Codex wrap geometry, a take-back is held to a
+    // box whose words fill one row; a box spanning more rows is never claimed as only the host's.
+    [Theory]
+    [InlineData(new[] { "› journal envelope q1" }, true)]
+    [InlineData(new[] { "› journal enve", "  lope q1" }, false)]
+    [InlineData(new[] { "› journal enve", "   lope q1" }, false)]
+    [InlineData(new[] { "› journal", "  envelope q1" }, false)]
+    [InlineData(new[] { "› journal envelope\u00A0" }, false)] // #8537 review: a person's trailing non-ASCII space is not padding
+    [InlineData(new[] { "› journal envelope\u2003" }, false)]
+    [InlineData(new[] { "› journal envelope" }, true)]
+    public void A_Codex_take_back_claims_only_a_one_row_box(string[] box, bool claimed)
+    {
+        var found = CodexComposer.Find(["• Done.", "", .. box, "", "  GPT-6.1-Sol default · ~\\repo · Fix it", ""])!;
+        Assert.Equal(claimed, found.BeginsExactly(AgentKind.Codex, "journal envelope q1 words", 19));
+    }
 
     // #8808: Codex's screen gives no width to prove a wrap by, so only ASCII padding is trimmed; a takeback refuses a second
     // row, and a handoff's readback steps over only ASCII spaces and newlines at one.

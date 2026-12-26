@@ -115,6 +115,7 @@ public sealed class SubmitKeyTests
     [InlineData("1", SubmitKey.Enter)]
     [InlineData("2", SubmitKey.Queue)]
     [InlineData("3", SubmitKey.Tab)]
+    [InlineData("4", SubmitKey.Clear)]
     public void Worker_decodes_every_explicit_submit_without_treating_queue_as_none(string token, SubmitKey expected)
     {
         Assert.True(SubmitKeys.TryDecode(token, out var actual));
@@ -123,7 +124,7 @@ public sealed class SubmitKeyTests
 
     [Theory]
     [InlineData("-1")]
-    [InlineData("4")]
+    [InlineData("5")]
     [InlineData("01")]
     [InlineData("queue")]
     public void Unknown_worker_submit_is_refused_before_any_keys(string token) =>
@@ -168,6 +169,29 @@ public sealed class SubmitKeyTests
         Assert.Contains(" 3 0 0\n", plan.ToWorkerScript());
         Assert.Equal("5 chars | tab", plan.Describe());
         Assert.DoesNotContain(plan.Sends, s => s.Submit == SubmitKey.Enter);
+    }
+
+    // #8504 Codex: its box edits only on real key events, so taking a stopped handoff back out is Ctrl+E then Ctrl+U as
+    // virtual keys with left control held, never the control characters typed as text (VK 0), which Codex ignores.
+    [Fact]
+    public void Clear_writes_Ctrl_E_then_Ctrl_U_as_real_keys_and_round_trips_through_the_worker()
+    {
+        var records = ConsoleKeyInput.Submit(SubmitKey.Clear);
+        Assert.Equal(new ushort[] { 0x45, 0x45, 0x55, 0x55 }, records.Select(r => r.VirtualKeyCode));
+        Assert.Equal(new[] { '\u0005', '\u0005', '\u0015', '\u0015' }, records.Select(r => r.UnicodeChar));
+        Assert.Equal(new[] { 1, 0, 1, 0 }, records.Select(r => r.KeyDown));
+        Assert.All(records, r => { Assert.Equal((ushort)1, r.EventType); Assert.Equal((ushort)1, r.RepeatCount); Assert.Equal(8u, r.ControlKeyState); });
+        Assert.DoesNotContain(records, r => r.VirtualKeyCode is 13 or 0x1B || r.UnicodeChar is '\r' or '\u0003');
+
+        var plan = new KeyPlan([new("", SubmitKey.Clear, 0, 0)]);
+        Assert.Contains(" 4 0 0\n", plan.ToWorkerScript());
+        Assert.Equal("clear", plan.Describe());
+        Assert.False(plan.Sends[0].Enter);
+        var worker = System.Reflection.Assembly.Load("agent-bridge-injector").GetType("AgentBridge.Injector.Program")!;
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(plan.ToWorkerScript()));
+        var send = Assert.Single(Assert.IsAssignableFrom<System.Collections.IList>(worker.GetMethod("Read", flags)!.Invoke(null, [input])).Cast<object>());
+        Assert.Equal("Clear", send.GetType().GetProperty("Submit")!.GetValue(send)!.ToString());
     }
 
     [Theory]
