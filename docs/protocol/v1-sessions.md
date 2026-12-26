@@ -1241,7 +1241,8 @@ accepting loss of outer ASCII spaces only; the foundation's host-only path requi
 Replay binds the original sender, session, signed wire request and person-pin generation, not
 per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
 foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
-are wired; PWA/app presentation follows separately.
+are wired; the Mac, iPhone and iPad app presents it (#865: the box, then a sheet naming what is deleted
+and sent, signed only when the shown box's digest is the host's); the PWA follows separately.
 
 A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
