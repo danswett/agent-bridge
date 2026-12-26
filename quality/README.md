@@ -2189,7 +2189,15 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
 
 The native publisher is `dotnet run --project tools/AgentBridge.Quality --
 post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
---receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
+--receipt independent-review=<model>,independent-review-2=<model> --tier FULL|DELTA --clean
+[--from <old-head>] --key-path <pinned-file>`.
+Since #10089, readers never type receipt text: the command writes exactly `<model>: CLEAN FULL <head>`,
+or `<model>: CLEAN DELTA <old-head>..<head>` for a DELTA (which needs `--from`; FULL refuses it).
+There is no free-text `--summary`. Each model must fit its context's arm-check allowlist
+(`independent-review` gpt-, `independent-review-2` claude-sonnet- or claude-opus-), and every
+description is checked against arm-check's own parser before any key or network use; anything
+it would not count as clean is refused. A read with findings is not a receipt: without `--clean`
+the command refuses, and findings go in the PR thread.
 `AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
