@@ -92,6 +92,24 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.True(reopened.LaunchedBy(again, Session, second));
     }
 
+    // #10078 review: a fleet session reopened headless binds through BindUnfinished; its earlier records are superseded there as Bound does.
+    [Fact]
+    public void A_fleet_session_reopened_headless_is_superseded_when_its_new_runtime_binds()
+    {
+        var store = Open();
+        var first = Guid.NewGuid();
+        store.Preparing(first, Session, "fleet");
+        store.Bound(first, Session, Process);
+        var again = Guid.NewGuid();
+        var second = Process with { Id = 701 };
+        store.Preparing(again, Session, "fleet", headless: true, supersedesFleet: true);
+        Assert.True(store.BindUnfinished(again, Session, second));
+        var reopened = Open();
+        Assert.True(reopened.IsFleetWorker(Session, second));
+        Assert.True(reopened.LaunchedBy(again, Session, second));
+        Assert.False(reopened.IsFleetWorker(Session, Process));
+    }
+
     [Fact]
     public void A_resume_never_supersedes_a_session_any_person_launch_touched()
     {

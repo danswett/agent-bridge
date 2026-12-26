@@ -489,4 +489,32 @@ public sealed partial class LaunchFlowTests
             if (held.Reached.Task.IsCompletedSuccessfully) { await held.Ended.Task.WaitAsync(Patience); }
         }
     }
+
+    // Blocks the resume's first ownership read, which comes before the session is looked up.
+    sealed class WaitsOnRead(string id, Held held) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId)
+        {
+            if (sessionId == id) { held.Reached.TrySetResult(); held.Release.Wait(); }
+            return false;
+        }
+    }
+
+    // #8170 read: a resume is held from retention before its session is looked up, not only once it starts, so a read that waits
+    // cannot let retention archive the folder the launch is about to resume. (#9537: a resume no longer walks the folder checks.)
+    [Fact]
+    public async Task A_resume_waiting_before_its_lookup_is_already_held_from_retention()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: false, ownership: h => new WaitsOnRead(Stuck, h));
+        // Vetoed at dispatch, so nothing starts once the check is let go.
+        var launch = service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Resume = Stuck }, "test", () => "test veto");
+        try
+        {
+            await held.Reached.Task.WaitAsync(Patience);
+            Assert.True(service.LaunchHolds(Stuck));
+        }
+        finally { held.Release.Set(); }
+        Assert.Equal(LaunchOutcome.Refused, (await launch.WaitAsync(Patience)).Outcome);
+        Assert.Empty(starter.Specs);
+    }
 }
