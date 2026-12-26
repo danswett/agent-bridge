@@ -1,9 +1,8 @@
 using System.Text.RegularExpressions;
 using Xunit;
 
-// Quality on #4019: the Home Assistant connector reaches the launch service ONLY through the one composed,
-// audited delegate (HaRunning.LaunchDelegate; its answer and stop delegates left with #7686), so a press is always an audited HA-path action the
-// windowed gate can count. A direct call anywhere under the HA files would be an unaudited path: this scan turns red on it.
+// Quality on #4019: since HA retirement H3 (#7686) the Home Assistant connector has no answer, stop or launch delegate,
+// so nothing under the HA files may reach those services. A direct call there would be an unaudited path: this scan turns red on it.
 public sealed class HaAuditedPathGuardTests
 {
     static readonly (string What, Regex Pattern)[] Forbidden =
