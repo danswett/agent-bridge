@@ -101,6 +101,9 @@ public sealed partial class SessionCardViewModel : Observable
     long wholeAskedOn = -1;
     // The connection the whole or its failure came on: another one may be another host process.
     long wholeOn = -1;
+    // The whole question's form as it was when a reconnect dropped back to the cut listing, which may
+    // have no fields at all: its draft goes back on when the same question comes whole again (#9122).
+    QuestionViewModel? heldDraft;
 
     public SessionCardViewModel(Session session, CardContext ctx)
     {
@@ -605,6 +608,9 @@ public sealed partial class SessionCardViewModel : Observable
     // row says, and whether its question, reply and End session can be used.
     internal void CurrentChanged()
     {
+        // A connection that came ready with the capabilities already known is the only news a cut
+        // question gets: it is asked for whole now (#9122).
+        if (session.Question is { Truncated: true }) { Sync(); }
         Queue.RefreshAvailability();
         question?.Refresh();
         reply?.Refresh();
@@ -730,7 +736,14 @@ public sealed partial class SessionCardViewModel : Observable
             // back saying something else takes nothing chosen for what it said: an option kept by its
             // value could now be "Delete files" where it was "Keep files". What was typed stays on the
             // card instead, and an answer that failed to go is not sent again (Reworded).
-            if (rebuilt is not null && !reworded) { next.TakeDraft(rebuilt); }
+            if (rebuilt is null || reworded) { heldDraft = null; }
+            else
+            {
+                if (digest is not null && heldDraft is not null) { next.TakeDraft(heldDraft); heldDraft = null; }
+                // Taken after the held one: what was typed since the drop is the latest.
+                next.TakeDraft(rebuilt);
+                if (digest is null && rebuilt.Whole is not null) { heldDraft = rebuilt; }
+            }
             if (reworded)
             {
                 next.Reworded();

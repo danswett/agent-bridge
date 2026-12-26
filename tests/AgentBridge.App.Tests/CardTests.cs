@@ -2941,6 +2941,56 @@ public sealed class CardTests : IAsyncLifetime
         finally { card.Detach(); }
     }
 
+    // Capabilities can be known before the connection is ready (an early host event): when it is,
+    // only CurrentChanged comes, and the whole is asked for then rather than at the next listing.
+    [Fact]
+    public async Task A_truncated_question_is_fetched_whole_once_the_connection_is_ready()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect(start: false);
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "abc" });
+        IReadOnlyList<string> caps = [.. host.Capabilities];
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), new CardContext { Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => caps, MachineName = () => "Test PC", Host = c, Time = clock });
+        try
+        {
+            Assert.Empty(host.Sent(QuestionProtocol.Op));
+            c.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+            card.CurrentChanged();
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
+        }
+        finally { card.Detach(); }
+    }
+
+    // A reconnect drops the whole and shows the listing, which may carry no fields: what was typed
+    // into the whole is held and comes back with it, not lost to the fieldless listing.
+    [Fact]
+    public async Task A_draft_in_a_whole_question_survives_a_reconnect_through_a_fieldless_listing()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var whole = Make.Form(new Field { Name = "why", Type = FieldType.Text, Title = "Why?" });
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = whole, Digest = "abc" });
+        var listed = Make.Form() with { Truncated = true };
+        var card = new SessionCardViewModel(Make.Session(question: listed), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            card.Question!.Fields[0].Text = "because";
+            var before = c.ConnectionNumber;
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: listed));
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2 && card.Question is { Fields.Count: 1 }, "the whole question again");
+            Assert.Equal("because", card.Question!.Fields[0].Text);
+        }
+        finally { card.Detach(); }
+    }
+
     // A whole question is read as a session's is (Received): one it can't read is never shown.
     [Fact]
     public async Task A_malformed_whole_question_is_dropped_and_the_cut_one_stays()
