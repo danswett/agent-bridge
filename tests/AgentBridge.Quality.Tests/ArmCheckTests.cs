@@ -283,13 +283,13 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol CLEAN FULL exact head (verdict file); not clean")]
     [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol CLEAN FULL exact head (verdict file); Not Clean")]
     [InlineData("independent-review-2", "SUCCESS", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file); nOt CleAN")]
-    [InlineData("independent-review-2", "SUCCESS", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file); OPUS also read")]
     [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol reviewed the exact head (verdict file)")]
     [InlineData("independent-review", "SUCCESS", "")]
     [InlineData("independent-review", "SUCCESS", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file)")]
     [InlineData("independent-review-2", "SUCCESS", "gpt-6.1-sol CLEAN FULL exact head (verdict file)")]
     [InlineData("independent-review-2", "SUCCESS", "sonnet-5 CLEAN FULL exact head (verdict file)")]
-    [InlineData("independent-review-2", "SUCCESS", "claude-opus-5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("independent-review-2", "SUCCESS", "claude-haiku-4.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("independent-review-2", "SUCCESS", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file); haiku also read")]
     [InlineData("independent-review-2", "FAILURE", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file)")]
     public void Guard2_any_receipt_present_must_match_its_contexts_clean_format_positively(string context, string state, string description) =>
         No("receipt-not-clean", Run(pr =>
@@ -664,9 +664,23 @@ public sealed class ArmCheckTests : IDisposable
     public void Guard7_the_observed_clean_gpt_and_claude_sonnet_receipts_arm_a_sensitive_change() =>
         Clear(Run(pr => SetFile(pr, "AGENTS.md", 10)));
 
+    // Owner decision: Sonnet and Opus count as the second review; it is an allowlist, so no other claude- model does.
     [Theory]
     [InlineData("claude-opus-5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-opus-5.6: CLEAN FULL, no P1")]
+    public void Guard7_a_clean_claude_opus_receipt_counts_as_review_2(string second) =>
+        Clear(Run(pr =>
+        {
+            SetFile(pr, "AGENTS.md", 10);
+            Status(pr, "independent-review-2")["description"] = second;
+        }));
+
+    [Theory]
     [InlineData("sonnet-5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-haiku-5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-haiku5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-other-1 CLEAN FULL exact head (verdict file)")]
+    [InlineData("claude-sonnetx-5 CLEAN FULL exact head (verdict file)")]
     [InlineData("gpt-6.2-sol CLEAN FULL exact head (verdict file)")]
     [InlineData(null)]
     [InlineData("gemini-4-neon CLEAN FULL exact head (verdict file)", "title")]
@@ -684,14 +698,14 @@ public sealed class ArmCheckTests : IDisposable
         }));
 
     [Theory]
-    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: gpt-")]
-    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: claude-opus-")]
-    [InlineData("independent-review-2: claude-sonnet-", "independent-review-3: claude-sonnet-")]
+    [InlineData("independent-review-2: claude-", "independent-review-2: gpt-")]
+    [InlineData("independent-review-2: claude-", "independent-review-2: claude-opus-")]
+    [InlineData("independent-review-2: claude-", "independent-review-3: claude-")]
     [InlineData("independent-review: gpt-", "independent-review: ' '")]
-    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: sonnet-")]
+    [InlineData("independent-review-2: claude-", "independent-review-2: sonnet-")]
     [InlineData("independent-review: gpt-", "independent-review: gpt-6.1-")]
-    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: claude-sonnet-5.5-")]
-    public void Receipt_prefixes_can_only_restate_gpt_and_claude_sonnet_for_their_contexts(string from, string to) =>
+    [InlineData("independent-review-2: claude-", "independent-review-2: claude-sonnet-")]
+    public void Receipt_prefixes_can_only_restate_gpt_and_claude_for_their_contexts(string from, string to) =>
         Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(
             File.ReadAllText(Path.Combine(Root, "quality", "merge-rule.yml")).Replace(from, to, StringComparison.Ordinal)));
 

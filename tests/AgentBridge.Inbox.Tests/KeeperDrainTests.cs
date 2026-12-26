@@ -209,7 +209,7 @@ public sealed class KeeperDrainTests : IDisposable
 
         var (idle, suspended) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, "keeper-x")]); // b: not that keeper's row
         Assert.Null(idle);
-        Assert.Equal(a.Request, Assert.Single(suspended));
+        Assert.Equal(a.Request, Assert.Single(suspended).Request);
         Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
         var o = store.Outcome(waiting)!.Value;
         Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
