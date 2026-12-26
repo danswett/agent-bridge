@@ -31,7 +31,8 @@ public sealed partial class LaunchFlowTests
         Assert.Empty(told);
     }
 
-    // Not evented: the store is read at each ask, and the ask's own compare finds the new session.
+    // Not evented into the version: the ask's own compare finds the new session. The store caches its list until its
+    // folder watcher reports the write, which can land after the next ask (#10120), so ask until it has.
     [Fact]
     public async Task A_new_resumable_session_found_at_an_ask_moves_the_version_and_tells_once()
     {
@@ -41,6 +42,11 @@ public sealed partial class LaunchFlowTests
 
         Resumable("44444444-4444-4444-8444-444444444444", app, "Newer still", DateTimeOffset.UtcNow);
         var moved = await service.OptionsResolvedAsync();
+        for (var until = DateTime.UtcNow.AddSeconds(10); moved.Options.Version == 1 && DateTime.UtcNow < until;)
+        {
+            await Task.Delay(20);
+            moved = await service.OptionsResolvedAsync();
+        }
         Assert.Equal(2, moved.Options.Version);
         Assert.Contains("44444444-4444-4444-8444-444444444444", moved.Options.Resumable.Select(r => r.Id));
         Assert.Equal(2, (await service.OptionsResolvedAsync()).Options.Version);

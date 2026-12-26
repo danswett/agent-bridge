@@ -30,7 +30,6 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public static readonly TimeSpan IdleSettleAfter = TimeSpan.FromSeconds(60);
     // A turn its own idle settled without the prompt response (#8353): settled, never proof the input was processed.
     const string IdleUnanswered = "idle-unanswered";
-    const string TurnSilent = "turn-silent";
     // 2 s, doubling, at most 5 min between attempts.
     internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 2 << Math.Min(failures - 1, 8)));
     readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
@@ -192,7 +191,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count)
         : runtime is { } r ? (r.Id, r.Since, held.Count) : null; } } }
     // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
-    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch, Fault: t.Silent ? TurnSilent : null)
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch, Fault: t.Silent ? TurnSettle.TurnSilent : null)
         : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch) : null; } } }
     // Whether our own turn is past its assistant.idle and may settle at any moment: a steer must not target it (#8143's stale:turn guard).
     internal bool Ending { get { lock (gate) { return current?.Ending == true; } } }

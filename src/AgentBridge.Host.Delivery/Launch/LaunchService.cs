@@ -104,6 +104,12 @@ public interface ISessionLauncher
 
     // The devices approved at the machine to answer from (LaunchService.TrustDevices).
     IReadOnlyCollection<string> TrustDevices => [];
+
+    // launch.remoteFolderTrust as it is now (LaunchService.RemoteFolderTrust).
+    bool RemoteFolderTrust => false;
+
+    // Whether this launch request's outcome is remembered now, pending or settled: a resend of it starts nothing.
+    bool RemembersLaunch(Guid request) => false;
 }
 
 public sealed class LaunchServiceOptions
@@ -292,6 +298,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly IAgentLocator locator;
     readonly AgencyCatalog agency;
     readonly ResumableStore resumable;
+    internal ResumableStore Resumable => resumable;
     readonly LaunchProvenance provenance;
     readonly LaunchStatusLedger statusLedger;
     readonly LaunchServiceOptions options;
@@ -382,11 +389,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
 
-    // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
-    // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
-    // missing from it may still be live) or suspended sessions cannot be read. Protected: every live session, every one a launch
-    // here started or is starting, and every headless one suspended or inbox-owned, in any profile. Launches and discovery are
-    // checked again as each folder is decided: a pass is minutes long, and either may change meanwhile.
+    // ResumableRetention, when launch.resumableKeep turns it on; a dry run, counting only, until launch.resumableArchive. Null,
+    // deciding nothing, while discovery is held (a session missing from it may still be live) or suspended sessions cannot be read.
+    // Protected: every live session, every one a launch here started or is starting (resumes still waiting their turn included),
+    // and every headless one suspended for a keeper to resume or inbox-owned, in any profile. Launches and discovery are checked again as each
+    // folder is decided and, under pendingGate, as it moves: a pass is minutes long, and either may change meanwhile.
     public RetentionResult? RetainResumable()
     {
         if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
@@ -401,11 +408,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             suspended = read;
         }
+        var dryRun = !Config.ResumableArchive;
         try
         {
-            return new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
-                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), DryRun: true),
+            var folders = new GuardedFolders(new CopilotResumableFolders(options.CopilotHome), this);
+            var result = new ResumableRetention(folders, options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), dryRun),
                     id => live.Contains(id) || suspended.Contains(id) || RetentionProtects(id));
+            return result;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -414,6 +424,34 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // Resumes between their request and their launch's end, counted per session and held by file for other host processes
+    // (ResumableHold): ResumableRetention leaves them alone.
+    readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
+
+    // How long a resume waits out a move before it is refused (tests shorten it).
+    internal TimeSpan ResumeHoldWait { get; set; } = TimeSpan.FromSeconds(5);
+
+    // Fails closed (#8678 review): a hold that cannot be taken refuses the resume, with why, rather than starting it unheld.
+    internal async Task<(IDisposable? Hold, string? Refused)> ResumingHoldAsync(string? id, CancellationToken ct = default)
+    {
+        if (id is null) { return (null, null); }
+        lock (pendingGate) { resuming[id] = resuming.GetValueOrDefault(id) + 1; }
+        IDisposable? shared = null;
+        var release = new Release(() => { shared?.Dispose(); lock (pendingGate) { if (--resuming[id] == 0) { resuming.Remove(id); } } });
+        try { shared = await ResumableHold.ShareAsync(options.CopilotHome, id, ct, ResumeHoldWait); }
+        catch { release.Dispose(); throw; }
+        if (shared is null)
+        {
+            release.Dispose();
+            return (null, HoldRefused(id));
+        }
+        return (release, null);
+    }
+
+    internal static string HoldRefused(string id) =>
+        $"session '{id}' could not be held against resumable retention (it may be being archived); nothing was started";
+
+    sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
 
     // Discovery is read outside pendingGate: SessionSource takes its own lock for it. Get finds a session resumed since the pass's snapshot.
     bool RetentionProtects(string id) => source.Held is not null || source.Get(id) is not null || LaunchHolds(id);
@@ -422,12 +460,35 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (pendingGate)
         {
-            return launchedOn.ContainsKey(id)
+            return launchedOn.ContainsKey(id) || resuming.ContainsKey(id)
                 || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
                 || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
         }
     }
 
+    // Moves a folder only while no launch here holds it and no host process holds its file, under the lock a launch takes to claim one; the
+    // resume list is forgotten before that lock is let go, so no launch is offered the moved session.
+    sealed class GuardedFolders(IResumableFolders inner, LaunchService service) : IResumableFolders
+    {
+        public IReadOnlyList<ResumableFolder> List() => inner.List();
+        public bool Restore(string id) => inner.Restore(id);
+        public bool CanArchive(ResumableFolder seen) => inner.CanArchive(seen);
+        public bool Archive(ResumableFolder seen)
+        {
+            if (service.source.Held is not null || service.source.Get(seen.Id) is not null) { return false; }
+            lock (service.pendingGate)
+            {
+                if (service.LaunchHolds(seen.Id)) { return false; }
+                // #8678 review: held until the resume list is forgotten, so no one is offered the moved session under a hold.
+                using (var alone = ResumableHold.Alone(service.options.CopilotHome, seen.Id))
+                {
+                    if (alone is null || !inner.Archive(seen)) { return false; }
+                    service.resumable.Forget();
+                }
+                return true;
+            }
+        }
+    }
 
     public async Task RetainResumableAsync(TimeSpan first, TimeSpan every, CancellationToken ct)
     {
@@ -542,6 +603,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     IReadOnlyCollection<string> trustDevices = new HashSet<string>(StringComparer.Ordinal);
+
+    // #9076: whether a device is still a person's at this machine as a launch starts (its pin current while pins are on), so a pin
+    // revoked between the yes and the start keeps Claude's Bypass Permissions warning. Unset, every device is.
+    public Func<string, bool>? BypassPerson { get; set; }
 
     // ---- launch.options ----
 
@@ -1404,6 +1469,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Guid.TryParseExact(request.Request, "D", out var key)
             ? requests.Read(key, new LaunchOwner(peer, RequestBinding(request))) : null;
 
+    public bool RemembersLaunch(Guid request) => requests.Knows(request);
+
     static async Task<LaunchResult> AgentResultAsync(Task<LaunchResult> remembered)
     {
         var result = await remembered;
@@ -1551,7 +1618,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null, string? BypassBy = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1583,6 +1650,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // An agent's launch waits for its start turn instead (TakeTurnAsync).
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
+            // Held from before the resume list is read until the start returns (#8170 read): retention must not move the folder while the
+            // list is read or a folder approval waits, or the launch would resume an entry whose folder has gone.
+            var holding = await ResumingHoldAsync(request.Resume, ct);
+            using var resumeHold = holding.Hold;
+            if (holding.Refused is { } unheld) { return Refused(unheld); }
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
             // #8484 review: before the resume list, so a slow folder check elsewhere does not hold the refusal.
@@ -1933,7 +2005,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
-
+        var holding = await ResumingHoldAsync(s.Session, ct);
+        using var hold = holding.Hold;
+        if (holding.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
@@ -2226,6 +2300,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         else if (r.Resume is { } resumeId)
         {
             resume = resolved.Resumable.FirstOrDefault(e => string.Equals(e.Id, resumeId, StringComparison.OrdinalIgnoreCase));
+            // Checked under the resume's hold (#8616): another profile's host may have archived it since this one's list was read.
+            if (resume is { Agent: AgentKind.Copilot } && !Directory.Exists(Path.Combine(options.CopilotHome, "session-state", resume.Id)))
+            {
+                resumable.Forget();
+                resume = null;
+            }
             if (resume is null)
             {
                 return (null, source.Get(resumeId) is not null || Starting(resumeId)
@@ -2326,7 +2406,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces, r.BypassBy), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -2491,7 +2571,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
-
+        var holding = await ResumingHoldAsync(plan.Resume?.Id, ct);
+        using var resumingHold = holding.Hold;
+        if (holding.Refused is { } unheld) { RequestNotStarted?.Invoke(key); return Refused(unheld); }
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
@@ -2657,8 +2739,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // empty prompt keeps the session idle.
             if (!restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
                 && !verifying.ContainsKey(key) && options.InboxReadAtLaunch?.Invoke(fleet) == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
+            // #1008: Claude's Bypass Permissions warning goes unasked only when the person said yes to it from their own approved device for this
+            // launch (SessionService checked the command); an agent's, a fleet or a pipe launch keeps it for a person at the machine.
+            bool StillBypasses(string device) => RemoteFolderTrust && TrustDevices.Contains(device) && BypassPerson?.Invoke(device) != false;
+            var bypassBy = plan.AllowAll && plan.Launcher.Tuning == "claude" && plan.BypassBy is { } by && by == principal && agentPrincipal is null && !fleet && !restoring
+                && StillBypasses(by) ? by : null;
+            // #9518 review: the arguments carry the yes, so a pin revoked or a device unapproved during the starter's own waits
+            // refuses the start at its final fence (Stale, below) rather than run Claude with the warning skipped.
+            Func<string?>? bypassFresh = bypassBy is null ? null
+                : () => StillBypasses(bypassBy) ? null : "Claude's Bypass Permissions yes from this device lapsed before the start; nothing was started";
+            if (bypassBy is not null) { log($"launch {Short(key)}: Claude's Bypass Permissions warning accepted from device {bypassBy[..Math.Min(8, bypassBy.Length)]}"); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
-                extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "");
+                extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "", bypassAccepted: bypassBy is not null);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
                 options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
                 ReplyUrl());
@@ -2795,7 +2887,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // The starter asks again (StartSpec.StillFresh) after its own waits, with the agent created but not yet resumed.
             LaunchResult? lapsed = null;
             Started started;
-            string? Stale() => proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
+            string? Stale() => (proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh) ?? bypassFresh?.Invoke();
             // #7492: evidence whose window passed only through this host's own waits (`unavailable`, the queue deadline still open) is
             // proved again once, by a fresh challenge, at whichever look first finds it so: here or the starter's last look, before the
             // agent runs. Never a retry of a lost reply; a kill switch, a deadline, a refusal or a second lapse still refuses.
@@ -2854,7 +2946,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     return Settle(lapsed);
                 }
                 // The bootstrap waits for registration before resuming the suspended client.
-                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
+                started = await starter.StartAsync(proofFresh is null && bypassFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
                 {
                     lock (pendingGate)
                     {

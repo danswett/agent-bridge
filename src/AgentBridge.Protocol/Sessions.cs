@@ -901,6 +901,10 @@ public sealed record AnswerRequest
     public required string Request { get; init; }
     public IReadOnlyDictionary<string, JsonElement>? Fields { get; init; }
     public string? Text { get; init; }
+    // Files sent first with attachment.start, as on session.reply (#695). Sent only to a host offering
+    // sessions.answer.attach: an older host ignores the field and would type the answer without them.
+    // The host names each in the answer's text as one line "Attached: <path>" (v1-sessions.md).
+    public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // The session id the person's card showed, as the CLIENT reports it (ha-audit-client-field.md, owner decision on #4044). Evidence only:
     // the host records it in the audit row and never reads it for a decision. Older hosts ignore it.
     public string? CardTarget { get; init; }
@@ -1216,6 +1220,8 @@ public static class Capabilities
     // AttachmentLimits.Bytes: offered with sessions.attach on a direct channel (the local pipe),
     // where the bytes cost the relay nothing.
     public const string SessionsAttachDirect = "sessions.attach.direct";
+    // session.answer takes attachments, for a written answer (#695). Offered with sessions.attach and sessions.answer.
+    public const string SessionsAnswerAttach = "sessions.answer.attach";
     // Copilot permission prompts are approved or denied through session.answer on this host.
     public const string SessionsApprove = "sessions.approve";
     // session.reply and session.answer take progress: true, and report DeliveryProgress before
