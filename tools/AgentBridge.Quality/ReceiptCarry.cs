@@ -44,9 +44,11 @@ static class ReceiptCarry
     /// The receipts to re-post: for each context, the newest status from a poster on the old head. Null
     /// with a reason when any is not success, none exists, one links outside this PR, or the new head
     /// already has a poster's status in either context (a reader's verdict there is never overwritten).
+    /// A structured receipt names the old head; that name is rebound to the new head (same length), so
+    /// arm-check counts the carried receipt on the head it now stands on.
     /// </summary>
     internal static (List<(string Context, string Description, string Url)>? Posts, string? Refusal) Plan(
-        JsonElement oldStatuses, JsonElement newStatuses, IReadOnlyCollection<string> posters, string repo, int pr, string oldHead)
+        JsonElement oldStatuses, JsonElement newStatuses, IReadOnlyCollection<string> posters, string repo, int pr, string oldHead, string newHead)
     {
         IEnumerable<JsonElement> Receipts(JsonElement statuses, string context) => ReceiptsIn(statuses, context, posters);
         if (oldStatuses.GetArrayLength() >= 100 || newStatuses.GetArrayLength() >= 100) return (null, "too many statuses to read in one page");
@@ -57,7 +59,8 @@ static class ReceiptCarry
         foreach (var context in Contexts)
         {
             if (Receipts(oldStatuses, context).FirstOrDefault() is not { ValueKind: JsonValueKind.Object } latest) continue;
-            var description = latest.GetProperty("description").GetString() ?? "";
+            var description = Regex.Replace(latest.GetProperty("description").GetString() ?? "",
+                "(?<![0-9a-f])" + Regex.Escape(oldHead) + "(?![0-9a-f])", newHead, RegexOptions.CultureInvariant);
             var target = latest.TryGetProperty("target_url", out var t) ? t.GetString() ?? "" : "";
             if (latest.GetProperty("state").GetString() != "success") return (null, $"{context} on the old head is not success");
             if (!url.IsMatch(target)) return (null, $"{context} on the old head does not link a comment on PR {pr}");
