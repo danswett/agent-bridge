@@ -67,6 +67,25 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal((AnswerOutcome.Queued, "inbox:provider-admitted"), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
     }
 
+    // #8174 review: a retry of an admitted turn cancel reports its retained outcome even once the host is read-only (it admits nothing new);
+    // a key that is not that caller's cancel of that session is no retry (null); a store that cannot be read is busy, not "no retry".
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_cancel_retry_reports_the_first_outcome_even_read_only_and_busy_when_the_store_is_unavailable()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        var (key, person) = (Guid.NewGuid(), new Origin(OriginKind.Person, "local", null));
+        var queued = new ReplyResult(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested");
+        Assert.Equal(queued, delivery.Cancel("s1", key, "acp-turn-1", Guid.NewGuid(), person));
+        readOnly = "refused: read-only";
+        Assert.Equal(queued, delivery.CancelRetry(key, "S1", person));
+        Assert.Null(delivery.CancelRetry(key, "s2", person));
+        Assert.Null(delivery.CancelRetry(key, "s1", new(OriginKind.Agent, "local", "lead")));
+        Assert.Null(delivery.CancelRetry(Guid.NewGuid(), "s1", person));
+        account = null;
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:unavailable"), delivery.CancelRetry(key, "s1", person));
+    }
+
     // #8075 review: mail the dispatcher holds for good (revision-limit, no-effect retries spent) stays queued but never runs when the turn
     // ends, so it is not said to be held behind that turn.
     [WindowsFact("the inbox store is DPAPI-sealed")]
@@ -363,6 +382,34 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(["s1"], woken);
         readOnly = "read-only";
         Assert.Equal(AnswerOutcome.Refused, (await delivery.AnswerAsync(request, "phone", default)).Outcome);
+    }
+
+    // N7c1 part 2 (#9730): an approval answer is addressed by the tool call the host read for it (PermissionQuestionId of the session and
+    // that call), never the form id of its card id; one carrying no tool call (as after a host restart) finds no open question and is busy.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task An_approval_answer_is_addressed_by_its_tool_call_and_one_without_a_tool_call_is_never_admitted()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        var epoch = Guid.NewGuid();
+        var questions = new KeeperQuestions();
+        delivery.OpenQuestion = questions.Find;
+        var permission = AgentBridge.Inbox.Adapters.Copilot.CopilotAcpAdapter.PermissionQuestionId("s1", "toolu_7");
+        questions.Open("s1", permission, epoch, "acp-turn-3");
+        var request = new AnswerRequest
+        {
+            Id = "s1", Question = "r7#d1", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { ["decision"] = System.Text.Json.JsonSerializer.SerializeToElement("approve") },
+        };
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open"), await delivery.AnswerAsync(request, "phone", default));
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open"), await delivery.AnswerAsync(request with { ToolCall = "toolu_8" }, "phone", default));
+        Assert.Empty(inbox.OrCreate()!.Outbox(0));
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.AnswerAsync(request with { ToolCall = "toolu_7" }, "phone", default)).Outcome);
+        var sent = inbox.OrCreate()!.Load(Guid.Parse(request.Request))!;
+        Assert.Equal((Verb.Answer, (Guid?)permission, "acp-turn-3"), (sent.Fields.Verb, sent.Fields.QuestionId, sent.Fields.ExpectedTurnId));
+        Assert.Equal("""{"decision":"approve"}""", System.Text.Encoding.UTF8.GetString(sent.Fields.Payload.Span));
     }
 
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
