@@ -118,7 +118,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, string? configFolder = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, string? configFolder = null,
+        Func<string?>? gitStamp = null, Action<string?>? folderCheck = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -158,6 +159,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             AgentWorktreeCheck = agentWorktreeCheck,
             AgentWorktreeRefusalAudit = agentWorktreeRefusalAudit,
             FleetAdmission = () => new AgentBridge.Host.Delivery.Launch.FleetLimits(8, 6), // the host's defaults (#2770)
+            GitStamp = gitStamp,
+            BeforeFolderCheck = folderCheck is null ? null : (folder, _) => folderCheck(folder),
             InboxReadAtLaunch = inboxRead,
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,

@@ -70,7 +70,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             var cause = new System.Runtime.CompilerServices.StrongBox<string?>();
             var attempted = time.GetTimestamp();
             var (receipt, sent) = await AttemptAsync(caller, input, pin, ct, cause);
-            Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            AgentPipeLaunch.Write(Log, string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} attempt={k} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} {(cause.Value is { } why ? "cause=" + why : "reason=" + (receipt.Reason ?? "none"))} ms={(long)time.GetElapsedTime(attempted).TotalMilliseconds}"));
             var refused = time.GetUtcNow();
             pin ??= sent;
@@ -97,7 +97,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             if (audit is not null)
             {
                 try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-                catch (InvalidOperationException) { Log?.Invoke($"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
+                catch (InvalidOperationException) { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
             }
             return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason), null);
         }
@@ -156,7 +156,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 }
             }
             if (unread is not null)
-            { Log?.Invoke($"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
+            { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }

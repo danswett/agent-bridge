@@ -114,7 +114,7 @@ started with, except `launch.workspaces` (below): after `launch.enabled` is turn
 running host still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
 `fleetNames.launchRule` again: it is refused if the file is there but cannot be read or parsed, or `fleetNames` is bad or its
 rule `off`; not for `launch.enabled` off or a deleted file. **Restart the host to apply such a change.**
-The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`, `homeAssistant.*`,
+The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `fleet.machineRole`, `load`, `homeAssistant.*`,
 `usage`, `security.roster`, `messageDelivery.mailbox`, `messageDelivery.ttlMinutes`, `replies.clearAndSend` and `relayMessages.enabled`.
 
 Read again while the host runs:
@@ -209,6 +209,19 @@ accept this key yet. Invalid/unreadable config refuses the projection.
 The [native projection lifecycle](design/fleet-session-registry.md#native-local-roster-projection)
 writes `<profile-folder>\roster-snapshot.json`. This adds no live configuration,
 scheduled-task retirement, public publisher identity or rollout permission.
+
+### Machine role (`fleet.machineRole`)
+
+`fleet.machineRole` is the person's own claim of what this machine is for: one of
+`general`, `agents`, `coordinators`, `ci-only` or `control-plane`
+([#4974](https://github.com/danswett/agent-bridge/issues/4974)). Set it with
+`agent-bridge-host config set fleet.machineRole <role>`, which refuses inside an agent
+session and refuses any other value unwritten; restart serve to apply it. Unset or null
+means unknown. Any other value (another word, wrong case, empty, a number, an array or
+an object) is a config problem. It is read, not yet published: nothing sends the
+machine's `machineMetadata` until reader negotiation and relay-side omission land
+([#8996](https://github.com/danswett/agent-bridge/issues/8996) N3). It is untrusted
+evidence and grants no placement, launch or routing right.
 
 ### Role catalog (`fleet.roles`)
 
@@ -419,6 +432,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `sessionWatch.enabled` | `true` | Watch this host's sessions for a prompt waiting at least 5 minutes (R1 only), notifying the person through Web Push. Starts nothing when this or `push.enabled` is false; a non-boolean value fails config load. Read when the host starts. No agent delivery, typing, answering or ending sessions. See [session watch](design/session-watch.md) |
 | `sessionWatch.ownerRules` | `false` | Also notify the person when a session an agent launched sits idle 20 minutes without delivering (R2) or vanishes with no host end or clean exit (R3). Records each agent launch's owner under `owner-records`. A non-boolean value fails config load. Read when the host starts. |
 | `fleet.share` | `true` | Share this host's allow-listed session registry with its own account through the relay. `false` publishes an empty list: online with no sessions. Invalid or unreadable configuration disables sharing and reports a configuration problem. Restart-only; change through the existing `config set fleet.share false` command. Names come only from the host-owned fleet-name setting, never titles, prompts or folders |
+| `fleet.machineRole` | unset | The person's claim of this machine's role: `general`, `agents`, `coordinators`, `ci-only` or `control-plane`; unset or null is unknown, anything else a configuration problem. Restart-only; `config set fleet.machineRole <role>`. Read, not yet published ([machine role](#machine-role-fleetmachinerole)) |
 | `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
 | `launch.hiddenConsole` | `true` | Hide host-launched Windows consoles; a person at the machine can select visible consoles with `agent-bridge-host config set launch.hiddenConsole false`. Restart the host to apply; CLI sign-in stays visible |
@@ -432,8 +446,9 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `launch.profiles` | `[]` | Agency profiles to offer: empty offers every one Agency lists; otherwise those of them named here (all, if none of them is listed) |
 | `launch.defaultProfile` | first | The profile a launch gets when it names none |
 | `launch.resumeCount` | `12` | How many resumable sessions to offer, up to 50; `0` offers none |
-| `launch.resumableKeep` | `0` | How many of the newest Copilot sessions stay resumable. Every 6 hours the host counts the older ones it would move, never delete, to `session-state-archive` beside `session-state`, and logs that count; it moves none yet. It never counts a live, waiting, launched, suspended or inbox-owned headless, or recently active session. A session archived by hand is moved back when it is resumed. `0` turns it off; otherwise at least `50`, or it is ignored with a problem |
-| `launch.resumableMinAgeDays` | `14` | How many days a session past `resumableKeep` must have been quiet before it is counted; at least `1`, or it is ignored with a problem. `config set` refuses to write an invalid value for either key; one already in the file only warns when `config set` or `workspace remove` changes another setting; an app workspace approval refuses over it |
+| `launch.resumableKeep` | `0` | How many of the newest Copilot sessions stay resumable; every 6 hours the host moves older ones, never deletes them, to `session-state-archive` beside `session-state`, and never a live, waiting, launched, suspended or inbox-owned headless, or recently active session, nor one any host process on the machine is resuming: a resume shares `<copilotHome>/agent-bridge-holds/<session>.hold`, and a move needs it alone. A resume that cannot take its hold within 5 seconds is refused, saying why, rather than run unheld. A session archived by hand is moved back when it is resumed. Each move forgets the cached resume list, and a resume re-checks the session's folder first. Until `launch.resumableArchive` is `true` it is a dry run: the host only logs how many it would move. `0` turns it off; otherwise at least `50`, or it is ignored with a problem |
+| `launch.resumableArchive` | `false` | `true` makes `resumableKeep` move the sessions its dry run counted; not `true` or `false`, it is ignored with a problem |
+| `launch.resumableMinAgeDays` | `14` | How many days a session past `resumableKeep` must have been quiet before it is moved; at least `1`, or it is ignored with a problem. `config set` refuses to write an invalid `resumableKeep` or `resumableMinAgeDays`; one already in the file only warns when `config set` or `workspace remove` changes another setting; an app workspace approval refuses over it |
 | `launch.queue.maxQueued`, `launch.queue.waitSeconds` | `32`, `600` | Agent launches only: how many may wait, first in, first out, for their start turn (1 to 32), and how long one waits (1 to 600 s) while a launch ahead of it or a startup question or held discovery holds it. Beyond the bound a launch is `refused queue-full`; at the deadline it is `failed queue-timeout`, with nothing started. A person's launch is still `busy` |
 | `launch.agents.<id>.path` | found | The agent's executable, when it is not where it is usually found (PATH, then its installer's folder). A path that does not exist means the agent is not installed |
 | `launch.agents.<id>.model`, `effort`, `context` | none | What a launch that does not say is started with. None means the agent's own default. `agency` uses `copilot`'s |

@@ -33,7 +33,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     readonly ConcurrentDictionary<Guid, (KeeperUsage Usage, DateTimeOffset At)> usages = new();
     // N2b (#8288 row 2): each connected keeper's last listed slash commands, with when they came; forgotten as usage is.
     readonly ConcurrentDictionary<Guid, (IReadOnlyList<string> Commands, DateTimeOffset At)> commands = new();
+    // N9 (#8288 row 9): and its last background work count (0 is none), forgotten likewise.
+    readonly ConcurrentDictionary<Guid, (int Count, DateTimeOffset At)> backgrounds = new();
     public Action<string> Log { get; init; } = _ => { };
+    // Test seam: runs after a report's registration check, before its writes, so a test can land a close in between.
+    internal Action? ReportChecked { get; init; }
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
     readonly ConcurrentDictionary<Guid, string?> releases = new();
@@ -68,7 +72,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
+                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
                 ending.TryRemove(new(request, channel));
                 between.TryRemove(new(request, channel));
             }
@@ -106,19 +110,30 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         {
             return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch and oldest op");
         }
+        if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
+        { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        ReportChecked?.Invoke();
         object? claim;
+        // #10009: rechecked and written under the lock a close forgets the connection's state under, so a close landing after the check
+        // above can never leave this report's turn, usage, commands or background count cached for a connection that is gone.
         lock (gate)
         {
-            if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
-            { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
-            if (data.TryGetProperty("ends", out var ends) && ends.ValueKind == JsonValueKind.String && ends.GetString() == KeeperEndIfBetween.Ends
-                && channels.TryGetValue(request, out var still) && ReferenceEquals(still, channel)) { between[request] = channel; }
+            if (!channels.TryGetValue(request, out var still) || !ReferenceEquals(still, channel))
+            {
+                between.TryRemove(new(request, channel));
+                return Refused("not-registered", "no keeper is registered for that request on this connection");
+            }
+            if (data.TryGetProperty("ends", out var ends) && ends.ValueKind == JsonValueKind.String && ends.GetString() == KeeperEndIfBetween.Ends) { between[request] = channel; }
             else { between.TryRemove(new(request, channel)); }
             // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
             // informs a display, so it never costs the turn report its hold and cancel rest on.
             if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
             // N2b: the slash commands likewise: absent or malformed is unknown, never a refused turn.
             if (Commands(data) is { } listed) { commands[request] = (listed, now); } else { commands.TryRemove(request, out _); }
+            // N9: the background work count likewise.
+            if (data.TryGetProperty("backgroundWork", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt32(out var count)
+                && count is >= 0 and <= KeeperTurnReport.MaxBackgroundWork) { backgrounds[request] = (count, now); }
+            else { backgrounds.TryRemove(request, out _); }
             turns.TryGetValue(request, out var was);
             if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
             {
@@ -239,6 +254,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     }
 
     // N2b: a session's slash commands from its keeper's fresh report; null when unknown, with no keeper connected or once stale.
+    // N9: a session's background work count from its keeper's fresh report; null when unknown, with no keeper connected or once stale.
+    public int? BackgroundOf(string session, DateTimeOffset now) =>
+        launchOf(session) is { } request && backgrounds.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Count : null;
+
     public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;
 
