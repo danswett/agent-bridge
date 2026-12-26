@@ -31,6 +31,10 @@ sealed class AutoArmConfig
         ["claude-"] = ["claude-sonnet-", "claude-opus-"],
     };
 
+    /// <summary>Whether <paramref name="model"/> is an allowed reader for <paramref name="context"/>: an allowed prefix, then a version.</summary>
+    public bool AllowedModel(string context, string model) =>
+        ReceiptPrefixes.TryGetValue(context, out var prefix) && Allowed[prefix].Any(a => model.Length > a.Length && model.StartsWith(a, StringComparison.Ordinal));
+
     public void Validate(MergeRuleConfig config)
     {
         var contexts = new[] { config.IndependentReview.Context, config.CopilotWaiver.SecondReview };
@@ -83,6 +87,9 @@ sealed class AutoArmConfig
     }
 
     bool Read(StatusFact? receipt, string sha, string tier) => Read(receipt, sha, tier, out _);
+
+    /// <summary>Whether a receipt parses as a clean DELTA read of <paramref name="head"/>, and the OLD its range names (post-receipt's round trip).</summary>
+    public bool DeltaRead(StatusFact receipt, string head, out string? from) => Read(receipt, head, "DELTA", out from);
 
     // A DELTA receipt is scanned whole for "..", before any other parsing: it may hold one OLD..HEAD after the tier (two 7-40
     // hex shas joined by exactly two dots, standing alone, its end the head) and one "..." closing a sha at its end, as on #9835

@@ -11,7 +11,10 @@ static class ReceiptCommand
 {
     internal const string Usage = """
           post-receipt --pr N --head SHA --comment-url URL --receipt context=model[,context=model]
-                       [--key-path FILE] [--app-id ID] [--repo owner/name] [--summary TEXT] [--dry-run]
+                       --tier FULL|DELTA --clean [--from OLD-SHA]
+                       [--key-path FILE] [--app-id ID] [--repo owner/name] [--dry-run]
+              Writes exactly '{model}: CLEAN FULL {head}' or '{model}: CLEAN DELTA {old}..{head}'
+              (--from is DELTA's OLD), and refuses any read arm-check would not count as clean.
               Explicit key pin or AGENT_BRIDGE_RECEIPTS_KEY_PATH required. Dry run signs offline.
               Records approved reviews only; never judges, arms or merges. No effect is retried.
           post-receipt --pr N --head SHA --carry-from OLD-HEAD --old-base SHA --new-base SHA [--git-dir DIR]
@@ -55,8 +58,8 @@ static class ReceiptCommand
         for (var i = 0; i < args.Length; i++)
         {
             var name = args[i];
-            if (name == "--dry-run") { if (!options.TryAdd("dry-run", "")) throw new Refusal("Duplicate option."); continue; }
-            if (name is not ("--pr" or "--head" or "--comment-url" or "--receipt" or "--key-path" or "--app-id" or "--repo" or "--summary"
+            if (name is "--dry-run" or "--clean") { if (!options.TryAdd(name[2..], "")) throw new Refusal("Duplicate option."); continue; }
+            if (name is not ("--pr" or "--head" or "--comment-url" or "--receipt" or "--key-path" or "--app-id" or "--repo" or "--tier" or "--from"
                     or "--carry-from" or "--old-base" or "--new-base" or "--git-dir")
                 || ++i == args.Length) throw new Refusal("Unknown option or missing value.");
             if (!options.TryAdd(name[2..], args[i])) throw new Refusal("Duplicate option.");
@@ -66,19 +69,26 @@ static class ReceiptCommand
         const string Sha = "\\A[0-9a-f]{40}\\z";
         var head = Need("head");
         var repo = options.GetValueOrDefault("repo") ?? "danswett/agent-bridge";
-        var summary = options.GetValueOrDefault("summary") ?? "read in full, no findings";
         var appId = options.GetValueOrDefault("app-id") ?? "5676335";
         var carry = options.GetValueOrDefault("carry-from");
         if (carry is null && new[] { "old-base", "new-base", "git-dir" }.Any(options.ContainsKey)
-            || carry is not null && new[] { "comment-url", "receipt", "summary" }.Any(options.ContainsKey))
-            throw new Refusal("--carry-from takes --old-base and --new-base instead of --comment-url, --receipt and --summary.");
+            || carry is not null && new[] { "comment-url", "receipt", "tier", "clean", "from" }.Any(options.ContainsKey))
+            throw new Refusal("--carry-from takes --old-base and --new-base instead of --comment-url, --receipt, --tier, --clean and --from.");
         var comment = carry is null ? Need("comment-url") : "";
         if (!int.TryParse(Need("pr"), NumberStyles.None, CultureInfo.InvariantCulture, out var pr) || pr <= 0
-            || !Matches(head, Sha) || !Matches(repo, "\\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\z")
-            || !Matches(summary, "\\A[A-Za-z0-9 ,.;:()+/_-]{1,60}\\z") || !Matches(appId, "\\A[0-9]+\\z")
+            || !Matches(head, Sha) || !Matches(repo, "\\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\z") || !Matches(appId, "\\A[0-9]+\\z")
             || carry is null && !Matches(comment, "\\Ahttps://github\\.com/" + Regex.Escape(repo) + "/pull/" + pr + "#issuecomment-[0-9]+\\z")
             || carry is not null && !new[] { carry, Need("old-base"), Need("new-base") }.All(s => Matches(s, Sha)))
-            throw new Refusal("Invalid PR, full lowercase head or base, repository, summary, App ID or exact-PR comment URL.");
+            throw new Refusal("Invalid PR, full lowercase head or base, repository, App ID or exact-PR comment URL.");
+        // #10089: readers never type receipt text. Only a clean FULL or DELTA read is a receipt; findings go in the PR thread.
+        var from = options.GetValueOrDefault("from");
+        if (carry is null)
+        {
+            if (!options.ContainsKey("clean")) throw new Refusal("Only a clean read is a receipt (--clean); post findings in the PR thread instead.");
+            if (Need("tier") is not ("FULL" or "DELTA") || (options["tier"] == "DELTA") != (from is not null))
+                throw new Refusal("--tier must be FULL, or DELTA with --from OLD-SHA.");
+            if (from is not null && (!Matches(from, Sha) || from == head)) throw new Refusal("--from must be an earlier full lowercase head.");
+        }
         var posts = new List<(string Context, string Description, string Url)>();
         IReadOnlyCollection<string> posters = [];
         if (carry is not null)
@@ -88,14 +98,20 @@ static class ReceiptCommand
                 throw new Refusal($"nothing carried: {why}.");
             posters = posterList(dir);
         }
+        var arm = new AutoArmConfig();
         foreach (var receipt in carry is null ? Need("receipt").Split(',') : [])
         {
             var pair = receipt.Split('=');
             if (pair.Length != 2 || pair[0] is not ("independent-review" or "independent-review-2")
                 || !Matches(pair[1], "\\A[A-Za-z0-9._-]{1,40}\\z") || posts.Any(p => p.Context == pair[0]))
                 throw new Refusal("Receipts must name each allowed context once with a valid model.");
-            var description = $"Reviewed by {pair[1]}; {summary}";
+            if (!arm.AllowedModel(pair[0], pair[1])) throw new Refusal($"{pair[1]} is not an allowed reader model for {pair[0]} (arm-check's allowlist).");
+            var description = from is null ? $"{pair[1]}: CLEAN FULL {head}" : $"{pair[1]}: CLEAN DELTA {from}..{head}";
             if (description.Length > 140) throw new Refusal("Receipt description exceeds 140 characters.");
+            // Round trip through arm-check's own parser: exactly a FULL read of the head, or a DELTA read of OLD..HEAD.
+            var fact = new StatusFact(pair[0], "success", description, null, DateTimeOffset.UnixEpoch);
+            if (from is null ? !arm.Clean(fact, head) : arm.Clean(fact, head) || !arm.DeltaRead(fact, head, out var named) || named != from)
+                throw new Refusal($"Arm-check would not count '{description}' as clean; nothing posted.");
             posts.Add((pair[0], description, comment));
         }
         var key = options.GetValueOrDefault("key-path") ?? environment("AGENT_BRIDGE_RECEIPTS_KEY_PATH");
