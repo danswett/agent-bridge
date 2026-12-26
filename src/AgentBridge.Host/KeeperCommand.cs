@@ -111,8 +111,10 @@ public static class KeeperCommand
                     // waiting and since when (#8600), and the session's context use once the runtime says both its parts (N10b, #9758).
                     _ = KeeperTurnReport.RunAsync(() => Behind(adapter.TurnReport, Backlog),
                         () => adapter.Usage is { Used: { } used, Size: { } size } u ? new KeeperUsage(used, size, u.LastCall, u.Total) : null,
+                        // N2b (#8288 row 2): and the session's slash commands, once the runtime lists them.
+                        () => KeeperTurnReport.Commands(adapter.Commands),
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, u, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends), ct: c), "reported"),
+                        async (t, u, l, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released. #9337: only once
                     // the session is named and its drain owned (the drain's start), since a rearm may send a prompt at once.

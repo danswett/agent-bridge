@@ -18,6 +18,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
     // N10b (#9758): each connected keeper's last known usage, with when it came; forgotten with its connection or a report without it.
     readonly ConcurrentDictionary<Guid, (KeeperUsage Usage, DateTimeOffset At)> usages = new();
+    // N2b (#8288 row 2): each connected keeper's last listed slash commands, with when they came; forgotten as usage is.
+    readonly ConcurrentDictionary<Guid, (IReadOnlyList<string> Commands, DateTimeOffset At)> commands = new();
     public Action<string> Log { get; init; } = _ => { };
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
@@ -52,7 +54,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
+                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
                 ending.TryRemove(new(request, channel));
                 between.TryRemove(new(request, channel));
             }
@@ -101,6 +103,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
         // informs a display, so it never costs the turn report its hold and cancel rest on.
         if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
+        // N2b: the slash commands likewise: absent or malformed is unknown, never a refused turn.
+        if (Commands(data) is { } listed) { commands[request] = (listed, now); } else { commands.TryRemove(request, out _); }
         turns.TryGetValue(request, out var was);
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
@@ -173,6 +177,16 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         catch (Exception e) when (e is not OperationCanceledException) { return null; }
         return launch is { } request && usages.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Usage : null;
     }
+
+    // N2b: a session's slash commands from its keeper's fresh report; null when unknown, with no keeper connected or once stale.
+    public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
+        launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;
+
+    // A list the keeper would send (KeeperTurnReport.Commands), whole, or none.
+    static IReadOnlyList<string>? Commands(JsonElement data) =>
+        data.TryGetProperty("commands", out var c) && c.ValueKind == JsonValueKind.Array && c.GetArrayLength() is > 0 and <= KeeperTurnReport.MaxCommands
+        && c.EnumerateArray().All(n => n.ValueKind == JsonValueKind.String && KeeperTurnReport.Listed(n.GetString()!))
+            ? [.. c.EnumerateArray().Select(n => n.GetString()!)] : null;
 
     // The open turn last reported, however old: what the log names as holding an update.
     public (KeeperTurn Turn, DateTimeOffset At)? ReportedTurnOf(string session) =>
