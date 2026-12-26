@@ -89,6 +89,17 @@ public sealed class AdoptSessionViewModelTests
     }
 
     [Fact]
+    public async Task Launch_scope_confirm_text_says_it_can_launch()
+    {
+        var model = Make();
+        model.Open(AgentProtocol.ScopeReadReplyLaunch);
+        Assert.Contains("launch", model.ConfirmText);
+        Assert.DoesNotContain("cannot", model.ConfirmText);
+        await model.ConfirmAsync();
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Assert.Single(sent).Scope);
+    }
+
+    [Fact]
     public async Task Scopes_beyond_launch_are_never_offered()
     {
         var model = Make();

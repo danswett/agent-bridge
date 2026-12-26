@@ -1019,13 +1019,6 @@ public sealed class AgentPipeLaunchTests : IDisposable
             JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call",
                 @params = new { name = "read_launch_result", arguments = new { request } } }),
         };
-        if (scope != AgentProtocol.ScopeReadReplyLaunch)
-        {
-            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 3, method = "tools/call",
-                @params = new { name = "end_agent_session", arguments = new { session_id = parent } } }));
-            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 4, method = "tools/call",
-                @params = new { name = "resume_agent_session", arguments = new { version = 1, request, session = parent } } }));
-        }
         using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", lines) + "\n"));
         using var output = new MemoryStream();
         await new McpServer(() => Task.FromResult<IMcpConnection?>(connection)).RunAsync(input, output);
@@ -1036,11 +1029,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Contains("read_launch_result", names);
         foreach (var name in new[] { "end_agent_session", "resume_agent_session", "wait_for_launch" })
         { Assert.Contains(name, names); }
-        if (scope != AgentProtocol.ScopeReadReplyLaunch)
-        {
-            Assert.All(replies.Skip(3), reply => Assert.True((bool?)reply["result"]!["isError"] == true
-                || (string?)reply["result"]!["structuredContent"]?["outcome"] == "refused"));
-        }
+        // Exposure only: the end policy for lower scopes is FleetStopTests.A_lower_scope_caller_cannot_end_another_session_by_record.
         var result = replies[1]["result"]!;
         Assert.Null(result["isError"]);
         var answer = result["structuredContent"]!;
@@ -1048,8 +1037,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(refusal, (string?)answer["reason"]);
         Assert.Equal(refusal is null, (bool?)answer["registered"]);
         Assert.True(JsonNode.DeepEquals(answer, replies[2]["result"]!["structuredContent"]));
-        Assert.Equal(scope == AgentProtocol.ScopeReadReplyLaunch ? new[] { LaunchProtocol.Launch }
-            : new[] { LaunchProtocol.Launch, FleetStopCommands.Op, FleetResumeCommands.Op }, calls.Select(c => c.Op));
+        Assert.Equal(new[] { LaunchProtocol.Launch }, calls.Select(c => c.Op));
         var sent = calls[0];
         Assert.Equal(LaunchProtocol.Launch, sent.Op);
         Assert.Equal(Guid.Empty.ToString("D"), sent.Data.GetProperty("grant").GetString());

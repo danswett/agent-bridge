@@ -675,6 +675,7 @@ public sealed partial class FleetStopTests
         var path = Path.Combine(Folder, HostSettings.FileName);
         File.WriteAllText(path, File.ReadAllText(path).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
         var adopted = caller with { LaunchId = AgentCredentials.AdoptedLaunch };
-        Assert.Equal("ended", (await Open().HandleBatchAsync(adopted, new(Guid.NewGuid(), grant.Id, [id]))).Results.Single().Outcome);
+        // By record (empty grant), so the restrictions adopted-caller check is what decides.
+        Assert.Equal("ended", (await Open().HandleBatchAsync(adopted, new(Guid.NewGuid(), Guid.Empty, [id]))).Results.Single().Outcome);
     }
 }
