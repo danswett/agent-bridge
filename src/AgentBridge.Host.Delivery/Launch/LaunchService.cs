@@ -2039,6 +2039,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
+    // Keeper-turn-never-ends, host side (KeeperTurnWatch): one launch suspended for a turn that never ended is resumed as after an update.
+    // Null once the keeper loaded the session; otherwise why not, and the launch was given up, or (retry) kept suspended: HeadlessStart.RetryPrefix.
+    // readOnly (ServeReadOnly) is read on every try, after the account check, just before the keeper is spawned: read-only, it stays suspended.
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
+
     // #8439 part 2: the one launch whose keeper a refresh suspended, resumed as an update's is (its account and credential made again).
     public async Task ResumeRefreshedAsync(Guid key, CancellationToken ct)
     {
@@ -2063,13 +2069,29 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     string? HeldBy(string id) => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
-        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false)
+        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false, bool retry = false,
+        Func<string?>? readOnly = null)
     {
         var retained = await ResumingHoldAsync(s.Session, ct);
         using var hold = retained.Hold;
-        if (retained.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
+        if (retained.Refused is { } unheld)
+        {
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {unheld}"); return HeadlessStart.RetryPrefix + unheld; }
+            headless.GiveUpResume(s.Key, s.Session, unheld); return unheld;
+        }
         var (account, login) = checkedAccount ?? await CheckAgentAccount(s.Key, "copilot", ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        if (account.Refusal is { } refused)
+        {
+            // A stuck turn's resume is tried again (an account out of interactions or a token not yet set comes back); never a give-up (Eng R5).
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refused}"); return HeadlessStart.RetryPrefix + refused; }
+            headless.GiveUpResume(s.Key, s.Session, refused);
+            return refused;
+        }
+        if (readOnly?.Invoke() is { } serving)
+        {
+            log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})");
+            return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})";
+        }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
@@ -2087,7 +2109,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Retry = retry, Effort = s.Effort, Context = s.Context,
             StillFresh = keepHeld && stillFresh is not null ? () => stale = stillFresh() : stillFresh, Holder = fence,
         };
         if (held?.Invoke() is { } holder)
