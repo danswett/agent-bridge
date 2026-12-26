@@ -153,6 +153,42 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
+  test('keys typed past three quarters of the limit show its size, and Send still sends (#2736)', async ({ page }) => {
+    await openDemo(page, '&attach=0');
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('a'.repeat(12287));
+    await expect(reply.locator('.bytes')).toHaveText('');
+    await input.pressSequentially('bc');
+    await expect(reply.locator('.bytes')).toHaveText('12.0 KiB of 16 KiB');
+    await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(reply.getByRole('button', { name: 'Send' })).toBeEnabled();
+    await input.press('Backspace');
+    await input.press('Backspace');
+    await expect(reply.locator('.bytes')).toHaveText('');
+  });
+
+  test('keys typed in an over-long draft leave its notice and invalid mark unwritten until they change (#2736)', async ({ page }) => {
+    await openDemo(page, '&attach=0');
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('界'.repeat(5462));
+    await expect(input).toHaveAttribute('aria-invalid', 'true');
+    await input.evaluate((t) => {
+      window.__writes = [];
+      const record = (ms) => { for (const m of ms) { window.__writes.push(m.attributeName ?? m.type); } };
+      new MutationObserver(record).observe(t, { attributes: true, attributeFilter: ['aria-invalid'] });
+      new MutationObserver(record).observe(t.form.querySelector('.bytes'), { attributes: true, attributeFilter: ['class'], childList: true, characterData: true, subtree: true });
+    });
+    await input.press('End');
+    await input.pressSequentially('aa');
+    // A line break shows the hint and leaves the size notice's words as they were.
+    await input.press('Shift+Enter');
+    await expect(reply.locator('.bytes')).toHaveText('Too long: 16.0 KiB of 16 KiB');
+    await expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(await page.evaluate(() => window.__writes)).toEqual([]);
+  });
+
   for (const event of ['visibilitychange', 'pagehide']) {
     test(`${event} blurs the composer without losing its draft or refocusing on return`, async ({ page }) => {
       await openDemo(page);
