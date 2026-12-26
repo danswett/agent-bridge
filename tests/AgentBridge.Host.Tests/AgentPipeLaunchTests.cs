@@ -310,6 +310,37 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal("failed", terminal.State);
     }
 
+    // #9062 B2d: a fleet launch's assignment (ids only, with its claim) is recorded with the launch, granted or not, for B2c to bind.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_fleet_launch_records_its_assignment_with_the_launch(bool granted)
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, grantOnly: true);
+        var assignment = new LaunchAssignment { Project = "agent-bridge", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [9672] };
+        var input = (granted ? GrantBody(grant) : Ungranted()).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with
+        { Claim = "agent-bridge#9062|builder", DisplayRole = "builder", Assignment = assignment };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal(assignment, Assert.Single(pipe.Launch.Requests!.All()).Assignment);
+    }
+
+    [Theory]
+    [InlineData(null, "danswett/agent-bridge", false, "assignment")]
+    [InlineData("agent-bridge#9062", "not a repo", false, "assignment")]
+    [InlineData("agent-bridge#9062", "danswett/agent-bridge", true, "resume")]
+    [InlineData("agent-bridge#9062", "danswett/agent-bridge", false, null)]
+    public void A_fleet_launch_takes_an_assignment_only_with_a_claim_and_ids_only(string? claim, string repository, bool resume, string? field)
+    {
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "next", resume ? "" : "App", "claude", Permissions: "ask", Claim: claim,
+            DisplayRole: "builder", Resume: resume ? "0b1c2d3e" : null,
+            Assignment: new LaunchAssignment { Project = "agent-bridge", Repository = repository, WorkItems = [9062] });
+        var json = JsonSerializer.SerializeToElement(input, ProtocolJson.Options);
+        if (field is null) { Assert.Equal(repository, FleetGrantLaunch.Parse(json).Assignment?.Repository); }
+        else { Assert.Equal(field, Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(json)).Field); }
+        Assert.False(JsonSerializer.SerializeToElement(input with { Assignment = null }, ProtocolJson.Options).TryGetProperty("assignment", out _));
+    }
+
     // The seat role is never in the launch request's JSON: a fleet launch restores it from its parsed input, so it reaches the launcher.
     [Fact]
     public async Task A_seat_role_reaches_the_launcher_through_the_fleet_pipe_and_never_through_the_wire_request()
