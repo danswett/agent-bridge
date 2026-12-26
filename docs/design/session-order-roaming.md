@@ -180,11 +180,13 @@ order across my devices" switch, which is off by default. While the switch is on
 connected, it pulls the keyring and shows Waiting until a holder wraps the key to this device. It
 then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after the last own edit.
 Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
-or signing out forgets the epoch key and the floors. Known gaps:
+or signing out forgets the epoch key and the floors. W6 keeps the epoch key across restarts in
+`FileKeyValueStore`, one DPAPI (CurrentUser) file per key under the app's data folder, and gives the
+keyring the device key as its public point and raw ECDH, so a TPM-held key unwraps without leaving
+the TPM. Known gaps:
 - The app does not start it yet. Activation lands with account scoping (W7), so one account's order is never resealed under another's key.
 - The relay has no record-change push yet, so `OnChanged` is not wired.
-- The key and floors are kept in memory only.
-- A TPM-held device key shows as unavailable, because the W2 keyring needs the private half.
+- The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
