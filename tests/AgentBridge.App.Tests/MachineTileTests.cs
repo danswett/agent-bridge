@@ -52,6 +52,21 @@ public sealed class MachineTileTests
         }
     }
 
+    // F4 (#7653, ui.md §6.6.1): Check all sits under the card grid, the last thing on the page, and
+    // the Fleet title stands alone as the heading.
+    [Fact]
+    public void Check_all_sits_under_the_card_grid_and_the_title_stands_alone()
+    {
+        var machines = MainWindow().Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "MachinesPane");
+        var heading = machines.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.HeadingLevel") == "Level1");
+        Assert.Equal("StackPanel", heading.Parent!.Name.LocalName);
+        var list = machines.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "MachineList");
+        var check = machines.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "CheckAllUpdates");
+        Assert.Same(list.Parent, check.Parent);
+        Assert.Same(check, list.Parent!.Elements().Last());
+        Assert.Null(check.Attribute("Grid.Column"));
+    }
+
     // #7771 review: each card's action rows close its open diagnosis on Escape, and a card's reason is keyed by its machine (§9.1 A2).
     [Fact]
     public void Each_cards_actions_take_Escape_and_its_launch_reason_is_keyed_by_machine()
