@@ -189,7 +189,7 @@ intent and no credit or unresolved attempt. Other local callers, restart restora
 and relay context remain deferred; no automatic run provider is added.
 HA context (#1401, HA deletion gate E4(f)): an answer pressed on a Home Assistant card is audited as its
 launches and stops are: path `legacy-ha`, actorKind `ha-component`, principal `ha:connector`, the intent
-flushed before typing and a terminal after the confirmed delivery (`HaAnswerAudit`), so the windowed gate
+flushed before typing and a terminal after the confirmed delivery (`HaAnswerAudit`, retired with #7686), so the windowed gate
 counts an HA approval as an HA dispatch; before this an HA approval left no row and could not read as a
 fallback.
 **Owner decision (b), via the chief: send anyway and log the failure; not fail-closed.** When the audit row cannot be written (the
