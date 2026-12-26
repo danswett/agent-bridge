@@ -15,7 +15,8 @@ struct SessionActions: View {
     @State private var confirmResend = false
     @State private var uploading = false
     @State private var attachments: [(UUID, String)] = []
-    @State private var confirmingEscaped = false
+    /// The question the confirm sheet shows, pinned when it opened: the sheet never re-renders onto a newer one.
+    @State private var confirmingEscaped: BridgeQuestion?
     @State private var clearing: (box: BridgeReplyBox, reply: String, request: UUID?)?
     @State private var keptBox: UUID?
 
@@ -132,6 +133,7 @@ struct SessionActions: View {
             .onChange(of: attachments.map(\.0)) { host.attachmentDrafts[sessionID] = attachments }
             .onChange(of: attempt?.result) { removeSubmittedReplyAttachments() }
             .onChange(of: question?.id) { resetQuestion() }
+            .onChange(of: question) { if confirmingEscaped != nil, question != confirmingEscaped { confirmingEscaped = nil } }
             .onChange(of: host.connectionID) { stopConfirmation = nil; confirmResend = false; attachments = []; clearing = nil }
         }
         #if os(macOS)
@@ -203,7 +205,7 @@ struct SessionActions: View {
             } else if let mode = question.escapedApprove(capabilities: host.capabilities) {
                 switch mode {
                 case .confirm:
-                    Button("Approve once…", systemImage: "checkmark.shield") { confirmingEscaped = true }.disabled(answerDisabled(question))
+                    Button("Approve once…", systemImage: "checkmark.shield") { confirmingEscaped = question }.disabled(answerDisabled(question))
                 case .device: Text("Approve this at \(host.name), or from a device approved there.").foregroundStyle(.secondary)
                 case .machine: Text("\(host.name) takes this approval only at the machine.").foregroundStyle(.secondary)
                 case .many: Text("Too many hidden characters to show here. Approve this at \(host.name).").foregroundStyle(.secondary)
@@ -220,8 +222,8 @@ struct SessionActions: View {
                     .disabled(answerDisabled(question))
             }
         }
-        .sheet(isPresented: $confirmingEscaped) {
-            EscapedApprovalSheet(question: question, title: session?.title ?? "Session", machine: host.name) { confirmEscaped(question) }
+        .sheet(item: $confirmingEscaped) { shown in
+            EscapedApprovalSheet(question: shown, title: session?.title ?? "Session", machine: host.name) { confirmEscaped(shown) }
         }
     }
 
@@ -235,8 +237,8 @@ struct SessionActions: View {
         do {
             guard let question, question == shown, !answerDisabled(question), let session, host.readOnlyReason == nil,
                   let peer = host.peerKey else { throw BridgeOperationError("This approval changed. Review it again.") }
-            let operation = try question.confirmApproval(sessionID: sessionID, currentQuestionID: loadedQuestionID, capabilities: host.capabilities,
-                                                         sessionAgent: session.agent, machinePublicKey: peer, signerPrivateKey: store.signingKey(for: host))
+            let operation = try shown.confirmApproval(sessionID: sessionID, current: question, currentQuestionID: loadedQuestionID, capabilities: host.capabilities,
+                                                      sessionAgent: session.agent, machinePublicKey: peer, signerPrivateKey: store.signingKey(for: host))
             let connection = host.connectionID
             Task {
                 guard host.connectionID == connection else { return }

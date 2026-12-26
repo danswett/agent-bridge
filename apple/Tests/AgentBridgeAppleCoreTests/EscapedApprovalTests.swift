@@ -95,7 +95,7 @@ private let confirmable = #"{"shown":"\#(shownDigest)","marks":[[17,6],[27,6]],"
     let deny = try question.answer(sessionID: "s1", currentQuestionID: question.id, values: ["decision": .string("deny")], capabilities: caps, sessionAgent: "copilot")
     #expect(deny.data["confirm"] == nil)
 
-    let approve = try question.confirmApproval(sessionID: "s1", currentQuestionID: question.id, capabilities: caps, sessionAgent: "copilot",
+    let approve = try question.confirmApproval(sessionID: "s1", current: question, currentQuestionID: question.id, capabilities: caps, sessionAgent: "copilot",
                                                machinePublicKey: machine, signerPrivateKey: escapedPhoneKey, requestID: escapedRequest, now: escapedNow)
     #expect(approve.op == "session.answer")
     #expect(approve.data["fields"] == .object(["decision": .string("approve")]))
@@ -111,16 +111,32 @@ private let confirmable = #"{"shown":"\#(shownDigest)","marks":[[17,6],[27,6]],"
 
     // Not this device's to approve, or text other than what the host hashed: nothing is signed.
     #expect(throws: BridgeOperationError.self) {
-        try question.confirmApproval(sessionID: "s1", currentQuestionID: question.id, capabilities: ["sessions.answer", "sessions.approve"], sessionAgent: "copilot",
+        try question.confirmApproval(sessionID: "s1", current: question, currentQuestionID: question.id, capabilities: ["sessions.answer", "sessions.approve"], sessionAgent: "copilot",
                                      machinePublicKey: machine, signerPrivateKey: escapedPhoneKey)
     }
     let changed = try escapedQuestion(#"{"shown":"\#(String(repeating: "0", count: 64))","marks":[[17,6],[27,6]],"approve":"confirm"}"#)
     #expect(throws: BridgeOperationError.self) {
-        try changed.confirmApproval(sessionID: "s1", currentQuestionID: changed.id, capabilities: caps, sessionAgent: "copilot",
+        try changed.confirmApproval(sessionID: "s1", current: changed, currentQuestionID: changed.id, capabilities: caps, sessionAgent: "copilot",
                                     machinePublicKey: machine, signerPrivateKey: escapedPhoneKey)
     }
     #expect(throws: BridgeOperationError.self) {
-        try question.confirmApproval(sessionID: "s1", currentQuestionID: "another", capabilities: caps, sessionAgent: "copilot",
+        try question.confirmApproval(sessionID: "s1", current: question, currentQuestionID: "another", capabilities: caps, sessionAgent: "copilot",
                                      machinePublicKey: machine, signerPrivateKey: escapedPhoneKey)
+    }
+}
+
+// #9607 review: the sheet signs only the question it showed. If the feed moved on while it was open (another
+// question under the same id, a new one, or none), the press signs nothing and the person reviews again.
+@Test func aConfirmationSignsNothingOnceTheFeedHasMovedOffTheQuestionShown() throws {
+    let machine = try P256.KeyAgreement.PrivateKey(rawRepresentation: escapedMachineKey).publicKey.x963Representation
+    let shown = try escapedQuestion(confirmable)
+    let caps: Set = ["sessions.answer", "sessions.approve", "sessions.approveEscaped"]
+    let sameID = try escapedQuestion(#"{"shown":"\#(shownDigest)","marks":[[17,6]],"approve":"confirm"}"#)
+    #expect(sameID.id == shown.id && sameID != shown)
+    for current in [sameID, nil] as [BridgeQuestion?] {
+        #expect(throws: BridgeOperationError.self) {
+            try shown.confirmApproval(sessionID: "s1", current: current, currentQuestionID: shown.id, capabilities: caps, sessionAgent: "copilot",
+                                      machinePublicKey: machine, signerPrivateKey: escapedPhoneKey)
+        }
     }
 }
