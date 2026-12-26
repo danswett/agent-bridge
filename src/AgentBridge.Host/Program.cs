@@ -1555,6 +1555,7 @@ async Task<int> ServeAsync(HostHandover handover)
         // #6854: a held message the host stops resending is told to its sending session; Unavailable is tried again next round.
         var resendNotices = liteDeliver.SystemNotices;
         _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log,
+            idleSince: senderOutbox.IdleSince,
             notify: resendNotices is null ? null : (s, k, t) => resendNotices.Notify(s, k, t).Outcome != SystemNoticeOutcome.Unavailable)
             .RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token);
     }

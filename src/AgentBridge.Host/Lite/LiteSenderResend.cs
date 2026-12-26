@@ -5,7 +5,8 @@ namespace AgentBridge.Host.Lite;
 // by request id and CustodialLiteLink settles or keeps the item exactly as for a first send. One item at a time; an item whose attempt
 // may have left is never resent here (it keeps today's unconfirmed rule).
 public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null, TimeProvider? time = null,
-    Func<string, string, string, bool>? notify = null)
+    Func<string, string, string, bool>? notify = null,
+    Func<Guid, DateTimeOffset?>? idleSince = null)
 {
     // #6854: longer than a receiver's rate window and its replay memory, so the next round is a fresh offer.
     public static readonly TimeSpan RefusedBackOff = TimeSpan.FromMinutes(3);
@@ -16,6 +17,8 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
     // #6854: notices for held messages this loop stopped resending, kept until the sending session's mailbox takes them.
     readonly List<(string Session, string Key, string Text)> untold = [];
     public const int UntoldCap = 64;
+    readonly Func<Guid, DateTimeOffset?>? marked = idleSince;
+    bool restarted = true;
 
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
@@ -25,6 +28,13 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
         var tried = new List<(LiteCustodyItem Item, LiteOutcome Outcome)>();
         var now = clock.GetUtcNow();
         var items = resendable().ToList();
+        if (restarted)
+        {
+            // #6854: the back-off is not kept across a restart, but the idle marker's time is. An item marked within the back-off waits out
+            // the rest, so a restarted host never replays a refused offer inside the receiver's replay memory.
+            restarted = false;
+            foreach (var item in items) { if (marked?.Invoke(item.Request) is { } at && at + RefusedBackOff > now) { waiting[item.Request] = at + RefusedBackOff; } }
+        }
         foreach (var gone in waiting.Keys.Where(k => !items.Any(i => i.Request == k)).ToList()) { waiting.Remove(gone); }
         foreach (var item in items)
         {
@@ -32,7 +42,7 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             if (waiting.TryGetValue(item.Request, out var until)) { if (until > now) { continue; } waiting.Remove(item.Request); }
             if (await sender.ResendAsync(item, ct).ConfigureAwait(false) is not { } outcome || outcome.Code == CustodialLiteLink.Stale) { continue; }
             sent++;
-            if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = now + RefusedBackOff; }
+            if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = clock.GetUtcNow() + RefusedBackOff; } // from the refusal, not the round's start
             log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + code + ")" : "")}");
             if (tell is not null && outcome.Kind != LiteKind.Delivered) { tried.Add((item, outcome)); }
         }
