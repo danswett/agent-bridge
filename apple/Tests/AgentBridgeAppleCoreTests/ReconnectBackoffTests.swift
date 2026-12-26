@@ -3,6 +3,7 @@ import Testing
 
 // The wait before an Apple client tries again (#622), the same full-jitter policy as the host,
 // Windows app and PWA (#578): a uniform wait up to min(cap, 1 s * 2^n), a restarting relay included.
+
 private func pinned(_ r: Double, cap: Duration = ReconnectBackoff.relayCap) -> ReconnectBackoff {
     ReconnectBackoff(cap: cap) { r }
 }
