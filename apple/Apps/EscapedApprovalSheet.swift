@@ -28,7 +28,8 @@ struct EscapedApprovalSheet: View {
                     .disabled(!ready)
                     // The button counts from when it is first drawn, at the end of the command.
                     .task {
-                        try? await Task.sleep(for: .seconds(1))
+                        // A cancelled wait (the sheet closed) leaves the button off.
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
                         ready = true
                     }
                 }

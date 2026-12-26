@@ -197,10 +197,12 @@ public struct BridgeQuestion: Identifiable, Sendable, Equatable {
     }
 
     /// Approve for an escaped approval: signed on the press, naming this question and the digest of the
-    /// message this device showed, which must be the one the host hashed.
-    public func confirmApproval(sessionID: String, currentQuestionID: String?, capabilities: Set<String>, sessionAgent: String,
+    /// message this device showed, which must be the one the host hashed. `self` is the question the sheet showed;
+    /// `current` is the one the feed holds now, and anything but the same question signs nothing.
+    public func confirmApproval(sessionID: String, current: BridgeQuestion?, currentQuestionID: String?, capabilities: Set<String>, sessionAgent: String,
                                 machinePublicKey: Data, signerPrivateKey: Data, requestID: UUID = UUID(), now: Date = Date()) throws -> BridgeOperation
     {
+        guard current == self else { throw BridgeOperationError("This approval changed. Review it again.") }
         guard escapedApprove(capabilities: capabilities) == .confirm, let shown = escaped?.shown else {
             throw BridgeOperationError("Approve this at the machine.")
         }
