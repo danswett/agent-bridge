@@ -452,4 +452,26 @@ public sealed class McpToolsTests
         var denied = new FakeHost { Answer = (op, d) => throw new McpToolException("not allowed", McpFailure.Refused) };
         Assert.Equal("refused", (string?)(await McpTools.EndAsync(denied, Session1, null))["outcome"]);
     }
+
+    sealed class ConnHost(params string[] caps) : IMcpConnection
+    {
+        public string? Principal => "p";
+        public bool IsOpen => true;
+        public bool Has(string capability) => caps.Contains(capability);
+        public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
+            Task.FromResult(JsonSerializer.SerializeToElement(new JsonObject { ["outcome"] = "refused", ["reason"] = "policy" }));
+    }
+
+    // #10155/#10240: only a caller below read+reply+launch is told how to adopt at it; one that has it is refused for another reason.
+    [Fact]
+    public async Task End_refused_for_policy_points_a_lower_scope_caller_at_the_read_reply_launch_adoption()
+    {
+        var low = await McpTools.EndAsync(new ConnHost("sessions.read", "sessions.reply"), Session1, null);
+        Assert.Equal("policy", (string?)low["reason"]);
+        Assert.Contains("agents adopt", (string?)low["next"]);
+        Assert.Contains("--scope read+reply+launch", (string?)low["next"]);
+        Assert.Null((await McpTools.EndAsync(new ConnHost("sessions.launch"), Session1, null))["next"]);
+        var plain = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "refused", ["reason"] = "policy" } };
+        Assert.Null((await McpTools.EndAsync(plain, Session1, null))["next"]);
+    }
 }

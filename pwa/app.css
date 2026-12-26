@@ -581,12 +581,15 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .tile-running-title { min-width: 0; }
 .tile-running-state, .tile-running-detail { color: var(--ab-text2); }
 .tile-running-state.needs { color: var(--ab-text); font-weight: 600; }
+.tile-running-state.errored { color: var(--ab-danger-text); }
 .tile-running-all { margin-block-end: var(--ab-space-2); }
 .tile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ab-space-2); }
 .tile-actions-note { grid-column: 1 / -1; }
 .tile-actions .button { min-width: 0; min-height: var(--tap); padding: var(--ab-space-2); white-space: normal; }
 .machine .button { font-weight: 400; }
 .machine-tile .machine-more { padding: 0; }
+/* Two bars' height, kept while none is drawn, so one arriving or going moves nothing under a press. */
+.tile-load { display: grid; gap: var(--ab-space-2); align-content: start; min-height: calc(4 * var(--type-meta-line) + 3 * var(--ab-space-2)); }
 .machine-load { display: grid; grid-template-columns: 7ch minmax(0, 1fr) 8ch; align-items: center; gap: var(--ab-space-2); font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
 .machine-load-track { height: 10px; border: 1px solid var(--ab-stroke2); border-radius: var(--ab-radius-control); overflow: hidden; background: var(--ab-subtle); }
 .machine-load-fill { display: block; height: 100%; background: var(--ab-text2); }
@@ -1349,17 +1352,17 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 
 /* ---- the conversation (ui.md §6.4) ---- */
 .conversation { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.stream-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: var(--ab-space-6) var(--conversation-gutter); }
+.stream-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: var(--ab-space-6) var(--conversation-gutter); }
 /* The reading measure: about 68 characters, a step larger than the UI around it. */
 .stream {
-  max-width: var(--conversation-measure); margin: 0 auto; display: grid; gap: var(--ab-space-6);
-  font-size: var(--type-reading); line-height: var(--type-reading-line);
+  max-width: var(--conversation-measure); margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ab-space-6);
+  overflow-wrap: anywhere; font-size: var(--type-reading); line-height: var(--type-reading-line);
 }
 .stream > [hidden] { display: none; }
 /* The conversation before the latest exchange (#1285), in the same column as it, read-only. */
 .history {
-  max-width: var(--conversation-measure); margin: 0 auto var(--ab-space-6); display: grid; gap: var(--ab-space-6);
-  font-size: var(--type-reading); line-height: var(--type-reading-line);
+  max-width: var(--conversation-measure); margin: 0 auto var(--ab-space-6); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ab-space-6);
+  overflow-wrap: anywhere; font-size: var(--type-reading); line-height: var(--type-reading-line);
 }
 .history[hidden] { display: none; }
 .history-turn { display: grid; gap: var(--ab-space-3); min-width: 0; }
@@ -1403,7 +1406,7 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .response .reply-break { padding-bottom: var(--ab-space-2); margin-bottom: var(--ab-space-3); border-bottom: 1px solid var(--ab-stroke2); }
 .msg-time { position: relative; margin: 0; padding: 0; border: 0; background: none; font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; text-align: start; }
 /* A 44px target that does not grow the row. */
-.msg-time::after { content: ""; position: absolute; inset: calc((var(--type-meta-line) - 44px) / 2) -8px; }
+.msg-time::after { content: ""; position: absolute; inset: calc((var(--type-meta-line) - 44px) / 2) 0; }
 .history-origin-label .msg-time { margin-inline-start: var(--ab-space-2); }
 .history-tool .msg-time, .history-meta .msg-time { margin-inline-start: auto; flex: none; }
 .history-meta .msg-time { margin-inline-start: var(--ab-space-2); }
@@ -1790,7 +1793,7 @@ summary {
 .launch-more-summary { margin: 0; font-weight: 400; color: var(--ab-text2); overflow-wrap: anywhere; }
 .launch-more-summary[hidden] { display: none; }
 .launch-more-body { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
-.launch-more-body > .launch-incomplete, .launch-more-body > .launch-headless { grid-column: 1 / -1; }
+.launch-more-body > .launch-incomplete, .launch-more-body > .launch-headless, .launch-more-body > .launch-forms-off { grid-column: 1 / -1; }
 .launch-resume-link { grid-column: 1 / -1; justify-self: start; min-height: var(--tap); padding: 0; border: 0; background: none; color: var(--ab-bridge); font: inherit; text-decoration: underline; cursor: pointer; }
 .launch-resume-link[hidden] { display: none; }
 @media (max-width: 360px) { .launch-form, .launch-more-body { grid-template-columns: 1fr; } }
@@ -2144,14 +2147,19 @@ summary {
   }
   .reply .attachments { grid-column: 1 / -1; grid-row: 1; padding: var(--ab-space-2) var(--ab-space-1); }
   .reply-tools { display: contents; }
-  .reply-box .attach { grid-column: 1; grid-row: 2; margin: 0; }
-  .reply .text-wrap { grid-column: 2; grid-row: 2; margin: 0 var(--ab-space-1); }
+  /* Urgent has its own row over Attach; the text and Send span both, so the three-line text leaves
+     them its height and a shorter one makes the box taller rather than letting them overlap (#6850). */
+  .reply-box .attach { grid-column: 1; grid-row: 3; margin: 0; }
+  .reply-box .reply-urgent { grid-column: 1; grid-row: 2; margin: 0; }
+  /* #10108's bolt widened column 1 and wrapped the empty box's placeholder; the word alone fits. */
+  .reply-box .reply-urgent .icon { display: none; }
+  .reply .text-wrap { grid-column: 2; grid-row: 2 / span 2; margin: 0 var(--ab-space-1); }
   .reply .reply-input {
     height: var(--tap); min-height: 92px; max-height: 164px; padding: 10px 0; line-height: 24px;
     border-radius: 0; overflow-y: hidden;
   }
   .reply .button.send {
-    grid-column: 3; grid-row: 2; width: var(--tap); min-height: var(--tap); height: var(--tap);
+    grid-column: 3; grid-row: 2 / span 2; width: var(--tap); min-height: var(--tap); height: var(--tap);
     border: 6px solid transparent; background-clip: padding-box; border-radius: calc(var(--ab-radius-control) + 6px);
   }
   /* The question notice: one line above the box in needs text, its link to the question (147 at rest
@@ -2272,11 +2280,13 @@ summary {
   :root[data-platform="ios"][data-standalone="true"] .session-header { --header-inset: max(calc(var(--tap) + var(--ab-space-2)), var(--column-inset)); }
   :root[data-platform="ios"][data-standalone="true"] .reply-box { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: end; padding: 2px var(--ab-space-1) 3px; }
   :root[data-platform="ios"][data-standalone="true"] .reply .attachments { grid-column: 1 / -1; grid-row: 1; }
-  :root[data-platform="ios"][data-standalone="true"] .reply-box .attach { grid-column: 1; grid-row: 2; margin: 0; }
+  :root[data-platform="ios"][data-standalone="true"] .reply-box .attach { grid-column: 1; grid-row: 3; margin: 0; }
+  :root[data-platform="ios"][data-standalone="true"] .reply-box .reply-urgent { grid-column: 1; grid-row: 2; margin: 0; }
+  :root[data-platform="ios"][data-standalone="true"] .reply-box .reply-urgent .icon { display: none; }
   :root[data-platform="ios"][data-standalone="true"] .reply-tools { display: contents; }
-  :root[data-platform="ios"][data-standalone="true"] .reply .text-wrap { grid-column: 2; grid-row: 2; }
+  :root[data-platform="ios"][data-standalone="true"] .reply .text-wrap { grid-column: 2; grid-row: 2 / span 2; }
   :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: 92px; }
-  :root[data-platform="ios"][data-standalone="true"] .reply .send { grid-column: 3; grid-row: 2; }
+  :root[data-platform="ios"][data-standalone="true"] .reply .send { grid-column: 3; grid-row: 2 / span 2; }
   :root[data-platform="ios"][data-standalone="true"] .reply-bar { display: flex; position: absolute; inset: auto 0 0; min-height: max(3rem, 48px); align-items: center; padding: var(--ab-space-1) var(--ab-space-4); pointer-events: none; z-index: 3; isolation: isolate; }
   :root[data-platform="ios"][data-standalone="true"] .reply-slot:empty + .reply-bar { display: none; }
   :root[data-platform="ios"][data-standalone="true"] .reply-bar::before { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--ab-shell); border-top: 1px solid var(--ab-stroke2);

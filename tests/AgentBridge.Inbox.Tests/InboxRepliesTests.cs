@@ -19,6 +19,7 @@ public sealed class InboxRepliesTests : IDisposable
     InboxReplies Replies()
     {
         store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+        store.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox); // a reply is admitted only to an inbox-owned session (#8306)
         return new("acct", () => store, woken.Add, () => now);
     }
 
@@ -247,7 +248,10 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
         now = now.AddSeconds(5);
         Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
-        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+        // A same-key call that fenced a later turn (a lookup race) replays the first for its caller; another caller's is still a conflict.
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"),
+            replies.Cancel("ls", key, "acp-turn-2", epoch, new Origin(OriginKind.Agent, "local", "other")));
 
         var sent = store!.Load(key)!;
         Assert.Equal((Verb.CancelTurn, "acp-turn-1", 0L, 0), (sent.Fields.Verb, sent.Fields.ExpectedTurnId, sent.Fields.ExpectedOwnerRevision, sent.Fields.Payload.Length));

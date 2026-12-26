@@ -1,6 +1,8 @@
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -70,6 +72,87 @@ public class RosterTests
         Assert.Equal("Offline", none.StatusWords);
         Assert.Equal("Signed out: waiting for sign-in", (await UntilKnownAsync(app, vm.Id)).StatusWords);
         Assert.Equal("Logon only: starts when you sign in", (await UntilKnownAsync(app, laptop.Id)).StatusWords);
+    }
+
+    // #9133: only a host that sent caps itself reads them in presence (Eng, #9133): any other reader's frame is as before, with no
+    // caps member. The relay keeps only known names and only for a host, and a host that said nothing lists none.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Only_a_host_that_sent_caps_reads_them_and_every_other_reader_sees_presence_unchanged()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var able = await relay.ConnectAsync(token, "able", "host", caps: ["bogus", PeerCaps.Receipt, PeerCaps.Receipt]);
+        var plain = await relay.ConnectAsync(token, "plain", "host");
+        var phone = await relay.ConnectAsync(token, "phone", "app", caps: [PeerCaps.Receipt]);
+        var listener = await relay.ConnectAsync(token, "listener", "host", caps: [PeerCaps.Receipt]);
+        foreach (var d in new[] { able, plain, phone }) { await listener.Relay.WaitForPeerAsync(p => p.Id == d.Id, Patience); }
+        await plain.Relay.WaitForPeerAsync(p => p.Id == able.Id, Patience);
+
+        Assert.Equal([PeerCaps.Receipt], listener.Relay.Presence.Single(p => p.Id == able.Id).Caps);
+        Assert.Null(listener.Relay.Presence.Single(p => p.Id == plain.Id).Caps);
+        Assert.Null(listener.Relay.Presence.Single(p => p.Id == phone.Id).Caps);
+        Assert.False((await RawPresenceAsync(relay, token, "app", able.Id)).TryGetProperty("caps", out _));
+        Assert.False((await RawPresenceAsync(relay, token, "host", able.Id)).TryGetProperty("caps", out _));
+    }
+
+    // #9133: a relay admits a hello whatever members it does not know, so a host may send caps to a relay from before them.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_hello_with_members_the_relay_does_not_know_is_admitted()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var able = await relay.ConnectAsync(token, "able", "host", caps: [PeerCaps.Receipt]);
+        var entry = await RawPresenceAsync(relay, token, "host", able.Id,
+            new() { ["caps"] = new object[] { PeerCaps.Receipt, 7 }, ["zz"] = new { nested = true }, ["future"] = "word" });
+        Assert.Equal("""["receipt"]""", entry.GetProperty("caps").GetRawText());
+    }
+
+    // A reader speaking its own hello; returns the raw presence entry it is sent for peer.
+    static async Task<JsonElement> RawPresenceAsync(TestRelay relay, string token, string kind, string peer, Dictionary<string, object?>? extra = null)
+    {
+        using var ws = new ClientWebSocket();
+        using var key = P256KeyPair.Generate();
+        using var cts = new CancellationTokenSource(Patience);
+        await ws.ConnectAsync(RelayClient.SocketUri(relay.Url), cts.Token);
+        var hello = new Dictionary<string, object?> { ["t"] = "hello", ["token"] = token, ["pub"] = Wire.Hex(key.Public), ["name"] = "raw", ["kind"] = kind };
+        foreach (var (k, v) in extra ?? []) { hello[k] = v; }
+        await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(hello), WebSocketMessageType.Text, true, cts.Token);
+        async Task<JsonElement> NextAsync(string type)
+        {
+            while (true)
+            {
+                var frame = await Wire.ReceiveAsync(ws, Wire.MaxFrame, cts.Token) ?? throw new InvalidOperationException("closed");
+                if (frame.Type != WebSocketMessageType.Text) { continue; }
+                var j = JsonSerializer.Deserialize<JsonElement>(frame.Data);
+                if (j.TryGetProperty("t", out var t) && t.GetString() == type) { return j; }
+            }
+        }
+        var c = await NextAsync("challenge");
+        var mac = Wire.ProofMac(key.Dh(Wire.Unhex(c.GetProperty("eph").GetString()!)), Wire.Unhex(c.GetProperty("nonce").GetString()!), c.GetProperty("account").GetString()!);
+        await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "proof", mac = Wire.Hex(mac) }), WebSocketMessageType.Text, true, cts.Token);
+        // The relay announces a device before its ready, so presence is read from here on.
+        while (true)
+        {
+            var presence = await NextAsync("presence");
+            if (presence.TryGetProperty("devices", out var devices)
+                && devices.EnumerateArray().FirstOrDefault(d => d.GetProperty("id").GetString() == peer) is { ValueKind: JsonValueKind.Object } hit)
+            { return hit.Clone(); }
+        }
+    }
+
+    [Theory]
+    [InlineData("""["receipt"]""", true)]
+    [InlineData("""[1, null, "RECEIPT", "receipt"]""", true)]
+    [InlineData("""["a","b","c","d","e","f","g","h","receipt"]""", false)]
+    [InlineData("""["other"]""", false)]
+    [InlineData("\"receipt\"", false)]
+    [InlineData("null", false)]
+    public void Only_a_known_name_in_the_first_eight_is_kept(string json, bool kept)
+    {
+        var caps = PeerCaps.Clean(JsonDocument.Parse(json).RootElement);
+        if (kept) { Assert.Equal([PeerCaps.Receipt], caps); } else { Assert.Null(caps); }
     }
 
     [Fact]

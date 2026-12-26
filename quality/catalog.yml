@@ -193,6 +193,21 @@ suites:
     where: ci.yml product
     status: exists
 
+  - id: blueprint
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Blueprint.Tests
+    triggers: [blueprints/fleet/briefs/*.txt]
+    # The fleet launch brief composer and its pinned standing rules (docs/design/shared-launch-brief.md).
+    command: dotnet test tests/AgentBridge.Blueprint.Tests -c Release
+    where: ci.yml product
+    baseline: { tests: 24, seconds: 1 }
+    status: exists
+
   - id: roster
     validation_plan: native
     kind: unit
@@ -454,6 +469,36 @@ suites:
     project: tests/AgentBridge.Quality.Tests
     triggers: ['docs/**/*.md', 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~UpdateHoldsListTests"
+    where: ci.yml product
+    status: exists
+
+  # #2925: docs Markdown and HTML are no_test_paths, so neither selects quality-tool. This focused suite runs only the
+  # docs machine-name guard on those changes (#9630's review).
+  - id: docs-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['docs/**/*.md', 'docs/**/*.html', tests/AgentBridge.Quality.Tests/DocsMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~DocsMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
+  # #2925: quality-tool has no design triggers, so a canvas-only change doesn't select it. This focused suite runs only
+  # the canvas machine-name guard on those changes (#9632's review).
+  - id: canvas-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['design/canvas/**/*.html', 'design/canvas/**/*.json', tests/AgentBridge.Quality.Tests/CanvasMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~CanvasMachineNameGuardTests"
     where: ci.yml product
     status: exists
 
