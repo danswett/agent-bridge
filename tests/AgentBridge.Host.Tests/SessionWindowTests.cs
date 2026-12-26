@@ -130,11 +130,13 @@ public sealed class SessionWindowTests
         Assert.Equal(offered, hello.Capabilities.Contains(SessionHeadless.Capability));
         if (scoped) { credentials.RevokeSession(Id, "fixture"); } else { Scope(); }
         clock.Advance(service.HelloCheck);
-        Assert.Equal(local && kind == CallerKind.App, local ? stream.Length > 0 : other.Sent > 0);
+        // A change is sent only when an offer is withdrawn; a never-offered scoped pipe sees nothing change.
+        Assert.Equal(offered, local ? stream.Length > 0 : other.Sent > 0);
         hello = Assert.IsType<HelloResult>(await handler(channel, Ops.Hello, default));
-        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionWindows.Capability));
-        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionInput.Capability));
-        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionHeadless.Capability));
+        // A revoked pipe stays credentialed, so it is never offered the person's capabilities again.
+        Assert.DoesNotContain(SessionWindows.Capability, hello.Capabilities);
+        Assert.DoesNotContain(SessionInput.Capability, hello.Capabilities);
+        Assert.DoesNotContain(SessionHeadless.Capability, hello.Capabilities);
     }
 
     [Theory, InlineData(SessionWindows.Show), InlineData(SessionInput.Clear), InlineData(SessionHeadless.Op), InlineData(SessionQueueActions.Op)]
