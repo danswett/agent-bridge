@@ -264,12 +264,17 @@ public partial class AgentLiteSenderTests
 
     // #6854 Done-when 3: a held message the host stops resending, refused for good or ended unconfirmed, is told to its sending session
     // as a host notice (ids and the code, never the text); a notice not filed yet is tried again next round, and once filed never again.
+    // Pending, queued (durable or not) and busy are not non-delivery, so they are never told as "not delivered" (#10086 Q23).
     [Theory]
     [InlineData("refused", LiteReceiver.Target, true)]
     [InlineData("refused", LiteReceiver.Rate, false)]
     [InlineData("unconfirmed", "deliveryFailed", true)]
     [InlineData("delivered", null, false)]
-    public async Task A_held_message_the_host_stops_resending_is_told_to_its_sending_session(string status, string? code, bool told)
+    [InlineData("queued", null, false, true)]
+    [InlineData("queued", null, false)]
+    [InlineData("pending", null, false)]
+    [InlineData("refused", LiteReceiver.Busy, false)]
+    public async Task A_held_message_the_host_stops_resending_is_told_to_its_sending_session(string status, string? code, bool told, bool durable = false)
     {
         using var rig = new Rig();
         var request = Guid.NewGuid();
@@ -279,7 +284,7 @@ public partial class AgentLiteSenderTests
         var filed = false;
         var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(),
             notify: (s, k, t) => { notices.Add((s, k, t)); return filed; });
-        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck(status, code, request.ToString("D"), 0));
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck(status, code, request.ToString("D"), 0, Durable: durable ? true : null));
         await resend.RunOnceAsync(default);
         Assert.Equal(told ? 1 : 0, notices.Count);
         if (!told) { return; }

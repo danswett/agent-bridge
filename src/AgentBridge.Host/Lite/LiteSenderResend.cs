@@ -44,11 +44,11 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             sent++;
             if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = clock.GetUtcNow() + RefusedBackOff; } // from the refusal, not the round's start
             log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + Loggable(code) + ")" : "")}");
-            if (tell is not null && outcome.Kind != LiteKind.Delivered) { tried.Add((item, outcome)); }
+            if (tell is not null && (outcome.Kind is LiteKind.Unconfirmed or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused } && outcome.Code is not LiteReceiver.Busy)) { tried.Add((item, outcome)); }
         }
         if (tried.Count > 0)
         {
-            // Told only when the resend ended the host's custody of the item; one still resendable (rate, off, offline) is not.
+            // Told only on terminal non-delivery that ended the host's custody; pending, queued (durable or not) and busy are never told, nor is anything still resendable (rate, off, offline).
             var still = resendable().Select(i => i.Request).ToHashSet();
             foreach (var (item, outcome) in tried.Where(t => !still.Contains(t.Item.Request))) { Queue(item.Sender, $"lite-resend:{item.Request:D}", Notice(item, outcome)); }
             Tell();
