@@ -331,11 +331,14 @@ export class ReplyBox {
     this.#watchComposition(e.input);
     e.input.oninput = (ev) => {
       if (!ev.isComposing && e.input.value === '') { this.#clearUndo(); }
-      this.#clearError();
+      const slot = () => `${e.status.hidden}|${e.status.className}|${e.status.textContent}`;
+      const was = slot();
+      const cleared = this.#clearError();
       // The receipt's room is kept from Send until the box is typed in again (ui.md §6.5).
       this.#end('edit');
       if (!e.status.textContent) { e.status.classList.remove('room'); }
-      this.#sync(true);
+      // An error or receipt gone gives its room back to the box, so the box is measured again.
+      this.#sync(true, cleared || slot() !== was);
     };
     e.input.onkeydown = (ev) => {
       if (this.#composing || ev.isComposing || ev.keyCode === 229) { return; }
@@ -436,7 +439,8 @@ export class ReplyBox {
   #pending(entry = this.entry) { return this.#claiming || (!!entry && (entry.state === 'sending' || entry.state === 'waiting')); }
 
   // `typed`: from a keystroke, which alone may leave the box unmeasured (#2736).
-  #sync(typed = false) {
+  // `freed`: that keystroke also cleared an error or receipt, so the box's room changed.
+  #sync(typed = false, freed = false) {
     const e = this.els;
     const text = e.input.value;
     // Bytes counted only once the draft could be near the notice: a keystroke in a short draft encodes nothing.
@@ -446,10 +450,14 @@ export class ReplyBox {
     const hintHidden = !/[\r\n\u2028\u2029]/.test(text);
     // The notice and hint share the slot with the box: either changing changes the room it has.
     const roomStands = e.bytes.textContent === words && e.hint.hidden === hintHidden;
-    if (!roomStands) { e.bytes.textContent = words; }
-    e.bytes.classList.toggle('over', over && !this.#attach);
-    if (over && !this.#attach) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
-    e.hint.hidden = hintHidden;
+    // Each written only when it changes, so a keystroke in an over-long draft writes none of them.
+    if (e.bytes.textContent !== words) { e.bytes.textContent = words; }
+    const invalid = over && !this.#attach;
+    if (e.bytes.classList.contains('over') !== invalid) { e.bytes.classList.toggle('over', invalid); }
+    if (e.input.hasAttribute('aria-invalid') !== invalid) {
+      if (invalid) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
+    }
+    if (e.hint.hidden !== hintHidden) { e.hint.hidden = hintHidden; }
     const held = this.#held();
     const pending = this.#pending();
     const linked = e.toQuestion === e.toQuestion.ownerDocument.activeElement;
@@ -496,19 +504,21 @@ export class ReplyBox {
     if (!this.#hold.updating) { e.updating.hidden = true; e.updating.textContent = ''; }
     e.resend.disabled = !!this.#offline;
     // A keystroke that only added words to a phone's measured box, with the box still holding them
-    // (or already scrolling at its tallest), leaves its height as it is: no zero-height measure, so
-    // no layout of the page. Off a phone fit() only clears styles, which costs nothing.
+    // (or already scrolling at its tallest), leaves its height as it is: no zero-height measure and
+    // no restyle, though reading its scroll and client heights may still lay the box out. Off a
+    // phone fit() only clears styles, which costs nothing.
     const t = e.input;
-    const holds = typed && roomStands && t.style.height !== '' && fitStands(this.#fitted, text)
+    const holds = typed && !freed && roomStands && t.style.height !== '' && fitStands(this.#fitted, text)
       && (t.style.overflowY === 'auto' || t.scrollHeight <= t.clientHeight);
     if (!holds) { this.fit(); } else { this.#fitted = text; }
     this.#onChange?.();
   }
 
   #clearError() {
-    if (this.els.error.hidden) { return; }
+    if (this.els.error.hidden) { return false; }
     this.els.error.hidden = true;
     this.els.error.textContent = '';
+    return true;
   }
 
   #error(text) {
