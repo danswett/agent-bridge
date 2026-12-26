@@ -41,6 +41,22 @@ public sealed class KeeperTurnReportTests
         Assert.Equal(["keeper: the turn report was not taken (unavailable); retrying"], log);
     }
 
+    [Fact]
+    public async Task A_host_that_refuses_the_fault_is_sent_the_turn_without_it_and_the_log_says_so_once()
+    {
+        var silent = Open with { Fault = "turn-silent" };
+        var turns = new Queue<KeeperTurn?>([silent, silent with { Held = 3 }, null]);
+        var sent = new List<KeeperTurn?>();
+        var log = new List<string>();
+        using var done = new CancellationTokenSource();
+        var channel = new object();
+        await KeeperTurnReport.RunAsync(() => { if (turns.Count == 1) { done.Cancel(); } return turns.Count > 0 ? turns.Dequeue() : null; }, () => channel,
+            (t, _) => { sent.Add(t); return Task.FromResult(t?.Fault is not null ? "bad-argument" : null); },
+            () => T0, log.Add, TimeSpan.Zero, done.Token);
+        Assert.Equal([silent, Open, silent with { Held = 3 }, Open with { Held = 3 }, null], sent);
+        Assert.Equal(["keeper: the host does not take turn faults; the turn is reported without them"], log);
+    }
+
     // #8600 PR3: the report names the oldest op waiting behind the turn, and when it was queued. With none it is left out entirely, never
     // null, so a host from before #8660 (which refused any field it did not know) still takes it.
     [Fact]

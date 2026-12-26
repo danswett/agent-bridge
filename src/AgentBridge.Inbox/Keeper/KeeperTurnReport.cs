@@ -6,9 +6,11 @@ namespace AgentBridge.Inbox.Keeper;
 
 // The turn a keeper's session is in, as the keeper reports it to its host: the turn's id, when its prompt was written, how many prompts are
 // held behind it and how many of those are urgent, the runtime epoch the turn belongs to (what a host-admitted cancel is fenced on; null
-// from a keeper that does not say it), and the oldest op waiting behind it with when it was queued (#8600; null when none or unknown). None
-// between turns.
-public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, (Guid Op, DateTimeOffset Since)? Oldest = null);
+// from a keeper that does not say it), the oldest op waiting behind it with when it was queued (#8600; null when none or unknown), and the
+// fault the keeper's adapter raised for it, if any (turn-silent: no runtime activity for too long; sent only when set, so an older host still
+// takes the report). None between turns.
+public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, (Guid Op, DateTimeOffset Since)? Oldest = null,
+    string? Fault = null);
 
 // N10b (#9758): the session's context window use as the runtime last said it (inbox-contract §11.1), in or between turns; null when unknown.
 // N10c: with its last call and its total since this keeper started (AcpUsage), each null while unknown, never 0.
@@ -22,8 +24,8 @@ public static class KeeperTurnReport
     public const string Op = "keeper.turn";
     public static readonly TimeSpan Every = TimeSpan.FromSeconds(15), Refresh = TimeSpan.FromMinutes(2), Stale = TimeSpan.FromMinutes(5);
 
-    // The op's data. oldest is left out, never null, when there is none: a host from before #8660 refuses any field it does not know. ends
-    // (#9148): KeeperEndIfBetween.Ends from a keeper that ends between turns on request, left out otherwise.
+    // The op's data. oldest and fault are left out, never null, when there is none: a host from before #8660 refuses any field it does not know.
+    // ends (#9148): KeeperEndIfBetween.Ends from a keeper that ends between turns on request, left out otherwise.
     // N2b (#8288 row 2): the session's slash commands as the runtime listed them (§11.4 commands[]), bounded so a report stays small; null
     // (left out, unknown) while it has listed none.
     public const int MaxCommands = 256, MaxCommandChars = 64;
@@ -38,6 +40,7 @@ public static class KeeperTurnReport
             ["request"] = request.ToString("D"), ["turn"] = t?.Turn, ["since"] = t?.Since.ToString("O", CultureInfo.InvariantCulture),
             ["held"] = t?.Held ?? 0, ["urgent"] = t?.Urgent ?? 0, ["epoch"] = t?.Epoch?.ToString("D"),
         };
+        if (t?.Fault is { } fault) { data["fault"] = fault; }
         if (ends is not null) { data["ends"] = ends; }
         if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
         // N10b (#9758, Eng m906): usage rides here until §11.4 lands, left out when unknown (never 0 or null) as oldest is; so are its parts.
@@ -99,7 +102,7 @@ public static class KeeperTurnReport
         Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
     {
         (KeeperTurn? Turn, KeeperUsage? Usage, IReadOnlyList<string>? Commands, object? Channel, DateTimeOffset At)? last = null;
-        var failing = false;
+        bool failing = false, faultless = false;
         try
         {
             while (true)
@@ -108,7 +111,18 @@ public static class KeeperTurnReport
                 if (over is not null && Due(now, use, listed, over, last, at))
                 {
                     string? refused;
-                    try { refused = await send(now, use, listed, ct); }
+                    try
+                    {
+                        refused = await send(now, use, listed, ct);
+                        // A host older than the fault refuses a report carrying one as bad-argument: the turn goes again without it, so
+                        // that host's report stays fresh (and a cancel still finds the turn) rather than going stale while it is silent.
+                        if (refused == "bad-argument" && now is { Fault: not null })
+                        {
+                            refused = await send(now with { Fault = null }, use, listed, ct);
+                            if (refused is null && !faultless) { log("keeper: the host does not take turn faults; the turn is reported without them"); }
+                            faultless = refused is null;
+                        }
+                    }
                     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { refused = e.GetType().Name; }
                     last = refused is null ? (now, use, listed, over, at) : null;
                     // One line per run of failures, not one a pass: the next change or connection tries again.

@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -228,36 +228,78 @@ public sealed class CodexAppServerAdapterTests
     }
     async Task Check(TimeSpan by) { now += by; (await clock.Pending(TurnSettle.SilentCheck)).SetResult(); await clock.Pending(TurnSettle.SilentCheck); }
     async Task Quiet(TimeSpan span) { for (var left = span; left > TimeSpan.Zero; left -= TurnSettle.SilentCheck) { await Check(left < TurnSettle.SilentCheck ? left : TurnSettle.SilentCheck); } }
-    // Report-only: the fault is an event, nothing more. Silent while the last of turn-silent and turn-heard is turn-silent.
-    async Task<string?> Silent()
-    {
-        var kinds = new List<string>();
-        using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
-        try { await foreach (var e in adapter.SubscribeAsync(0, stop.Token)) { kinds.Add(e.Kind); } } catch (OperationCanceledException) { }
-        return kinds.LastOrDefault(k => k is "fault:turn-silent" or "turn-heard") == "fault:turn-silent" ? "turn-silent" : null;
-    }
+    string? Silent() => adapter.TurnReport?.Fault;
 
     [Fact]
     public async Task A_turn_whose_completion_is_lost_faults_turn_silent_stays_open_and_its_next_activity_clears_it()
     {
         await Silenced();
         await Quiet(TurnSettle.SilentAfter - TimeSpan.FromSeconds(1));
-        Assert.Null(await Silent()); // nothing held: SilentAfter applies
+        Assert.Null(Silent()); // nothing held: SilentAfter applies
         await Check(TimeSpan.FromSeconds(1));
-        Assert.Equal("turn-silent", await Silent());
+        Assert.Equal(("turn_1", "turn-silent"), adapter.TurnReport is { } t ? (t.Turn, t.Fault) : default);
         Assert.Equal("turn_1", (await adapter.NegotiateAsync(default)).Snapshot.TurnId); // nothing ended or settled
         var held = adapter.SendAsync(Env("second"), default);
         Assert.True(await server.Silent() && !held.IsCompleted); // nothing sent
         server.Delta("turn_1");
         Assert.Equal<string>(["negotiated", "turn-start", "fault:turn-silent", "turn-heard", "ingested"], await Events(5));
-        Assert.Null(await Silent());
+        Assert.Null(Silent());
         await Quiet(TurnSettle.SilentHeld - TimeSpan.FromSeconds(1));
-        Assert.Null(await Silent());
+        Assert.Null(Silent());
         await Check(TimeSpan.FromSeconds(1)); // a prompt held: SilentHeld applies
-        Assert.Equal("turn-silent", await Silent());
+        Assert.Equal("turn-silent", Silent());
         server.Completed("turn_1", "completed");
         await Started("second");
+        Assert.Null(adapter.TurnReport);
         Assert.Equal(0, clock.Open); // the turn's end stops its checks
+    }
+
+    // An item started before the turn/start answer is the turn's once it is answered: it keeps the turn from silence until it completes.
+    [Fact]
+    public async Task An_item_started_before_the_turn_start_answer_is_not_silence()
+    {
+        adapter = new(new CodexClient(server), @"C:\work", wait: clock.Wait) { Clock = () => now };
+        await Ready();
+        var admission = adapter.SendAsync(Env("first"), default);
+        var start = await Started("first");
+        server.Item("turn_1");
+        server.Reply(start, """{"turn":{"id":"turn_1","status":"inProgress"}}""");
+        await admission.WaitAsync(TimeSpan.FromSeconds(5));
+        await clock.Pending(TurnSettle.SilentCheck);
+        await Quiet(TurnSettle.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(Silent());
+        server.ItemDone("turn_1");
+        for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Equal("turn-silent", Silent());
+    }
+
+    // An item started and completed before the turn/start answer, with the early buffer full, is not left running (it would hide silence).
+    [Fact]
+    public async Task An_item_completed_before_the_turn_start_answer_at_capacity_is_not_left_running()
+    {
+        adapter = new(new CodexClient(server), @"C:\work", capacity: 1, wait: clock.Wait) { Clock = () => now };
+        await Ready();
+        var admission = adapter.SendAsync(Env("first"), default);
+        var start = await Started("first");
+        server.Item("turn_1");
+        server.ItemDone("turn_1");
+        server.Reply(start, """{"turn":{"id":"turn_1","status":"inProgress"}}""");
+        await admission.WaitAsync(TimeSpan.FromSeconds(5));
+        await clock.Pending(TurnSettle.SilentCheck);
+        for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Equal("turn-silent", Silent());
+    }
+
+    // A question opened on a turn already faulted clears the fault at the next check: the turn waits on a person.
+    [Fact]
+    public async Task A_question_opened_on_a_silent_turn_clears_its_fault()
+    {
+        await Silenced();
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal("turn-silent", Silent());
+        server.Say("""{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","isBlocking":true,"questions":[{"id":"size","header":"Size","question":"Which size?","isOther":false,"isSecret":false,"options":[{"label":"Small","description":"Compact"}]}]}}""");
+        for (var i = 0; i < 10 && Silent() is not null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Null(Silent());
     }
 
     // A long command streams nothing while it runs: an item started and not completed keeps the turn from silence; a clock jump adds at most SilentGap.
@@ -267,17 +309,17 @@ public sealed class CodexAppServerAdapterTests
         await Silenced();
         await Check(TimeSpan.FromHours(8));
         await Check(-TimeSpan.FromHours(1));
-        Assert.Null(await Silent());
+        Assert.Null(Silent());
         await Quiet(TurnSettle.SilentAfter - TurnSettle.SilentGap - TimeSpan.FromSeconds(1));
-        Assert.Null(await Silent());
+        Assert.Null(Silent());
         await Check(TimeSpan.FromSeconds(1));
-        Assert.Equal("turn-silent", await Silent());
+        Assert.Equal("turn-silent", Silent());
         server.Item("turn_1");
         Assert.Equal<string>(["fault:turn-silent", "turn-heard", "ingested"], (await Events(5))[^3..]);
         await Quiet(TurnSettle.SilentAfter * 2);
-        Assert.Null(await Silent());
+        Assert.Null(Silent());
         await server.Handled(() => server.ItemDone("turn_1")); // the client has read it before any check counts: silent within a few checks of the bound
-        for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && await Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
-        Assert.Equal("turn-silent", await Silent());
+        for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Equal("turn-silent", Silent());
     }
 }

@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Inbox.Contract;
@@ -15,8 +15,8 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
 // answered by AnswerAsync with the request's own response.
 // #8493: a turn whose turn/completed is lost would stay open for ever; one with no runtime activity faults turn-silent (TurnSettle), report-only.
-public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null,
-    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
+public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false,
+    string? approvalPolicy = null, Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
 {
     readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
     public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
@@ -71,6 +71,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     readonly List<RuntimeEvent> log = [];
     // While turn/start is in flight its notifications can be read before its answer: they are kept by turn id until the answer names it.
     readonly HashSet<string> earlyContent = [];
+    // Items started and not yet completed before the turn/start answer, by turn id: replayed into its Running.
+    readonly List<(string Turn, string Item)> earlyItems = [];
     readonly Dictionary<string, string> earlyEnd = [];
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
@@ -95,6 +97,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         var n = await negotiation.WaitAsync(ct);
         lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>(questions.Keys)) }; }
     }
+    // The turn as a keeper reports it to its host, with its turn-silent fault when raised. Codex has no urgent class: none are urgent.
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, t.Since, held.Count, 0, RuntimeEpoch, Fault: t.Silent ? TurnSettle.TurnSilent : null) : null; } } }
     // What an open question asks a person. Null once it is closed.
     public CodexQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
     // Bound to this thread and to the turn the request names; its identity includes both and the request id, so an id the server uses
@@ -286,7 +290,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
             (writing, op) = (held[0], held[0]);
-            held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear(); secretOnly.Clear();
+            held.RemoveAt(0); earlyContent.Clear(); earlyItems.Clear(); earlyEnd.Clear(); secretOnly.Clear();
             (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))], planModel is { } planned ? new("plan", new(planned)) : null), null);
         }
         string id;
@@ -309,6 +313,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             var seen = earlyContent.Contains(id);
             turn.Since = turn.Checked = Clock();
+            foreach (var (_, item) in earlyItems.Where(e => e.Turn == id)) { if (turn.Running.Count < capacity) { turn.Running.Add(item); } }
+            earlyItems.Clear();
             (current, writing, op.Now.Turn, op.Now.State) = (turn, null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
             CloseQuestions(id, others: true);
@@ -320,8 +326,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         if (endedEarly is not null) { End(id, endedEarly); } else { _ = SilentAsync(turn); }
     }
     // Under gate: runtime activity for our turn; it clears the turn's silence.
-    void Heard(Turn turn) { turn.Quiet = TimeSpan.Zero; if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn.Op, null); } }
-    // The silent bound (TurnSettle): logged as a fault event, report-only; nothing is ended or sent. A turn waiting on a person
+    void Heard(Turn turn) { (turn.Quiet, turn.Checked) = (TimeSpan.Zero, Clock()); if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn.Op, null); } }
+    // The silent bound (TurnSettle): logged as a fault event and carried in TurnReport; nothing is ended or sent. A turn waiting on a person
     // (its question open) or on an item still running is not silent.
     async Task SilentAsync(Turn turn)
     {
@@ -333,7 +339,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
                 if (current != turn || lost) { return; }
                 var now = Clock();
                 (turn.Quiet, turn.Checked) = (turn.Quiet + TurnSettle.Step(turn.Checked, now), now);
-                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { turn.Quiet = TimeSpan.Zero; }
+                // Waiting on a person or a running tool is not silence, and clears a fault raised before the wait began.
+                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { Heard(turn); }
                 if (!turn.Silent && TurnSettle.Silent(turn.Quiet, held.Count)) { turn.Silent = true; Emit("fault:" + TurnSettle.TurnSilent, turn.Op, null); }
             }
         }
@@ -433,7 +440,18 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             else if (method.StartsWith("item/", StringComparison.Ordinal)) { turnId = Text(p, "turnId"); }
             else { return; }
             if (turnId is null) { return; }
-            if (writing is not null) { if (status is not null) { earlyEnd[turnId] = status; } else { earlyContent.Add(turnId); } return; }
+            if (writing is not null)
+            {
+                if (status is not null) { earlyEnd[turnId] = status; return; }
+                earlyContent.Add(turnId);
+                // Its completion takes back its start, so a full buffer never leaves a finished item running.
+                if (Text(Prop(p, "item"), "id") is { } early)
+                {
+                    if (method == "item/completed") { earlyItems.Remove((turnId, early)); }
+                    else if (method == "item/started" && earlyItems.Count < capacity) { earlyItems.Add((turnId, early)); }
+                }
+                return;
+            }
             if (status is null)
             {
                 if (current is not { } t || t.Id != turnId) { return; }

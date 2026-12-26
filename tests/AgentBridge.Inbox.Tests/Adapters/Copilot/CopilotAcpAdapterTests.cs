@@ -898,6 +898,8 @@ public sealed class CopilotAcpAdapterTests
         var b = adapter.SendAsync(Urgent("b", OriginKind.Person), default);
         var held = adapter.SendAsync(Env("held"), default);
         Assert.True(await agent.Silent() && !sentA.IsCompleted && !b.IsCompleted);
+        // The turn's silence check (SilentCheck, armed at the prompt's write) waits as long, so the steer's bound is the latest such wait.
+        Assert.Equal(TurnSettle.SilentCheck, CopilotAcpAdapter.SteerAnswerWithin);
         (await clock.Pending(CopilotAcpAdapter.SteerAnswerWithin, latest: true)).SetResult();
         Assert.Equal((Outcome.Unknown, "outcome-unknown:steer-unanswered"), await sentA.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason) : default);
         await Steered("b");
@@ -1974,6 +1976,111 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
     }
 
+    // A malformed answer to our prompt proves nothing (the op reconciles) but leaves the turn to its idle, which still settles it (#8353).
+    [Fact]
+    public async Task A_malformed_answer_leaves_the_turn_to_its_idle_which_settles_it()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{first.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(4))[^1]);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        settle.SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(6));
+    }
+
+    // A tool call read while the prompt write completes is that turn's: it still pauses the silent bound once the write has.
+    [Fact]
+    public async Task A_tool_call_read_during_the_prompt_write_pauses_the_silent_bound()
+    {
+        Clocked();
+        await Ready();
+        agent.OnPrompt = () => agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Build","kind":"execute","status":"in_progress"}}}""");
+        await adapter.SendAsync(Env("first"), default);
+        await Prompted("first");
+        Assert.True(await agent.Silent());
+        await Quiet(TurnSettle.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(await Silent());
+    }
+
+    // A prompt fault and the turn's silence are kept apart: neither hides, replaces nor clears the other (Fable P2 on #8461).
+    [Fact]
+    public async Task A_stalled_prompt_and_a_silent_turn_are_both_reported()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("slow"), default);
+        await Prompted("slow");
+        (await clock.Pending(CopilotAcpAdapter.StallAfter)).SetResult();
+        Assert.Equal<string>(["negotiated", "turn-start", "fault:prompt-stalled"], await Events(3));
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal(("prompt-stalled", "turn-silent"), (adapter.Fault, await Silent()));
+        agent.Update("agent_message_chunk");
+        var seen = await Events(7);
+        Assert.Equal(["ingested", "recovered", "turn-heard"], seen[^4..].Order().Where(k => k != "fault:turn-silent"));
+        Assert.Equal((null, null), (adapter.Fault, await Silent()));
+    }
+
+    // A malformed answer with no idle after it proves nothing: the op reconciles, but no idle is made up for it (Q19 P1 on #8461). Its open
+    // question stays open and held work stays held, whatever the wait, until the runtime's own idle settles the turn.
+    [Fact]
+    public async Task A_malformed_answer_with_no_idle_after_it_ends_nothing_until_a_real_idle()
+    {
+        var prompt = await Silenced();
+        AskPermission("7");
+        var q = await Asked();
+        var held = adapter.SendAsync(Env("second"), default);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(5))[^1]);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
+        Assert.NotNull(adapter.Question(q));
+        Runtime("assistant.idle");
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        var closed = await agent.Next();
+        Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // A real idle read with no turn content yet (while the write completes, before the malformed answer, or after it but before it is
+    // handled) is kept, not dropped: once the answer is seen malformed it settles the turn, so held mail never waits for ever (#8461 HWVaw).
+    [Theory, InlineData("writing"), InlineData("before"), InlineData("after")]
+    public async Task A_real_idle_with_no_turn_content_settles_the_turn_once_its_answer_is_seen_malformed(string when)
+    {
+        Clocked();
+        await Ready();
+        if (when == "writing") { agent.OnPrompt = () => { Runtime("assistant.idle"); agent.Say("""{"jsonrpc":"2.0","method":"_ping"}"""); }; }
+        await adapter.SendAsync(Env("first"), default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        var held = adapter.SendAsync(Env("second"), default);
+        if (when == "before") { Runtime("assistant.idle"); }
+        agent.Say(malformed);
+        if (when == "after") { Runtime("assistant.idle"); }
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(5));
+    }
+
+    [Fact]
+    public async Task A_kept_idle_is_superseded_by_a_later_model_turn()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        Runtime("assistant.idle");
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        agent.Say(malformed);
+        Assert.Equal("unknown", (await Events(3))[^1]);
+        Assert.True(await agent.Silent());
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
+    }
+
     // #8288 row 1 (N1c): a loaded session's schedules are re-armed by keeper prompts, which go ahead of held mail and behind each other.
     [Fact]
     public async Task Keeper_prompts_go_ahead_of_held_mail_in_their_own_order()
@@ -2323,6 +2430,7 @@ public sealed class CopilotAcpAdapterTests
             lock (waits) { waits.Add((delay, done)); }
             return done.Task;
         }
+        public bool Armed(TimeSpan delay) { lock (waits) { return waits.Any(w => w.Delay == delay && !w.Done.Task.IsCompleted); } }
         public int Open { get { lock (waits) { return waits.Count(w => !w.Done.Task.IsCompleted); } } }
         // The nth open wait of that length, or the latest (a turn's silent check is armed first and shares SteerAnswerWithin's length).
         public async Task<TaskCompletionSource> Pending(TimeSpan delay, int nth = 0, bool latest = false)
@@ -2340,7 +2448,7 @@ public sealed class CopilotAcpAdapterTests
     }
     readonly Clock clock = new();
     DateTimeOffset now = DateTimeOffset.UnixEpoch;
-    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait);
+    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait) { Clock = () => now };
     // The CLI's own words for a managed policy it could not apply (1.0.126), never to be logged.
     void Fail(JsonElement prompt, int code = -32603) => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}},"error":{"code":{{{code}}},"message":"Execution failed: GenericFailure, Managed MCP policy could not be applied"}}""");
 
