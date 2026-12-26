@@ -215,6 +215,22 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal(3, sessions.Scans);
     }
 
+    // #8242 review: a paged read projects with no decision time and then with the page's observedAt; both inside the same
+    // decision interval share one scan instead of replacing each other's cache entry.
+    [Fact]
+    public void SessionsByState_shares_one_scan_between_a_pages_first_read_and_its_recheck()
+    {
+        var sessions = new CountingSessions([new FleetSession(Node, null, "idle", Started) { Decisions = DecisionFields(age: 55) }]);
+        var machine = new FleetMachine("m3", true, sessions, HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)));
+        int Idle(int at, int? observed) =>
+            FleetList.ProjectMachines([machine], Started.AddSeconds(at), observed is { } o ? Started.AddSeconds(o) : null).Single().SessionsByState!["idle"];
+        Assert.Equal([1, 1, 1, 1], new[] { Idle(90, null), Idle(91, 90), Idle(92, null), Idle(93, 90) });
+        Assert.Equal(1, sessions.Scans);
+        // A decision time before the last edge still counts the row unknown, from its own scan.
+        Assert.Equal(0, Idle(96, 94));
+        Assert.Equal(2, sessions.Scans);
+    }
+
     static FleetDecisionFields DecisionFields(string state = "idle", string quality = "known", int age = 0,
         string error = "null", bool support = true, string extra = "", string? stateQuality = null) =>
         FleetDecisionFields.Read(DecisionRow(state, quality, age, error, support, extra, stateQuality));

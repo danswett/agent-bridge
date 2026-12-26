@@ -175,7 +175,10 @@ public sealed partial class FleetList
         if (!machine.Online || !machine.HasRegistryRecord || machine.Truncated || machine.Order is not { } order
             || (order.At - now).Duration() > FleetRegistryReader.LiveWindow
             || (order.At - (decisionAt ?? now)).Duration() > FleetRegistryReader.LiveWindow) { return null; }
-        if (countsCache.TryGetValue(machine, out var cached) && cached.DecisionAt == decisionAt && cached.From <= now && now < cached.Until)
+        // A decision time inside the cached [From, Until) sees the same states as now, so it counts the same as none: a page's
+        // first read (none) and its recheck (observedAt) share one scan instead of evicting each other.
+        if (countsCache.TryGetValue(machine, out var cached) && cached.From <= now && now < cached.Until
+            && (cached.DecisionAt == decisionAt || (Within(cached, decisionAt) && Within(cached, cached.DecisionAt))))
         { return cached.Counts; }
         var counts = new Dictionary<string, int>(StringComparer.Ordinal)
         { ["working"] = 0, ["waiting"] = 0, ["idle"] = 0, ["ending"] = 0, ["errored"] = 0, ["unknown"] = 0 };
@@ -194,4 +197,6 @@ public sealed partial class FleetList
         countsCache.AddOrUpdate(machine, new(decisionAt, from, until, counts));
         return counts;
     }
+
+    static bool Within(CachedCounts cached, DateTimeOffset? at) => at is not { } t || (cached.From <= t && t < cached.Until);
 }
