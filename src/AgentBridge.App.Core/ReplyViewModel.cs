@@ -118,6 +118,13 @@ public sealed class ReplyViewModel : Observable
 
     void OnDelivery(Delivery d) { if (d.Key == Key) { Refresh(); } }
 
+    // #6850: the owner's choice for the next reply. Normal (off) asks the host to queue it for the
+    // session's next turn; urgent steers it in now. Fixed for that send and its resends, then off again.
+    bool urgent;
+    public bool Urgent { get => urgent; set => Set(ref urgent, value); }
+    // What the reply on the receipt line asked for, so its receipt can say how it went (v1-sessions.md, "mode").
+    bool sentUrgent;
+
     public void Detach()
     {
         deliveries.Changed -= OnDelivery;
@@ -314,7 +321,7 @@ public sealed class ReplyViewModel : Observable
         // each change of the session's status asks again what became of it (Deliveries.RecheckAsync).
         if (moved && queued is { } q && deliveries.Get(Key) is { State: DeliveryState.Done, Outcome: "queued" } e && e.Request == q.Request)
         {
-            _ = deliveries.RecheckAsync(Key, Ops.SessionReply, r => Request(r, q.Body, []));
+            _ = deliveries.RecheckAsync(Key, Ops.SessionReply, r => Request(r, q.Body, [], sentUrgent));
         }
     }
 
@@ -445,7 +452,8 @@ public sealed class ReplyViewModel : Observable
             files.Add(hidden);
             body = LongReply.Note(bytes.Length);
         }
-        var request = Request("00000000-0000-4000-8000-000000000000", body, files);
+        var asUrgent = urgent;
+        var request = Request("00000000-0000-4000-8000-000000000000", body, files, asUrgent);
         var problem = Replies.Check(request);
         if (problem is null && JsonSerializer.SerializeToUtf8Bytes(new { id = 1, op = Ops.SessionReply, data = request }, ProtocolJson.Options).Length > ProtocolJson.MaxMessageBytes)
         {
@@ -461,8 +469,10 @@ public sealed class ReplyViewModel : Observable
         longFile = hidden;
         foreach (var f in files) { f.Offered = true; }
         var sentText = text;
-        var entry = deliveries.Submit(Key, Ops.SessionReply, r => Request(r, body, files), _ => false, payload: files, before: (call, progress) => UploadAsync(call, files, progress), replayAfterRestart: false);
+        sentUrgent = asUrgent;
+        var entry = deliveries.Submit(Key, Ops.SessionReply, r => Request(r, body, files, asUrgent), _ => false, payload: files, before: (call, progress) => UploadAsync(call, files, progress), replayAfterRestart: false);
         sent = (entry.Request, sentText, body, files);
+        Urgent = false;
         Turns.Sent();
         keepRoom = true;
         // Sent inside the last one's check: Send shows this one's ring, not that check.
@@ -482,16 +492,33 @@ public sealed class ReplyViewModel : Observable
             keepRoom = true;
             Raise(nameof(ShowStatus));
         }
-        deliveries.Resend(Key, Ops.SessionReply, r => Request(r, sentText, files), (call, progress) => UploadAsync(call, files, progress));
+        var asUrgent = sentUrgent;
+        deliveries.Resend(Key, Ops.SessionReply, r => Request(r, sentText, files, asUrgent), (call, progress) => UploadAsync(call, files, progress));
     }
 
-    ReplyRequest Request(string request, string body, IReadOnlyList<ReplyAttachment> files) => new()
+    ReplyRequest Request(string request, string body, IReadOnlyList<ReplyAttachment> files, bool asUrgent) => new()
     {
         Id = sessionId,
         Request = request,
         Text = QuestionViewModel.WellFormed(body),
         Attachments = files.Count > 0 ? [.. files.Select(f => new AttachmentRef { Id = f.Id })] : null,
+        Mode = asUrgent ? ReplyMode.Steer : ReplyMode.Queue,
     };
+
+    // How a delivered reply went (#6850): said when it went urgent, and never silent when a normal
+    // reply went urgent because the machine can't queue (a result without "mode" is from an older host: steer).
+    // An agent that queued it (result stage "queued") says so first, unless the result says it steered;
+    // a progress frame's "up next" is not the result's stage.
+    string UrgentNote(Delivery e)
+    {
+        var mode = e.Result is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("mode", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
+        if (mode != "steer" && e.Result is { ValueKind: JsonValueKind.Object } q && q.TryGetProperty("stage", out var s) && s.ValueKind == JsonValueKind.String && s.GetString() == "queued")
+        {
+            return "Queued for after the current turn";
+        }
+        var steered = mode != "queue";
+        return !steered ? "" : sentUrgent ? "Sent as urgent" : "Sent as urgent: this machine can't queue it";
+    }
 
     // Each file from wherever the host has got to with it, so one already there costs one
     // small request, and a resend after the host restarted sends it again.
@@ -657,7 +684,11 @@ public sealed class ReplyViewModel : Observable
                 return Said("failed", $"Couldn't send it: {e.Reason ?? "the machine said no"}.", Tone.Bad);
         }
         var outcome = e.Outcome is { } o && OutcomeText.ContainsKey(o) ? o : "unconfirmed";
-        if (outcome == "delivered") { return new("delivered", "", null, Tone.None, ReceiptMark.Check, "Reply delivered"); }
+        if (outcome == "delivered")
+        {
+            var note = UrgentNote(e);
+            return new("delivered", note, null, Tone.None, ReceiptMark.Check, note.Length == 0 ? "Reply delivered" : $"Reply delivered: {note}");
+        }
         var t = OutcomeText[outcome];
         if (outcome == "refused" && e.Reason is { } r) { t = $"The machine refused this reply: {r}."; }
         if (outcome == "unconfirmed" && e.Reason is { } u) { t += $" ({u})"; }
