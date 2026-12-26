@@ -175,11 +175,11 @@ struct SessionActions: View {
     @ViewBuilder private func replyBox(_ result: JSONValue, attempt: MutationAttempt) -> some View {
         if let cleared = BridgeReplyBox.cleared(result) {
             Text("Deleted from the input box:").font(.subheadline)
-            ApprovalMessage(cleared.text).font(.body.monospaced())
+            ApprovalMessage(cleared.text, marks: cleared.marks).font(.body.monospaced())
         }
         if let box = BridgeReplyBox.input(result), keptBox != attempt.operation.requestID {
             Text("Not sent. The input box holds:").font(.subheadline)
-            ApprovalMessage(box.text).font(.body.monospaced())
+            ApprovalMessage(box.text, marks: box.marks).font(.body.monospaced())
             if box.truncated {
                 Text("Only the start of the box is shown, so it can be cleared only at \(host.name).").font(.caption)
             }
@@ -291,6 +291,7 @@ struct SessionActions: View {
     /// Signed on the sheet's own button, only for the box the sheet showed, still the latest refusal, on the connection it was shown on.
     private func clearAndSend(_ shown: BridgeReplyBox, reply: String, request: UUID?) {
         do {
+            guard host.isLive else { throw BridgeOperationError("Not sent: this machine is unavailable.") }
             guard !busy, !deliveryBlocked, host.readOnlyReason == nil, session != nil, let attempt, attempt.operation.requestID == request,
                   let result = attempt.result, BridgeReplyBox.input(result) == shown, let peer = host.peerKey
             else { throw BridgeOperationError("The input box changed. Review it again.") }

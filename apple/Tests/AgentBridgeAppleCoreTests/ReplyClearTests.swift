@@ -110,3 +110,23 @@ private func clearAndSend(_ box: BridgeReplyBox, capabilities: Set<String> = cap
         try BridgeSessionOperations.reply(sessionID: "s1", text: "go on", hasQuestion: false, capabilities: caps, requestID: UUID(), clear: command)
     }
 }
+
+@Test func aClearIsRetriedOnlyInsideItsSignature() throws {
+    let operation = try clearAndSend(#require(BridgeReplyBox.input(refused())))
+    let body = try JSONDecoder().decode(JSONValue.self, from: #require(BridgeBase64URL.decode(#require(operation.data["clear"]?["body"]?.string))))
+    let signed = try #require(body["expiresAt"]?.number) - #require(body["issuedAt"]?.number)
+    let limit = BridgeMutationRetry.limit(op: operation.op, data: operation.data)
+    #expect(limit < .seconds(signed) && limit <= .seconds(4 * 60))
+    #expect(BridgeMutationRetry.limit(op: "session.reply", data: ["text": .string("go on")]) == .seconds(9 * 60))
+    #expect(BridgeMutationRetry.limit(op: "launch.trust.answer", data: [:]) == .seconds(4 * 60))
+    #expect(BridgeMutationRetry.limit(op: "session.reply", data: ["transfer": .string("t")]) == .seconds(20 * 60))
+}
+
+@Test func aRefusedRetryOfAClearStaysUncertain() throws {
+    let operation = try clearAndSend(#require(BridgeReplyBox.input(refused())))
+    let refusal: JSONValue = .object(["outcome": .string("refused")])
+    #expect(!BridgeMutationRetry.settles(op: operation.op, data: operation.data, result: refusal, isRetry: true))
+    #expect(BridgeMutationRetry.settles(op: operation.op, data: operation.data, result: refusal, isRetry: false))
+    #expect(BridgeMutationRetry.settles(op: operation.op, data: operation.data, result: .object(["outcome": .string("delivered")]), isRetry: true))
+    #expect(BridgeMutationRetry.settles(op: "session.reply", data: ["text": .string("go on")], result: refusal, isRetry: true))
+}

@@ -42,3 +42,19 @@ public struct BridgeReplyBox: Sendable, Equatable {
                                                  requestID: requestID, clear: clear)
     }
 }
+
+/// How long a mutation may be retried, and whether a retried receipt settles it (#865).
+public enum BridgeMutationRetry {
+    /// A signed command (a clear, a trust answer) is retried only well inside its five-minute signature, so a replay is
+    /// never the host refusing an expired signature; a transfer gets its long upload window, everything else nine minutes.
+    public static func limit(op: String, data: [String: JSONValue]) -> Duration {
+        if data["clear"] != nil || op == "launch.trust.answer" { return .seconds(4 * 60) }
+        return data["transfer"] == nil ? .seconds(9 * 60) : .seconds(20 * 60)
+    }
+
+    /// A retried clear the host refuses may be refusing its own replay of a send that already happened, so the attempt
+    /// stays uncertain and the repeat warning stays, rather than reading as a clean refusal.
+    public static func settles(op: String, data: [String: JSONValue], result: JSONValue, isRetry: Bool) -> Bool {
+        !(isRetry && op == "session.reply" && data["clear"] != nil && result["outcome"]?.string == "refused")
+    }
+}

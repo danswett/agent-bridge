@@ -18,7 +18,7 @@ struct ClearAndSendSheet: View {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     Text("\(title) on \(machine)").foregroundStyle(.secondary)
                     Text("This deletes what the input box holds:").font(.headline)
-                    ApprovalMessage(box.text).font(.body.monospaced())
+                    ApprovalMessage(box.text, marks: box.marks).font(.body.monospaced())
                     Text("Then it sends:").font(.headline)
                     Text(reply).textSelection(.enabled)
                     Button("Delete It and Send", role: .destructive) {
@@ -28,14 +28,18 @@ struct ClearAndSendSheet: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!ready)
                     .task {
-                        try? await Task.sleep(for: .seconds(1))
+                        do {
+                            try await Task.sleep(for: .seconds(1))
+                        } catch {
+                            return
+                        }
                         ready = true
                     }
                 }
                 .padding()
             }
             .navigationTitle("Clear the input box?")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.keyboardShortcut(.defaultAction) } }
         }
         #if os(macOS)
         .frame(minWidth: 480, idealWidth: 600, minHeight: 420, idealHeight: 600)
