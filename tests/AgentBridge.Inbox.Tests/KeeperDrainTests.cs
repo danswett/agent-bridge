@@ -326,6 +326,24 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(S.Processed)));
     }
 
+    // Q16's read of #10271: a turn already settled idle is final; closing the turn never reopens it.
+    [Fact]
+    public void A_turn_closed_by_the_host_never_reopens_an_idle_settled_receipt()
+    {
+        using var store = Store();
+        var session = Guid.NewGuid().ToString("D");
+        var op = Admit(store, E(session));
+        var o = store.Outcome(op)!.Value;
+        Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(S.RuntimeIngested)));
+        o = store.Outcome(op)!.Value;
+        Assert.Null(store.Transition(op, o.Revision, o.Receipt with { Reason = Receipt.IdleSettled }));
+        var settled = store.Outcome(op)!.Value;
+        Assert.True(settled.Receipt.IsTerminal);
+
+        Assert.Equal(0, store.CloseTurnByHost(session, now));
+        Assert.Equal(settled, store.Outcome(op)!.Value);
+    }
+
     // #8864: a person's update waiting out a turn suspends each keeper already between turns (holding its claims, so no new turn starts
     // there) and names the rest busy; given back, a held keeper is registered again at its own nonce and its queued operation may be claimed.
     [Fact]
