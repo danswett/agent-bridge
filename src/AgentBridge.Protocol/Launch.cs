@@ -41,6 +41,11 @@ public static partial class LaunchProtocol
 
     // The launchers a host can start. Agency starts Copilot sessions, with an Agency profile.
     public static readonly IReadOnlyList<string> Agents = ["agency", "copilot", "claude", "codex"];
+    // The lifecycle classes the approved policy names (#4972, #8951). A launch that claims none is manual.
+    public const string ManualLifecycle = "manual";
+    public static readonly IReadOnlyList<string> LifecycleClasses = ["persistent", "reviewer-once", "builder-assignment", ManualLifecycle];
+    // Phase 1 ruling (#4972): a missing or unknown claim is recorded manual, so protected; it never refuses the launch.
+    public static string RecordedLifecycle(string? claim) => claim is not null && LifecycleClasses.Contains(claim, StringComparer.Ordinal) ? claim : ManualLifecycle;
 
     // Null when the request can be acted on; otherwise why not, for a refused outcome. Whether
     // the values name something this machine offers is the host's (launch.options).
@@ -73,6 +78,7 @@ public static partial class LaunchProtocol
         if (launch.AgentScope is not null && launch.AgentScope != AgentProtocol.ScopeReadReplyLaunch)
         { return $"'{Cut(launch.AgentScope)}' is not an agent scope a launch can ask for; the only one is \"{AgentProtocol.ScopeReadReplyLaunch}\""; }
         if (launch.AgentScope is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "an agent scope is for a new session"; }
+        if (launch.Lifecycle is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "a lifecycle class is for a new session; a resume keeps the recorded one"; }
         if (launch.SessionRole is not null)
         {
             if (launch.SessionRole != SessionRoles.OneShot) { return "unknown sessionRole; a launch may say only one-shot (a coordinator is given coordinatorRole)"; }
@@ -248,6 +254,10 @@ public sealed record LaunchRequest
     // The exact full session id a fleet launch replaces (roster replaces); in process only, like SeatRole.
     [JsonIgnore]
     public string? Replaces { get; init; }
+    // The lifecycle class a fleet launch claims (#8951; Product-approved policy, Phase 1); in process only, like SeatRole. A launch
+    // that claims none is recorded manual.
+    [JsonIgnore]
+    public string? Lifecycle { get; init; }
 }
 
 // session.launch's assignment (#9062): ids only, checked by LaunchProtocol.Check.

@@ -24,7 +24,9 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null,
     // The exact full session id this launch replaces, recorded on the roster; never a name, and never with resume. Omitted when null.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null,
+    // The lifecycle class the launcher claims (#8951); never with resume, which keeps the recorded one. Omitted when null.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Lifecycle = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -114,7 +116,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         // A resume reopens a stored session as it was, so any member it cannot carry refuses the resume itself.
         if (input.Resume is { } resume && (resume.Length is 0 or > 128 || resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
             || input.Grant != Guid.Empty || !string.IsNullOrEmpty(input.Workspace) || input.Isolated || input.Headless is not null
-            || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null))
+            || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null || input.Lifecycle is not null))
         { return "resume"; }
         if (!LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal)) { return "agent"; }
         if (input.Permissions is not (null or "ask" or "allowAll")) { return "permissions"; }
@@ -128,7 +130,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         // true asks for headless (unset: the host decides, headless by default for this route); false is typed (--typed). An effort or
         // context goes with either (#8288 headless parity: the keeper's runtime applies them).
         if (input.Headless == true && (input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated)) { return "headless"; }
-        if (LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
+        if (LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole, Lifecycle = input.Lifecycle }) is not null)
         { return "claim"; }
         return LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
             EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null ? "endWhenIdle" : null;
@@ -171,7 +173,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
                 DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
                 FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
-                Headless = input.Headless, Replaces = input.Replaces } };
+                Headless = input.Headless, Replaces = input.Replaces, Lifecycle = input.Lifecycle } };
         }
         var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }
@@ -196,7 +198,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
             Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
             EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline,
-            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Replaces = input.Replaces } };
+            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Replaces = input.Replaces, Lifecycle = input.Lifecycle } };
     }
     // Unknown or the same live process keeps the slot; an unconfirmed start was never tracked, so it never frees one.
     void ReleaseEndedWorkers()
