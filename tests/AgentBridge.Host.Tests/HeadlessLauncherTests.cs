@@ -746,6 +746,27 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // #10078 review (P1): a resume cancelled at its spawn (the lower Spawn turns the cancellation into false) is not given up: it throws,
+    // the row stays suspended and its spawn settings stay, so the next start can resume it.
+    [Fact]
+    public async Task A_resume_cancelled_at_its_spawn_stays_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<(string, string)>();
+        using var cts = new CancellationTokenSource();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { cts.Cancel(); throw new OperationCanceledException(cts.Token); }, alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, why) => failed.Add((s, why));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => headless.ResumeAsync(Start(key), session, cts.Token));
+        Assert.Empty(failed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
     // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]

@@ -1432,7 +1432,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal)
             {
                 return heldRefusal.Reason == HeadlessUnavailableReason
-                    ? await ReopenAsync(Guid.TryParseExact(ownedId, "D", out var owned) ? owned.ToString("D") : ownedId, key, heldRefusal, peer, fleet, worker, prepare, dispatch, ct)
+                    ? await ReopenAsync(Guid.TryParseExact(ownedId, "D", out var owned) ? owned.ToString("D") : ownedId, key, heldRefusal,
+                        !string.IsNullOrEmpty(request.Prompt) || request.Attachments is { Count: > 0 }, peer, fleet, worker, prepare, dispatch, ct)
                     : heldRefusal;
             }
             // #9537: a resume resolves only the session it names, not the whole resume list, whose folder checks (git, per worktree)
@@ -1919,13 +1920,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // #10078 review: held to what a headless launch is (HeadlessAsync): its dispatch checks and slot proof, all checked again after every
     // await and at the keeper's spawn (StillFresh); its account checked before its ended launch is given up; an audited one's intent
     // written first and its terminal row once the session registers under the new keeper, its launch record (with the roles kept) bound to it.
-    async Task<LaunchResult> ReopenAsync(string id, Guid key, LaunchResult refused, string peer, bool fleet, bool worker,
+    async Task<LaunchResult> ReopenAsync(string id, Guid key, LaunchResult refused, bool input, string peer, bool fleet, bool worker,
         Func<Guid, Action<string>?>? prepare, Func<string?>? dispatch, CancellationToken ct)
     {
         slotProofs.TryRemove(key, out var proof);
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return refused; }
         var (kept, why) = headless.Reopenable(id);
         if (kept is null) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({why})"); return refused; }
+        // #10078 review: a reopen resumes with no input, so a prompt or attachment is refused rather than dropped.
+        if (input) { return Refused("a headless reopen carries no prompt or attachments; send them once it has started"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         var agent = agentPrincipal is not null || worker;
         string? Unsettled() => dispatch?.Invoke() ?? (Approved(kept.Directory, ct) is not { } workspace ? "workspace"

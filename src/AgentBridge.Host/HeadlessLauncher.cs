@@ -625,6 +625,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             pending.TryRemove(new(start.Key, waiting));
             // #10078 review: held (in the store's resume, or at the spawn): nothing was started and the row stays suspended, not given up.
             if ((held ?? waiting.Held) is { } holder) { return holder; }
+            // #10078 review (P1): a cancelled spawn (Spawn swallows the OCE as false) is not a failure: the row stays suspended.
+            ct.ThrowIfCancellationRequested();
             return Failed("its keeper could not be started", nonce);
         }
         var until = clock() + ResumeWait;
