@@ -71,9 +71,11 @@ internal sealed partial class DeliveryLaneScheduler
 
     internal DateTimeOffset? WakeAt(string session)
     {
-        DateTimeOffset? probe;
+        DateTimeOffset? probe, refused = null;
         lock (sync) { probe = ProbeWake(session) ?? (Refiling(session) ? refile[session] : null); }
-        return new[] { Mailbox?.WakeAt(session), probe }.Min();
+        // #9085 S3c: a refused target is not pending work, but its refusal may be a transient unreadable check; look again.
+        if (Mailbox?.Owed(session) is not null && TargetRefusal?.Invoke(session) is not null) { refused = time.GetUtcNow() + TimeSpan.FromMinutes(1); }
+        return new[] { Mailbox?.WakeAt(session), probe, refused }.Min();
     }
 
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
