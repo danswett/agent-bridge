@@ -178,7 +178,8 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.Equal(new InboxReply(Refused: "ancestry-ambiguous"), await Call("inbox.unread", new { }, both));
         Assert.Equal(new InboxReply(Refused: "ancestry-unreadable"), await Call("inbox.unread", new { }, ProcessAncestry.Unknown));
         Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.unread", new { }, new([new(900, started, "pwsh.exe")], true)));
-        Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.read", new { }, inCanon));
+        // A read never binds by ancestry alone: id-less, it is #6669's resolve, which needs every step's user and level.
+        Assert.Equal(new InboxReply(Refused: "ancestry-unreadable"), await Call("inbox.read", new { }, inCanon));
         Assert.Equal(["mailboxed"], States());
     }
 

@@ -25,6 +25,7 @@ static class MergeStepCommand
               One arm-check refuses only as stale (FRESHNESS_RULE=on) is closed and reopened so CI retests it on
               today's main, with one comment saying why, when FRESHNESS_REFRESH=on (else the log says it would):
               never a draft, a stack base or one whose CI is running; at most FRESHNESS_REFRESH_MAX (default 2) a run.
+              One arm-check refuses otherwise is told why in one comment a head (edited if the reasons change).
         """;
     internal const string Merge = "mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { pullRequest { mergeCommit { oid } } } }";
     const string Disable = "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
@@ -87,6 +88,15 @@ static class MergeStepCommand
     internal const string StackBase = "query($owner: String!, $name: String!, $head: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, baseRefName: $head, first: 1) { totalCount } } }";
 
     static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
+
+    // #10089 slice 2: what a candidate arm-check refused is told, its reasons quoted in a fence no reason can close (so
+    // nothing in one renders or mentions anyone), with the head marker that keeps it to one comment a head.
+    internal static string Told(string head, string said) =>
+        $"The merge step did not merge this pull request at {head}: arm-check refused it.\n\n```text\n"
+        + string.Join('\n', said.Split('\n').Where(l => l.StartsWith("arm: no reason=", StringComparison.Ordinal)).Select(l => l["arm: no reason=".Length..].Replace('`', '\'')))
+        + $"\n```\n\nNothing more is posted for this head; this comment is edited if the reasons change. {RefusalMarker(head)}";
+
+    internal static string RefusalMarker(string head) => $"<!-- merge-step-refusal head={head} -->";
 
     // What one snapshot says: the pull request's id, whether it is armed, GitHub's merge state, arm-check's exit code and
     // lines, its head, and main's commit and checkpoint generation as that snapshot read them.
@@ -240,9 +250,12 @@ static class MergeStepCommand
             File.AppendAllText(outputs, $"merged={merged.ToJsonString()}\n" + string.Concat((merged.Count == 1 ? merged[0]!.AsObject() : []).Select(fact => $"{fact.Key}={fact.Value}\n")));
         return failed;
 
+        // The snapshot's unresolved review threads; 0 when it doesn't carry them.
+        static int Unresolved(JsonNode? pull) => pull?["reviewThreads"]?["nodes"] is JsonArray nodes ? nodes.Count(t => t?["isResolved"]?.GetValue<bool>() == false) : 0;
+
         // One pull request: its snapshot and main's arm-check on it (Judge), then the act and the D6 refresh.
         bool One(string pr) => Judge(gh, repository, dir, pr, output, variable) is { } j
-            && Act(pr, j.Id, j.Armed, j.State, j.Rc, j.Said, j.Oid, j.Main, j.Generation) && Refresh(pr, j.Pull!, j.Said);
+            && Act(pr, j.Id, j.Armed, j.State, j.Rc, j.Said, j.Oid, j.Main, j.Generation, j.Pull) && Refresh(pr, j.Pull!, j.Said);
 
         // Only on arm-check's stale-only line. Failing to close is a failed run; closed and not reopened is an error naming it.
         static Match StaleOnly(string said) => Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
@@ -308,6 +321,40 @@ static class MergeStepCommand
 
         static string Marker(string head) => $"<!-- merge-step-refresh head={head} -->";
 
+        // #10089 slice 2: one comment a head saying why arm-check refused it. A bot's comment with this head's marker is left
+        // alone when it says the same and edited when the reasons changed; unreadable comments post nothing (no duplicate).
+        // Only a bot posts as one, so a forged marker could only keep a refusal untold. Never a failed run: it merges nothing.
+        void Tell(string pr, string head, string said)
+        {
+            var body = Told(head, said);
+            var marks = Gh("api", "--paginate", $"repos/{repository}/issues/{pr}/comments?per_page=100", "--jq",
+                $".[] | select(.user.type == \"Bot\" and (.body | contains(\"{RefusalMarker(head)}\"))) | {{id, body}}");
+            List<(long Id, string Body)> earlier = [];
+            try
+            {
+                if (marks.Exit != 0) throw new JsonException();
+                foreach (var line in marks.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    var node = JsonNode.Parse(line);
+                    earlier.Add((node!["id"]!.GetValue<long>(), node["body"]!.GetValue<string>()));
+                }
+            }
+            catch (Exception e) when (e is JsonException or InvalidOperationException or NullReferenceException or FormatException)
+            {
+                output.WriteLine($"::warning::#{pr} not told why it was not merged at {head}: its earlier comments could not be read");
+                return;
+            }
+            if (earlier.Any(c => c.Body == body))
+            {
+                output.WriteLine($"#{pr} was already told why it was not merged at {head}");
+                return;
+            }
+            var told = earlier.Count == 0 ? Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", "body=" + body)
+                : Gh("api", "-X", "PATCH", $"repos/{repository}/issues/comments/{earlier[0].Id}", "-f", "body=" + body);
+            output.WriteLine(told.Exit != 0 ? $"::warning::#{pr} not told why it was not merged at {head}: the comment could not be posted"
+                : $"#{pr} told why it was not merged at {head}{(earlier.Count == 0 ? "" : " (its comment edited)")}");
+        }
+
         // Review, Dec 19 (thread on e6ff20ca): a reopen that starts no CI run leaves the old suites stale, so every run would
         // close and reopen it again. D6 is once a head a freshness window: a bot's marker for this head younger than the bound
         // is no refresh. Only a bot (an App) posts as one, and a forged marker could only prevent a refresh.
@@ -355,7 +402,7 @@ static class MergeStepCommand
         // Barrier slice 4 (Engineering, Dec 14): this step merges and GitHub's auto-merge never does, since it would merge on a
         // success main has since left. Residuals as auto-arm.yml states them: a merge outside this step between the read of
         // main and GitHub's merge, and main's CI evidence changing before a sweep records the new generation.
-        bool Act(string pr, string id, bool armed, string state, int rc, string said, string oid, string main, string generation)
+        bool Act(string pr, string id, bool armed, string state, int rc, string said, string oid, string main, string generation, JsonNode? pull = null)
         {
             var head = Regex.Match(said, @"^arm: yes head=([0-9a-f]{40})$", RegexOptions.Multiline).Groups[1].Value;
             if (armed)
@@ -363,12 +410,18 @@ static class MergeStepCommand
                 if (Gh("api", "graphql", "-f", "id=" + id, "-f", "query=" + Disable).Exit != 0) return false;
                 output.WriteLine($"#{pr} disarmed at {oid}: the merge step merges, not GitHub's auto-merge");
             }
-            if (rc != 0 || head.Length == 0) return true;
+            if (rc != 0 || head.Length == 0)
+            {
+                if (rc == 1 && !StaleOnly(said).Success && Regex.IsMatch(oid, @"\A[0-9a-f]{40}\z")) Tell(pr, oid, said);
+                return true;
+            }
             if (state is not ("CLEAN" or "UNSTABLE"))
             {
                 // UNKNOWN is GitHub still computing. Any other state waits on a person, and nothing arms to merge it later.
-                output.WriteLine(state == "DIRTY" ? $"::warning::#{pr} not merged at {head}: it conflicts with main (DIRTY)" : $"#{pr} waiting at {head}: {state}");
-                if (state != "UNKNOWN") Unmerged(pr, head, $"GitHub's merge state is {state}");
+                // BLOCKED with unresolved review threads names them: the ruleset requires every thread resolved.
+                var why = state == "BLOCKED" && Unresolved(pull) is > 0 and var n ? $"{state}: {n} unresolved review thread{(n == 1 ? "" : "s")}" : state;
+                output.WriteLine(state == "DIRTY" ? $"::warning::#{pr} not merged at {head}: it conflicts with main (DIRTY)" : $"#{pr} waiting at {head}: {why}");
+                if (state != "UNKNOWN") Unmerged(pr, head, $"GitHub's merge state is {why}");
                 return true;
             }
             if (!Regex.IsMatch(main, @"\A[0-9a-f]{40}\z") || !Regex.IsMatch(generation, @"\A[0-9a-f]{64}\z"))
