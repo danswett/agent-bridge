@@ -51,6 +51,7 @@ internal sealed class LaneNoticeSink : IDisposable
         DeliveryNoticeCause.Overflow => $"dropped id={id:D} reason=overflow",
         DeliveryNoticeCause.Expired => $"dropped id={id:D} reason=ttl",
         DeliveryNoticeCause.Superseded => $"dropped id={id:D} reason=superseded",
+        DeliveryNoticeCause.Discarded => $"dropped id={id:D} reason=discarded by the person",
         DeliveryNoticeCause.RevokedAuthority => $"dropped id={id:D} reason=revoked authority",
         DeliveryNoticeCause.Unconfirmed => $"unconfirmed id={id:D}: may have been delivered; not retried",
         DeliveryNoticeCause.RecoveryPending => $"cut off id={id:D}: recovery pending",
