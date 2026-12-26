@@ -151,7 +151,7 @@ namespace AgentBridge.App.Core
         readonly Lock rosterLock = new();
         bool fleetShown;
 
-        // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery ticks.
+        // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery sweeps.
         public bool FleetShown
         {
             get => fleetShown;
@@ -160,7 +160,7 @@ namespace AgentBridge.App.Core
 
         // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
         public bool FleetNarrow { get; set; }
-        internal const int RosterEvery = 15;
+        internal const int RosterEvery = 3;
         internal const int MaxRosterPages = 64;
 
         // The page's only source (owner rule, Dec 15): fleet.list from this machine's host, every page of one snapshot.

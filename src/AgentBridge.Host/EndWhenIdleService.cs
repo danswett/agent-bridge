@@ -31,6 +31,9 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     public static readonly TimeSpan Grace = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan ReviewerGrace = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan Poll = TimeSpan.FromSeconds(5);
+    // #7705 (B9): with no grace running the loop waits for a session change; Bound catches what raises none (the switch, a launch
+    // binding its process, a discovery hold clearing). Poll stays the floor between passes, so a change is seen no later than before.
+    public static readonly TimeSpan Bound = TimeSpan.FromMinutes(1);
 
     sealed class Watch
     {
@@ -50,14 +53,23 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     // Chief S54 (Dec 16): an end that never runs is said once per off spell, so a session left running is never a silent mystery.
     bool offSaid;
 
+    // #7705: what the last pass left to wake for: the nearest grace still running, or an end it just tried (read again after Poll).
+    TimeSpan? due;
+    bool tried;
+
     public async Task RunAsync(CancellationToken ct)
     {
+        using var wake = new ChangeWake(source, time, Poll, Bound);
         while (!ct.IsCancellationRequested)
         {
+            wake.Begin();
+            var started = time.GetTimestamp();
+            (due, tried) = (null, false);
             try { await PassAsync(); }
-            catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); }
-            try { await Task.Delay(Poll, time, ct); }
-            catch (OperationCanceledException) { return; }
+            catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); tried = true; }
+            // A grace is counted from the pass's start: a slow pass (a veto reading git, say) must not push its end later.
+            var left = due is { } d ? d - time.GetElapsedTime(started) : (TimeSpan?)null;
+            if (!await wake.WaitAsync(tried ? TimeSpan.Zero : left < TimeSpan.Zero ? TimeSpan.Zero : left, ct)) { return; }
         }
     }
 
@@ -93,10 +105,12 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
             if (moved || !Quiet(session)) { watch.QuietFrom = null; watch.Asked = false; }
             if (!Quiet(session) || !watch.Worked || watch.Asked) { continue; }
             watch.QuietFrom ??= now;
-            if (time.GetElapsedTime(watch.QuietFrom.Value, now) < HeldFor(session, grace)) { continue; }
+            var left = HeldFor(session, grace) - time.GetElapsedTime(watch.QuietFrom.Value, now);
+            if (left > TimeSpan.Zero) { due = due is { } d && d < left ? d : left; continue; }
             watch.Asked = true;
             if (veto(session) is { } kept) { log($"end when idle: {Short(session.Id)} kept ({kept})"); continue; }
             await EndAsync(session.Id, watch, Errored(session));
+            tried = true;
         }
         foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
     }

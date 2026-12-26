@@ -384,10 +384,16 @@ public partial class App : Application
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
         main.TrayTipChanged += tip => tray?.SetTip(tip);
-        // Due-time, not a fixed tick (#7700): every second while the window is on screen; off
-        // screen only when a toast is due, and not at all while none is.
+        // Due-time, not a fixed tick (#7700): on screen when the next job is due (main.NextDue), and each
+        // second while a start-up notice waits for the screen; off screen only when a toast is due.
         var tick = timer = new DispatcherTimer();
-        var due = new DueTimerPolicy(TimeProvider.System, () => main.NextDue, () => tick.IsEnabled,
+        var second = TimeSpan.FromSeconds(1);
+        TimeSpan? NextDue()
+        {
+            var next = main.NextDue;
+            return main.OnScreen && window.RecoveryWaiting && (next is null || next > second) ? second : next;
+        }
+        var due = new DueTimerPolicy(TimeProvider.System, NextDue, () => tick.IsEnabled,
             wait => { tick.Interval = wait; tick.Start(); }, tick.Stop);
         void Arm() => due.Arm(force: true);
         tick.Tick += UiCallbacks.TimerTicks((_, _) =>
@@ -403,11 +409,12 @@ public partial class App : Application
         });
         // Moved earlier only: off screen every session update says NextDue may have changed (Q24, #9888).
         main.DueChanged += () => due.Arm(force: false);
+        window.RecoveryWaits += () => due.Arm(force: false);
         // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
         dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
         // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
         tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
-        // Shown or hidden, the wait changes from a second to a toast's due time or back: armed afresh.
+        // Shown or hidden, the wait changes between the next job's due time and a toast's: armed afresh.
         window.OnScreenChanged += shown => { try { main.OnScreen = shown; } finally { Arm(); } };
         main.OnScreen = window.IsOpen;
         Arm();
