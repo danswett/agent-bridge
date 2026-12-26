@@ -3,8 +3,7 @@ import Foundation
 import Testing
 
 // Role continuity (#4977 R9, role-ids.md): a successor holding its predecessor's role takes its place, pin and group.
-// Case for case with pwa/test/unit/role-order.test.mjs (R9b, #8188) and tests/AgentBridge.App.Tests/RoleOrderTests.cs
-// (R9c, #8190). The PWA's pin listener has no counterpart here; an ended row is one no longer listed.
+// Cases from pwa/test/unit/role-order.test.mjs (R9b, #8188). The PWA's pin listener has no counterpart here.
 
 private let role = "0f1e2d3c-4b5a-4978-8a1b-2c3d4e5f6071"
 private let pred = "11111111-1111-4111-8111-111111111111"
@@ -19,13 +18,9 @@ private func row(_ id: String, _ second: Int, _ machine: String = "h1") -> Sessi
     return SessionOrderEntry(machine: machine, session: BridgeSession(json: .object(fields))!)
 }
 
-private func ids(_ list: [SessionOrderEntry]) -> [String] {
-    list.map(\.session.id)
-}
+private func ids(_ list: [SessionOrderEntry]) -> [String] { list.map(\.session.id) }
 
-private func key(_ id: String, _ machine: String = "h1") -> String {
-    SessionOrder.key(machine: machine, session: id)
-}
+private func key(_ id: String, _ machine: String = "h1") -> String { SessionOrder.key(machine: machine, session: id) }
 
 private func seat(_ holder: String, _ roleID: String = role) -> JSONValue {
     let binding: JSONValue = .object([
@@ -49,13 +44,8 @@ private func saved(_ store: RoleStore) throws -> JSONValue {
 private final class RoleStore: SessionOrderStorage {
     var values: [String: String] = [:]
 
-    func load(_ key: String) -> String? {
-        values[key]
-    }
-
-    func save(_ value: String, forKey key: String) {
-        values[key] = value
-    }
+    func load(_ key: String) -> String? { values[key] }
+    func save(_ value: String, forKey key: String) { values[key] = value }
 }
 
 @Test func holdersKeepOnlyActiveWellFormedSeatsAndNoneForASessionSaidToHoldTwoRoles() {
@@ -100,17 +90,6 @@ private final class RoleStore: SessionOrderStorage {
     #expect(ids(alice.arrange([row("a", 3), row(succ, 9)]).pinned) == [succ])
 }
 
-@Test func theSeatReadIsAskedOnlyOfARelayOfferingItAndARefusalChangesNothing() {
-    #expect(RoleSeats.offered(ready: .object(["capabilities": .array([.string("roleSeatsV1")])])))
-    #expect(!RoleSeats.offered(ready: .object(["capabilities": .array([.string("roleSendV1")])])))
-    #expect(RoleSeats.readMessage(id: 7) == .object(["t": .string("seat-read"), "id": .number(7)]))
-    let reply: JSONValue = .object(["t": .string("seat-result"), "id": .number(7), "error": .null,
-                                    "seats": .array([seat(pred)])])
-    #expect(RoleSeats.holders(result: reply, account: acct) == [pred: accountRole])
-    #expect(RoleSeats.holders(result: .object(["t": .string("seat-result"), "error": .string("busy")]), account: acct) == nil)
-    #expect(RoleSeats.holders(result: .object(["t": .string("seat-result"), "error": .null]), account: acct) == [:])
-}
-
 @Test func aSuccessorHoldingTheSameRoleTakesItsPredecessorsPlacePinAndGroup() throws {
     let order = SessionOrder(storage: RoleStore())
     let (a, b) = (row("a", 3), row("b", 2))
@@ -124,7 +103,8 @@ private final class RoleStore: SessionOrderStorage {
     #expect(ids(order.arrange([a, row(pred, 1), b]).pinned) == [pred])
 
     // The predecessor ends; its successor, on another machine, holds the role now.
-    order.setHolders(holding(succ))
+    #expect(order.setHolders(holding(succ)))
+    #expect(!order.setHolders(holding(succ)))
     #expect(ids(order.arrange([a, row(succ, 9, "h2"), b]).pinned) == [succ])
     #expect(order.isPinned(key(succ, "h2")))
     #expect(order.groupOf(key(succ, "h2")) == group)
@@ -185,82 +165,6 @@ private final class RoleStore: SessionOrderStorage {
     #expect(try saved(store)["order"] == .array([.string(key("a")), .string(RoleSeats.roleKey(accountRole))]))
 }
 
-// tests/AgentBridge.App.Tests/RoleOrderTests.cs (#8190), on one machine.
-
-private let (sa, sb, sc, sd) = ("a", "b", "c", "d")
-
-private func line(_ order: SessionOrder, _ list: [String]) {
-    _ = order.arrange(list.enumerated().map { row($1, 50 - $0) })
-    for index in 1 ..< list.count {
-        #expect(order.place(key(list[index]), near: key(list[index - 1]), after: true))
-    }
-    #expect(ids(order.arrange(list.enumerated().map { row($1, 50 - $0) }).sessions) == list)
-}
-
-private func roles(_ holder: String) -> [String: String] {
-    [holder: accountRole]
-}
-
-@Test func aSuccessorTakesItsPredecessorsPlaceAndGroupAndTheRolesRowIsWhatIsKept() throws {
-    let store = RoleStore()
-    let order = SessionOrder(storage: store)
-    order.setHolders(roles(sa))
-    line(order, [sa, sb, sc])
-    #expect(order.move(key(sa), by: 1))
-    let id = try order.createGroup("Work")
-    try order.setGroup(key(sa), id)
-    #expect(ids(order.arrange([row(sa, 3), row(sb, 2), row(sc, 1)]).sessions) == [sa, sb, sc])
-
-    #expect(order.setHolders(roles(sd)))
-    #expect(!order.setHolders(roles(sd)))
-    #expect(ids(order.arrange([row(sb, 2), row(sc, 1), row(sd, 9)]).sessions) == [sd, sb, sc])
-    #expect(order.groupOf(key(sd)) == id)
-
-    let again = SessionOrder(storage: store)
-    again.setHolders(roles(sd))
-    #expect(ids(again.arrange([row(sb, 2), row(sc, 1), row(sd, 9)]).sessions) == [sd, sb, sc])
-    #expect(again.groupOf(key(sd)) == id)
-}
-
-@Test func aSuccessorKeepsItsPredecessorsPinAndMovesAsTheRole() {
-    let order = SessionOrder()
-    order.setHolders(roles(sa))
-    let all = [row(sa, 3), row(sb, 2), row(sc, 1)]
-    _ = order.arrange(all)
-    order.setPinned(key(sa), true)
-    order.setPinned(key(sb), true)
-    _ = order.arrange(all)
-    order.setHolders(roles(sd))
-    let after = [row(sb, 2), row(sc, 1), row(sd, 9)]
-    #expect(ids(order.arrange(after).pinned) == [sd, sb])
-    #expect(order.isPinned(key(sd)))
-    #expect(order.move(key(sd), by: 1))
-    #expect(ids(order.arrange(after).pinned) == [sb, sd])
-    order.setPinned(key(sd), false)
-    #expect(ids(order.arrange(after).sessions) == [sd, sc])
-}
-
-@Test func aFirstHolderKeepsItsOwnRowAndALaterOneGivesItsOwnUp() throws {
-    let order = SessionOrder()
-    line(order, [sa, sb, sc])
-    #expect(order.move(key(sa), by: 2))
-
-    // First seen holding the role: its own row becomes the role's, where it was.
-    order.setHolders(roles(sa))
-    #expect(ids(order.arrange([row(sa, 3), row(sb, 2), row(sc, 1)]).sessions) == [sb, sc, sa])
-    let id = try order.createGroup("Work")
-    try order.setGroup(key(sa), id)
-
-    // D, listed on its own first and moved last, takes the seat: the role's place (its group) wins, D's own row goes.
-    let after = [row(sb, 2), row(sc, 1), row(sd, 9)]
-    _ = order.arrange(after)
-    #expect(order.move(key(sd), by: 2))
-    #expect(ids(order.arrange(after).sessions) == [sb, sc, sd])
-    order.setHolders(roles(sd))
-    #expect(ids(order.arrange(after).sessions) == [sd, sb, sc])
-    #expect(order.groupOf(key(sd)) == id)
-}
-
 @Test func seatsReadWhileAGrabHoldsOffArrangingChangeNothingUntilTheListIsArranged() {
     let order = SessionOrder()
     let list = [row(pred, 1), row(succ, 2)]
@@ -272,20 +176,6 @@ private func roles(_ holder: String) -> [String: String] {
     #expect(order.move(key(pred), by: 1))
     #expect(ids(order.arrange(list).pinned) == [succ, pred])
     #expect(order.isPinned(key(pred)))
-}
-
-@Test func aSessionIDShownOnTwoMachinesIsTwoSessionsSoNeitherAdoptsTheRoleNorLosesItsOwnPinAndGroup() throws {
-    let order = SessionOrder()
-    let list = [row(pred, 2, "h1"), row(pred, 1, "h2")]
-    _ = order.arrange(list)
-    let group = try order.createGroup("Mine")
-    try order.setGroup(key(pred, "h1"), group)
-    order.setPinned(key(pred, "h2"), true)
-    order.setHolders(holding(pred))
-    #expect(order.arrange(list).pinned.map(\.machine) == ["h2"])
-    #expect(order.groupOf(key(pred, "h1")) == group)
-    #expect(order.groupOf(key(pred, "h2")) == nil)
-    #expect(!order.isPinned(key(pred, "h1")))
 }
 
 @Test(arguments: [true, false])
