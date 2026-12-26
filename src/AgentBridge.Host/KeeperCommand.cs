@@ -84,7 +84,7 @@ public static class KeeperCommand
                     {
                         NegotiateWithin = NegotiateWithin, Options = new(launch.Model, launch.Effort, launch.Mode, launch.Context),
                         AllowAll = launch.Permissions == AcpPermissions.AllowAll,
-                        Log = refusal => error.WriteLine($"keeper: launch option not applied: {refusal}"),
+                        Log = line => error.WriteLine(line.StartsWith("acp:", StringComparison.Ordinal) ? $"keeper: {line}" : $"keeper: launch option not applied: {line}"),
                         // #8288 row 16: the session's turns, kept beside its store for the host's session.history.
                         Transcript = new KeeperTranscript(Path.Combine(host!.Store, KeeperTranscript.Folder)),
                     };
@@ -110,7 +110,7 @@ public static class KeeperCommand
                     // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1), with the oldest op
                     // waiting and since when (#8600), and the session's context use once the runtime says both its parts (N10b, #9758).
                     _ = KeeperTurnReport.RunAsync(() => Behind(adapter.TurnReport, Backlog),
-                        () => adapter.Usage is { Used: { } used, Size: { } size } ? new KeeperUsage(used, size) : null,
+                        () => adapter.Usage is { Used: { } used, Size: { } size } u ? new KeeperUsage(used, size, u.LastCall, u.Total) : null,
                         // N2b (#8288 row 2): and the session's slash commands, once the runtime lists them.
                         () => KeeperTurnReport.Commands(adapter.Commands),
                         // N9 (#8288 row 9): and the background work the session still runs.
