@@ -36,10 +36,14 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             foreach (var item in items) { if (marked?.Invoke(item.Request) is { } at && at + RefusedBackOff > now) { waiting[item.Request] = at + RefusedBackOff; } }
         }
         foreach (var gone in waiting.Keys.Where(k => !items.Any(i => i.Request == k)).ToList()) { waiting.Remove(gone); }
+        var attempted = new List<Guid>();
+        try
+        {
         foreach (var item in items)
         {
             ct.ThrowIfCancellationRequested();
             if (waiting.TryGetValue(item.Request, out var until)) { if (until > now) { continue; } waiting.Remove(item.Request); }
+            attempted.Add(item.Request); // marked by Attempt; cleared in finally even if the resend throws (#10228)
             var outcome = await sender.ResendAsync(item, ct).ConfigureAwait(false);
             var overlap = sender.Overlapped(item.Request);
             if (outcome is null || outcome.Code == CustodialLiteLink.Stale) { continue; }
@@ -50,11 +54,13 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
         }
         if (tried.Count > 0)
         {
-            // Told only when the host's custody ended; pending, queued (durable or not) and busy are never told, nor is anything still resendable (rate, off, offline). Retry advice only for before-delivery refusals (proof nothing was typed or delivered); every other outcome is told as unknown. An overlapping agent attempt makes any outcome unknown (#10218).
+            // Told only when the host's custody ended; pending, queued (durable or not) and busy are never told, nor is anything still resendable (rate, off, offline). Retry advice only for before-delivery refusals (proof nothing was typed or delivered); every other outcome is told as unknown. An overlapping agent attempt makes any outcome unknown (#10218), including one that starts after the resend ends but before its notice is built (#10228).
             var still = resendable().Select(i => i.Request).ToHashSet();
-            foreach (var (item, outcome, overlap) in tried.Where(t => !still.Contains(t.Item.Request))) { Queue(item.Sender, $"lite-resend:{item.Request:D}", Notice(item, outcome, overlap)); }
+            foreach (var (item, outcome, overlap) in tried.Where(t => !still.Contains(t.Item.Request))) { Queue(item.Sender, $"lite-resend:{item.Request:D}", Notice(item, outcome, overlap || sender.Overlapped(item.Request))); }
             Tell();
         }
+        }
+        finally { foreach (var id in attempted) { sender.EndResend(id); } }
         return sent;
     }
 
