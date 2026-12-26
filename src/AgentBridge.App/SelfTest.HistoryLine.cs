@@ -111,6 +111,8 @@ static partial class SelfTest
             CompositionTarget.Rendering += observe;
             try
             {
+                // Still first, older turns drawn in above as the session opens; then the wheel down across the line.
+                await Frames(30);
                 for (var n = 0; n < 12; n++) { await Notch(1); }
                 await Frames(30);
             }
