@@ -1,4 +1,5 @@
 using System.Text;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -109,9 +110,13 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 // Owner HOLD: mail the mailbox could not file does not keep the doorbell from announcing what it did file, so a read makes room.
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null && !HeldUnfiled(session) ||
-                    parked.ContainsKey(session) ||
-                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session)) ||
-                    screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
+                    parked.ContainsKey(session)) { return null; }
+                if (mail.Owed(session) is not { } target) { unrung.Remove(session); return null; }
+                if (TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session))) { return null; }
+                // #10113: a box that cannot take the doorbell now says why, and is flagged once it stays unready (not busy) for StuckAfter.
+                var box = screen(session);
+                if (box is not { Idle: true, Empty: true }) { NoteUnrung(session, mail, SubmitGuard.Cause(box.Idle, box.Empty), box.Idle == false); return null; }
+                if (!mail.Authorized(session)) { return null; }
                 dispatching.Add(session);
                 return target;
             }

@@ -44,7 +44,7 @@ relay or at the machine. That the asker over the pipe is that session's own hook
 
 - **B (the pipe op, this change; the hook client is C): `approval.wait`.** Request `{ "event": "<the hook's raw PermissionRequest event, JSON text, at most 16384 characters>" }`;
   reply `{ "verdict": "allow" | "deny" | "none", "reason"?: one word }`: **none means the hook shows Claude's own prompt at the machine, never an allow**. The host, not the
-  hook, derives the session, tool, input and request id (16 hex digits of SHA-256 over `session\ntool\ninput`, as `ClaudeApproval.RequestId`) and builds the text shown
+  hook, derives the session, tool, input and request id (16 hex digits of SHA-256 over `session\ntool\ninput`) and builds the text shown
   (after `ShownText.Reveal`: `tool: command` only for `Bash` or `PowerShell` whose other fields are at most a `description` and a `timeout`, each once; otherwise `tool: <raw input>`, so no field is hidden); the broker digests it. The caller check is `agent.hello`'s (#4287, #4302, #4303), reused, and the event's
   `session_id` must be that credential's session. `none` reasons: `bad-event`, `caller`, `busy`, `truncated` (at once), `timeout`. Off: the op is offered only if the host is
   handed it; nothing hands it and the setting does not exist. Still to close in C: the hook verifying the pipe server is the host.
@@ -66,6 +66,29 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   (`allow` or `deny`), else nothing. Before it sends, it proves the pipe server is the host (the server process's image and owner, as
   `agent.hello` checks the client), so a same-user process squatting the pipe name cannot hand it an allow. The file-based
   `ClaudeApproval.AuthenticatedChannel` contract is retired, not enabled.
+  Built, first half (#9069): `ClaudeApprovalClient` (the proof: the server's image is the one the hook pointer's `host` names, and its owner and
+  elevation are this user's; then `hello`, `agent.hello` with the inherited `AGENT_BRIDGE_TOKEN`, `approval.wait`), `claude permission` in
+  `HookRunner` (not spooled; no credential, pointer or proof prints nothing), and `pipe`/`host` in the pointer. Not yet registered with Claude.
+  The host refuses .NET startup hooks (`StartupHookSupport` off). The launcher (`HostLauncher`, and the app's root-alias and `HostManager`
+  starts) starts the host with every `CORECLR_`, `COR_` and `COMPlus_` variable removed, and `DOTNET_PROFILER*`, `DOTNET_STARTUP_HOOKS`
+  and `DOTNET_ENABLE_PROFILING` too, so the environment that starts the unchanged image cannot load code into its runtime.
+  Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or write into the running host's memory,
+  and code already inside the host (see the threat model below: a stated non-goal).
+  Built, second half (#9069): set up registers `PermissionRequest` (`claude permission`, timeout 120 s) only with the setting on, on Windows,
+  and not read-only, and a set up with it off removes it (set up again after changing it). The decision-file contract and its tests are deleted.
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".
+
+## Threat model and non-goals
+
+In scope: a same-user process that does not hold the user's full power over the host. Such a process can squat the pipe name; C2's proof
+refuses a squatter. The launcher starts the host with a scrubbed environment, so an inherited profiler or startup-hook variable cannot load
+code into it. A host started outside the launcher with such an environment has code already inside it: a non-goal below.
+
+Non-goal (S58 ruling on #10181): code already inside the host is not checked for. A same-user process that can write into the running
+host's memory (code injection into the live process, by any means) already has the user's own power, so it is outside the approval-authority boundary. The channel does not try to detect it and
+no further bar is planned. The same holds for a process that can rewrite the hook pointer or replace the host image it names.
+
+Non-goal: a same-user profiler or debugger attach to the running host over the .NET diagnostics pipe is the same class. Turning
+`DOTNET_EnableDiagnostics` off against keeping `dotnet-dump`/`trace` on hosts is tracked in #10216.

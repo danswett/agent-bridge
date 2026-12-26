@@ -379,7 +379,8 @@ public sealed class Migrator(MigrationOptions options, IAgentHaBridgeRuntime run
         var created = !File.Exists(hookPath);
         if (created || MigrationRecord.Hash(hookPath) != MigrationRecord.Hash(options.HookSource)) { CopyHook(options.HookSource, hookPath); }
         var pointerCreated = !File.Exists(pointerPath);
-        DurableFile.Write(pointerPath, HookRunner.Pointer(install.RuntimeRoot));
+        var (pipe, server) = Server(options.ProfileFolder, options.HookSource);
+        DurableFile.Write(pointerPath, HookRunner.Pointer(install.RuntimeRoot, pipe, server));
         var (exit, version, _) = hook.Run(hookPath, ["--version"], "");
         if (exit != 0 || string.IsNullOrWhiteSpace(version)) { throw new IOException($"the hook at {hookPath} did not run (blocked by antivirus?)"); }
         return new(hookPath, pointerPath, created, pointerCreated);
@@ -424,12 +425,35 @@ public sealed class Migrator(MigrationOptions options, IAgentHaBridgeRuntime run
         return true;
     }
 
+    // The pipe this profile's host serves and the host image beside the hook source, as StandaloneHooks writes them.
+    static (string Pipe, string Host) Server(string profileFolder, string hookSource) =>
+        (AgentBridge.Local.LocalEndpoint.For(profileFolder).Address, Path.Combine(Path.GetDirectoryName(Path.GetFullPath(hookSource))!, "agent-bridge-host.exe"));
+
+    // A pointer written before it named the host's pipe (#1003 C2), or naming another, is brought up to this host's, with its runtime root
+    // kept. Null when nothing needed doing or the pointer has no runtime root to keep.
+    static string? RefreshPointer(string profileFolder, string hookSource, string pointerPath)
+    {
+        var folder = Path.GetDirectoryName(pointerPath)!;
+        if (HookRunner.RuntimeRoot(folder).Root is not { } runtimeRoot) { return null; }
+        var wanted = Server(profileFolder, hookSource);
+        if (HookRunner.HostPipe(folder) == wanted) { return null; }
+        try
+        {
+            DurableFile.Write(pointerPath, HookRunner.Pointer(runtimeRoot, wanted.Pipe, wanted.Host));
+            return $"pointed the hook migrated agents run ({pointerPath}) at this host's pipe";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return $"could not point the hook migrated agents run ({pointerPath}) at this host's pipe ({e.Message}); Claude approvals from them are answered at the machine";
+        }
+    }
+
     // The hook migrated agents run is a copy of the program beside the host, in a folder of its
     // own (an app update replaces the app's folder, and a registration must never point at
     // nothing). So once an update has brought a new hook, the host brings the copy up to it when
-    // it starts: an already-migrated profile cannot migrate again to get it. Its hook.json is left
-    // as it is. Null when nothing needed doing (not migrated, the same hook, or a migrate or
-    // rollback is running); otherwise what was done, or why not.
+    // it starts: an already-migrated profile cannot migrate again to get it. Its hook.json keeps its
+    // runtime root, and is brought up to this host's pipe (RefreshPointer). Null when nothing needed doing (not migrated, the same hook
+    // and pointer, or a migrate or rollback is running); otherwise what was done, or why not.
     public static string? RefreshHook(string profileFolder, string hookSource)
     {
         var options = new MigrationOptions { ProfileFolder = profileFolder, BridgeHome = "", HookFolder = "", HookSource = hookSource, LocalAppData = "" };
@@ -439,26 +463,33 @@ public sealed class Migrator(MigrationOptions options, IAgentHaBridgeRuntime run
         using (held)
         {
             if (MigrationRecord.Load(profileFolder).Record is not { State: "migrated", Hook: { } hook }) { return null; }
-            string? recovered = null;
-            try
-            {
-                if (RecoverHook(hook.Path)) { recovered = $"put back the hook migrated agents run ({hook.Path}), whose replacement had been cut short"; }
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                return $"the hook migrated agents run ({hook.Path}) is missing, and its previous version could not be put back ({e.Message}); migrated agents give no events until it is";
-            }
-            if (!File.Exists(hookSource)) { return recovered; }
-            if (File.Exists(hook.Path) && MigrationRecord.Hash(hook.Path) == MigrationRecord.Hash(hookSource)) { return recovered; }
-            try
-            {
-                CopyHook(hookSource, hook.Path);
-                return $"brought the hook migrated agents run ({hook.Path}) up to this version";
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                return $"could not bring the hook migrated agents run ({hook.Path}) up to this version ({e.Message}); they keep the previous one";
-            }
+            var copied = RefreshCopy(hook.Path, hookSource);
+            var pointed = RefreshPointer(profileFolder, hookSource, hook.Pointer);
+            return copied is null ? pointed : pointed is null ? copied : $"{copied}; {pointed}";
+        }
+    }
+
+    static string? RefreshCopy(string path, string hookSource)
+    {
+        string? recovered = null;
+        try
+        {
+            if (RecoverHook(path)) { recovered = $"put back the hook migrated agents run ({path}), whose replacement had been cut short"; }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return $"the hook migrated agents run ({path}) is missing, and its previous version could not be put back ({e.Message}); migrated agents give no events until it is";
+        }
+        if (!File.Exists(hookSource)) { return recovered; }
+        if (File.Exists(path) && MigrationRecord.Hash(path) == MigrationRecord.Hash(hookSource)) { return recovered; }
+        try
+        {
+            CopyHook(hookSource, path);
+            return $"brought the hook migrated agents run ({path}) up to this version";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return $"could not bring the hook migrated agents run ({path}) up to this version ({e.Message}); they keep the previous one";
         }
     }
 
