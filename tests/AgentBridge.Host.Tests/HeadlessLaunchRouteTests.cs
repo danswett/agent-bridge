@@ -1051,13 +1051,20 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool Composed => true;
         public bool OwnsIt = true;
         public Action? OnSuspended;
+        // #10126: a slow hosted runner sees the keeper's runtime register only after the resume is committed.
+        public TimeSpan RegisterAfter = TimeSpan.Zero;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
         public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)]; }
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             var started = at ?? DateTimeOffset.UtcNow;
-            f.CopilotSession(Session, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, pid, "copilot --acp", started);
+            void Register()
+            {
+                f.CopilotSession(Session, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+                f.Processes.Run(AgentKind.Copilot, pid, "copilot --acp", started);
+            }
+            if (RegisterAfter <= TimeSpan.Zero) { Register(); }
+            else { _ = Task.Delay(RegisterAfter, CancellationToken.None).ContinueWith(_ => Register(), TaskScheduler.Default); }
             start.Committed?.Invoke(session);
             return Task.FromResult<string?>(null);
         }
@@ -1070,7 +1077,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData(true, false)]
     public async Task A_session_resumed_after_an_update_is_a_launch_of_this_host_once_its_keeper_registers(bool allowAll, bool owned)
     {
-        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned };
+        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned, RegisterAfter = TimeSpan.FromMilliseconds(600) };
         var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
         var resumed = new List<(string Session, LaunchedWith With)>();
         var started = 0;
