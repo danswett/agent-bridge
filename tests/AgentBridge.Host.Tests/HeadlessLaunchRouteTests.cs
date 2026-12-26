@@ -370,7 +370,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // #10078 review: run as the adoption begins and as the resume reaches the store (a holder that appears after the precheck).
         public Action? AtReopen, AtResume;
         // #10078 review: a resume that throws, as HeadlessLauncher's does when it keeps the launch suspended.
-        public bool ResumeThrows;
+        public bool ResumeThrows, Stale;
         public readonly List<string> Asked = [], GivenUp = [];
         public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
@@ -389,6 +389,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             AtResume?.Invoke();
             if (ResumeThrows) { throw new InvalidOperationException("resume threw (test)"); }
             if (start.Holder?.Invoke() is { } held) { return Task.FromResult<string?>(held); }
+            if (Stale && start.StillFresh?.Invoke() is { } stale) { return Task.FromResult<string?>(stale); }
             if (ResumeAnswer is null)
             {
                 // The new keeper's Copilot loads it and registers, as Playing's does.
@@ -499,6 +500,25 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var key = reopening.Reopened[0].Key;
         Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(key));
         Assert.Empty(reopening.GivenUp);
+    }
+
+    // #10078 review (r5059932119): a reopen whose slot proof goes stale before the keeper spawns leaves the launch suspended, with its
+    // record and retry settings, rather than giving it up.
+    [Fact]
+    public async Task A_reopen_whose_slot_proof_went_stale_keeps_its_record_and_settings()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f) { Stale = true };
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session),
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var request = Guid.NewGuid();
+        Assert.True(launcher.RequireSlotProof(request, _ => Task.FromResult(new SlotProof(null, () => "refused: the source's slot went stale"))));
+        var result = await launcher.LaunchAsync(new() { Request = request.ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("went stale", result.Reason);
+        Assert.Single(reopening.Resumed);
+        Assert.Empty(reopening.GivenUp);
+        Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(reopening.Reopened[0].Key));
     }
 
     // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes

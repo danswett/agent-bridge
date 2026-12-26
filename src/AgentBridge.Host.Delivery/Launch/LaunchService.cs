@@ -2038,7 +2038,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     string? HeldBy(string id) => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
     // account, when given, was checked by the caller already (ReopenAsync, before it gave the ended launch up); stillFresh is asked again at
     // the keeper's spawn (HeadlessStart.StillFresh): a launch's dispatch checks and slot proof. keepHeld (#10078 review): a holder is
-    // transient, so held refusing (here, in the store's resume or at the spawn: HeadlessStart.Holder) leaves the launch suspended, not given up.
+    // transient, so held refusing (here, in the store's resume or at the spawn: HeadlessStart.Holder) leaves the launch suspended, not given up;
+    // so does stillFresh refusing at the spawn (#10078 review, P1): a stale proof must not fail the row and drop its retry settings.
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
         LaunchAccount? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false)
     {
@@ -2059,13 +2060,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(s.Key)}: no agent credential was issued for its resume: {e.GetType().Name}"); }
         }
-        string? holding = null;
+        string? holding = null, stale = null;
         Func<string?>? fence = keepHeld && held is not null ? () => holding = held() : null;
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context, StillFresh = stillFresh,
-            Holder = fence,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
+            StillFresh = keepHeld && stillFresh is not null ? () => stale = stillFresh() : stillFresh, Holder = fence,
         };
         if (held?.Invoke() is { } holder)
         {
@@ -2080,6 +2081,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
         if (failed is null) { _ = FollowResumedAsync(headless, s, ct); }
         else if (holding is not null && failed == holding) { log($"launch {Short(s.Key)}: not resumed, {holding}; it stays suspended"); return HeldPrefix + holding; }
+        else if (stale is not null && failed == stale) { log($"launch {Short(s.Key)}: not resumed, {stale}; it stays suspended"); return HeldPrefix + stale; }
         return failed;
     }
 

@@ -699,6 +699,27 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
     }
 
+    // #10078 review (P1, r5059932119): a stale slot proof (HeadlessStart.StillFresh) at a resume's spawn starts no keeper and gives nothing up:
+    // the launch stays suspended (never resume-failed) and keeps its spawn settings, for a later resume.
+    [Fact]
+    public async Task A_resume_whose_slot_proof_went_stale_stays_suspended_and_is_not_given_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        var spawns = spawned.Count;
+
+        var why = await headless.ResumeAsync(Start(key) with { StillFresh = () => "refused: the source's slot went stale" }, session, CancellationToken.None);
+        Assert.Equal("refused: the source's slot went stale", why);
+        Assert.Equal(spawns, spawned.Count);
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {
