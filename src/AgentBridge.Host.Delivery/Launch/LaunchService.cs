@@ -385,12 +385,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             // Changed is raised async, so a session live before this service can arrive late as an Upserted: seed the
             // models from a snapshot so it is not seen as moved. Under the gate, no change is handled before the seed,
-            // and one at or before the revision read ahead of the snapshot is already in it (#10179).
+            // and one at or before the revision the snapshot was taken at is already in it (#10179). The two are read
+            // together, so discovery cannot commit a change between them.
             lock (versionGate)
             {
                 source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
-                seeded = source.Revision;
-                foreach (var live in source.Snapshot()) { models[live.Id] = live.Model; }
+                var (revision, sessions) = source.RevisedSnapshot();
+                seeded = revision;
+                foreach (var live in sessions) { models[live.Id] = live.Model; }
             }
         }
     }

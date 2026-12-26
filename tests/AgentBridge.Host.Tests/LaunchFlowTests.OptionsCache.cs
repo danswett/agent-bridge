@@ -235,6 +235,25 @@ public sealed partial class LaunchFlowTests
         Assert.Equal(before, (await launcher.OptionsAsync()).Version);
     }
 
+    // #10183 review: past the seed's revision the cutoff skips nothing, so the model decides: the same model is not a move,
+    // a new one is.
+    [Fact]
+    public async Task An_upsert_newer_than_the_seed_moves_the_version_only_for_a_new_model()
+    {
+        const string id = "77777777-7777-4777-8777-777777777777";
+        Live(id, 903);
+        var late = new LateSource(source);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        var before = (await launcher.OptionsAsync()).Version;
+        var newer = source.Revision + 1;
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id), newer));
+        Assert.Equal(before, (await launcher.OptionsAsync()).Version);
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id)! with { Model = "a-newer-model" }, newer + 1));
+        Assert.NotEqual(before, (await launcher.OptionsAsync()).Version);
+    }
+
     // The fixture's source, its Changed held back until the test delivers one.
     sealed class LateSource(ISessionSource inner) : ISessionSource
     {
@@ -242,6 +261,7 @@ public sealed partial class LaunchFlowTests
         public event EventHandler<SessionChange>? Changed;
         public void Deliver(SessionChange change) => Changed?.Invoke(this, change);
         public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot() => inner.RevisedSnapshot();
         public SessionList List(string? cursor = null) => inner.List(cursor);
         public Session? Get(string id) => inner.Get(id);
         public SessionSubscription Subscribe() => inner.Subscribe();
