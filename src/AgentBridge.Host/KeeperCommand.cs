@@ -94,7 +94,7 @@ public static class KeeperCommand
                     {
                         NegotiateWithin = NegotiateWithin, Options = new(launch.Model, launch.Effort, launch.Mode, launch.Context),
                         AllowAll = launch.Permissions == AcpPermissions.AllowAll,
-                        Log = refusal => error.WriteLine($"keeper: launch option not applied: {refusal}"),
+                        Log = line => error.WriteLine(line.StartsWith("acp:", StringComparison.Ordinal) ? $"keeper: {line}" : $"keeper: launch option not applied: {line}"),
                         // #8288 row 16: the session's turns, kept beside its store for the host's session.history.
                         Transcript = new KeeperTranscript(Path.Combine(host!.Store, KeeperTranscript.Folder)),
                     };

@@ -792,7 +792,9 @@ order, committed with its own Enter:
   that row, the footer). Then three sends, each held to the screen by the worker just
   before its first key: Down once per option, while every row from the question to the
   footer still reads as it was read; the words, once that row is the selected one and the
-  footer offers to submit; Enter, once the row reads as exactly the words. A send whose
+  footer offers to submit; Enter, once the row reads as exactly the words. The words and
+  the Enter are each held to the question's own row too, so a question in the same layout
+  asked in its place is not answered. A send whose
   rows do not hold types nothing more: the answer is refused if no key had gone, and
   unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
   a long answer wraps or scrolls has not been captured), and any character not proved to be
@@ -821,7 +823,9 @@ order, committed with its own Enter:
   and the footer offers "enter to confirm"; Enter, once that row reads ticked with exactly
   the words, which moves to Submit; Enter on Submit, held also to every option and the
   free-text row reading ticked or not as answered (a tick changed at the machine in the
-  gap is never sent), which sends with no review screen.
+  gap is never sent), which sends with no review screen. The words and both Enters are
+  each held to the question's own row too, so a list in the same layout asked in its
+  place is not answered.
   Claude records the ticked labels in list order and then the words, joined by ", ", so
   words holding a comma, or reading as one of the options, are refused before any key.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
