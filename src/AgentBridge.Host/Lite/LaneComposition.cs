@@ -393,8 +393,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
-    public QueueActionResult Discard(string session, string request) =>
-        Enabled() && Built is { } built ? built.Discard(session, request) : new(QueueActionOutcome.Refused, "the delivery lane is not running");
+    public QueueActionResult ActOnQueue(string session, string request, string action) =>
+        !Enabled() || Built is not { } built ? new(QueueActionOutcome.Refused, "the delivery lane is not running") :
+        action == SessionQueueActions.Promote ? built.Promote(session, request) : built.Discard(session, request);
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 

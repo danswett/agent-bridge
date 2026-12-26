@@ -76,6 +76,29 @@ internal sealed partial class DeliveryLaneScheduler
         finally { foreach (var n in notices) { notice(n); } }
     }
 
+    // #4891: the person moves one waiting message to the urgent lane, typed next at the next safe point. Durable: a restart
+    // keeps it urgent, and no grant check demotes it. One being handed off now, or gone, is not moved; one already urgent is done.
+    internal QueueActionResult Promote(string session, string request)
+    {
+        lock (sync)
+        {
+            if (uncertain) { return new(QueueActionOutcome.Refused, "the delivery journal is uncertain; check at the machine"); }
+            var id = Guid.TryParseExact(request, "D", out var uuid) ? uuid.ToString("D") : request;
+            if (!sessions.TryGetValue(session, out var lanes) || lanes.Urgent.Concat(lanes.Queueable).FirstOrDefault(i => i.Header.Id == id) is not { } item)
+            { return new(QueueActionOutcome.Gone, "the message is no longer waiting"); }
+            if (inFlight.Contains((session, id))) { return new(QueueActionOutcome.Refused, "the message is being delivered now"); }
+            if (lanes.Urgent.Contains(item)) { return new(QueueActionOutcome.Done); }
+            var moved = item with { Header = item.Header with { Priority = "urgent" }, PersonUrgent = true };
+            try { Record(session, moved.Header, moved.Body, DeliveryState.Promoted, Promoted); }
+            catch (Exception x) when (x is not MailboxDamagedException) { return new(QueueActionOutcome.Failed, "the host could not record the promotion"); }
+            lanes.Queueable.Remove(item);
+            lanes.Urgent.Add(moved);
+            return new(QueueActionOutcome.Done);
+        }
+    }
+
+    internal const string Promoted = "promoted by the person";
+
     void Drop(string session, Item item, string reason, DeliveryNoticeCause cause, List<LaneNotice> notices)
     {
         Record(session, item.Header, item.Body, DeliveryState.Dropped, reason);
