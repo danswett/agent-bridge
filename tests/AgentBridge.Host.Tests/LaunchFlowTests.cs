@@ -412,7 +412,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var environment = Assert.Single(starter.Specs).Environment!;
         var names = agent == "claude"
             ? new[] { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY" }
-            : new[] { "OPENAI_API_KEY", "CODEX_API_KEY" };
+            : new[] { "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN" };
         foreach (var name in names)
         {
             Assert.Equal(explicitLogin, environment.ContainsKey(name));
