@@ -921,6 +921,8 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         stopper.LaunchHeld = launcher.HeldForReply;
         stopper.AgentLaunched = id => launcher.IsAgentLaunched(id, source.ProcessOf(id));
+        // No box a person can see: the person's End terminates it untyped, as fleet end does (#10242).
+        stopper.Headless = id => Owned(id) || (settings.Launch.HiddenConsole && launcher.LaunchedSession(id, source.ProcessOf(id)));
         if (watchOwners is not null) { stopper.SessionEnded = watchOwners.Stopped; }
     }
     // A Copilot session whose host stopped taking messages (#687) is ended and resumed when that
