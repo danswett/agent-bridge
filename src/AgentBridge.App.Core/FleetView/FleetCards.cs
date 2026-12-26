@@ -34,8 +34,8 @@ namespace AgentBridge.App.Core.FleetView
         public string State => card.State;
         public string? Line2 => card.Line2;
         public bool Online => card.Online;
-        // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
-        public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
+        // Health is the roster's load band word (F3, #7652); with no measured band, its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
+        public string HealthText => card.Online ? card.HealthWord ?? "Not measured yet" : card.OfflineLine ?? "Offline";
         public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
         // The figures and the measurement in words under it, from the load channel while the page is shown (FleetLoadWatch).
         public FleetHealthLines Health
@@ -241,7 +241,7 @@ namespace AgentBridge.App.Core
         void SyncFleetCards()
         {
             var source = fleetRoster is null || rosterAccount != Fleet?.Account ? FleetRoster.Empty : rosterCurrent ? fleetRoster
-                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null, UpdateState = null } : m)], []);
+                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null, UpdateState = null, Load = null } : m)], []);
             var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId, fleetCanRun);
             var want = page.Cards.Select(card =>
             {
