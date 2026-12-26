@@ -2092,8 +2092,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     Assistant's included.
   - **Needs you, toasts, pushes:** no special case. Never an inline Approve (#202); a tap opens
     the card.
-  - The Mac, iPhone and iPad app does not have the sheet yet: its Approve on one is refused by the
-    host with the reason, and Deny goes (a known difference, #832).
+  - The Mac, iPhone and iPad app has the card and the sheet (#832), with Cancel in the toolbar.
+    Its confirm closes the sheet, and a send that fails shows under the question, which offers
+    **Approve once…** again (a known difference from "Not sent" in the sheet). The marks are not
+    boxed yet: the message is drawn as the other approvals are.
 - **Markdown the parser can't take** (#440): an agent's text that the Markdown parser fails on,
   or could read only slowly, is drawn as written: one paragraph of plain prose, its line breaks
   kept, never dropped and never read as Markdown. Since an agent can send text here on purpose,
