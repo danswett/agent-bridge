@@ -68,7 +68,7 @@ public struct BridgeQuestionField: Identifiable, Sendable, Equatable {
         case .number:
             guard let number = value.number, number.isFinite else { throw problem("Enter a finite number.") }
         case .text:
-            guard let text = value.string else { throw problem("Enter text.") }
+            guard let text = value.string, !required || !BridgeOperationValidation.blank(text) else { throw problem("Enter text.") }
             try validateText(text)
         }
     }
