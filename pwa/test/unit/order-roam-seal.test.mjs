@@ -338,6 +338,23 @@ test('a start queued behind an earlier floor op does not adopt a later stop\'s m
   assert.notEqual((await starting).state, 'ready', 'the later stop wins');
 });
 
+test('another window\'s stop that lands while start\'s first stop-mark read waits to snapshot wins (#9559 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), opening = gate(), read = a.floors.get;
+  assert.equal((await a.start()).state, 'ready', 'a holds the account key and its relay wrap');
+  // The first read waits (as while IndexedDB opens) before it takes its snapshot.
+  let hold = true;
+  a.floors.get = async () => { if (hold) { hold = false; opening.reached(); await opening.held; } return read(); };
+  const starting = a.start();
+  await opening.arrived;
+  const stopping = other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: { get: read, put: (x) => a.floors.put(x) } });
+  await Promise.race([stopping, new Promise((r) => setTimeout(r, 20))]);
+  opening.open();
+  await stopping;
+  assert.notEqual((await starting).state, 'ready', 'the later stop wins');
+  assert.equal(await a.kept.get(), null, 'the stop\'s forgotten key is not kept again');
+});
+
 test('an off, on, off in quick turn leaves roaming off (#9559 review)', async () => {
   const records = relayRecords(), a = await device(records), deleted = gate();
   assert.equal((await a.start()).state, 'ready');

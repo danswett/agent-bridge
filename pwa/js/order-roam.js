@@ -167,7 +167,10 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   try {
     // The stop mark is read before this start joins the floor queue and checked under the lock, so a stop
     // in another window that takes the lock while an earlier floor op here delays this start wins (#9559 review).
-    const baseline = await marked(floors);
+    // That first read asks for the shared lock now, ahead of this handle's queue, so a stop in another window
+    // cannot land while the read waits to take its snapshot and be adopted by both reads (#9559 review).
+    const baseline = await (globalThis.navigator?.locks
+      ? navigator.locks.request(`order-roam-floors/${account}`, () => marked(floors)) : marked(floors));
     mark = await exclusive(floors, account, () => marked(floors));
     if (mark !== baseline) { return stopped; }
     got = await new Keyring({ records: relay, identity, account, store }).pull();
