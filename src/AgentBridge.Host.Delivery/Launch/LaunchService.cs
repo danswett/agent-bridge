@@ -1713,8 +1713,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         IReadOnlyList<Guid> unfinished;
         try { unfinished = provenance.UnfinishedHeadless(); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return; }
+        HashSet<Guid> suspended;
+        try { suspended = headless.Suspended().Select(s => s.Key).ToHashSet(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return; }
         foreach (var key in unfinished)
         {
+            // A held reopen's suspended launch: ResumeSuspended resumes it and binds its record.
+            if (suspended.Contains(key)) { continue; }
             string? session;
             try { session = headless.Named(key); }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -1747,9 +1752,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         try
         {
+            IReadOnlySet<Guid> reopened;
+            try { reopened = provenance.UnfinishedHeadless().ToHashSet(); }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { reopened = new HashSet<Guid>(); }
             foreach (var s in headless.Suspended())
             {
-                try { await ResumeOneAsync(headless, s, "after an app update", ct); }
+                try
+                {
+                    // #10078 review: a reopen left suspended because a runtime held it (its record kept unfinished) is fenced as it was, left
+                    // suspended while still held, and its record bound to the new keeper once that registers.
+                    if (!reopened.Contains(s.Key)) { await ResumeOneAsync(headless, s, "after an app update", ct); }
+                    else if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => HeldBy(s.Session), keepHeld: true) is null)
+                    { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
+                }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
             }
@@ -1779,6 +1794,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
     // initialize still come after it.
     const string HeldPrefix = "held: ";
+    // Why another runtime may hold that session, or null: it is listed running again, or a process names it (ISessionSource.OtherHolder).
+    string? HeldBy(string id) => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
     // account, when given, was checked by the caller already (ReopenAsync, before it gave the ended launch up); stillFresh is asked again at
     // the keeper's spawn (HeadlessStart.StillFresh): a launch's dispatch checks and slot proof. keepHeld (#10078 review): a holder is
     // transient, so held refusing (here, in the store's resume or at the spawn: HeadlessStart.Holder) leaves the launch suspended, not given up.
@@ -1924,7 +1941,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         // #10078 review: a runtime that holds it is refused before its ended launch is given up, so it stays resumable, and asked again
         // last thing before the store's resume and at the keeper's spawn.
-        string? Held() => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
+        string? Held() => HeldBy(id);
         if (Held() is { } holder) { log($"launch {Short(key)}: session {Short(id)} not reopened headless, {holder}"); return Refused(HeldPrefix + holder); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
@@ -1957,7 +1974,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         finally
         {
-            if (failed is not null && provenance.AbandonUnbound(key)) { RequestFailed?.Invoke(key); }
+            // Held, it stays suspended with its record unfinished: a later host start resumes it, fenced, and binds the record then.
+            if (failed is not null && !failed.StartsWith(HeldPrefix, StringComparison.Ordinal) && provenance.AbandonUnbound(key)) { RequestFailed?.Invoke(key); }
         }
         if (failed is not null) { return failed.StartsWith(HeldPrefix, StringComparison.Ordinal) ? Refused(failed) : new(LaunchOutcome.Failed, failed); }
         // As a new headless launch's: bound to the new keeper's runtime once it registers, the audit's terminal row and the owner records with it.
