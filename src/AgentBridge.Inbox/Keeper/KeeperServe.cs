@@ -27,17 +27,21 @@ public static class KeeperServe
     // The host's events to its keeper, on the keeper's own pipe connection.
     public const string Wake = "keeper.wake", End = "keeper.end", EndIfBetween = KeeperEndIfBetween.Event;
     // Exit codes besides the runtime's own and KeeperMain.Refused.
-    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9, ModeRefused = 10;
+    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9, ModeRefused = 10, TransportClosed = 11;
     // The keeper's log line (to its stderr, which the host logs) when the session it was spawned to resume could not be loaded.
     public const string ResumeFailedCode = "[keeper-resume-failed]";
     // #9322: the keeper's log line when the launch's mode was refused or not offered, so the launch ended before its first prompt.
     public const string ModeRefusedCode = "[keeper-mode-refused]";
+    // #8600: the keeper's log line when its ACP transport closed under a live runtime. The adapter is dead then (its held prompts were
+    // withdrawn), so the keeper ends the runtime and exits TransportClosed rather than hold its session's drain with nothing able to send.
+    public const string TransportClosedCode = "[keeper-transport-closed]";
+    static readonly TimeSpan TransportGrace = TimeSpan.FromSeconds(2);
 
     // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
         Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null,
-        Func<CancellationToken, Task<bool>>? endIfBetween = null)
+        Func<CancellationToken, Task<bool>>? endIfBetween = null, Task? closed = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
@@ -45,17 +49,28 @@ public static class KeeperServe
         Action? wake = null;
         // Outstanding workers only: a wake's pass leaves the set when it finishes, so a long-lived keeper holds no history.
         var passes = new HashSet<Task>();
+        // #8600: never completes when the caller has no transport to watch.
+        var transportClosed = closed ?? new TaskCompletionSource().Task;
         var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), endIfBetween, stop.Token);
         KeeperDrainHandle? drain = null;
         var runtimeEnded = false;
         async Task EndRuntime() { if (!runtimeEnded) { runtimeEnded = true; await endRuntime(); } }
         // A terminal signal already seen wins over setup that finished at the same moment: the runtime's exit, the host's end, cancellation.
-        bool Halted() => exited.IsCompleted || ended.IsCompleted || stop.IsCancellationRequested;
+        bool Halted() => exited.IsCompleted || ended.IsCompleted || transportClosed.IsCompleted || stop.IsCancellationRequested;
         // The runtime's exit code; the host's end ends the runtime first, and cancellation throws (the catch ends the runtime).
         async Task<int> Halt()
         {
             // The runtime ended by itself (not by the host's end): the caller may tell what that exit means (a resume that never loaded).
             if (exited.IsCompleted) { var code = await exited; return runtimeExited?.Invoke(code) ?? code; }
+            if (transportClosed.IsCompleted)
+            {
+                // A runtime exiting by itself closes its stdout first: a short grace lets that exit win, so only a live runtime reads 11.
+                await Task.WhenAny(exited, Task.Delay(TransportGrace, stop.Token));
+                if (exited.IsCompleted) { var code = await exited; return runtimeExited?.Invoke(code) ?? code; }
+                await EndRuntime();
+                await exited.WaitAsync(stop.Token);
+                return TransportClosed;
+            }
             if (ended.IsCompletedSuccessfully && ended.Result) { await EndRuntime(); return await exited.WaitAsync(stop.Token); }
             throw new OperationCanceledException(stop.Token);
         }
@@ -67,7 +82,7 @@ public static class KeeperServe
                 if (Halted()) { return false; }
                 using var halt = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
                 var work = Begin(() => step(halt.Token));
-                await Task.WhenAny(work, exited, ended);
+                await Task.WhenAny(work, exited, ended, transportClosed);
                 if (!Halted()) { await work; return true; }
                 halt.Cancel();
                 await Quietly(work);
@@ -103,7 +118,7 @@ public static class KeeperServe
                 lock (passes) { passes.Add(pass = Pass(async () => { if (await Succeeded(started)) { await open.Drain(stop.Token); } }, failed)); }
                 _ = pass.ContinueWith(done => { lock (passes) { passes.Remove(done); } }, TaskScheduler.Default);
             });
-            await Task.WhenAny(exited, ended, startFailed);
+            await Task.WhenAny(exited, ended, startFailed, transportClosed);
             if (Halted()) { return await Halt(); }
             await EndRuntime();
             // A runtime slow to exit after its end still yields to cancellation, so the drain is always disposed.
