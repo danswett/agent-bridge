@@ -769,6 +769,24 @@ test.describe('normal or urgent', () => {
     await expect(box(page, IDLE)).toHaveCount(1);
     await expect(note(page)).toHaveText('Sent as urgent');
   });
+  // The note is a polite live region: drawn again unchanged, it must not be rewritten, or it is said again.
+  test('the note is not rewritten when the box is drawn again unchanged', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    await urgent(page).check();
+    await send(page, 'urgent');
+    await expect(note(page)).toHaveText('Sent as urgent');
+    const changes = await note(page).evaluate((el) => {
+      const o = new MutationObserver(() => {});
+      o.observe(el, { childList: true, characterData: true, subtree: true });
+      el.closest('form').querySelector('textarea').dispatchEvent(new CompositionEvent('compositionend'));
+      const n = o.takeRecords().length;
+      o.disconnect();
+      return n;
+    });
+    expect(changes).toBe(0);
+    await expect(note(page)).toHaveText('Sent as urgent');
+  });
   // An agent that queued the reply itself (stage queued, no mode) says it is queued, never urgent.
   for (const marked of [false, true]) {
     test(`a reply the agent queued says so, not urgent (urgent ${marked})`, async ({ page }) => {
