@@ -284,6 +284,8 @@ public sealed partial class SessionView
                     // For a prepend, from where the view is going when an earlier correction is still on its way: this offset is the animation's, and counting from it loses that correction's height.
                     var from = earlierExtent is not null ? ConversationKeep.PrependBaseline(anchoring, scroll.VerticalOffset) : scroll.VerticalOffset;
                     target = Math.Clamp(from + Top(row, scroll) - kept.Top, 0, scroll.ScrollableHeight);
+                    // The anchor a shown reply took before this ran holds the row where the shift left it; keep the restored place instead.
+                    (rowAnchor, anchor, anchorHeld, anchorAt) = (kept, null, false, target);
                 }
             }
             var off = reading is not null || atEnd || pinEnd ? Math.Abs(scroll.VerticalOffset - target) > 0.5 : scroll.VerticalOffset < target - 0.5;

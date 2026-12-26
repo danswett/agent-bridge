@@ -94,6 +94,7 @@ public sealed class ConversationResponseTests
                 readonly List<bool> widthPasses = [];
                 Action? duringWidth;
                 ScrollAnchor? anchor = null;
+                (string Id, double Top)? rowAnchor; bool anchorHeld; double anchorAt;
                 bool atEnd, panning, scrolling;
                 bool ReaderScrolling => scrolling;
                 double? anchoring, keyTarget;

@@ -96,6 +96,22 @@ public sealed class ConversationKeepDrawTests
         Assert.Equal([17487.0], view.Scroller.Targets);           // 17437 + 50, not 18477 + 50
     }
 
+    // A shown reply takes its anchor before the restore runs; that anchor holds the row where the shift left it, so the restore must replace it.
+    [Fact]
+    public void An_anchor_a_reply_took_before_the_restore_does_not_undo_it()
+    {
+        var view = ViewedAt17437();
+        view.MeasuredExtent = 18000;
+        view.RealizeRowsForProbe(_ => new Microsoft.UI.Xaml.FrameworkElement { Top = 150 });
+        view.TakeAnchorForProbe(150);           // the reply's anchor, taken at the shifted place
+        view.Scroller.Targets.Clear();
+
+        view.KeepPlaceOfTurnForProbe("newer", top: 100);
+
+        Assert.False(view.HasAnchor);
+        Assert.Equal(17487, view.AnchorAt);
+    }
+
     [Theory]
     [InlineData(double.NaN)]
     [InlineData(double.PositiveInfinity)]
