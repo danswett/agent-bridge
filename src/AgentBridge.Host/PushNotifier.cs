@@ -16,6 +16,8 @@ public interface IPushSender
     string AccountId { get; }
     bool Connected { get; }
     Task<PushResult> PushAsync(string endpoint, byte[] body, int ttl, string urgency, string? topic);
+    Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId, int priority, int ttl) =>
+        Task.FromResult(new ApnsPushResult("unsupported", null));
 }
 
 public sealed class RelayPushSender(RelayClient relay) : IPushSender
@@ -24,6 +26,8 @@ public sealed class RelayPushSender(RelayClient relay) : IPushSender
     public bool Connected => !relay.Completion.IsCompleted;
     public Task<PushResult> PushAsync(string endpoint, byte[] body, int ttl, string urgency, string? topic) =>
         relay.PushAsync(endpoint, body, ttl, urgency, topic);
+    public Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId, int priority, int ttl) =>
+        relay.ApnsPushAsync(account, target, token, keyId, record, collapseId, priority, ttl);
 }
 
 // How one question notice went to one device (#2649): who, which question, and the push service's answer as
@@ -247,6 +251,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         public DateTimeOffset? Queued;
         public DateTimeOffset? SentAt;
         public IReadOnlyList<WatchNotice>? Watch;
+        // A native notice's registration (#2442): sent through APNs, never to a Web Push endpoint.
+        public ApnsRegistration? Native;
     }
 
     // Whether a device has the app on screen now, subscribed to this host (SessionService.Watching).
@@ -293,9 +299,19 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     public int Subscribers => store.Count;
 
-    bool MayNotify(PushSubscriber subscriber) => trust is not { Enabled: true } ||
-        (subscriber.Grant is { Role: TrustedPeerStore.Person } grant && trust.Store.Current(grant, store.Account)
-            && BlobFormat.FromBase64Url(grant.PublicKey) is { } key && Wire.DeviceId(key) == subscriber.Device);
+    bool MayNotify(PushSubscriber subscriber) => MayNotify(subscriber.Device, subscriber.Grant);
+
+    bool MayNotify(string device, TrustedPeerLease? lease) => trust is not { Enabled: true } ||
+        (lease is { Role: TrustedPeerStore.Person } grant && trust.Store.Current(grant, store.Account)
+            && BlobFormat.FromBase64Url(grant.PublicKey) is { } key && Wire.DeviceId(key) == device);
+
+    // Still the registration it was made for (no renewal since), still allowed, under the same grant.
+    bool NativeAllowed(Outgoing o, out ApnsRegistration? reg)
+    {
+        var n = o.Native!;
+        reg = apns?.Get(n.Device, n.Target);
+        return reg is not null && reg.Generation == n.Generation && MayNotify(reg.Device, reg.Grant) && reg.Grant == o.Grant;
+    }
 
     public void RevalidateTrust()
     {
@@ -806,8 +822,15 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     {
         RevalidateTrust();
         lock (gate) { MakeDue(time.GetUtcNow()); }
+        (Outgoing O, ApnsRegistration Reg, IPushSender Via)? native = null;
         while (true)
         {
+            if (native is { } n)
+            {
+                native = null;
+                if (await PushNativeAsync(n.O, n.Reg, n.Via) is { } wait) { return wait; }
+                continue;
+            }
             Outgoing next;
             PushSubscriber sub;
             IPushSender via;
@@ -820,6 +843,14 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 while (recent.Count > 0 && now - recent.Peek() >= TimeSpan.FromMinutes(1)) { recent.Dequeue(); }
                 if (recent.Count >= options.MaxPerMinute) { return NextWake(now); }
                 outbox.Remove(ready);
+                if (ready.Native is not null)
+                {
+                    if (!NativeAllowed(ready, out var reg)) { Dropped(ready, "not-allowed", now); ready.Settled?.TrySetResult(); continue; }
+                    recent.Enqueue(now);
+                    ready.SentAt = now;
+                    native = (ready, reg!, s);
+                    continue;
+                }
                 if (store.Get(ready.Device) is not { } found) { Dropped(ready, "unsubscribed", now); ready.Settled?.TrySetResult(); continue; }
                 if (ready.Reminder && !StillReminds(ready)) { Dropped(ready, "answered", now); continue; }
                 // A finished notice that waited (the relay down, the rate limit, a retry, or
@@ -877,7 +908,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 {
                     if (sender == via) { broken = via; }
                     if (MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant
-                        && !outbox.Any(o => o.Device == next.Device && o.Session == next.Session)) { outbox.Insert(0, next); }
+                        && !outbox.Any(o => o.Device == next.Device && o.Session == next.Session && o.Native == null)) { outbox.Insert(0, next); }
                     log($"{Timeline(next)} sent={Ms((next.SentAt ?? time.GetUtcNow()) - QueuedAt(next))} outcome=relay-down");
                     log($"push to {sub.Name} not sent ({e.GetType().Name}); will send after reconnecting");
                     // Still wakes for notices coming due; sending waits for Attach.
@@ -945,7 +976,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         if (transient && ++o.Attempts < options.MaxAttempts)
         {
             o.NotBefore = time.GetUtcNow() + options.RetryDelay * Math.Pow(2, o.Attempts - 1);
-            if (!outbox.Any(x => x.Device == o.Device && x.Session == o.Session)) { outbox.Add(o); }
+            if (!outbox.Any(x => x.Device == o.Device && x.Session == o.Session && x.Native == null)) { outbox.Add(o); }
             log($"push to {sub.Name}: {r.Status} {r.Error}; retrying");
             return;
         }
@@ -954,11 +985,70 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // and never over a newer notice already waiting for it.
         if (o.Kind == NoticeKind.Finished && sessions.TryGetValue(o.Session, out var t) && t.Replaced is { } replaced
             && t.Last is { } last && last.Question?.Id != replaced && shownOn.GetValueOrDefault(key) == replaced
-            && !outbox.Any(x => x.Device == o.Device && x.Session == o.Session))
+            && !outbox.Any(x => x.Device == o.Device && x.Session == o.Session && x.Native == null))
         {
             Enqueue(last, NoticeKind.Resolved, replaced, [sub], ended: t.Removed);
         }
         log($"push to {sub.Name} refused: {r.Status} {r.Error}; dropped");
+    }
+
+    // One native notice: sealed to the app's key, then handed to the relay for APNs. Returns a
+    // wait when the relay is down, as the web path does.
+    async Task<TimeSpan?> PushNativeAsync(Outgoing o, ApnsRegistration reg, IPushSender via)
+    {
+        ApnsPushResult result;
+        try
+        {
+            var record = B64Url.Encode(WebPushCrypto.Encrypt(o.Plain, new PushSubscription(reg.Target, reg.P256dh, reg.Auth)));
+            result = await via.ApnsPushAsync(apns?.Account ?? "", reg.Target, reg.Token, reg.KeyId, record, o.Topic,
+                o.Kind == NoticeKind.Question ? 10 : 5, o.Ttl);
+        }
+        catch (TimeoutException) { result = new ApnsPushResult("transient", "unreachable"); }
+        catch (Exception e) when (e is IOException or WebSocketException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
+        {
+            lock (gate)
+            {
+                if (sender == via) { broken = via; }
+                if (!outbox.Any(x => x.Native is { } n && n.Device == reg.Device && n.Target == reg.Target && x.Session == o.Session)) { outbox.Insert(0, o); }
+                log($"{Timeline(o)} native outcome=relay-down");
+                return NextWake(time.GetUtcNow());
+            }
+        }
+        catch (Exception e) when (e is CryptographicException or ArgumentException)
+        {
+            lock (gate) { Dropped(o, "unencryptable", time.GetUtcNow()); }
+            o.Settled?.TrySetResult();
+            return null;
+        }
+        lock (gate) { NativeSent(o, reg, result); }
+        return null;
+    }
+
+    void NativeSent(Outgoing o, ApnsRegistration reg, ApnsPushResult r)
+    {
+        var now = time.GetUtcNow();
+        var retry = r.Status is "transient" or "rate-limited" && o.Attempts + 1 < options.MaxAttempts;
+        var outcome = r.Status == "accepted" ? "delivered" : r.Status == "invalid-registration" ? "gone" : retry ? "retrying" : "refused";
+        log($"{Timeline(o)} native sent={Ms((o.SentAt ?? now) - QueuedAt(o))} status={r.Status} attempt={o.Attempts + 1} outcome={outcome}");
+        if (o.Kind == NoticeKind.Question) { NoticeOutcome?.Invoke(new PushNoticeOutcome(o.Device, o.Session, o.Question, o.Kind, outcome)); }
+        if (!retry) { o.Settled?.TrySetResult(); }
+        if (r.Status == "accepted")
+        {
+            if (o.Kind == NoticeKind.Finished) { finishedSent[(NativeKey(reg), o.Session)] = now; }
+            log($"notified {reg.Name} (native): {o.Kind.ToString().ToLowerInvariant()} for {o.Session[..Math.Min(8, o.Session.Length)]}");
+        }
+        else if (r.Status == "invalid-registration")
+        {
+            // Only the registration it was sent to: a renewal made meanwhile stays.
+            if (apns?.RemoveIfGeneration(reg.Device, reg.Target, reg.Generation) == true) { log($"native registration of {reg.Name} is gone; removed"); }
+        }
+        else if (retry)
+        {
+            o.Attempts++;
+            o.NotBefore = now + options.RetryDelay * Math.Pow(2, o.Attempts - 1);
+            if (!outbox.Any(x => x.Native is { } n && n.Device == reg.Device && n.Target == reg.Target && x.Session == o.Session)) { outbox.Add(o); }
+        }
+        else { log($"native push to {reg.Name} refused: {r.Status} {r.Reason}; dropped"); }
     }
 
     TimeSpan NextWake(DateTimeOffset now)
@@ -999,6 +1089,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             {
                 case NoticeKind.Question when !t.Removed && s?.Question?.Id == due.Question:
                     Remember(t, due.Question!);
+                    // Grouping is Web Push's alone: a native device has no grouped notice, so it gets
+                    // every question as itself, a burst's included (#9849).
+                    EnqueueNative(s!, NoticeKind.Question, due.Question, due.Queued);
                     // What the host found pending when it started is no burst (#913 rule 3): each was
                     // on devices as itself before the restart, under its own tag, and only its own notice
                     // gets the resolved that withdraws it there (shownOn). Grouped, an answer elsewhere
@@ -1040,6 +1133,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                         outbox.RemoveAll(o => o.Device == d.Device && o.Session == id);
                     }
                     Enqueue(s, NoticeKind.Finished, null, unseen, queued: due.Queued);
+                    EnqueueNative(s, NoticeKind.Finished, null, due.Queued);
                     // A device that filters this session's finished turns is sent none, so nothing replaces
                     // the question it was told: one still waiting to go is stale, and one it shows is withdrawn
                     // there, as a refused finished notice's would be (below).
@@ -1468,7 +1562,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             var plain = PushNotice.Serialize(Notice(s, kind, question, sub.App, now, ended, reminder));
             var ttl = kind == NoticeKind.Finished ? options.FinishedTtl : options.QuestionTtl;
             // The latest state of a session wins: a newer notice replaces one still waiting.
-            outbox.RemoveAll(o => o.Device == sub.Device && o.Session == s.Id);
+            outbox.RemoveAll(o => o.Device == sub.Device && o.Session == s.Id && o.Native == null);
             var notBefore = now;
             if (kind == NoticeKind.Finished && finishedSent.TryGetValue((sub.Device, s.Id), out var last) && last + options.FinishedCollapse > now)
             {
@@ -1496,6 +1590,43 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             if (item.Collapsed) { log($"{Timeline(item)} held=collapse until={Ms(item.NotBefore - QueuedAt(item))}"); }
         }
     }
+
+    // The same notice for each native registration (#2442, docs/design/ios-push-path.md): sealed to the
+    // registration's keys as for Web Push, and handed to the relay's APNs gateway. No app URL: the app opens itself.
+    void EnqueueNative(Session s, NoticeKind kind, string? question, DateTimeOffset? queued)
+    {
+        if (apns is null) { return; }
+        var now = time.GetUtcNow();
+        foreach (var reg in apns.All)
+        {
+            if (!MayNotify(reg.Device, reg.Grant)) { continue; }
+            var notBefore = now;
+            if (kind == NoticeKind.Finished && finishedSent.TryGetValue((NativeKey(reg), s.Id), out var last) && last + options.FinishedCollapse > now)
+            {
+                notBefore = last + options.FinishedCollapse;
+            }
+            outbox.RemoveAll(o => o.Native is { } n && n.Device == reg.Device && n.Target == reg.Target && o.Session == s.Id);
+            outbox.Add(new Outgoing
+            {
+                Device = reg.Device,
+                Session = s.Id,
+                Kind = kind,
+                Question = question,
+                Plain = PushNotice.Serialize(PushNotice.Fit(Notice(s, kind, question, "", now), 2048)),
+                Ttl = (int)(kind == NoticeKind.Finished ? options.FinishedTtl : options.QuestionTtl).TotalSeconds,
+                Urgency = kind == NoticeKind.Question ? "high" : "normal",
+                Topic = PushNotice.Topic(machine.Id, s.Id),
+                Created = now,
+                NotBefore = notBefore,
+                Grant = reg.Grant,
+                Collapsed = notBefore > now,
+                Queued = queued,
+                Native = reg,
+            });
+        }
+    }
+
+    static string NativeKey(ApnsRegistration reg) => $"apns:{reg.Target}:{reg.Device}";
 
     // The push log's timeline of one notice (#1190): what and for whom, by the start of the ids only,
     // when what it says was first seen (UTC) and how long after that the host made the notice

@@ -1927,6 +1927,29 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(["question", "resolved"], Received().Where(r => r.Device == Laptop).Select(r => Kind(r.Notification)));
     }
 
+    // #9849: a native notice pending for the same device does not withdraw the browser's notification.
+    [Fact]
+    public async Task A_refused_finished_push_is_resolved_on_its_browser_while_a_native_notice_is_pending()
+    {
+        Start();
+        Subscribe(Phone);
+        Native(ApnsPushRequest.Subscribe);
+        var phone = 0;
+        sender.Respond = e => e.EndsWith(Phone) && ++phone % 2 == 1 ? new PushResult(403, "forbidden") : new PushResult(201, null);
+        source.Upsert(S("s1", SessionStatus.Working, turns: 0));
+        source.Upsert(S("s1", SessionStatus.Idle, response: "Earlier.", turns: 1));
+        await After(TimeSpan.FromSeconds(3));
+        source.Upsert(S("s1", SessionStatus.Waiting, response: "Earlier.", turns: 1, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        source.Upsert(S("s1", SessionStatus.Working, response: "Earlier.", turns: 1));
+        source.Upsert(S("s1", SessionStatus.Idle, response: "Done.", turns: 2));
+
+        await After(TimeSpan.FromSeconds(3));
+        await After(new PushOptions().FinishedCollapse);
+
+        Assert.Equal(["question", "resolved"], Received().Where(r => r.Device == Phone).Select(r => Kind(r.Notification)));
+    }
+
     // Still asked: nothing is resolved.
     [Fact]
     public async Task A_question_asked_again_is_not_resolved_when_a_finished_push_is_withdrawn()
@@ -2544,6 +2567,109 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.Subscribe));
         Native(ApnsPushRequest.Subscribe, PinnedPeer(person));
         Assert.Equal(B64Url.Encode(person.Public), Assert.Single(ApnsStore.Load(ApnsPath, Account).All).Grant!.PublicKey);
+    }
+
+    // #2442: the same notices go to a native registration through the relay's APNs gateway, beside Web Push.
+    [Fact]
+    public async Task A_question_goes_to_native_push_at_high_priority_collapsing_by_session_beside_web_push()
+    {
+        Start();
+        Subscribe(Laptop);
+        Native(ApnsPushRequest.Subscribe, token: "c0ffee01");
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        Assert.Equal(Laptop, Assert.Single(Received()).Device);
+        var a = Assert.Single(sender.Apns);
+        Assert.Equal(("ios-prod", "c0ffee01", PushNotice.Topic(Machine, "s1"), 10, 86400), (a.Target, a.Token, a.CollapseId, a.Priority, a.Ttl));
+        Assert.Equal(Assert.Single(apns.All).KeyId, a.KeyId);
+        // The registration's account rides the frame so the relay can refuse a cross-account send.
+        Assert.Equal(Account, Assert.Single(sender.ApnsAccounts));
+        Assert.NotEmpty(B64Url.Decode(a.Record));
+        Assert.DoesNotContain("Which database", a.Record);
+    }
+
+    // A burst's grouped notice is Web Push's alone; a native device gets each question as itself.
+    [Fact]
+    public async Task Every_question_of_a_burst_reaches_native_push_on_an_apns_only_host()
+    {
+        Start();
+        Native(ApnsPushRequest.Subscribe, token: "c0ffee01");
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        source.Upsert(S("s2", SessionStatus.Waiting, question: Q("q2")));
+        await After(TimeSpan.FromSeconds(5));
+        Assert.Equal([PushNotice.Topic(Machine, "s1"), PushNotice.Topic(Machine, "s2")], sender.Apns.Select(a => a.CollapseId));
+    }
+
+    [Fact]
+    public async Task A_burst_groups_on_web_push_while_native_push_gets_each_question()
+    {
+        Start();
+        Subscribe(Laptop);
+        Native(ApnsPushRequest.Subscribe, token: "c0ffee01");
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        source.Upsert(S("s2", SessionStatus.Waiting, question: Q("q2")));
+        await After(TimeSpan.FromSeconds(5));
+        Assert.Equal(["question", "group"], Received().Select(r => Kind(r.Notification)));
+        Assert.Equal([PushNotice.Topic(Machine, "s1"), PushNotice.Topic(Machine, "s2")], sender.Apns.Select(a => a.CollapseId));
+    }
+
+    [Fact]
+    public async Task A_finished_turn_goes_to_native_push_at_silent_priority()
+    {
+        Start();
+        Native(ApnsPushRequest.Subscribe);
+        source.Upsert(S("s1", SessionStatus.Working));
+        source.Upsert(S("s1", SessionStatus.Idle, response: "Done.", turns: 2));
+        await After(TimeSpan.FromSeconds(5));
+        Assert.Equal(5, Assert.Single(sender.Apns).Priority);
+    }
+
+    [Fact]
+    public async Task An_invalid_native_registration_is_removed_but_not_its_renewal()
+    {
+        Start();
+        Native(ApnsPushRequest.Subscribe, token: "0a0a");
+        sender.ApnsRespond.Enqueue(new ApnsPushResult("invalid-registration", "BadDeviceToken"));
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        Assert.Empty(apns.All);
+        await After(TimeSpan.FromSeconds(31));
+
+        Native(ApnsPushRequest.Subscribe, token: "0b0b");
+        sender.ApnsRespond.Enqueue(new ApnsPushResult("invalid-registration", null));
+        sender.BeforeApns = () => Native(ApnsPushRequest.Subscribe, token: "0c0c");
+        source.Upsert(S("s2", SessionStatus.Waiting, question: Q("q2")));
+        await After(TimeSpan.FromSeconds(2));
+        Assert.Equal("0c0c", Assert.Single(apns.All).Token);
+    }
+
+    [Fact]
+    public async Task A_transient_native_failure_is_retried_up_to_max_attempts()
+    {
+        Start(new PushOptions { MaxAttempts = 3 });
+        Native(ApnsPushRequest.Subscribe);
+        for (var i = 0; i < 5; i++) { sender.ApnsRespond.Enqueue(new ApnsPushResult(i % 2 == 0 ? "transient" : "rate-limited", null)); }
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        for (var i = 0; i < 6; i++) { await After(TimeSpan.FromSeconds(60)); }
+        Assert.Equal(3, sender.Apns.Count);
+        Assert.Single(apns.All);
+    }
+
+    [Theory]
+    [InlineData("unsupported")]
+    [InlineData("auth")]
+    [InlineData("topic")]
+    public async Task A_refused_native_push_neither_retries_nor_removes_the_registration(string status)
+    {
+        Start();
+        Native(ApnsPushRequest.Subscribe);
+        sender.ApnsRespond.Enqueue(new ApnsPushResult(status, null));
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        for (var i = 0; i < 4; i++) { await After(TimeSpan.FromSeconds(60)); }
+        Assert.Single(sender.Apns);
+        Assert.Single(apns.All);
     }
 
     [Fact]
@@ -3312,6 +3438,20 @@ public sealed class PushNotifierTests : IDisposable
             var r = Respond?.Invoke(endpoint) ?? new PushResult(201, null);
             if (r.Status is >= 200 and < 300) { Sent.Add((endpoint, body, ttl, urgency, topic)); }
             return Task.FromResult(r);
+        }
+
+        public List<(string Target, string Token, string KeyId, string Record, string? CollapseId, int Priority, int Ttl)> Apns { get; } = [];
+        public Queue<ApnsPushResult> ApnsRespond { get; } = new();
+        public Action? BeforeApns { get; set; }
+
+        public List<string> ApnsAccounts { get; } = [];
+        public Task<ApnsPushResult> ApnsPushAsync(string account, string target, string token, string keyId, string record, string? collapseId, int priority, int ttl)
+        {
+            ApnsAccounts.Add(account);
+            Apns.Add((target, token, keyId, record, collapseId, priority, ttl));
+            BeforeApns?.Invoke();
+            BeforeApns = null;
+            return Task.FromResult(ApnsRespond.TryDequeue(out var r) ? r : new ApnsPushResult("accepted", null));
         }
     }
 }
