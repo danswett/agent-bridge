@@ -131,7 +131,7 @@ public static class LocalClient
         {
             return response.TryGetProperty("result", out var result) ? result : default;
         }
-        throw new HostErrorException(response.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String ? error.GetString()! : "the host failed the request");
+        throw HostErrorException.Of(response);
     }
 
     public static async Task<T> CallAsync<T>(this IClientChannel channel, string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
@@ -178,4 +178,24 @@ public static class LocalClient
 
 // The host answered a request with ok: false. Not a lost response: the request was received
 // and turned down, so resending it changes nothing.
-public sealed class HostErrorException(string reason) : Exception(reason);
+public sealed class HostErrorException(string reason, IReadOnlyList<string>? inTurn = null) : Exception(reason)
+{
+    // #9044: the sessions the host said were in a turn (inTurn); null when it named none, which is unknown, never 'no session in a turn'.
+    public IReadOnlyList<string>? InTurn { get; } = inTurn;
+
+    public static HostErrorException Of(JsonElement response) =>
+        new(response.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String ? error.GetString()! : "the host failed the request", InTurnOf(response));
+
+    // Read only as a whole: a list that is absent, empty or holds anything but session ids is unknown.
+    static IReadOnlyList<string>? InTurnOf(JsonElement response)
+    {
+        if (!response.TryGetProperty("inTurn", out var list) || list.ValueKind != JsonValueKind.Array || list.GetArrayLength() == 0) { return null; }
+        var ids = new List<string>();
+        foreach (var id in list.EnumerateArray())
+        {
+            if (id.ValueKind != JsonValueKind.String || id.GetString() is not { Length: > 0 } s) { return null; }
+            ids.Add(s);
+        }
+        return ids;
+    }
+}

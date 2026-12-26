@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using AgentBridge.App;
 using AgentBridge.App.Core;
@@ -5977,6 +5978,65 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.True(updater.Applied);
         Assert.Equal(3, host.Sent(HostOps.Stop).Count);
         Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
+    }
+
+    // #9044: a refusal naming the sessions in a turn says which, by title (an id the list lacks, by its start), and so
+    // does Needs you once the hold outlasts its bound. A refusal naming none keeps the count alone (unknown, not idle).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_held_for_sessions_in_a_turn_names_them_while_waiting_and_in_Needs_you()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", title: "Fix the build"), Make.Session("s2", title: null) with { DisplayTitle = "Ship it" });
+        host.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(3, HostStopRequest.PersonTurnWait), ["s1", "s2", "0123456789abcdef"]));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held for turns");
+        const string named = "Update waiting: \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn";
+        Assert.StartsWith(named, auto.State.Waiting);
+        Assert.Contains("(3 headless sessions still in a turn after 10 min; none was interrupted", auto.State.Waiting);
+
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.EndsWith("; \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn", auto.State.Waiting);
+    }
+
+    // #9044 (review on #9702): three 60-character CJK titles are 540 bytes, past Waiting's 512. The names are fitted to what
+    // the message leaves, so every session is still named and the explanation, and Needs you's names, are never cut.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Long_titles_of_sessions_in_a_turn_are_shortened_so_the_whole_held_message_fits()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        string Title(char c) => new(c, 60);
+        await StartAsync(null, Make.Session("s1", title: Title('\u6F22')), Make.Session("s2", title: Title('\u5B57')), Make.Session("s3", title: Title('\u8A9E')));
+        host.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(3, HostStopRequest.PersonTurnWait), ["s1", "s2", "s3"]));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held for turns");
+        Assert.Matches("^Update waiting: \u201c\u6F22+\u2026?\u6F22*\u201d, \u201c\u5B57+\u2026?\u5B57*\u201d and \u201c\u8A9E+\u2026?\u8A9E*\u201d are in a turn; ", auto.State.Waiting);
+        Assert.Contains("; retrying at ", auto.State.Waiting);
+        Assert.True(Encoding.UTF8.GetByteCount(auto.State.Waiting!) <= UpdateProtocol.Reason);
+
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.Matches("; \u201c\u6F22+\u2026?\u6F22*\u201d, \u201c\u5B57+\u2026?\u5B57*\u201d and \u201c\u8A9E+\u2026?\u8A9E*\u201d are in a turn$", auto.State.Waiting);
     }
 
     // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the

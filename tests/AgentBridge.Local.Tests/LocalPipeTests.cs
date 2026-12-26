@@ -166,6 +166,42 @@ public sealed class LocalPipeTests : IAsyncDisposable
         Assert.Equal(1, (await ch.CallAsync("echo", new { n = 1 })).GetProperty("got").GetProperty("n").GetInt32());
     }
 
+    // #9044: a refusal naming sessions in a turn carries their ids typed (inTurn) beside an unchanged error, which is all an older app reads;
+    // any other refusal has none, and none read is unknown, never 'no session in a turn'.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_refusal_naming_sessions_in_a_turn_carries_them_beside_an_unchanged_error()
+    {
+        Serve((ch, op, data) => op == "busy" ? throw new SessionsInTurnException("not now", ["s-1", "s-2"]) : Echo(ch, op, data));
+        var ch = await ConnectAsync();
+
+        var raw = await ch.RequestAsync("busy", new { });
+        Assert.False(raw.GetProperty("ok").GetBoolean());
+        Assert.Equal("not now", raw.GetProperty("error").GetString());
+        Assert.Equal(["s-1", "s-2"], raw.GetProperty("inTurn").EnumerateArray().Select(s => s.GetString()));
+        var busy = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync("busy"));
+        Assert.Equal("not now", busy.Message);
+        Assert.Equal(["s-1", "s-2"], busy.InTurn);
+
+        Assert.False((await ch.RequestAsync("boom", new { })).TryGetProperty("inTurn", out _));
+        Assert.Null((await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync("boom"))).InTurn);
+    }
+
+    [Theory]
+    [InlineData("""{"re":1,"ok":false,"error":"x"}""")]
+    [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":null}""")]
+    [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":"s-1"}""")]
+    [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":[]}""")]
+    [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":["s-1",2]}""")]
+    [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":["s-1",""]}""")]
+    public void An_error_frame_without_a_readable_inTurn_leaves_who_is_in_a_turn_unknown(string frame)
+    {
+        using var doc = JsonDocument.Parse(frame);
+        var e = HostErrorException.Of(doc.RootElement);
+        Assert.Equal("x", e.Message);
+        Assert.Null(e.InTurn);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Events_that_follow_a_response_arrive_after_it_numbered_from_one()

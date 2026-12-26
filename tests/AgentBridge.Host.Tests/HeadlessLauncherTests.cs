@@ -777,7 +777,10 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
         now = now.AddMinutes(10);
-        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+        var past = await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);
+        Assert.Equal(1, past.Busy);
+        // #9044: the session still in its turn is named, not only counted.
+        Assert.Equal([busy.Session], past.InTurn);
         // The idle keeper stays held for the retry: it starts no turn meanwhile.
         Assert.True(Store()!.Launch(idle.Key)!.Suspended);
         Assert.Null(headless.TurnWaiting);
@@ -844,6 +847,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         var turn = Turn(busy.Session);
         var now = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} has work in flight its keeper has not reported finished; none was interrupted)", now.Message);
+        // #9044: carried in full beside the reason (inTurn on the error frame), so the app can say which session by its title and offer to pause it.
+        Assert.Equal([busy.Session], now.InTurn);
         Assert.False(Store()!.Launch(idle.Key)!.Suspended);
 
         Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
@@ -852,6 +857,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         Turn(late.Session);
         var began = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync(held));
         Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (1 headless session began a turn while the update waited; none was interrupted, and every session held was resumed)", began.Message);
+        Assert.Equal([late.Session], began.InTurn);
         Assert.Equal((false, false), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
         Assert.Empty(idle.Channel.Sent);
         Assert.Empty(busy.Channel.Sent);
