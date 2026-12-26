@@ -6,10 +6,15 @@ namespace AgentBridge.Host;
 public static class HostLoadSampling
 {
     public static ProcessLoadSampler Create(HostSettings settings, ISessionSource source, IProcessTable table,
-        TimeProvider? time = null, bool relay = true)
+        TimeProvider? time = null, bool relay = true, bool watch = false)
     {
         var sampler = new ProcessLoadSampler(source, table, time);
-        sampler.SetConsumerDemand((relay && settings.LoadEnabled) || settings.HomeAssistant.Enabled);
+        sampler.SetConsumerDemand(Demand(settings, relay, watch));
         return sampler;
     }
+
+    // Five-second samples while something reads them: relay load sharing or the R5 host health watch (#6579), whose
+    // samples go stale after 30 seconds and would never see sustained high CPU at the idle minute cadence.
+    public static bool Demand(HostSettings settings, bool relay, bool watch) =>
+        (relay && settings.LoadEnabled) || watch;
 }

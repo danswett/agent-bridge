@@ -109,6 +109,35 @@ public sealed class McpShimStageTests : IDisposable
         Assert.Equal("shim two", File.ReadAllText(copy));
     }
 
+    // #9563: an elevated host's token makes Administrators the owner of every file it creates, so it takes the copy before the
+    // rename; else a copy a CLI holds is never trusted and the host registers itself. The owner rides an alternate data stream,
+    // which the rename carries with the file, as the real owner is.
+    sealed class ElevatedOwners : McpShimStage.IOwners
+    {
+        public SecurityIdentifier? Get(string path) =>
+            File.Exists(path + ":owner") ? new SecurityIdentifier(File.ReadAllText(path + ":owner")) : new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+
+        public void Set(string path, SecurityIdentifier owner) => File.WriteAllText(path + ":owner", owner.Value);
+    }
+
+    [WindowsFact("the MCP shim is staged only on Windows")]
+    public void An_elevated_host_owns_its_copy_so_one_a_CLI_still_runs_stays_registered()
+    {
+        McpShimStage.Owners.Value = new ElevatedOwners();
+        try
+        {
+            var copy = Prepare().Command;
+            File.WriteAllText(Path.Combine(Current, "agent-bridge-mcp.exe"), "shim two");
+            using (new FileStream(copy, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.Equal(copy, Prepare().Command);
+            }
+            Assert.Empty(problems);
+            Assert.Equal(WindowsIdentity.GetCurrent().User, new ElevatedOwners().Get(copy));
+        }
+        finally { McpShimStage.Owners.Value = null; }
+    }
+
     [WindowsFact("the MCP shim is staged only on Windows")]
     public void A_copy_that_does_not_match_or_that_others_may_write_is_replaced_and_one_others_may_write_that_cannot_be_is_never_used()
     {

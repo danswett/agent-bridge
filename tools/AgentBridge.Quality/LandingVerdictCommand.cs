@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
@@ -17,9 +18,9 @@ static class LandingVerdictCommand
               landing-candidate printed them. void: the pull request is not open, is not that branch at that
               tip, main has moved, or GitHub's test merge of it has another tree than TREE. pending: GitHub has
               not built the test merge of this main and tip yet, or a CI run of the tip is unfinished or was
-              run again while it was read. green: every CI run of the tip is finished and each made a
-              quality-gate and an app-gate check run that succeeded. red: one did not, or a finished run made
-              none. Prints "landing: verdict <green|red|pending|void> pr=#N tip=<commit>" and the reason; FILE
+              run again while it was read. green: every CI run of the tip is finished and the latest
+              attempt of each has a quality-gate and an app-gate job that succeeded. red: one did not, or that
+              attempt has none. Prints "landing: verdict <green|red|pending|void> pr=#N tip=<commit>" and the reason; FILE
               (--summary) gets that line, FILE (--output) gets verdict=. Exit 1 if GitHub couldn't be read.
         """;
     const string Sha = "[0-9a-f]{40}";
@@ -84,46 +85,53 @@ static class LandingVerdictCommand
     // packaging and tests to app-gate (ci.yml), and the merge rule requires both of a pull request.
     internal const string Workflow = "ci.yml";
     internal static readonly string[] Gates = ["quality-gate", "app-gate"];
-    const int Page = 100;
+    const int Page = 100, Pages = 20;
 
     // What CI said on a candidate's tip: green, red or pending, or null when it can't be read. The tip is a commit the
-    // train wrote, so the only pull request runs on it are its own pull request's. A re-run keeps the earlier attempt's
-    // gates in view until the new attempt makes its own, which is only once every job they need is done; so nothing
-    // is said while a run of the tip is unfinished, and the runs are read again after the gates: an attempt that started
-    // or ended in between is pending, never a verdict. Every run answers for itself: each must have made both gates, so
-    // a run that finished with no jobs (a startup failure) is red whatever an older run's gates say. One page of each
-    // list is read; a full page may be a cut one, and is no answer.
+    // train wrote, so the only pull request runs on it are its own pull request's. Nothing is said while a run of the tip
+    // is unfinished, and the runs are read again after the gates: an attempt that started or ended in between is
+    // pending, never a verdict. Every run answers for itself and by its latest attempt's own jobs: a re-run keeps the
+    // earlier attempt's check runs in view, so the gates are read as that attempt's jobs, not as the tip's check runs.
+    // A run whose latest attempt has no gate job (a startup failure, or a re-run cancelled before its gates were made)
+    // is red whatever an earlier attempt or an older run said. Jobs are read to the last page GitHub counts.
     // landing-train reads a closed candidate's result through it too.
     internal static (string Verdict, string Reason)? Gate(Func<string, string, string?> read, string tip)
     {
-        // "run:attempt:status" of every pull request run of the workflow on the tip.
+        // "run:attempt:status" of every pull request run of the workflow on the tip. One page: a full one may be cut.
         string[]? Runs() => read($"actions/workflows/{Workflow}/runs?head_sha={tip}&event=pull_request&per_page={Page}",
                 "[.workflow_runs[] | \"\\(.id):\\(.run_attempt):\\(.status)\"] | join(\" \")") is { } text
-            && text.Split(' ', StringSplitOptions.RemoveEmptyEntries) is var runs && runs.All(r => Regex.IsMatch(r, @"\A[0-9]+:[0-9]+:[a-z_]+\z")) ? runs : null;
+            && text.Split(' ', StringSplitOptions.RemoveEmptyEntries) is { Length: < Page } runs && runs.All(r => Regex.IsMatch(r, @"\A[0-9]+:[0-9]+:[a-z_]+\z")) ? runs : null;
 
-        if (Runs() is not { Length: < Page } before) return null;
+        if (Runs() is not { } before) return null;
         if (before.Length == 0) return ("pending", "CI has not started on the tip");
         if (before.Any(r => !r.EndsWith(":completed", StringComparison.Ordinal))) return ("pending", "CI has not finished on the tip");
-        var ids = before.Select(r => r.Split(':')[0]).Distinct(StringComparer.Ordinal).ToArray();
         var ended = new List<string>();
-        foreach (var name in Gates)
+        foreach (var run in before.Select(r => r.Split(':')))
         {
-            // "status=conclusion@run" of each latest check run of that name GitHub Actions made on the tip.
-            if (read($"commits/{tip}/check-runs?check_name={name}&filter=latest&per_page={Page}",
-                    "[.check_runs[] | select(.app.slug == \"github-actions\") | .status + \"=\" + (.conclusion // \"none\") + \"@\" + (((.details_url // \"\") | capture(\"/actions/runs/(?<r>[0-9]+)\")? | .r) // \"0\")] | join(\" \")") is not { } text)
-                return null;
-            var checks = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (checks.Length >= Page || checks.Any(c => !Regex.IsMatch(c, @"\A[a-z_]+=[a-z_]+@[0-9]+\z"))) return null;
-            var mine = checks.Where(c => ids.Contains(c.Split('@')[1])).ToArray();
-            if (mine.Any(c => !c.StartsWith("completed=", StringComparison.Ordinal))) return ("pending", $"{name} has not finished on the tip");
-            // A finished run with no such gate (it never started its jobs, or a fast ring named its gate otherwise) tested
-            // less than landing needs, and another run's gate does not stand in for it.
-            ended.AddRange(ids.Where(id => !mine.Any(c => c.Split('@')[1] == id)).Select(id => $"no {name} in run {id}"));
-            ended.AddRange(mine.Select(c => c.Split('@')[0].Split('=')[1]).Where(c => c != "success").Distinct(StringComparer.Ordinal).Select(c => $"{name} {c}"));
+            // The gate jobs of that attempt, "name=status=conclusion", after the count of all its jobs.
+            var jobs = new List<string>();
+            for (int page = 1, total = 1; (page - 1) * Page < total; page++)
+            {
+                if (page > Pages || read($"actions/runs/{run[0]}/attempts/{run[1]}/jobs?per_page={Page}&page={page}",
+                        $"\"\\(.total_count) \" + ([.jobs[] | select({string.Join(" or ", Gates.Select(g => $".name == \"{g}\""))}) | .name + \"=\" + .status + \"=\" + (.conclusion // \"none\")] | join(\" \"))") is not { } text
+                    || text.Split(' ', StringSplitOptions.RemoveEmptyEntries) is not { Length: > 0 } listed || !int.TryParse(listed[0], NumberStyles.None, CultureInfo.InvariantCulture, out total)
+                    || listed.Skip(1).Any(j => !Regex.IsMatch(j, @"\A[a-z-]+=[a-z_]+=[a-z_]+\z")))
+                    return null;
+                jobs.AddRange(listed.Skip(1));
+            }
+            foreach (var name in Gates)
+            {
+                var mine = jobs.Where(j => j.StartsWith(name + "=", StringComparison.Ordinal)).Select(j => j[(name.Length + 1)..]).ToArray();
+                if (mine.Any(j => !j.StartsWith("completed=", StringComparison.Ordinal))) return ("pending", $"{name} has not finished on the tip");
+                // No such gate in the attempt (it never started its jobs, or a fast ring named its gate otherwise): it tested
+                // less than landing needs, and no other attempt's or run's gate stands in for it.
+                if (mine.Length == 0) ended.Add($"no {name} in run {run[0]}");
+                ended.AddRange(mine.Select(j => j.Split('=')[1]).Where(c => c != "success").Distinct(StringComparer.Ordinal).Select(c => $"{name} {c}"));
+            }
         }
-        if (Runs() is not { Length: < Page } after) return null;
+        if (Runs() is not { } after) return null;
         if (!after.SequenceEqual(before, StringComparer.Ordinal)) return ("pending", "CI was run again on the tip while its result was read");
         return ended.Count == 0 ? ("green", $"{string.Join(" and ", Gates)} succeeded on the tip")
-            : ("red", "CI on the tip ended " + string.Join(", ", ended));
+            : ("red", "CI on the tip ended " + string.Join(", ", ended.Distinct(StringComparer.Ordinal)));
     }
 }

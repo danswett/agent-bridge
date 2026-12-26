@@ -135,6 +135,28 @@ public sealed class FleetDurableErrorTests : IDisposable
         Assert.Equal(again, Row.GetProperty("error").GetProperty("since").GetDateTimeOffset());
     }
 
+    // #8927: a restarted Linux host re-estimates the same process's start up to a second off, across a whole second here.
+    [Fact]
+    public async Task A_restart_that_re_estimates_the_start_across_a_second_keeps_the_activation_and_its_published_start()
+    {
+        var started = new DateTimeOffset(2026, 12, 12, 8, 55, 0, 900, TimeSpan.Zero);
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        source.Binding = _ => new SessionProcess(10, started);
+        Assert.True(await Publish(Publisher()));
+        var activation = Row.GetProperty("activationId").GetString();
+        Assert.Equal("2026-12-12T08:55:00Z", Row.GetProperty("startedAt").GetString());
+
+        source.Binding = _ => new SessionProcess(10, started.AddMilliseconds(400));
+        Assert.True(await Publish(Publisher()));
+        Assert.Equal(activation, Row.GetProperty("activationId").GetString());
+        Assert.Equal("2026-12-12T08:55:00Z", Row.GetProperty("startedAt").GetString());
+
+        source.Binding = _ => new SessionProcess(10, started.AddSeconds(2));
+        Assert.True(await Publish(Publisher()));
+        Assert.NotEqual(activation, Row.GetProperty("activationId").GetString());
+        Assert.Equal("2026-12-12T08:55:02Z", Row.GetProperty("startedAt").GetString());
+    }
+
     // #6398 store generation: a lost error file must not let an activation minted before it publish a fresh no-error-known,
     // since its record may be what was lost; a new process binds to the new generation and reads as usual.
     [Fact]
