@@ -185,6 +185,7 @@ public sealed partial class MainViewModel
                 CloseSignInSheet(sheet.Key);
             }
         }
+        if (signInFlows.Values.Any(f => f.Held) || SignInDue(now).Any()) { Due(); }
     }
 
     void Resolve(SignInBanners.Banner b, string kind, int count)
@@ -315,6 +316,17 @@ public sealed partial class MainViewModel
     // take longer). Cancel, failure and the machine going away drop it at once.
     bool StillHeld((string Machine, DeviceCode? Code, SignInDone? Done, DateTimeOffset At) e, DateTimeOffset now) =>
         now - e.At < EarlyHeld || StartingOn(e.Machine);
+
+    // When a code here runs out or one held early lets go (#7700): drawn then, not at the next sweep.
+    IEnumerable<DateTimeOffset> SignInDue(DateTimeOffset now) =>
+        signInFlows.Values.Select(f => f.Code).Concat(signInEarly.Select(e => e.Code))
+            .Where(c => c is { Refused: false, ExpiresAt: not null }).Select(c => c!.ExpiresAt!.Value)
+            .Concat(signInEarly.Select(e => e.At + EarlyHeld)).Where(d => d > now);
+
+    // A code run out or one held early let go that SyncSignIns has not yet dropped.
+    bool SignInOverdue(DateTimeOffset now) =>
+        signInFlows.Values.Any(f => f.Code is { Refused: false } c && AuthState.Expired(c, now))
+        || signInEarly.Any(e => e.Code is { Refused: false } c && AuthState.Expired(c, now) || !StillHeld(e, now));
 
     // A held code that has run out keeps only that it did, never the code: replayed when its start
     // settles, the sheet says "Code expired" and offers Try again rather than waiting on "Starting…".

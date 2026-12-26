@@ -7,10 +7,11 @@ namespace AgentBridge.Host.Reaping;
 internal static class SessionReaperNativeEvidence
 {
     public static async Task<SessionReaperEvidence> ReadAsync(string machine, ISessionSource source,
-        TimeProvider clock, CancellationToken ct, SessionHealthNativeEvidence? health = null)
+        TimeProvider clock, CancellationToken ct, SessionHealthNativeEvidence? health = null,
+        SessionReaperSettings? config = null)
     {
         var began = clock.GetUtcNow();
-        var readHealth = health?.Capture();
+        var readHealth = health?.Capture(config);
         await source.RefreshAsync(ct);
         var revision = source.Revision;
         var snapshot = source.CaptureStopSafety()
@@ -35,11 +36,12 @@ internal static class SessionReaperNativeEvidence
                 RunningTools = !known ? null : Busy(current) ? 1 : 0,
                 AskingQuestion = !known ? null : current.Question is not null || current.WaitingOn is not null
                     || current.Status == SessionStatus.Waiting ? true : current.Attention is null ? false : null,
+                Attention = current.Attention?.Kind.ToString().ToLowerInvariant(),
             });
-            // The guarded generation, not the client revision: unaged background can clear with no revision bump.
-            if (readHealth is not null) facts!.Add(readHealth(observed, snapshot.Generation, began));
+            if (readHealth is not null) facts!.Add(readHealth.Read(observed, began));
         }
         CheckDiscovery();
+        readHealth?.Commit();
         // Roles, custody, completion, git/PR, verdict and durable stop intents remain unproved.
         return new(new(machine, began, true, null, null, rows), null) { Health = facts };
 

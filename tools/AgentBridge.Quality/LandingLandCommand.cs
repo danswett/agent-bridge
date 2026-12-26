@@ -24,7 +24,7 @@ static class LandingLandCommand
               "landing: stopped after K of M: <reason>". --output gets landed=<JSON list of pr, head, commit>,
               complete=true|false, main= and generation=. Exit 1 if GitHub couldn't be read.
         """;
-    const string Sha = "[0-9a-f]{40}";
+    const string Sha = "[0-9a-f]{40}", No = "arm: no reason=";
 
     [QualityCommand("landing-land", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, a => GhCli.RunProcess(a, null),
@@ -105,6 +105,29 @@ static class LandingLandCommand
         for (var i = 0; i < members.Length; i++)
         {
             var (pr, head) = (members[i].Split('@')[0], members[i].Split('@')[1]);
+            // A later member is judged again just before its merge (#9748): a guard can change on an unchanged head while
+            // earlier members land. arm-check's whole yes is not asked for, because main has moved inside this batch and
+            // the commit a squash made has no checkpoint yet: its two objections that say only that are passed, and so is
+            // UNKNOWN (GitHub still computing after the merge before). Anything else stops the landing here.
+            if (i > 0)
+            {
+                if (MergeStepCommand.Judge(gh, repository, dir, pr, output) is not { } again) return Stop($"#{pr} could not be read again", 1);
+                var objections = again.Said.Split('\n').Where(l => l.StartsWith(No, StringComparison.Ordinal)).Select(l => l[No.Length..])
+                    .Where(o => !o.StartsWith("merge-rule main's merge-rule-generation checkpoint is missing or unreadable", StringComparison.Ordinal)
+                        && !o.StartsWith($"merge-rule success on {head} was judged against generation {generation[..16]}, not main's current ", StringComparison.Ordinal)).ToArray();
+                // With no checkpoint on main arm-check cannot say which generation the member's merge-rule success was judged
+                // against, so that is read here: every merge-rule status on the head must still carry the batch's generation.
+                var tags = (again.Pull?["commits"]?["nodes"]?[0]?["commit"]?["status"]?["contexts"] as JsonArray ?? [])
+                    .Where(c => (string?)c?["context"] == MergeRule.StatusContext).Select(c => MergeRuleCommand.GenerationTag((string?)c?["targetUrl"])).ToArray();
+                var no = again.Oid != head ? $"its head is now {(again.Oid.Length == 0 ? "unread" : again.Oid)}"
+                    : again.Armed ? "it is now armed for GitHub's auto-merge"
+                    : again.State is not ("CLEAN" or "UNSTABLE" or "UNKNOWN") ? $"GitHub's merge state is now {(again.State.Length == 0 ? "unread" : again.State)}"
+                    : objections.Length > 0 ? $"arm-check now says: {objections[0]}"
+                    : tags.Length == 0 || tags.Any(t => t != generation[..16]) ? $"its merge-rule success is no longer the one judged against generation {generation[..16]}"
+                    : again.Rc != 0 && !again.Said.Contains(No, StringComparison.Ordinal) ? "arm-check gave no answer"
+                    : null;
+                if (no is not null) return Stop($"#{pr}: {no}");
+            }
             var merge = gh(["api", "graphql", "-f", "id=" + ids[i], "-f", "head=" + head, "-f", "query=" + MergeStepCommand.Merge, "--jq", ".data.mergePullRequest.pullRequest.mergeCommit.oid // \"\""]);
             if (merge.Exit != 0) return Stop($"GitHub refused the merge of #{pr}: {(merge.Out + merge.Err).ReplaceLineEndings("\n").Trim('\n').Split('\n')[0]}");
             var made = merge.Out.Trim();

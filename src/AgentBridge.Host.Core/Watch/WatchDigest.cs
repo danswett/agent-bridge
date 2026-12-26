@@ -13,9 +13,18 @@ public static class WatchDigest
     // Never a title, which can come from what someone typed.
     public static string SessionLabel(string id) => id.Length <= 8 ? id : id[..8];
 
+    // R5 host notices (#6579) follow the session part in the same digest, in their own host-built words; they are not sessions.
     public static (string Title, string Body)? Compose(IReadOnlyList<WatchNotice> notices, Func<string, string> label)
     {
-        if (notices.Count == 0) { return null; }
+        var host = string.Join(" ", notices.Where(n => n.Rule == WatchRule.Host).Select(n => n.Text));
+        var sessions = notices.Where(n => n.Rule != WatchRule.Host).ToList();
+        if (sessions.Count == 0) { return host.Length == 0 ? null : ("This host needs you", host); }
+        var digest = ComposeSessions(sessions, label);
+        return host.Length == 0 ? digest : (digest.Title, $"{digest.Body}. {host}");
+    }
+
+    static (string Title, string Body) ComposeSessions(IReadOnlyList<WatchNotice> notices, Func<string, string> label)
+    {
         var counts = new List<string>();
         var prompts = notices.Count(n => n.Rule == WatchRule.Prompt);
         var idle = notices.Count(n => n.Rule == WatchRule.Idle);

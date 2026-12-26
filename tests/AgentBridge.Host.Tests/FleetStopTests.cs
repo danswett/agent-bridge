@@ -35,7 +35,7 @@ public sealed partial class FleetStopTests : IDisposable
     string Folder => Path.Combine(f.Root, "default");
     StopTarget Target => new(id, new(700, started));
     FleetStopCommands Open() => new(Folder, key, () => "123", Device, credentials, sessions, source, stops,
-        pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)));
+        pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)), new(Folder) { LockTiming = FixtureLockTiming() });
 
     public FleetStopTests()
     {
@@ -54,7 +54,7 @@ public sealed partial class FleetStopTests : IDisposable
             new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = TimeSpan.FromMilliseconds(10) });
         sessions = new(source, new(Device, "fixture", "windows", "1"), stops: stops);
         var scope = new GrantScope([Device], ["repo"], ["copilot"], ["small"], ["default"], ["medium"], ["default"], ["ask"]);
-        store = new(Folder, key, new(Folder), scope);
+        store = new(Folder, key, new(Folder) { LockTiming = FixtureLockTiming() }, scope);
         grant = new(1, Guid.NewGuid(), "123", new("123", Device, "AQ", started, new('a', 64)), new(Device, "default"),
             [new("123", Device, caller.Session, caller.Id, new(100, started))], ["launch", "stop"], scope,
             new(3, 3, 2), started, 1, started.AddHours(8), StopTargets: []);
@@ -655,7 +655,7 @@ public sealed partial class FleetStopTests : IDisposable
         var changing = new SessionService(source, new(Device, "fixture", "windows", "1"), stops: stops)
         { ReadOnly = () => { Settings(sessions: id); return null; } };
         var handler = new FleetStopCommands(Folder, key, () => "123", Device, credentials, changing, source, stops,
-            pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)));
+            pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)), new(Folder) { LockTiming = FixtureLockTiming() });
         Assert.Equal("policy", (await End(handler)).Reason);
         Assert.Equal(0, injector.Calls);
     }
@@ -924,7 +924,7 @@ public sealed partial class FleetStopTests : IDisposable
         var channel = new Chan();
         credentials.Accept(channel, who ?? caller);
         var handle = LocalApi.Handler(sessions, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
-            credentials: credentials, fleetStop: Open(), audit: new(Folder), fleet: missingRoster ? null : new FleetList(credentials, roster ?? new EndRoster(id))
+            credentials: credentials, fleetStop: Open(), audit: new(Folder) { LockTiming = FixtureLockTiming() }, fleet: missingRoster ? null : new FleetList(credentials, roster ?? new EndRoster(id))
             { PlatformSupported = platformSupported, LookupRetryDelay = (_, _) => Task.CompletedTask });
         return async (op, data) => op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
             : JsonSerializer.SerializeToElement(await handle(channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
@@ -1197,13 +1197,18 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(("ended", null, calls), (again.Outcome, again.Reason, injector.Calls));
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.replay" && r.Request == request.ToString());
     }
+    // #9535/#9649: the fixtures' audit-lock clock runs at 1/lockSlowdown of real time, so rows contending on a loaded runner wait
+    // about 30 s rather than the production 2 s, and a lock that is never released still fails in bounded time.
+    long lockSlowdown = 15;
+    AuditLockTiming FixtureLockTiming() => new(() => Environment.TickCount64 / lockSlowdown, () => Thread.Sleep(20));
+    FileStream HoldAuditLock() => new(Path.Combine(Folder, AgentAuditLog.FolderName) + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
         StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        // #9506: concurrent batch rows contend for the audit lock; a deadline that never expires keeps a slow runner from refusing audit-unavailable.
-        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = new AuditLockTiming(() => 0, () => Thread.Sleep(20)) }, log: logs is null ? null : logs.Add)
+        // #9506: concurrent batch rows contend for the audit lock; the slowed fixture clock keeps a slow runner from refusing audit-unavailable.
+        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = FixtureLockTiming() }, log: logs is null ? null : logs.Add)
         { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote };
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null, string? target = null, bool force = false) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id, target, Force: force ? true : null), ProtocolJson.Options));
@@ -1247,6 +1252,27 @@ public sealed partial class FleetStopTests : IDisposable
         source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Waiting };
         var receipt = await EndByRecord(Provenance((_, _) => false));
         Assert.Equal(("ended", null, 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    // #6783: a finished session whose row still carries a stale error, or whose attention the end does not recognise,
+    // is ended by the record and never refused on that state; a working one stays under the recovery rule above.
+    // Item 4: an idle row with attention and no question is what `fleet list` shows as attention.kind=unknown (FleetPublisher
+    // Evidence), the shape of the nine Dec 10 sessions; each kind is ended and nothing is refused, so no "refused: state (Agent error)".
+    [Theory]
+    [InlineData(SessionStatus.Idle, AttentionKind.Error)]
+    [InlineData(SessionStatus.Idle, AttentionKind.SignInNeeded)]
+    [InlineData(SessionStatus.Idle, AttentionKind.NotResponding)]
+    [InlineData(SessionStatus.Errored, null)]
+    [InlineData(SessionStatus.Errored, AttentionKind.Error)]
+    public async Task A_finished_session_with_stale_or_unknown_attention_is_ended_not_refused_on_its_state(SessionStatus status, AttentionKind? kind)
+    {
+        source.Sessions[0] = source.Sessions[0] with
+        { Status = status, Attention = kind is { } k ? new Attention { Kind = k, Since = started, Agent = AgentKind.Copilot } : null };
+        control.ExitOnTyping = false;
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs));
+        Assert.Equal(("ended", null), (receipt.Outcome, receipt.Reason));
+        Assert.True(control.Opens > 0);
+        Assert.Empty(logs);
     }
     // Self-review (Dec 15): the rule is rechecked at every fence. A session that turns working once authorized is refused (only an
     // explicit force ends it), and one that stops being idle just before /exit is ended without a key typed.
