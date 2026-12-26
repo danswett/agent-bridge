@@ -40,7 +40,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (journal.MailboxOf(item.Request) is not { } e || e.Accepted.Session != item.Target) { return Readable(item.Request, unknown); }
         var live = Current?.Invoke(e.Accepted.Session);
         if (Inherited(e, live) is { } a) { return !a.Revoked() && a.Current(); }
-        if (Inheritable(e, live)) { return false; }
+        if (Inheritable(e, live) || (Inherits(e) && live is null)) { return false; }
         return Inherits(e) ? Same(e, live) && Readable(item.Request, unknown) && Same(e, live) : Readable(item.Request, unknown);
     }
     // #6760 (QL R11b): every offer's and restart's fence pins the incarnation that filed the message, so a resume revoked its unread
@@ -54,7 +54,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is not null) { return null; }
         return Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is not { } r ? null
             : Current is not null && (live is null || Current(e.Accepted.Session) != live) ? Held // #8824 review: not yet advertised, or replaced
-            : (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, live, r.Revoked));
+            : (() => Same(e, live) && (held is null || held()) && r.Current() && Same(e, live), () => Same(e, live) && Latched(e.Id, live, r.Revoked) && Same(e, live));
     }
     bool Latched(Guid id, DoorbellTarget? live, Func<bool> revoked)
     {
@@ -316,7 +316,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     {
         var live = Current?.Invoke(e.Accepted.Session);
         if (Inherited(e, live) is { } inherited) { return inherited; }
-        if (Inheritable(e, live)) { return Held; }
+        if (Inheritable(e, live) || (Inherits(e) && live is null)) { return Held; } // Q24 P1: no live incarnation holds, never revokes
         (Func<bool> Current, Func<bool> Revoked)? found = authority.TryGetValue(e.Id, out var a) ? a : recover(e) is { } r ? authority[e.Id] = r : null;
         if (found is not { } f) { return null; }
         return Inherits(e) ? (() => Same(e, live) && f.Current() && Same(e, live), () => Same(e, live) && f.Revoked() && Same(e, live)) : f;

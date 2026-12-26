@@ -11,8 +11,7 @@ using Xunit;
 // #6760 / #8824: mail a resumed session inherits, judged on the new incarnation's fences.
 public sealed partial class MailboxDeliveryTests
 {
-    // #8824 Q17 P1: with restrictions on, the offer's target fence pins its launch capture, so the retained trust must not
-    // carry it; recovery judges the relaunched target on its own new capture. Through a real LiteDeliver offer.
+    // #8824 Q17 P1: under restrictions the retained trust never carries the offer's launch-pinned target fence (real LiteDeliver offer).
     [Fact]
     public async Task A_real_offer_filed_under_restrictions_stays_readable_after_an_authenticated_same_session_relaunch()
     {
@@ -43,16 +42,14 @@ public sealed partial class MailboxDeliveryTests
         Assert.False(rig.Mail.Readable(item, () => false));
     }
 
-    // #8824 Q17 P1: an account change seen while inherited mail is held stays seen; restoring the account never revives it,
-    // though the incarnation that filed it is gone (the resume inherited it, so that mismatch alone never latches).
+    // #8824 Q17 P1: an account change seen while inherited mail is held stays seen; restoring the account never revives it.
     [Fact]
     public void Inherited_mail_keeps_an_observed_account_revocation_after_the_account_returns()
     {
         var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1);
         var signedIn = "account";
         inherit = (_, _) => (() => signedIn == "account", () => signedIn != "account");
-        var rig = Open();
-        var item = Filed(rig);
+        var rig = Open(); var item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(resumed);
         Assert.True(rig.Mail!.Readable(item, () => false));
         signedIn = "other";
@@ -61,9 +58,7 @@ public sealed partial class MailboxDeliveryTests
         Assert.False(rig.Mail.Readable(item, () => false));
     }
 
-    // #8824 review: a resume is any change of the bound incarnation that does not start earlier (a PID-only change included, as
-    // Inherit judges it). While its payload is unreadable the read is held even though the filing fence still says readable,
-    // and once rebuilt the doorbell is owed to the live incarnation, not the closed one that filed it.
+    // #8824 review: any non-earlier change of the bound incarnation is a resume; an unreadable payload is held, then the doorbell goes to the live one.
     [Theory]
     [InlineData(1, false)]
     [InlineData(0, false)]
@@ -71,10 +66,8 @@ public sealed partial class MailboxDeliveryTests
     public void Inherited_mail_is_never_judged_on_the_filing_fence_and_is_owed_to_the_resume(int startedLater, bool filingClosed)
     {
         var (readable, resumed) = (true, new DoorbellTarget(S, 43, target.StartedAt + startedLater)); DoorbellTarget? now = target;
-        inherit = (_, _) => readable ? (() => true, () => false) : null;
-        bound = _ => now;
-        var rig = Open();
-        var item = Filed(rig, () => current, () => revoked);
+        inherit = (_, _) => readable ? (() => true, () => false) : null; bound = _ => now;
+        var rig = Open(); var item = Filed(rig, () => current, () => revoked);
         current = !filingClosed; doors.Close(target); doors.Advertise(resumed); now = resumed;
         readable = false;
         Assert.False(rig.Mail!.Readable(item, () => true));
@@ -92,10 +85,8 @@ public sealed partial class MailboxDeliveryTests
     {
         var (first, second) = (new DoorbellTarget(S, 43, target.StartedAt + 1), new DoorbellTarget(S, 44, target.StartedAt + 2));
         DoorbellTarget? now = target; var revoked = false;
-        inherit = (_, _) => (() => true, () => revoked);
-        bound = _ => now;
-        var rig = Open();
-        var item = Filed(rig);
+        inherit = (_, _) => (() => true, () => revoked); bound = _ => now;
+        var rig = Open(); var item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(first); now = first;
         revoked = true;
         Assert.False(rig.Mail!.Readable(item, () => false));
@@ -116,8 +107,7 @@ public sealed partial class MailboxDeliveryTests
             (race, revoked) = (false, true); Assert.False(rig.Mail!.Readable(item, () => false)); revoked = false; // the racing read latches
             return false;
         });
-        rig = Open();
-        item = Filed(rig);
+        rig = Open(); item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(new DoorbellTarget(S, 43, target.StartedAt + 1));
         Assert.True(rig.Mail!.Readable(item, () => false));
         race = true;
@@ -137,10 +127,8 @@ public sealed partial class MailboxDeliveryTests
             doors.Close(first); doors.Advertise(second); now = second;
             revoked = true; Assert.False(rig.Mail!.Readable(item, () => false));
             return true;
-        });
-        bound = _ => now;
-        rig = Open();
-        item = Filed(rig);
+        }); bound = _ => now;
+        rig = Open(); item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(first); now = first;
         race = true;
         Assert.False(rig.Mail!.Readable(item, () => false));
@@ -148,16 +136,13 @@ public sealed partial class MailboxDeliveryTests
         Assert.False(rig.Mail.Readable(item, () => false));
     }
 
-    // #8824 review: the session source can rebuild inherited authority before the new incarnation is advertised; until it is,
-    // the mail is held (never readable, never latched on an unknown incarnation), then judged on the advertised one.
+    // #8824 review: inherited mail is held until the new incarnation is advertised, then judged on it.
     [Fact]
     public void Inherited_mail_is_held_while_the_live_incarnation_is_not_yet_known()
     {
         var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target; var revoked = false;
-        inherit = (_, _) => (() => true, () => revoked);
-        bound = _ => now;
-        var rig = Open();
-        var item = Filed(rig);
+        inherit = (_, _) => (() => true, () => revoked); bound = _ => now;
+        var rig = Open(); var item = Filed(rig);
         current = false; doors.Close(target); now = null;
         Assert.False(rig.Mail!.Readable(item, () => true));
         revoked = true;
@@ -167,23 +152,19 @@ public sealed partial class MailboxDeliveryTests
         Assert.True(rig.Mail.Readable(item, () => false));
     }
 
-    // #8824 review: when a resume's inherited authority cannot be rebuilt, no doorbell is owed, not even to the filing
-    // incarnation whose proof is still retained (Known holds the mail meanwhile).
+    // #8824 review: when inherited authority cannot be rebuilt, no doorbell is owed, even to the filing incarnation.
     [Fact]
     public void No_doorbell_is_owed_to_the_filing_incarnation_while_a_resumes_authority_is_unavailable()
     {
         var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target; var readable = true;
-        inherit = (_, _) => readable ? (() => true, () => false) : null;
-        bound = _ => now;
-        var rig = Open();
-        var item = Filed(rig);
+        inherit = (_, _) => readable ? (() => true, () => false) : null; bound = _ => now;
+        var rig = Open(); var item = Filed(rig);
         Assert.Equal(target, rig.Mail!.Owed(S));
         now = resumed; readable = false; // the filing incarnation's proof is still retained
         Assert.Null(rig.Mail.Owed(S));
     }
 
-    // #8824 review: a relaunch racing the inherit rebuild never lets the new incarnation's revocation latch against the old one,
-    // and no doorbell is owed to the incarnation sampled before it.
+    // #8824 review: a relaunch racing the inherit rebuild never latches against the old incarnation nor owes it a doorbell.
     [Fact]
     public void A_relaunch_during_the_inherit_rebuild_is_held_not_latched_or_owed()
     {
@@ -193,10 +174,8 @@ public sealed partial class MailboxDeliveryTests
         {
             if (race) { race = false; doors.Advertise(second); now = second; revoked = true; } // `first` is replaced mid-rebuild
             return (() => true, () => revoked);
-        };
-        bound = _ => now;
-        var rig = Open();
-        var item = Filed(rig);
+        }; bound = _ => now;
+        var rig = Open(); var item = Filed(rig);
         current = false; doors.Close(target); doors.Advertise(first); now = first;
         race = true;
         Assert.Null(rig.Mail!.Owed(S));
@@ -209,8 +188,7 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
     }
 
-    // #9890 review: a resume landing after the authority was chosen on the filing incarnation (here, during the filing fence's own probe)
-    // holds the reliable mail; it is never read or dropped as revoked on that fence, and the next judgement inherits it.
+    // #9890 review: a resume after the authority was chosen on the filing incarnation holds the mail; the next judgement inherits it.
     [Fact]
     public void A_resume_during_the_filing_fences_probe_holds_the_mail_and_the_next_judgement_inherits_it()
     {
@@ -228,17 +206,14 @@ public sealed partial class MailboxDeliveryTests
         Assert.True(rig.Mail.Readable(item, () => false));
     }
 
-    // #9890 review: the inherited authority cannot be rebuilt and discovery changes before the mail is judged (the session briefly
-    // unadvertised): one sample of the live incarnation holds it, never judged on the filing fence that pins the replaced one.
+    // #9890 review: unrebuildable authority plus a discovery change holds the mail on one live sample, never the filing fence.
     [Fact]
     public void A_failed_rebuild_racing_a_discovery_change_holds_the_mail_on_one_sample_of_the_live_incarnation()
     {
         var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target;
         var rebuilt = true;
-        inherit = (_, _) => { if (rebuilt) { return (() => true, () => false); } now = null; return null; };
-        bound = _ => now;
-        var rig = Open();
-        var item = Filed(rig, () => current, () => revoked);
+        inherit = (_, _) => { if (rebuilt) { return (() => true, () => false); } now = null; return null; }; bound = _ => now;
+        var rig = Open(); var item = Filed(rig, () => current, () => revoked);
         doors.Close(target); doors.Advertise(resumed);
         (now, rebuilt) = (resumed, false);
         Assert.False(rig.Mail!.Readable(item, () => true)); // the filing fence still says readable
@@ -246,6 +221,39 @@ public sealed partial class MailboxDeliveryTests
         Assert.False(rig.Mail.Authorized(S));
         Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
         (now, rebuilt) = (resumed, true);
+        Assert.True(rig.Mail.Readable(item, () => false));
+    }
+
+    // #9890 Q24 P1: no live incarnation after a resume (discovery null) holds inheritable mail; the filing fence's revocation never drops it.
+    [Fact]
+    public void A_retained_filing_revocation_never_drops_inheritable_mail_while_discovery_is_null()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target; var rebuilt = false;
+        inherit = (_, _) => rebuilt ? (() => true, () => false) : null; bound = _ => now;
+        var rig = Open(); var item = Filed(rig, () => current, () => revoked);
+        doors.Close(target); now = null;
+        Assert.False(rig.Mail!.Readable(item, () => true));
+        revoked = true;
+        Assert.False(rig.Mail.Authorized(S));
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        (revoked, rebuilt) = (false, true); doors.Advertise(resumed); now = resumed;
+        Assert.True(rig.Mail.Readable(item, () => false));
+    }
+
+    // #9890 Q24 P1: callbacks inherited for B, judged after a second resume to C, never drop the mail on B's latch.
+    [Fact]
+    public void Callbacks_inherited_for_one_resume_never_drop_mail_after_a_second_resume()
+    {
+        var (b, c) = (new DoorbellTarget(S, 43, target.StartedAt + 1), new DoorbellTarget(S, 44, target.StartedAt + 2));
+        DoorbellTarget? now = target; var (revoked, flip) = (false, Guid.Empty);
+        inherit = (e, _) => { if (e.Id == flip) { now = c; } return (() => true, () => revoked); }; // C lands after `item` was judged on B
+        bound = _ => now;
+        var rig = Open(); var (item, later) = (Filed(rig), Filed(rig));
+        current = false; doors.Close(target); doors.Advertise(b); now = b;
+        revoked = true; Assert.False(rig.Mail!.Readable(item, () => false)); revoked = false; // B latched
+        flip = later.Request;
+        Assert.False(rig.Mail.Authorized(S));
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
         Assert.True(rig.Mail.Readable(item, () => false));
     }
 
