@@ -31,7 +31,8 @@ public sealed class AccountsCommandsTests : IDisposable
     sealed class FakeVault : ICredentialVault
     {
         public readonly Dictionary<string, string> Saved = new(StringComparer.OrdinalIgnoreCase);
-        public string? Read(string target) => Saved.GetValueOrDefault(target);
+        // As Credential Manager's reader: a saved value that does not look like a token reads as none.
+        public string? Read(string target) => Saved.GetValueOrDefault(target) is { } v && CopilotCredentials.LooksLikeToken(v) ? v : null;
         public bool Exists(string target) => Saved.ContainsKey(target);
         // Fail: every write after the first and every delete throw, as Credential Manager might mid-rollback.
         public Exception? Fail;
@@ -193,6 +194,19 @@ public sealed class AccountsCommandsTests : IDisposable
         NoValueShown();
     }
 
+    // Quality P3 (#7202): a saved value this host cannot read back could not be put back, so it is never replaced.
+    [Fact]
+    public async Task Set_leaves_a_saved_value_it_cannot_read_back_alone()
+    {
+        vault.Saved["AgentBridge/agent-token/work"] = "not a token value";
+        configWriteFails = new UnauthorizedAccessException("config.json is read-only");
+
+        Assert.Equal(1, await Run("set", "work", "--agent", "copilot"));
+
+        Assert.Equal("not a token value", vault.Saved["AgentBridge/agent-token/work"]);
+        Assert.Contains("is not a token; remove it first", error.ToString());
+        NoValueShown();
+    }
     [Fact]
     public async Task The_printed_commands_name_the_profile_the_token_was_saved_for()
     {
