@@ -11,6 +11,7 @@ struct ClearAndSendSheet: View {
     let confirm: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var ready = false
+    @State private var endShown = false
 
     var body: some View {
         NavigationStack {
@@ -27,12 +28,13 @@ struct ClearAndSendSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!ready)
-                    .task {
-                        do {
-                            try await Task.sleep(for: .seconds(1))
-                        } catch {
-                            return
-                        }
+                    // The second counts only while the button, after the box and the reply, is on screen: a lazy stack
+                    // can build it early, and scrolling it away restarts the wait.
+                    .onScrollVisibilityChange(threshold: 1) { endShown = $0 }
+                    .task(id: endShown) {
+                        guard endShown, !ready else { return }
+                        // A cancelled wait (scrolled away or closed) leaves the button off.
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
                         ready = true
                     }
                 }

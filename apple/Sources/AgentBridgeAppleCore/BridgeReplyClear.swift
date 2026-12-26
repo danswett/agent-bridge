@@ -53,8 +53,10 @@ public enum BridgeMutationRetry {
     }
 
     /// A retried clear the host refuses may be refusing its own replay of a send that already happened, so the attempt
-    /// stays uncertain and the repeat warning stays, rather than reading as a clean refusal.
+    /// stays uncertain and the repeat warning stays, rather than reading as a clean refusal. A refusal that says what the
+    /// clear deleted is the host's own receipt (the box was cleared, then the send refused), so it settles and is shown.
     public static func settles(op: String, data: [String: JSONValue], result: JSONValue, isRetry: Bool) -> Bool {
         !(isRetry && op == "session.reply" && data["clear"] != nil && result["outcome"]?.string == "refused")
+            || BridgeReplyBox.cleared(result) != nil
     }
 }
