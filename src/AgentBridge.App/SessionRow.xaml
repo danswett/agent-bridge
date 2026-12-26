@@ -115,7 +115,9 @@
             Text="{x:Bind Card.Title, Mode=OneWay}" />
         <!-- The same line height as the title, so the two share line 1's baseline. -->
         <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Spacing="8">
-            <Border Padding="5,0" CornerRadius="4" BorderThickness="1" BorderBrush="{ThemeResource AbText2}"
+            <!-- #4891: the border takes the backlog level's tone (#4877); the name says it too. -->
+            <Border Padding="5,0" CornerRadius="4" BorderThickness="1"
+                    BorderBrush="{x:Bind local:Ui.ToneBrush(Card.Queue.BadgeTone), Mode=OneWay}"
                     Visibility="{x:Bind local:Ui.Show(Card.Queue.ShowBadge), Mode=OneWay}"
                     AutomationProperties.AutomationId="QueuedMessageBadge"
                     AutomationProperties.Name="{x:Bind Card.Queue.BadgeLabel, Mode=OneWay}"

@@ -136,9 +136,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
     // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet
     // ended, by their parent tool call. session.idle clears both, so an end never seen is not waited on. It never holds a prompt.
-    bool settling;
+    // `overflow`: a start was dropped at `capacity`, so an empty set is not proof that no subagent runs; session.idle clears it too.
+    bool settling, overflow;
     readonly HashSet<string> agents = [];
-    int Background => Math.Max(agents.Count, settling ? 1 : 0);
+    int Background => Math.Max(agents.Count, settling || overflow ? 1 : 0);
     // How much background work is running: nonzero from the loop's idle until the session's, or while a subagent runs. A "background" event
     // says each change.
     public int BackgroundWork { get { lock (gate) { return Background; } } }
@@ -217,6 +218,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public bool TakesImages { get; private set; }
     // _meta.steering.supported from initialize (Copilot CLI 1.0.128; the pre-standard ACP steering extension): held mail may join a running turn.
     public bool Steers { get; private set; }
+    // #9730 N7a: _meta["github.com/copilot"].approveReadOnlyShellCommands as initialize echoed it (CLI 1.0.129): read-only shell commands run
+    // without a permission request. Off, or not said, the runtime did not confirm it (an AllowAll launch still passes --allow-all).
+    public bool ApprovesReadOnlyShell { get; private set; }
     // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
     // the host (keeper.session) before any prompt.
     public string? SessionId { get { lock (gate) { return sessionId; } } }
@@ -236,6 +240,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // a set the runtime refuses, or does not answer, fails the launch, and so does an Ask launch whose advertised allow_all offers no off value.
     // A runtime that does not advertise allow_all keeps the spawn flag alone (an Ask spawn has none), logged. Null: left as the runtime has it.
     public bool? AllowAll { get; init; }
+    // Where negotiation facts worth a line go (the keeper's log): option refusals, and acp:-prefixed facts; null: none.
     public Action<string>? Log { get; init; }
     // Each set must be answered within this, or it is refused as a timeout and the next option is sent; the launch is not failed for it.
     public const int ConfigureSeconds = 15;
@@ -325,6 +330,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             && prompts.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.True;
         Steers = init.TryGetProperty("_meta", out var meta) && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("steering", out var steer)
             && steer.ValueKind == JsonValueKind.Object && steer.TryGetProperty("supported", out var on) && on.ValueKind == JsonValueKind.True;
+        var readOnly = meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("github.com/copilot", out var copilot) && copilot.ValueKind == JsonValueKind.Object
+            && copilot.TryGetProperty("approveReadOnlyShellCommands", out var echo) ? echo.ValueKind : JsonValueKind.Undefined;
+        ApprovesReadOnlyShell = readOnly == JsonValueKind.True;
+        if (!ApprovesReadOnlyShell)
+        {
+            Log?.Invoke($"acp: the runtime did not confirm the read-only shell opt-in (approveReadOnlyShellCommands: {(readOnly == JsonValueKind.False ? "false" : "absent")})");
+        }
         if (resume is not null)
         {
             // The load replays the session's history as session/update before it answers; sessionId is set only after, so none of it is
@@ -1242,10 +1254,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             switch (Text(p, "type"))
             {
                 case "assistant.usage": malformed = Called(data); break;
-                case "subagent.started" when Text(data, "toolCallId") is { } call && agents.Count < capacity: agents.Add(call); break;
+                case "subagent.started" when Text(data, "toolCallId") is { } call:
+                    if (agents.Count < capacity || agents.Contains(call)) { agents.Add(call); } else { overflow = true; }
+                    break;
                 case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
                 case "assistant.idle" when !sub: settling = true; break;
-                case "session.idle" when !sub: settling = stirred = false; agents.Clear(); break;
+                case "session.idle" when !sub: settling = stirred = overflow = false; agents.Clear(); break;
                 // A turn start is a stir too: closure is refused from here, before the section below records the runtime turn.
                 case "user.message" or "assistant.turn_start" when !sub:
                     stirred = true;
@@ -1536,7 +1550,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var op in held.Where(o => o.Admission.Task.IsCompleted)) { op.Now.Reconciling = true; }
             Emit("unknown", current, null, turnId: runtime?.Id); // a runtime turn's end can no longer be seen either
             runtime = null;
-            settling = stirred = false; agents.Clear(); // nor can the end of its background work
+            settling = stirred = overflow = false; agents.Clear(); // nor can the end of its background work
             foreach (var q in questions.Values) { Retire(q); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
             resolving.Clear(); // nor can its evidence: answered questions stay admitted, never resolved
