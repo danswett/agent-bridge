@@ -218,7 +218,7 @@ public sealed partial class HaConnector
     // Arm: the driver arm the reply made when it started, so what came of it touches that arm
     // and never a newer one (an answer given meanwhile, say).
     sealed record ReplyDone(long Delivery, string SessionId, string Shown, bool Box, string? Text, IReadOnlyList<string> Images,
-        DateTimeOffset? Arm, ReplyResult Result, bool Failed, string? Rid = null, string? Sender = null);
+        DateTimeOffset? Arm, ReplyResult Result, bool Failed, string? Rid = null, string? Sender = null, long? Send = null);
 
     readonly Func<HaReply, CancellationToken, Task<ReplyResult>>? reply;
     readonly ConcurrentQueue<ReplyDone> replies = new();
@@ -323,6 +323,8 @@ public sealed partial class HaConnector
             default:
                 // No turn is coming, so the arm would only mark whatever is typed next.
                 if (ours) { p.DriverPendingAt = null; }
+                // Nor its words, armed or replaced since: a retry's same words would read as ambiguous.
+                if (done.Send is { } send) { p.Drive.Retire(send); }
                 // Home Assistant keeps it in its history: a draft left at the machine is said by its
                 // length only (ReplyReasons, #843 review).
                 var extra = new JsonObject { ["error"] = result.Reason is { } reason ? ReplyReasons.Shared(reason) : result.Outcome.ToString() };
@@ -528,9 +530,10 @@ public sealed partial class HaConnector
         }
         // Each said before the publish is marked used: if saying it fails, the next pass reads the
         // same publish again rather than finding it used with nothing done.
+        long? send = null;
         if (usable)
         {
-            p.ArmDriver(attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), principal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text);
+            send = p.ArmDriver(attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), principal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text);
         }
         if (!usable || images.Count + files.Count != requested)
         {
@@ -558,6 +561,8 @@ public sealed partial class HaConnector
         catch
         {
             if (rid is not null) { p.Reply.ForgetRid(rid); }
+            // Not sent: its words must not stand beside the retry's.
+            if (send is { } failed) { p.Drive.Retire(failed); }
             throw;
         }
         p.Reply.Handle(stamp);
@@ -589,7 +594,7 @@ public sealed partial class HaConnector
             }
             return (await reply!(new HaReply(sessionId, request, string.IsNullOrWhiteSpace(text) ? null : text, staged)
                 { Sender = EnvelopeSender(state.UserId) }, token), false);
-        }, rid, sender);
+        }, rid, sender, send);
         log($"Home Assistant connector took a reply-card reply for {sessionId[..Math.Min(8, sessionId.Length)]}" +
             (images.Count + files.Count > 0 ? $" with {images.Count + files.Count} attachment(s)" : ""));
         return CardRead.Delivering;
@@ -605,7 +610,9 @@ public sealed partial class HaConnector
         var first = press.Value != p.Reply.PendingPress;
         // The arm as it was before this press, which arming for it replaces.
         var before = p.Drive.Save();
-        if (first) { p.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true); }
+        // The send armed, so its words reach its own expectation even if another arm replaces it while the box is read.
+        long send = 0;
+        if (first) { send = p.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true); }
         var box = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
         if (box.Kind == "unknown" && box.Snapshot is null) { return; }
         // The tap on Send is what commits the box, so the press usually arrives first: give its
@@ -653,14 +660,19 @@ public sealed partial class HaConnector
         var text = box.Value;
         // A press that waited for its words is armed again now: something else (an agent's
         // publish, say) may have armed the next turn meanwhile, and these words are the press's.
-        if (!first) { p.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), words: text); }
-        else if (text is { } words) { p.Drive.Expect(words); }
-        await TransientAsync(p, "Sending...", [], ct);
+        if (!first) { send = p.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), words: text); }
+        else if (text is { } words) { p.Drive.Expect(words, send); }
+        try { await TransientAsync(p, "Sending...", [], ct); }
+        catch
+        {
+            p.Drive.Retire(send);
+            throw;
+        }
         p.Reply.HandledPress = press.Value;
         p.Reply.PendingPress = null;
         var request = RequestId(sessionId, "reply", "box:" + press.Value);
         Deliver(p, sessionId, Preview(text, 0), box: true, text, [], async token =>
-            (await reply!(new HaReply(sessionId, request, text, []) { Sender = EnvelopeSender(press.Snapshot?.UserId) }, token), false));
+            (await reply!(new HaReply(sessionId, request, text, []) { Sender = EnvelopeSender(press.Snapshot?.UserId) }, token), false), send: send);
     }
 
     DeliverySender EnvelopeSender(string? userId) => new(string.IsNullOrWhiteSpace(userId) ? "unknown" : userId,
@@ -668,7 +680,7 @@ public sealed partial class HaConnector
 
     // Runs a delivery beside the passes; what came of it waits for the next one.
     void Deliver(Published p, string sessionId, string shown, bool box, string? text, IReadOnlyList<string> images,
-        Func<CancellationToken, Task<(ReplyResult Result, bool Failed)>> send, string? rid = null, string? sender = null)
+        Func<CancellationToken, Task<(ReplyResult Result, bool Failed)>> deliver, string? rid = null, string? sender = null, long? send = null)
     {
         var number = Interlocked.Increment(ref deliveries);
         underWay[sessionId] = number;
@@ -677,10 +689,10 @@ public sealed partial class HaConnector
         var task = Task.Run(async () =>
         {
             (ReplyResult Result, bool Failed) outcome;
-            try { outcome = await send(token); }
+            try { outcome = await deliver(token); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, "the host stopped while the reply was being delivered"), false); }
             catch (Exception e) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, $"delivery failed: {e.GetType().Name}"), false); }
-            replies.Enqueue(new ReplyDone(number, sessionId, shown, box, text, images, arm, outcome.Result, outcome.Failed, rid, sender));
+            replies.Enqueue(new ReplyDone(number, sessionId, shown, box, text, images, arm, outcome.Result, outcome.Failed, rid, sender, send));
         }, CancellationToken.None);
         Track(task);
     }

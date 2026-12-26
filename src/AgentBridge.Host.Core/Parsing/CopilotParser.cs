@@ -239,6 +239,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                     S.UncountedTurn = false;
                     S.OwnReasoning = null;
                 }
+                else { Unreadable(); }
                 break;
             // Only the main agent's own text, never the legacy fields: those are the window's
             // to say, as they always were. Cut as taken: nothing else holds these strings.
@@ -526,6 +527,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                     var text = Text.NonBlank(Json.Str(data, "content"));
                     if (text is null)
                     {
+                        Unreadable();
                         S.SetStatus(SessionStatus.Working);
                         S.Activity(at);
                     }

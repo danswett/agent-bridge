@@ -682,7 +682,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
             entry.LastEventAt = tracker.LastEventAt;
-            Commit(entry, full);
+            Commit(entry, full, readPrompts: true);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
@@ -1513,7 +1513,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // A headless session idle between its own turns while background agents work: its ACP prompt is still open.
     bool HeldOpen(Session full) => full.Status == SessionStatus.Idle && full.Activity.Background is { Agents: > 0 } && Headless?.Invoke(full.Id) == true;
 
-    void Commit(Entry entry, Session full)
+    void Commit(Entry entry, Session full, bool readPrompts = false)
     {
         entry.Full = full;
         DateTimeOffset? endingSince;
@@ -1561,9 +1561,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             // From what the transcript says, not the ending override: a new turn decides who drives it.
             // Every pass, changed or not: an arm runs out with time.
-            _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts);
-            driver = _drivers.Shown(full.Id);
-            (agentsPrompt, agentLabel) = _drivers.For(full.Id).PromptSender;
+            var observed = _drivers.For(full.Id).ObservePrompts(full, _time, _drivers.Arm, entry.Tracker.PromptKey,
+                entry.Tracker.Prompts, entry.Tracker.PromptTurn, readPrompts ? entry.Tracker.ReadPrompts : [], readPrompts && entry.Tracker.PromptsDiscarded);
+            driver = observed.Driver;
+            (agentsPrompt, agentLabel) = observed.Sender;
+            lock (_gate)
+            {
+                foreach (var (agentTurn, senderLabel) in observed.Attributed) { entry.AgentTurn(agentTurn, senderLabel); }
+                if (entry.Tracker.PromptTurn is { } currentTurn && entry.AgentTurns.TryGetValue(currentTurn, out var label))
+                { (agentsPrompt, agentLabel) = (true, label); }
+            }
         }
         // The restore mark too (#780), and what its boundary decides below: the mark is held, cleared
         // and taken away apart from the transcript, so an unchanged session with a changed mark is
