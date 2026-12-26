@@ -131,10 +131,44 @@ public sealed partial class SessionCardViewModel : Observable
     }
     // A sent image's thumbnail from the host (reference: "@<path>"); null when it cannot be asked.
     public Task<SentThumbnail>? AskThumbnail(string reference) =>
-        ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability)
+        ThumbnailsAskable && ctx.Host is { } host
             ? SentThumbnailFetcher.Shared.FetchAsync(host, reference, ct => host.CallAsync<ThumbnailResult?>(ThumbnailProtocol.Op,
                 new ThumbnailRequest { Session = session.Id, Ref = reference }, TimeSpan.FromSeconds(15), ct))
             : null;
+    bool ThumbnailsAskable => ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability);
+    // Runs then once the host can be asked for thumbnails (#8392): now if it can, else on the change that lets it. Dispose to stop waiting.
+    public IDisposable WhenThumbnailsAskable(Action then)
+    {
+        if (ThumbnailsAskable) { then(); return new Unwait(null); }
+        if (ctx.Host is not { } host) { return new Unwait(null); }
+        OnceWait? wait = null;
+        void Changed() => wait!.Notify();
+        wait = new OnceWait(() => ThumbnailsAskable, then, () => host.Changed -= Changed);
+        // Subscribed before it looks again (Copilot on #8687): a host that became askable between the first look and the
+        // subscription raised its only notification unheard; the wait keeps the two from both running it.
+        host.Changed += Changed;
+        wait.Notify();
+        return wait;
+    }
+    // A wait for the host to become askable. Disposed during a notification already under way (Copilot on #8690), it
+    // still never runs.
+    internal sealed class OnceWait(Func<bool> ready, Action then, Action unsubscribe) : IDisposable
+    {
+        int claimed;
+        // Test seam: runs after a notification has looked and before it claims the wait.
+        internal static readonly AsyncLocal<Action?> AfterLook = new();
+        public void Notify()
+        {
+            if (Volatile.Read(ref claimed) != 0 || !ready()) { return; }
+            AfterLook.Value?.Invoke();
+            // Only the first claim, by a notification or by disposal, acts.
+            if (Interlocked.Exchange(ref claimed, 1) != 0) { return; }
+            unsubscribe();
+            then();
+        }
+        public void Dispose() { if (Interlocked.Exchange(ref claimed, 1) == 0) { unsubscribe(); } }
+    }
+    sealed class Unwait(Action? stop) : IDisposable { public void Dispose() => stop?.Invoke(); }
     public string HostKey => ctx.MachineKey;
     // Its delegates (ui.md §6.3): the strip, the Delegates tab, the inspector and the
     // conversation's one-line events.
