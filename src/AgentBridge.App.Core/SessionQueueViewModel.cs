@@ -9,12 +9,15 @@ public sealed record QueueMessageRow(string Sender, string QueuedTime, string Me
 {
     // The host marks the owner's own messages; every other sender is the envelope's display text only.
     public string SenderLabel { get; init; } = "Sender (unverified)";
+    // The queued item's id, which session.queue.action names; Discardable when this host offers the discard.
+    public string Request { get; init; } = "";
+    public bool Discardable { get; init; }
 
     public static QueueMessageRow From(PendingMessage message) => new(message.Sender,
         $"Queued {message.QueuedAt.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)}",
         $"Age at snapshot: {message.AgeSeconds} seconds \u00b7 {message.Priority} \u00b7 {message.SizeBytes} bytes",
         message.Preview.Split(['\r', '\n'], 2)[0])
-    { SenderLabel = message.Owner == true ? "Owner (verified by this host)" : "Sender (unverified)" };
+    { SenderLabel = message.Owner == true ? "Owner (verified by this host)" : "Sender (unverified)", Request = message.Request };
 }
 
 public enum QueueLevel { None, Healthy, BackingUp, Overloaded }
@@ -102,7 +105,8 @@ public sealed class SessionQueueViewModel(
                     snapshot = Current && Version == version && failure is null ? result : null;
                     snapshotConnection = Version;
                     attempted = Current && Version == version;
-                    messages = snapshot is { Available: true } s ? s.Messages.Select(QueueMessageRow.From).ToArray() : [];
+                    messages = snapshot is { Available: true } s
+                        ? s.Messages.Select(m => QueueMessageRow.From(m) with { Discardable = discarder is not null }).ToArray() : [];
                     note = !Current || Version != version ? "Queue unavailable: the connection changed."
                         : failure ?? (snapshot is null ? "Queue not supported by this host."
                         : !snapshot.Available ? "Queue unavailable on this host."
@@ -118,6 +122,80 @@ public sealed class SessionQueueViewModel(
             catch (Exception e) { done.SetException(e); }
         });
         await done.Task.ConfigureAwait(false);
+    }
+
+    Func<QueueMessageRow, string, Task<QueueActionResult>>? discarder;
+    bool discarding;
+    const int MaxReason = 200;
+    string actionStatus = "";
+    Tone actionTone;
+    public string ActionStatus => actionStatus;
+    public Tone ActionTone => actionTone;
+
+    // Set by the card from the host's sessions.queue.discard capability; null hides every row's Discard.
+    public Func<QueueMessageRow, string, Task<QueueActionResult>>? Discarder
+    {
+        get => discarder;
+        set
+        {
+            if (discarder == value) { return; }
+            discarder = value;
+            var offered = value is not null;
+            if (messages.Any(m => m.Discardable != offered)) { messages = messages.Select(m => m with { Discardable = offered }).ToArray(); }
+            RaiseAll();
+        }
+    }
+
+    public async Task<string> DiscardAsync(QueueMessageRow row, Func<Task<string?>> askReason)
+    {
+        if (discarder is not { } discard) { return Say(Tone.Warn, "Not discarded: this host has not offered discard."); }
+        if (discarding) { return Say(Tone.Warn, "Not discarded: a discard is already being sent."); }
+        discarding = true;
+        try
+        {
+            var asked = await askReason().ConfigureAwait(false);
+            if (asked is null) { return Say(Tone.None, "Not discarded."); }
+            var reason = asked.Trim();
+            if (reason.Length is 0 or > MaxReason)
+            { return Say(Tone.Warn, $"Not discarded: give a reason of 1 to {MaxReason} characters."); }
+            Say(Tone.Progress, "Discarding...");
+            QueueActionResult result;
+            try { result = await discard(row, reason).ConfigureAwait(false); }
+            catch (HostErrorException e) { return Say(Tone.Bad, $"Not discarded: {e.Message.TrimEnd('.')}."); }
+            catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or ObjectDisposedException or JsonException or MalformedRecordException)
+            {
+                await RefreshAsync().ConfigureAwait(false);
+                return Say(Tone.Warn, $"Not confirmed: {e.Message.TrimEnd('.')}. The queue was read again.");
+            }
+            switch (result.Outcome)
+            {
+                case QueueActionOutcome.Refused:
+                    return Say(Tone.Warn, result.Reason is { Length: > 0 } why ? $"Not discarded: {why.TrimEnd('.')}." : "Not discarded: the host refused.");
+                case QueueActionOutcome.Done:
+                    await RefreshAsync().ConfigureAwait(false);
+                    return Say(Tone.Ok, "Discarded: it will not be typed.");
+                case QueueActionOutcome.Gone:
+                    await RefreshAsync().ConfigureAwait(false);
+                    return Say(Tone.Ok, "Already gone: it was typed or removed first.");
+                default:
+                    await RefreshAsync().ConfigureAwait(false);
+                    return Say(Tone.Bad, $"Not confirmed: {(result.Reason is { Length: > 0 } r ? r.TrimEnd('.') : "the host failed")}. The queue was read again.");
+            }
+        }
+        finally { discarding = false; }
+    }
+
+    string Say(Tone tone, string text)
+    {
+        ui.Post(() =>
+        {
+            if (Put(ref actionStatus, text) | Put(ref actionTone, tone))
+            {
+                Raise(nameof(ActionStatus));
+                Raise(nameof(ActionTone));
+            }
+        });
+        return text;
     }
 
     const string Unavailable = "Queue unavailable: the session is not current or connected.";

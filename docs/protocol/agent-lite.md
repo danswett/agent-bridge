@@ -490,8 +490,8 @@ includes `At` and the stable code. A terminal drop remains `Dropped` in that int
 `targetEnded` consumes the existing drop reason from [queue-target-ended](https://github.com/danswett/agent-bridge/pull/5311);
 this slice does not copy or enable that PR's target-lifecycle wiring.
 Named refusal causes are `revokedAuthority`, `pendingPayloadUnavailable`, `noDispatcher`, `authorityChanged`,
-`laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, and `deliveryDropped` for
-other pre-handoff drops. `tooLargeToVerify` refuses, with nothing typed, a request whose framed text alone exceeds
+`laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, `discarded` (the receiving person
+discarded it from the queue), and `deliveryDropped` for other pre-handoff drops. `tooLargeToVerify` refuses, with nothing typed, a request whose framed text alone exceeds
 the target's visible composer: at send time from a fresh read of that composer, or, when that read was unreadable or the window
 shrank after it, once at the first delivery attempt (a same-UUID replay then reads it). It is never retried, and later requests drain.
 Invalid identities/UUID collisions never overwrite the admitted request.

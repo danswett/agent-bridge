@@ -8,6 +8,9 @@
     <StackPanel Spacing="12" AutomationProperties.AutomationId="SessionQueue">
         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}"
                    TextWrapping="Wrap" Text="{x:Bind Card.Queue.Note, Mode=OneWay}" AutomationProperties.LiveSetting="Polite" />
+        <TextBlock Style="{StaticResource AbTypeMeta}" TextWrapping="Wrap" Text="{x:Bind Card.Queue.ActionStatus, Mode=OneWay}"
+                   Foreground="{x:Bind local:Ui.ToneBrush(Card.Queue.ActionTone), Mode=OneWay}"
+                   AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="QueueActionStatus" />
         <ItemsControl ItemsSource="{x:Bind Card.Queue.Messages, Mode=OneWay}" IsTabStop="False">
             <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="core:QueueMessageRow">
@@ -21,6 +24,8 @@
                                    Text="{x:Bind Preview}" />
                         <Button Content="Copy text (preview only)" Click="OnCopy"
                                 AutomationProperties.Name="Copy text (preview only)" AutomationProperties.AutomationId="CopyQueuePreview" />
+                        <Button Content="Discard..." Click="OnDiscard" Visibility="{x:Bind Discardable}"
+                                AutomationProperties.Name="Discard this queued message" AutomationProperties.AutomationId="DiscardQueueMessage" />
                     </StackPanel>
                 </DataTemplate>
             </ItemsControl.ItemTemplate>

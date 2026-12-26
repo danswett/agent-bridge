@@ -115,6 +115,13 @@ public sealed partial class SessionCardViewModel : Observable
         { throw new IOException("the session ended"); }
         return Received.Read<Session>(result).Queue;
     }
+    async Task<QueueActionResult> DiscardAsync(QueueMessageRow row, string reason)
+    {
+        if (ctx.Host is not { } host) { throw new IOException("the machine is not connected"); }
+        var result = await host.CallAsync(SessionQueueActions.Op,
+            new { id = session.Id, request = row.Request, action = SessionQueueActions.Discard, reason }, TimeSpan.FromSeconds(15));
+        return Received.Read<QueueActionResult>(result);
+    }
     void OnQueueChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => Raise(nameof(RowLabel));
     public bool ReplyReturnSends(bool ctrl, bool shift, bool composing) => !composing && (ctrl || (ctx.ReturnSends() && !shift));
     public string ReplySendTooltip => ctx.ReturnSends() ? "Send (Enter)" : "Send (Ctrl+Enter)";
@@ -715,6 +722,10 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!clears && clearInput is not null) { clearInput.Dispose(); ClearInput = null; }
         clearInput?.Refresh();
+        // #4891: the host offers discard only to the app or a pinned person; it refuses anyone else itself.
+        var discards = caps.Contains(SessionQueueActions.DiscardCapability);
+        if (discards && Queue.Discarder is null) { Queue.Discarder = DiscardAsync; }
+        else if (!discards && Queue.Discarder is not null) { Queue.Discarder = null; }
         var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
         if (enrollment && fleetName is null && ctx.Host is { } localHost)
         {

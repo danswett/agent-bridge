@@ -79,6 +79,9 @@ public sealed class SessionWindowTests
     [InlineData(CallerKind.App, SessionHeadless.Op)]
     [InlineData(CallerKind.Agent, SessionHeadless.Op)]
     [InlineData(CallerKind.HostCli, SessionHeadless.Op)]
+    [InlineData(CallerKind.App, SessionQueueActions.Op)]
+    [InlineData(CallerKind.Agent, SessionQueueActions.Op)]
+    [InlineData(CallerKind.HostCli, SessionQueueActions.Op)]
     public async Task A_claimed_local_caller_cannot_show_a_window_or_clear_a_box_over_another_transport(CallerKind kind, string op)
     {
         var callers = new FreshCaller(kind);
@@ -134,7 +137,7 @@ public sealed class SessionWindowTests
         Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionHeadless.Capability));
     }
 
-    [Theory, InlineData(SessionWindows.Show), InlineData(SessionInput.Clear), InlineData(SessionHeadless.Op)]
+    [Theory, InlineData(SessionWindows.Show), InlineData(SessionInput.Clear), InlineData(SessionHeadless.Op), InlineData(SessionQueueActions.Op)]
     public async Task Remote_show_and_clear_are_refused_when_person_pins_are_disabled(string op)
     {
         using var fixture = new Fixture();

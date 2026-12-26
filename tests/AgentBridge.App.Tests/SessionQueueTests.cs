@@ -1,5 +1,6 @@
 using System.Reflection;
 using AgentBridge.App.Core;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -62,6 +63,80 @@ public sealed class SessionQueueTests
         snapshot = SessionQueue.Unavailable;
         await queue.RefreshAsync();
         Assert.Equal(QueueLevel.None, queue.BadgeLevel);
+    }
+
+    // #4891 (b): Discard is offered only with the host's sessions.queue.discard capability, names the queued item, and
+    // sends the person's reason; done and gone read the queue again, refused says why and leaves it as it was.
+    [Fact]
+    public async Task Discard_is_offered_only_with_the_capability_and_sends_the_row_and_reason()
+    {
+        var reads = 0;
+        var sent = new List<(string Request, string Reason)>();
+        var queue = new SessionQueueViewModel(() => { reads++; return Task.FromResult<SessionQueue?>(Snapshot()); });
+        await queue.RefreshAsync();
+        var row = Assert.Single(queue.Messages);
+        Assert.Equal("request", row.Request);
+        Assert.False(row.Discardable);
+        Assert.Contains("not offered", await queue.DiscardAsync(row, () => Task.FromResult<string?>("why")));
+        Assert.Empty(sent);
+        queue.Discarder = (r, reason) => { sent.Add((r.Request, reason)); return Task.FromResult(new QueueActionResult(QueueActionOutcome.Done)); };
+        row = Assert.Single(queue.Messages);
+        Assert.True(row.Discardable);
+        Assert.Equal("Discarded: it will not be typed.", await queue.DiscardAsync(row, () => Task.FromResult<string?>("  stale ask  ")));
+        Assert.Equal([("request", "stale ask")], sent);
+        Assert.Equal(Tone.Ok, queue.ActionTone);
+        Assert.Equal(2, reads);
+        queue.Discarder = null;
+        Assert.False(Assert.Single(queue.Messages).Discardable);
+    }
+
+    [Theory]
+    [InlineData(null, "Not discarded.")]
+    [InlineData("   ", "Not discarded: give a reason of 1 to 200 characters.")]
+    public async Task A_cancelled_or_blank_reason_sends_nothing(string? reason, string status)
+    {
+        var sent = 0;
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(Snapshot()))
+        { Discarder = (_, _) => { sent++; return Task.FromResult(new QueueActionResult(QueueActionOutcome.Done)); } };
+        await queue.RefreshAsync();
+        Assert.Equal(status, await queue.DiscardAsync(queue.Messages[0], () => Task.FromResult(reason)));
+        Assert.Equal("Not discarded: give a reason of 1 to 200 characters.",
+            await queue.DiscardAsync(queue.Messages[0], () => Task.FromResult<string?>(new string('x', 201))));
+        Assert.Equal(0, sent);
+    }
+
+    [Theory]
+    [InlineData(QueueActionOutcome.Gone, null, Tone.Ok, "Already gone: it was typed or removed first.", 2)]
+    [InlineData(QueueActionOutcome.Refused, "the message is being delivered now", Tone.Warn, "Not discarded: the message is being delivered now.", 1)]
+    [InlineData(QueueActionOutcome.Refused, null, Tone.Warn, "Not discarded: the host refused.", 1)]
+    [InlineData(QueueActionOutcome.Failed, "lane busy", Tone.Bad, "Not confirmed: lane busy. The queue was read again.", 2)]
+    public async Task Each_outcome_says_what_happened_and_rereads_when_the_queue_may_have_changed(
+        QueueActionOutcome outcome, string? why, Tone tone, string status, int reads)
+    {
+        var calls = 0;
+        var queue = new SessionQueueViewModel(() => { calls++; return Task.FromResult<SessionQueue?>(Snapshot()); })
+        { Discarder = (_, _) => Task.FromResult(new QueueActionResult(outcome, why)) };
+        await queue.RefreshAsync();
+        Assert.Equal(status, await queue.DiscardAsync(queue.Messages[0], () => Task.FromResult<string?>("stale")));
+        Assert.Equal(tone, queue.ActionTone);
+        Assert.Equal(status, queue.ActionStatus);
+        Assert.Equal(reads, calls);
+    }
+
+    [Fact]
+    public async Task A_lost_reply_is_not_called_a_discard_and_rereads_the_queue()
+    {
+        var calls = 0;
+        var queue = new SessionQueueViewModel(() => { calls++; return Task.FromResult<SessionQueue?>(Snapshot()); })
+        { Discarder = (_, _) => Task.FromException<QueueActionResult>(new IOException("the machine is not connected")) };
+        await queue.RefreshAsync();
+        Assert.Equal("Not confirmed: the machine is not connected. The queue was read again.",
+            await queue.DiscardAsync(queue.Messages[0], () => Task.FromResult<string?>("stale")));
+        Assert.Equal(Tone.Warn, queue.ActionTone);
+        Assert.Equal(2, calls);
+        queue.Discarder = (_, _) => Task.FromException<QueueActionResult>(new HostErrorException("only the owner may discard"));
+        Assert.Equal("Not discarded: only the owner may discard.", await queue.DiscardAsync(queue.Messages[0], () => Task.FromResult<string?>("stale")));
+        Assert.Equal(Tone.Bad, queue.ActionTone);
     }
 
     [Fact]
