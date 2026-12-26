@@ -4,6 +4,24 @@ using Xunit;
 
 public sealed partial class LaunchFlowTests
 {
+    // #9752: launch.options says whether this machine takes a fleet name now, read fresh, so a client hides its box while they are off.
+    [Fact]
+    public async Task Launch_options_say_whether_fleet_names_are_on_read_fresh()
+    {
+        var launcher = Launcher(Config());
+        Assert.Null((await launcher.OptionsAsync()).FleetNames);
+        var policy = new FleetLaunchNames(launcher, source, new FleetNames(f.Root), new RelayFleetRoster(), f.Root, logged.Enqueue);
+        launcher.NamedLaunch = policy.RunAsync;
+        launcher.FleetNamesOn = policy.Enabled;
+        var config = Path.Combine(f.Root, AgentBridge.Host.HostSettings.FileName);
+        File.WriteAllText(config, """{"fleetNames":{"launchRule":"on"}}""");
+        Assert.True((await launcher.OptionsAsync()).FleetNames);
+        File.WriteAllText(config, """{"fleetNames":{"launchRule":"off"}}""");
+        Assert.False((await launcher.OptionsAsync()).FleetNames);
+        File.WriteAllText(config, "broken");
+        Assert.False((await launcher.OptionsAsync()).FleetNames);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

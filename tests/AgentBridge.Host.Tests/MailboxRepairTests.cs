@@ -269,4 +269,19 @@ public sealed class MailboxRepairTests : IDisposable
         Assert.Null(gate.TryExclude(TimeSpan.FromSeconds(5), out var blocker));
         Assert.Equal(DeliveryGate.Blocker.JournalUncertain, blocker);
     }
+
+    // Copilot review on #10090: discarding a restored message that damaged history refuses is a refusal, not an escaping throw or a latch.
+    [Fact]
+    public void Discarding_a_restored_message_the_damage_refuses_is_refused_without_latching()
+    {
+        var history = Damaged(out _);
+        var agent = Item();
+        using (var clean = Journal()) { Typed(clean, agent); }
+        using var journal = Journal([lines[^1], .. history]);
+        var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(time), _ => (true, true), (_, _, _) => Task.CompletedTask, _ => { }, time);
+        lane.Restore([agent], _ => (() => true, () => false));
+
+        Assert.Equal(QueueActionOutcome.Refused, lane.Discard("s1", agent.Request.ToString("D")).Outcome);
+        Assert.False(lane.Uncertain);
+    }
 }

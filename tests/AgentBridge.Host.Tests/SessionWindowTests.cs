@@ -79,6 +79,9 @@ public sealed class SessionWindowTests
     [InlineData(CallerKind.App, SessionHeadless.Op)]
     [InlineData(CallerKind.Agent, SessionHeadless.Op)]
     [InlineData(CallerKind.HostCli, SessionHeadless.Op)]
+    [InlineData(CallerKind.App, SessionQueueActions.Op)]
+    [InlineData(CallerKind.Agent, SessionQueueActions.Op)]
+    [InlineData(CallerKind.HostCli, SessionQueueActions.Op)]
     public async Task A_claimed_local_caller_cannot_show_a_window_or_clear_a_box_over_another_transport(CallerKind kind, string op)
     {
         var callers = new FreshCaller(kind);
@@ -127,14 +130,16 @@ public sealed class SessionWindowTests
         Assert.Equal(offered, hello.Capabilities.Contains(SessionHeadless.Capability));
         if (scoped) { credentials.RevokeSession(Id, "fixture"); } else { Scope(); }
         clock.Advance(service.HelloCheck);
-        Assert.Equal(local && kind == CallerKind.App, local ? stream.Length > 0 : other.Sent > 0);
+        // A change is sent only when an offer is withdrawn; a never-offered scoped pipe sees nothing change.
+        Assert.Equal(offered, local ? stream.Length > 0 : other.Sent > 0);
         hello = Assert.IsType<HelloResult>(await handler(channel, Ops.Hello, default));
-        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionWindows.Capability));
-        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionInput.Capability));
-        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionHeadless.Capability));
+        // A revoked pipe stays credentialed, so it is never offered the person's capabilities again.
+        Assert.DoesNotContain(SessionWindows.Capability, hello.Capabilities);
+        Assert.DoesNotContain(SessionInput.Capability, hello.Capabilities);
+        Assert.DoesNotContain(SessionHeadless.Capability, hello.Capabilities);
     }
 
-    [Theory, InlineData(SessionWindows.Show), InlineData(SessionInput.Clear), InlineData(SessionHeadless.Op)]
+    [Theory, InlineData(SessionWindows.Show), InlineData(SessionInput.Clear), InlineData(SessionHeadless.Op), InlineData(SessionQueueActions.Op)]
     public async Task Remote_show_and_clear_are_refused_when_person_pins_are_disabled(string op)
     {
         using var fixture = new Fixture();

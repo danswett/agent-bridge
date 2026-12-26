@@ -46,7 +46,7 @@ internal sealed partial class DeliveryLaneScheduler
         if (Mailbox is not { } mail || !sessions.TryGetValue(session, out var lanes) || !lanes.Urgent.Concat(lanes.Queueable).Any(i => i.Sender != DeliveryClass.Owner))
         { holds.Remove(session); refile.Remove(session); return null; }
         // Owner words (or a granted urgent item) at the head go first; the hold behind them keeps its clock and flag.
-        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null }) { return null; }
+        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null, PersonUrgent: false }) { return null; }
         var now = time.GetUtcNow();
         if (mail.Unproven(session) is { } target)
         {
@@ -66,7 +66,7 @@ internal sealed partial class DeliveryLaneScheduler
     bool Unfiled(string session)
     {
         // Owner words (or a granted urgent item) at the head go first; the hold behind them keeps its clock (#7243 review).
-        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null }) { return false; }
+        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null, PersonUrgent: false }) { return false; }
         if (Mailbox?.Filing(session) is not { } target) { refile.Remove(session); return false; }
         var now = time.GetUtcNow();
         Hold(session, target, "mailbox-unfiled", now);
@@ -77,11 +77,11 @@ internal sealed partial class DeliveryLaneScheduler
     // Under sync: an unfiled hold is not pending work until its next look.
     bool Refiling(string session) => HeldUnfiled(session) && time.GetUtcNow() < refile[session];
     // Under sync: the head is held mail the mailbox could not file (owner words or a granted urgent item at the head are not).
-    bool HeldUnfiled(string session) => refile.ContainsKey(session) && Head(session) is { Sender: not DeliveryClass.Owner, Receiver: null };
+    bool HeldUnfiled(string session) => refile.ContainsKey(session) && Head(session) is { Sender: not DeliveryClass.Owner, Receiver: null, PersonUrgent: false };
 
     // Under sync: the mail a hold holds, its agent and system items; a granted urgent item bypasses the hold and is typed (#7329 review).
     int Held(string session) => sessions.TryGetValue(session, out var lanes)
-        ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner && i.Receiver is null) : 0;
+        ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner && i.Receiver is null && !i.PersonUrgent) : 0;
 
     // Under sync: logs a hold once when it starts (or its reason changes), and once more if it still stands after StuckAfter.
     void Hold(string session, DoorbellTarget target, string reason, DateTimeOffset now)
@@ -105,7 +105,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            if (!holds.TryGetValue(session, out var hold) || !hold.Flagged) { return null; }
+            if (!holds.TryGetValue(session, out var hold) || !hold.Flagged) { return UnrungStuck(session); }
             var count = Held(session);
             return count > 0 ? new(hold.Reason, count, hold.Since) : null;
         }

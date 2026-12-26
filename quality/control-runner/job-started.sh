@@ -22,7 +22,7 @@ case "$want" in ?*/?*) ;; *) refuse "repository file names no repository";; esac
 pre="${wf:0:${#want}}"; rest="${wf:${#want}}"
 [ "${pre,,}" = "${want,,}" ] && [ "$rest" = "/.github/workflows/merge-rule.yml@refs/heads/main" ] || refuse "workflow is not main's merge-rule.yml"
 # The triggers merge-rule.yml declares, and no others (MergeRuleControlRunnerTests keeps the two lists equal).
-allowed_events="pull_request_target status workflow_run check_suite schedule workflow_dispatch push"
+allowed_events="pull_request_target status workflow_run check_suite schedule workflow_dispatch"
 case "$ev" in *[!a-z_]*) refuse "event name is malformed";; esac
 case " $allowed_events " in *" $ev "*) ;; *) refuse "event $ev is not one merge-rule.yml declares";; esac
 # The last job's tree never reaches this one (the runner empties its own temp folder for every job). The reset is an
