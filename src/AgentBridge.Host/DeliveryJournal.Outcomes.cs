@@ -52,7 +52,7 @@ public sealed partial class DeliveryJournal
                 "revoked authority" => "revokedAuthority",
                 "restart: pending payload unavailable" => "pendingPayloadUnavailable",
                 "noDispatcher" or "revokedAuthority" or "authorityChanged" or "laneStopped" or
-                "invalidDurableBinding" or "queueUnavailable" or "priorityRefused" or "tooLargeToVerify" => record.Reason,
+                "invalidDurableBinding" or "queueUnavailable" or "priorityRefused" or "tooLargeToVerify" or DeliveryLaneScheduler.Discarded => record.Reason,
                 _ => "deliveryDropped",
             };
             return new(record.Header.Id, outcome, record.RecordedAt, code);

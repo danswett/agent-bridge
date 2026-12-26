@@ -383,7 +383,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
         if (source is not null)
         {
-            source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+            // Changed is raised async, so a session live before this service can arrive late as an Upserted: seed the
+            // models from a snapshot so it is not seen as moved. Under the gate, no change is handled before the seed,
+            // and one at or before the revision the snapshot was taken at is already in it (#10179). The two are read
+            // together, so discovery cannot commit a change between them.
+            lock (versionGate)
+            {
+                source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+                var (revision, sessions) = source.RevisedSnapshot();
+                seeded = revision;
+                foreach (var live in sessions) { models[live.Id] = live.Model; }
+            }
         }
     }
 
@@ -870,6 +880,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     string? answered;
     ITimer? notice;
     readonly Dictionary<string, string?> models = new(StringComparer.Ordinal);
+    // The source revision the models were seeded at: a change at or before it is already in them.
+    long seeded;
 
     internal void OptionsStale()
     {
@@ -911,6 +923,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (versionGate)
         {
+            // Already in the seed; a source that numbers no changes (revision 0) is never skipped.
+            if (change.Revision > 0 && change.Revision <= seeded) { return false; }
             // Any session that ends can leave the resumable list, including one live before this service was built.
             if (change.Kind == SessionChangeKind.Removed) { models.Remove(change.Id); return true; }
             var model = change.Session?.Model;

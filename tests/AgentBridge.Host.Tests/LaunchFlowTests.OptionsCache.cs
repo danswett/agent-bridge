@@ -1,3 +1,4 @@
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
@@ -198,6 +199,75 @@ public sealed partial class LaunchFlowTests
         for (var i = 0; i < 200 && told.Count == 0; i++) { await source.RefreshAsync(); time.Advance(NoticeDelay); await Task.Delay(10); }
 
         Assert.Equal([2], told);
+    }
+
+    // #10179: Changed is raised off the discovery thread, so the upsert of a session live before the launcher can arrive after it is
+    // built. That session has not moved, so the version must not.
+    [Fact]
+    public async Task A_late_upsert_of_a_session_live_before_the_launcher_does_not_move_the_version()
+    {
+        const string id = "55555555-5555-4555-8555-555555555555";
+        Live(id, 901);
+        var late = new LateSource(source);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        var before = (await launcher.OptionsAsync()).Version;
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id), source.Revision));
+
+        Assert.Equal(before, (await launcher.OptionsAsync()).Version);
+    }
+
+    // #10183 review: a queued upsert older than the snapshot, with a model the session has since left, is already
+    // superseded by the seed, so it neither overwrites the model nor moves the version.
+    [Fact]
+    public async Task A_late_upsert_older_than_the_seed_does_not_move_the_version()
+    {
+        const string id = "66666666-6666-4666-8666-666666666666";
+        Live(id, 902);
+        var late = new LateSource(source);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        var before = (await launcher.OptionsAsync()).Version;
+        var stale = source.Get(id)! with { Model = "an-older-model" };
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, stale, source.Revision));
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id), source.Revision));
+
+        Assert.Equal(before, (await launcher.OptionsAsync()).Version);
+    }
+
+    // #10183 review: past the seed's revision the cutoff skips nothing, so the model decides: the same model is not a move,
+    // a new one is.
+    [Fact]
+    public async Task An_upsert_newer_than_the_seed_moves_the_version_only_for_a_new_model()
+    {
+        const string id = "77777777-7777-4777-8777-777777777777";
+        Live(id, 903);
+        var late = new LateSource(source);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        var before = (await launcher.OptionsAsync()).Version;
+        var newer = source.Revision + 1;
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id), newer));
+        Assert.Equal(before, (await launcher.OptionsAsync()).Version);
+
+        late.Deliver(new SessionChange(SessionChangeKind.Upserted, id, source.Get(id)! with { Model = "a-newer-model" }, newer + 1));
+        Assert.NotEqual(before, (await launcher.OptionsAsync()).Version);
+    }
+
+    // The fixture's source, its Changed held back until the test delivers one.
+    sealed class LateSource(ISessionSource inner) : ISessionSource
+    {
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed;
+        public void Deliver(SessionChange change) => Changed?.Invoke(this, change);
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot() => inner.RevisedSnapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     [Fact]
