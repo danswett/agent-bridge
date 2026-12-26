@@ -312,9 +312,7 @@ test('the unread button stacks above Question waiting on a phone', async ({ page
 test('the unread button keeps clear of a question\'s controls on a phone', async ({ page }) => { await clearOfQuestion(page); });
 
 // #9101 review (scroll-follow.js): a carried notice drawn without a reply while following gets its first reply after the scroll back.
-test('a carried notice that gets its first reply after the reader scrolls back is unread, in place', async ({ page, browserName }) => {
-  // Quarantined on webkit until #9552 (P1, APPUI) fixes carried-notice unread-in-place on Safari.
-  test.skip(browserName === 'webkit', 'webkit quarantine: #9552');
+test('a carried notice that gets its first reply after the reader scrolls back is unread, in place', async ({ page }) => {
   const pane = await start(page);
   await say(page, 13, 0, 'notification');
   await expect.poll(() => gap(pane)).toBeLessThan(4);

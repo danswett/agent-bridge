@@ -1038,27 +1038,38 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
         // The process as it was when the sender was checked: a fenced send types only into this incarnation.
         var process = stillCurrent is null ? null : source.ProcessOf(session.Id);
         const string changedReason = "the send is no longer current, so nothing was typed";
+        // What the injector says of a send it stopped before its first key (WorkerInjector).
+        const string stoppedBeforeTyping = "stopped before typing: ";
+        // #8812 review: before every send, so the bound process alone, by pid, start time and agent, never a scan of every process.
         string? Fence() => probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null
             || source.GetForDelivery(session.Id) is not { Question: null } live || live.Agent != agent
             || requireIdle && live.Status != SessionStatus.Idle || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
-            || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
-            || !processes.GetAgentProcesses(agent).Any(p => p.Id == pid && p.StartedAt == process.StartedAt) || stillCurrent!() == false
+            || live.ProcessId != pid || process is not { StartedAt: { } started } || source.ProcessOf(session.Id) != process
+            || !processes.IsRunning(agent, pid, started) || stillCurrent!() == false
             ? changedReason : null;
         // #8504: a handoff stopped part way: says which check failed, takes the typed words back out under the fence and
         // screen checks they were typed under, and when it did, hands the lane a resume that offers the send again
         // (bounded per session); words it could not take out are marked.
         async Task<Attempt> StoppedAsync(string words, string check, int? typed, int bound, IReadOnlyList<ScreenRow> was)
         {
-            var taking = new Taking(agent, pid, words, bound, Fence, () => Unchanged(hook: false), requireIdle, was);
-            var left = await WithdrawAsync(taking);
+            // #8812 review: a check that throws while taking words back refuses, as a failed one does, so they are marked.
+            string? Refusing()
+            {
+                try { return Fence(); }
+                catch (Exception e) when (e is not OutOfMemoryException) { log($"the fence threw taking back a stopped handoff: {e.GetType().Name}"); return changedReason; }
+            }
+            var taking = new Taking(agent, pid, words, bound, Refusing, () => Unchanged(hook: false), requireIdle, was);
+            string? left;
+            try { left = await WithdrawAsync(taking); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"taking back a stopped handoff failed: {e.GetType().Name}"); left = "composer-unverified"; }
             log($"stopped typing a lane handoff into {name} {Short(session.Id)}: check={check}; {(typed is { } count ? $"{count} characters typed" : "typed part way")}; withdraw {left ?? "cleared"}");
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)
             {
-                fragments.TryRemove(session.Id, out _);
+                Unmark(session.Id);
                 return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
             }
-            if (left is null) { fragments.TryRemove(session.Id, out _); } else { fragments[session.Id] = (pid, words); }
+            if (left is null) { Unmark(session.Id); } else { Mark(session.Id, pid, words, process); }
             // #8527: the transcript moved past the handoff's boundary, so what was typed may have been sent: never offered again.
             if (left == TranscriptAdvanced)
             {
@@ -1128,9 +1139,13 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
             // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
             // #8504: words a stopped handoff could not take back out are never sent on with the next text, whoever's it is.
-            if (fragments.TryGetValue(session.Id, out var fragment))
+            // #9132 review: discovery may have rebound the session while this reply waited or read the screen; a stale id is refused
+            // before any mark is judged by it, so the newly bound process's mark is kept.
+            var boundNow = source.ProcessOf(session.Id);
+            if (boundNow is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
+            if (Marked(session.Id, pid, agent, boundNow))
             {
-                if (fragment.Pid != pid || box.Empty) { fragments.TryRemove(session.Id, out _); }
+                if (box.Empty) { Unmark(session.Id); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
@@ -1190,6 +1205,8 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 }
                 sends = [.. fenced, new("", true, plan.Composed)];
             }
+            // #8812 review: a fenced direct reply stopped part way leaves its words marked as a handoff's are, so no later reply submits them.
+            var marks = handoff is not null || stillCurrent is not null;
             result = new InjectionResult(InjectionStatus.Typed, "ok");
             for (var next = 0; next < sends.Count;)
             {
@@ -1201,8 +1218,8 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                     try { (shown, check) = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows); }
                     catch (Exception e)
                     {
-                        // Keys have gone: the staged files must stay for the agent; a handoff's words may be in the box, so nothing joins them.
-                        if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
+                        // Keys have gone: the staged files must stay for the agent; a fenced send's words may be in the box, so nothing joins them.
+                        if (marks) { Mark(session.Id, pid, plan.Composed, process); }
                         return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"could not read the screen of {name} {Short(session.Id)} part way through a reply", e), null, KeysWent: true);
                     }
                     if (shown is null)
@@ -1217,7 +1234,8 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 if (handoff is not null) { key = key with { EnterDelayMs = 0, Checks = box.Checks }; }
                 var group = new List<KeySend> { key };
                 for (next++; handoff is null && next < sends.Count && sends[next].After is null; next++) { group.Add(AgentReply.Key(sends[next], null, submit)); }
-                var keys = new KeyPlan(group) { Proceed = stillCurrent is not null ? Fence : null };
+                // #6814: asked again by the attached worker before each send's keys, as Copilot's are; Proceed alone ran before the attach.
+                var keys = new KeyPlan(group) { Proceed = stillCurrent is not null ? Fence : null, Final = stillCurrent is not null ? Fence : null };
                 described.Add(keys.Describe());
                 timeline.InjectStart();
                 // Once, with the typing slot held and every fence passed, just before the first key (the Copilot path's call).
@@ -1225,8 +1243,8 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 try { result = await injector.InjectAsync(pid, keys); if (!sent && result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); } }
                 catch (Exception e)
                 {
-                    // #8527 P2: the injector may have typed part of this send before it threw, so a handoff's words may be in the box.
-                    if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
+                    // #8527 P2: the injector may have typed part of this send before it threw, so a fenced send's words may be in the box.
+                    if (marks) { Mark(session.Id, pid, plan.Composed, process); }
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
                 }
                 finally { timeline.InjectEnd(); }
@@ -1244,7 +1262,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                         var bound = (send.After?.Length ?? 0) + wrote;
                         return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", result.Status == InjectionStatus.NothingTyped || result.TextWritten is not null ? bound : null, bound, box.Rows);
                     }
-                    if (handoff is not null && entered) { fragments[session.Id] = (pid, plan.Composed); }
+                    if (handoff is not null ? entered : marks && (sent || result.Status != InjectionStatus.NothingTyped)) { Mark(session.Id, pid, plan.Composed, process); }
                     break;
                 }
                 sent = true;
@@ -1264,11 +1282,15 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 return Done(Refused(result.Detail == WorkerInjector.ScreenChanged
                     ? $"{name}'s screen changed just as the reply was to be typed, so nothing was typed; try again, or reply at the machine"
                     : DeliveryReasons.Of(result.Detail)));
+            // Keys went before the fence failed: say lost authority, never the fence's own "nothing was typed" or "stopped before typing".
             case InjectionStatus.NothingTyped or InjectionStatus.Interrupted:
-                return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true);
+                var why = stillCurrent is not null && result.Detail.EndsWith(changedReason, StringComparison.Ordinal)
+                    ? "the send was no longer current part way through, so no more keys went"
+                    : DeliveryReasons.Of(result.Detail.StartsWith(stoppedBeforeTyping, StringComparison.Ordinal) ? result.Detail[stoppedBeforeTyping.Length..] : result.Detail);
+                return new Attempt(Unconfirmed($"{why}; part of the reply may have reached the session"), null, KeysWent: true);
         }
 
-        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before); }
+        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before, process); }
         Seen? watched = null;
         // A lane send (its words carry the lane's unique header) is also taken when Claude recorded it ahead of words typed after it.
         var ahead = handoff is not null && agent == AgentKind.Claude;
@@ -1341,7 +1363,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
     // still empty, or showing only the start of the reply, may not have taken all of it in yet
     // (Codex takes keys in slowly while it streams, seen live), so it is looked at again rather
     // than given up on.
-    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null, string? before = null)
+    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null, string? before = null, SessionProcess? process = null)
     {
         // A box that already held words shows them and the reply together, and Claude records both as one prompt; a
         // suggestion in that box is replaced by the reply instead, so the box may hold the reply alone.
@@ -1349,6 +1371,15 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
         bool Says(AgentPrompt p) => plan.Says(p) || before is not null && plan.SaysAfter(p, before);
         var pressed = 0;
         var began = options.Time.GetTimestamp();
+        // #8812 review: a fenced retry stopped with the reply still unrecorded marks it while the typing slot is held, so no later reply submits it.
+        void MarkLeft()
+        {
+            if (fence is null) { return; }
+            bool recorded;
+            try { recorded = Prompts(agent, transcript, from).Prompts.Any(Says); }
+            catch (Exception e) when (e is not OutOfMemoryException) { recorded = false; }
+            if (!recorded) { Mark(sessionId, pid, plan.Composed, process); }
+        }
         while (true)
         {
             var started = options.Time.GetTimestamp();
@@ -1372,7 +1403,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 // runs, and only into the box holding this reply, so never into a prompt.
                 if (probe.Active() is not null) { return; }
                 // A fenced send (Lite) whose authority is gone presses nothing more: killed, revoked or another account.
-                if (fence?.Invoke() is { } lost) { log($"not pressing Enter again in {Short(sessionId)}: {lost}"); return; }
+                if (fence?.Invoke() is { } lost) { MarkLeft(); log($"not pressing Enter again in {Short(sessionId)}: {lost}"); return; }
                 if (Prompts(agent, transcript, from).Prompts.Any(Says)) { return; }
                 if (!processes.GetAgentProcesses(agent).Any(p => p.Id == pid) || guard.Refuse(pid) is not null) { return; }
                 var screen = await injector.ReadScreenAsync(pid);
@@ -1390,14 +1421,15 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 }
                 var box = Find(agent, screen.Rows!)!;
                 InjectionResult enter;
-                try { enter = await injector.InjectAsync(pid, new KeyPlan([new KeySend("", true, 0, 0, box.Rows)]) { Proceed = fence }); }
+                try { enter = await injector.InjectAsync(pid, new KeyPlan([new KeySend("", true, 0, 0, box.Rows)]) { Proceed = fence, Final = fence }); }
                 finally { timeline.InjectEnd(); }
                 pressed++;
                 log($"pressed Enter again in {Short(sessionId)} (pid {pid}): the reply was still in its input box -> {enter.Status} {enter.Detail}");
-                if (enter.Status != InjectionStatus.Typed) { return; }
+                if (enter.Status != InjectionStatus.Typed) { MarkLeft(); return; }
             }
             catch (Exception e)
             {
+                MarkLeft();
                 log($"not pressing Enter again in {Short(sessionId)}: {e.Message}");
                 return;
             }
@@ -1464,19 +1496,19 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
     // Writes a reply's attachments where the agent can read them, or says why it cannot.
     ReplyResult? Stage(Claim claim, string agent)
     {
-        // Each agent takes a path up to the first space, and no quoting is known to work.
-        if (Path.GetFullPath(attachments!.StagingRoot).Any(char.IsWhiteSpace))
-        {
-            log($"cannot stage attachments: the folder {attachments.StagingRoot} has whitespace in its path, which an @ mention cannot carry");
-            return FileRefused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
-        }
         try
         {
-            var paths = attachments.Stage(claim);
-            log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {attachments.StagingRoot}");
+            var paths = attachments!.Stage(claim);
+            log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {(paths.Count > 0 ? Path.GetDirectoryName(paths[0]) : attachments.StagingRoot)}");
             return null;
         }
         catch (InvalidDataException e) { return FileRefused(e.Message); }
+        // Each agent takes a path up to the first space, and no quoting is known to work.
+        catch (SpacedFolderException)
+        {
+            log($"cannot stage attachments: the folder {attachments!.StagingRoot} has whitespace in its path, even by its short name, which an @ mention cannot carry");
+            return FileRefused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             return Failed(AnswerOutcome.Refused, "could not stage attachments", e) with { AttachmentFailed = true };

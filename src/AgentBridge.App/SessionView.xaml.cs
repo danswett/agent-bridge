@@ -256,6 +256,7 @@ public sealed partial class SessionView : UserControl
             layout = value;
             if (layout is not null) { layout.PropertyChanged += OnLayout; layout.QuestionWanted += OnQuestionWanted; layout.ConversationShifted += OnConversationShifted; }
             TabDelegate.Layout = value;
+            MoveStrip.Shown = layout?.OnScreen ?? true;
             Bindings.Update();
             ShowTab();
         }
@@ -485,6 +486,7 @@ public sealed partial class SessionView : UserControl
 
     void OnLayout(object? sender, PropertyChangedEventArgs e)
     {
+        if (layout is not null) { MoveStrip.Shown = layout.OnScreen; }
         if (e.PropertyName is nameof(PaneLayoutViewModel.ShownTab) or "" or null) { ShowTab(); }
         if (e.PropertyName is nameof(PaneLayoutViewModel.ViewingConversation) or "" or null) { SyncQuestionBar(); }
         // The conversation back (its tab picked again, the session pushed in, the window shown):
