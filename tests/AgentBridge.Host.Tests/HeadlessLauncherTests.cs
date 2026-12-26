@@ -851,6 +851,29 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // #10271 review (P1): a retried resume whose keeper ends before loading is not given up: the row stays suspended (its nonce turned
+    // over), the spawn settings are kept, no error is raised, and the failure comes back with RetryPrefix for the next pass.
+    [Fact]
+    public async Task A_retried_resume_whose_keeper_ends_stays_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<(string, string)>();
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add, alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, why) => failed.Add((s, why));
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.StartsWith(HeadlessStart.RetryPrefix, why, StringComparison.Ordinal);
+        Assert.Empty(failed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.DoesNotContain(lines, l => l.StartsWith(AgentBridge.Inbox.Keeper.KeeperServe.ResumeFailedCode, StringComparison.Ordinal));
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
     // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]
