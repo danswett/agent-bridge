@@ -239,9 +239,10 @@ export class ReplyBox {
     const e = this.els;
     const phone = !!this.#phone?.matches || installedPhone(e.form.ownerDocument.documentElement);
     if ((e.attach.parentElement === e.box) === phone) { return; }
-    const had = e.attach.ownerDocument?.activeElement === e.attach;
-    if (phone) { e.box.insertBefore(e.attach, e.box.firstElementChild); } else { e.tools.prepend(e.attach); }
-    if (had) { e.attach.focus({ preventScroll: true }); }
+    // Urgent goes with it: drawn over Attach on a phone, so before it in Tab order, and never between the text and Send (#6850).
+    const had = [e.urgent, e.attach].find((el) => el.ownerDocument?.activeElement === el);
+    if (phone) { e.box.prepend(e.urgentLabel, e.attach); } else { e.tools.prepend(e.urgentLabel, e.attach); }
+    had?.focus({ preventScroll: true });
   }
 
   // A phone's box as tall as its words, from one line to six, then it scrolls inside. From 760 the
@@ -366,7 +367,7 @@ export class ReplyBox {
       e.box = h('div', { class: 'reply-box' },
         h('div', { class: 'text-wrap' }, e.input, e.bytes),
         e.files,
-        e.tools = h('div', { class: 'reply-tools' }, h('label', { class: 'check reply-urgent' }, e.urgent, ' Urgent'), e.attach, e.send)),
+        e.tools = h('div', { class: 'reply-tools' }, e.urgentLabel = h('label', { class: 'check reply-urgent' }, e.urgent, ' Urgent'), e.attach, e.send)),
       e.hint, e.updating = h('p', { class: 'note reply-updating', hidden: true }), e.error,
       h('div', { class: 'answer-actions' }, e.resend, e.cancel),
       e.picker,
