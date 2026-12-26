@@ -117,8 +117,8 @@ public sealed class MergeStepTests : IDisposable
     [InlineData(false, "CLEAN", true, Main + " ", "main", 0, "main or its generation moved")]
     [InlineData(false, "BLOCKED", true, Judged, "", 0, "#7 waiting at " + Head + ": BLOCKED\n")]
     [InlineData(true, "BLOCKED", true, Judged, "disable", 0, "disarmed")]
-    [InlineData(false, "CLEAN", false, Judged, "", 0, "#7 arm: no reason=hold label 'hold'\n")]
-    [InlineData(true, "CLEAN", false, Judged, "disable", 0, "disarmed")]
+    [InlineData(false, "CLEAN", false, Judged, "marks comment", 0, "#7 arm: no reason=hold label 'hold'\n")]
+    [InlineData(true, "CLEAN", false, Judged, "disable marks comment", 0, "disarmed")]
     [InlineData(false, "CLEAN", true, "", "", 1, "::warning::#7 not merged at " + Head + ": the snapshot names no main commit or generation\n")]
     public void It_merges_only_on_arm_checks_yes_a_clean_state_and_mains_judged_commit_and_generation(
         bool armed, string state, bool yes, string mainNow, string calls, int exit, string logged)
@@ -319,6 +319,70 @@ public sealed class MergeStepTests : IDisposable
         var run = Run(pr => { if (change == "base") pr["baseRefName"] = "lane/layer-1"; else pr["files"]!["nodes"]![0]!["changeType"] = "RENAMED"; }, failing: failing);
 
         Assert.Equal((exit, calls), (run.Exit, run.Calls));
+    }
+
+    // #10089 slice 2: a candidate arm-check refuses (not only as stale; the refresh tells those) is told why on the pull
+    // request once a head: one bot comment with a head marker, edited when the reasons at that head change and left alone
+    // when they don't. Nothing is posted when the earlier comments can't be read; a failed post is a warning, not a failed run.
+    const string Refusal = "<!-- merge-step-refusal head=" + Head + " -->";
+    const string Told = "The merge step did not merge this pull request at " + Head + ": arm-check refused it.\n\n```text\nhold label 'hold'\n```\n\n"
+        + "Nothing more is posted for this head; this comment is edited if the reasons change. " + Refusal;
+
+    static string Posted(string call) => call[(call.IndexOf(" -f body=", StringComparison.Ordinal) + 9)..];
+
+    [Fact]
+    public void A_refused_candidate_is_told_why_once_a_head()
+    {
+        var run = Run(Hold);
+
+        Assert.Equal((0, "marks comment", ""), (run.Exit, run.Calls, run.Summary));
+        var read = made.Single(m => m.StartsWith("marks ", StringComparison.Ordinal));
+        Assert.Contains("repos/o/r/issues/7/comments?per_page=100", read, StringComparison.Ordinal);
+        Assert.Contains($".user.type == \"Bot\" and (.body | contains(\"{Refusal}\"))) | {{id, body}}", read, StringComparison.Ordinal);
+        var post = made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal));
+        Assert.StartsWith("comment api repos/o/r/issues/7/comments -f body=", post, StringComparison.Ordinal);
+        Assert.Equal(Told, Posted(post));
+        Assert.Contains($"#7 told why it was not merged at {Head}\n", run.Log, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, "marks", "#7 was already told why it was not merged at " + Head + "\n")]
+    [InlineData(false, "marks comment", "#7 told why it was not merged at " + Head + " (its comment edited)\n")]
+    public void A_rerun_at_the_same_head_leaves_or_edits_its_one_comment(bool same, string calls, string logged)
+    {
+        var earlier = new JsonObject { ["id"] = 42, ["body"] = same ? Told : Told.Replace("hold label", "an older reason", StringComparison.Ordinal) }.ToJsonString();
+        var run = Run(Hold, marks: earlier + "\n");
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Contains(logged, run.Log, StringComparison.Ordinal);
+        if (!same)
+        {
+            var edit = made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal));
+            Assert.StartsWith("comment api -X PATCH repos/o/r/issues/comments/42 -f body=", edit, StringComparison.Ordinal);
+            Assert.Equal(Told, Posted(edit));
+        }
+    }
+
+    [Theory]
+    [InlineData("marks", "", "marks", "its earlier comments could not be read")]
+    [InlineData("", "not json\n", "marks", "its earlier comments could not be read")]
+    [InlineData("comment", "", "marks comment", "the comment could not be posted")]
+    public void A_refusal_comment_GitHub_refuses_is_a_warning_not_a_failed_run(string failing, string marks, string calls, string why)
+    {
+        var run = Run(Hold, failing: failing, marks: marks);
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Contains($"::warning::#7 not told why it was not merged at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
+    }
+
+    // A reason is quoted in a fenced block it can't close, so nothing it says is rendered or mentions anyone.
+    [Fact]
+    public void A_reason_cannot_close_its_fence()
+    {
+        var body = MergeStepCommand.Told(Head, "warning: ignored\narm: no reason=hold label 'hold```@someone'\narm: no reason=second");
+
+        Assert.Equal(2, Regex.Matches(body, "```").Count);
+        Assert.Contains("```text\nhold label 'hold'''@someone'\nsecond\n```", body, StringComparison.Ordinal);
     }
 
     // D6 refresh: a pull request refused only for a stale tested base (enforcement on), its CI done and older than the bound.

@@ -88,6 +88,8 @@ static class MergeStepCommand
 
     static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
 
+    internal static string Told(string head, string said) => "";
+
     // What one snapshot says: the pull request's id, whether it is armed, GitHub's merge state, arm-check's exit code and
     // lines, its head, and main's commit and checkpoint generation as that snapshot read them.
     internal sealed record Judged(string Id, bool Armed, string State, int Rc, string Said, string Oid, string Main, string Generation, JsonNode? Pull = null);
