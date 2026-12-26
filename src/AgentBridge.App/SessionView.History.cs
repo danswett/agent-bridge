@@ -268,6 +268,8 @@ public sealed partial class SessionView
                 if (start is { } to)
                 {
                     ReleasePin();
+                    // An anchor taken before the reply arrived would pull the view back off its start on the next layout.
+                    (rowAnchor, anchor, anchorHeld) = (null, null, false);
                     if (double.IsNaN(to)) { ScrollProgrammatically(() => ConversationList.ScrollIntoView(blocks[0], ScrollIntoViewAlignment.Leading)); }
                     else if (Math.Abs(scroll.VerticalOffset - to) > 0.5) { Anchoring(scroll, to); }
                     return;
