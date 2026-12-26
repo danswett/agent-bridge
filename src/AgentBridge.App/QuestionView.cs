@@ -357,7 +357,7 @@ public sealed class QuestionView : StackPanel
     void Attach()
     {
         if (vm.Host is null) { return; }
-        var clip = new Button { Content = new FontIcon { Glyph = (string)Application.Current.Resources["AbIconAttach"], FontSize = 16 }, MinHeight = 32, MinWidth = 44 };
+        var clip = new Button { Content = new ContentControl { Style = (Style)Application.Current.Resources["AbIconAttach"], Width = 16, Height = 16 }, MinHeight = 32, MinWidth = 44 };
         AutomationProperties(clip, "Attach files", "AnswerAttach");
         ToolTipService.SetToolTip(clip, "Attach files");
         clip.Click += async (_, _) => await PickAsync();

@@ -302,7 +302,8 @@ public sealed partial class QuestionViewModel : Observable
     public bool ShowAttach => Answerable && Host is not null && capabilities.Contains(Capabilities.SessionsAnswerAttach)
         && (Fields.Count == 0 || (Fields.Count == 1 && Fields[0].Type == FieldType.Text));
     // Files on their way to the machine, before the answer itself: Send waits for them.
-    public bool Uploading => InFlight && Attachments.Count > 0;
+    // A file still being read or made smaller holds Send too, so the answer never goes without it.
+    public bool Uploading => preparing > 0 || (InFlight && Attachments.Count > 0);
     int preparing;
     // The files the last Send offered, for Resend and for the new-id rule.
     List<ReplyAttachment>? offered;
@@ -313,6 +314,7 @@ public sealed partial class QuestionViewModel : Observable
         if (!ShowAttach) { return; }
         if (Attachments.Count + preparing >= AttachmentLimits.PerReply) { Error = $"An answer carries at most {AttachmentLimits.PerReply} files."; return; }
         preparing++;
+        RaiseControls();
         try
         {
             type ??= "";
@@ -344,7 +346,7 @@ public sealed partial class QuestionViewModel : Observable
             });
             FilesChanged();
         }
-        finally { preparing--; }
+        finally { preparing--; RaiseControls(); }
     }
 
     public void Refuse(string name, long size) => Error = $"Couldn't attach {name}: it is {Words.Size(size)}, over the {Words.Size(AttachmentLimits.Bytes)} limit for a file with an answer.";
@@ -505,11 +507,11 @@ public sealed partial class QuestionViewModel : Observable
 
     public void Send()
     {
-        if (!Answerable || !CanAnswer) { return; }
+        if (!Answerable || !CanAnswer || preparing > 0) { return; }
         var (answer, problem, field) = Build();
         if (problem is null)
         {
-            problem = Answers.Check(Question, answer);
+            problem = Answers.Check(Question, WithFilesNamed(answer));
             field = problem is null ? null : ProblemField(problem);
         }
         if (problem is not null) { Fail(problem, field); return; }
@@ -562,6 +564,17 @@ public sealed partial class QuestionViewModel : Observable
             if (value is { } v) { fields[f.Name] = v; }
         }
         return (request with { Fields = fields }, null, null);
+    }
+
+    // Files alone are an answer: the host names them where the words would go (AnswerFiles.Line),
+    // so the check sees that line in the blank text, and the answer itself goes as typed.
+    AnswerRequest WithFilesNamed(AnswerRequest answer)
+    {
+        if (Attachments.Count == 0) { return answer; }
+        var named = "Attached: " + string.Join(", ", Attachments.Select(a => a.Name));
+        if (Fields.Count == 0) { return Invisible.Blank(answer.Text) ? answer with { Text = named } : answer; }
+        if (Fields.Count != 1 || Fields[0].Type != FieldType.Text || answer.Fields?.ContainsKey(Fields[0].Name) == true) { return answer; }
+        return answer with { Fields = new Dictionary<string, JsonElement>(answer.Fields ?? new Dictionary<string, JsonElement>()) { [Fields[0].Name] = JsonSerializer.SerializeToElement(named, ProtocolJson.Options) } };
     }
 
     string? ProblemField(string message)

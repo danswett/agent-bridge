@@ -1909,6 +1909,42 @@ public sealed class CardTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_answer_of_files_alone_sends_them_with_no_words()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        await q.AddAsync("notes.txt", "text/plain", [1, 2, 3]);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer");
+        Assert.Null(q.Error);
+        Assert.Single(host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Send_waits_while_a_picture_for_the_answer_is_made_smaller()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var shrinker = new HeldShrinker();
+        var q = new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")
+        { Host = connection, Shrinker = shrinker };
+        q.FreeText = "look";
+        var adding = q.AddAsync("big.png", "image/png", new byte[AttachmentLimits.Bytes + 1]);
+        Assert.True(q.Uploading);
+        q.Send();
+        Assert.Empty(host.Sent(Ops.SessionAnswer));
+        shrinker.Result.SetResult([1, 2]);
+        await adding;
+        Assert.False(q.Uploading);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer with the picture");
+        Assert.Single(host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").EnumerateArray());
+    }
+
+    [Fact]
     public void The_paperclip_shows_only_for_free_text_to_a_host_that_takes_files_with_an_answer()
     {
         Assert.False(Attaching(Make.Free(), attach: false).ShowAttach);
