@@ -5,6 +5,7 @@ using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.Encodings.Web;
 
 namespace AgentBridge.Hooks;
 
@@ -69,7 +70,7 @@ public static class ClaudeApprovalClient
     static async Task<JsonDocument?> CallAsync(Stream pipe, int id, string op, string? field, string? value, CancellationToken ct)
     {
         using var body = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(body))
+        using (var writer = new Utf8JsonWriter(body, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
         {
             writer.WriteStartObject();
             writer.WriteNumber("id", id);
