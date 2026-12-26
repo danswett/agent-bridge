@@ -56,6 +56,26 @@ public sealed class ToastTests
         Assert.Equal(["Claude on Test PC needs sign-in", "Copilot on Test PC needs sign-in"], sink.Shown.Select(t => Xml(t).Descendants("text").First().Value).Order());
     }
 
+    // #7700: an app off screen wakes when a sign-in toast is due, the first at once and its repeat
+    // on the hour, and not every second for a recount that cannot be shown yet.
+    [Fact]
+    public void A_sign_in_toast_is_due_at_once_then_again_on_the_hour()
+    {
+        var front = false;
+        var p = new ToastPlanner(sink, clock) { Capabilities = () => Caps, MachineName = () => "Test PC", WindowActive = () => front, Quiet = () => false };
+        Assert.Null(p.NextDue());
+        p.Upsert(NeedsSignIn("s1"));
+        Assert.Equal(Make.T0, p.NextDue());
+        p.Tick();
+        Assert.Equal(Make.T0 + ToastPlanner.SignInRepeat, p.NextDue());
+
+        front = true;
+        p.Upsert(NeedsSignIn("s2"));
+        Assert.Equal(Make.T0 + ToastPlanner.SignInRepeat, p.NextDue());
+        front = false;
+        Assert.Equal(Make.T0, p.NextDue());
+    }
+
     // A recount while the window was in front changed nothing on the toast: it is made once the
     // window is not, quietly, never left saying the old count until the hourly repeat.
     [Fact]
