@@ -39,7 +39,7 @@ public static class ConfigCommands
         "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "agentMessaging.copilotBusyQueue", "security.roster", "messageDelivery.mailbox", "messageDelivery.ttlMinutes",
     ];
 
-    static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs"];
+    static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs", "account"];
 
     // Whether these arguments would change the file, rather than only show it.
     public static bool Writes(IReadOnlyList<string> args) =>
@@ -229,27 +229,34 @@ public static class ConfigCommands
         return created;
     }
 
+    // The file's new text when serve would read it without a problem; else null, having said why. Nothing is written.
+    internal static string? Check(string path, JsonObject root, TextWriter error) => Check(path, root, error, null, out _);
+
+    // key: as Save's. kept: the retention warnings already in the file that this change leaves as they were, to warn about once written.
+    static string? Check(string path, JsonObject root, TextWriter error, string? key, out IReadOnlyList<string> kept)
+    {
+        root["version"] ??= HostSettings.Version;
+        var text = root.ToJsonString(Pretty) + Environment.NewLine;
+        var (settings, problem) = HostSettings.Parse(text, path);
+        // #8629: a retention value already invalid in the file (serve ignores it, as before) is warned about, not a reason to refuse an
+        // unrelated change; one this change introduces, or one under the key it sets, is refused.
+        var already = key is not null && File.Exists(path) ? Retention(File.ReadAllText(path)) : [];
+        kept = settings.Launch.RetentionWarnings
+            .Where(w => already.Contains(w) && !w.StartsWith(key + " ", StringComparison.Ordinal)).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).ToList();
+        if (problems.Count == 0) { return text; }
+        error.WriteLine("Not written: " + string.Join("; ", problems));
+        return null;
+    }
+
     // Checked as serve would read it, in memory, so a change that is refused is never written
     // anywhere; then written in one step.
     // key: the setting this change sets; null for a writer with no way to show a warning (an app's workspace approval), which
     // keeps refusing over every invalid retention value (#8632 review).
     internal static bool Save(string path, JsonObject root, TextWriter error, string? key = null)
     {
-        root["version"] ??= HostSettings.Version;
-        var text = root.ToJsonString(Pretty) + Environment.NewLine;
+        if (Check(path, root, error, key, out var kept) is not { } text) { return false; }
         var folder = Path.GetDirectoryName(path)!;
-        var (settings, problem) = HostSettings.Parse(text, path);
-        // #8629: a retention value already invalid in the file (serve ignores it, as before) is warned about, not a reason to refuse an
-        // unrelated change; one this change introduces, or one under the key it sets, is refused.
-        var already = key is not null && File.Exists(path) ? Retention(File.ReadAllText(path)) : [];
-        var kept = settings.Launch.RetentionWarnings
-            .Where(w => already.Contains(w) && !w.StartsWith(key + " ", StringComparison.Ordinal)).ToList();
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).ToList();
-        if (problems.Count > 0)
-        {
-            error.WriteLine("Not written: " + string.Join("; ", problems));
-            return false;
-        }
         var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
         try { DurableText.Replace(temp, path, text); }
         finally { File.Delete(temp); }
