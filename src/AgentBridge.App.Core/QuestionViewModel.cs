@@ -297,7 +297,128 @@ public sealed partial class QuestionViewModel : Observable
     public string FreeText { get => freeText; set { if (Set(ref freeText, value)) { Error = null; } } }
     // Whether a quit would lose anything typed or chosen in this answer (#7004); a default the
     // question offered is not. An answer that failed keeps what was chosen to send again.
-    public bool HasDraft => freeText.Length > 0 || Fields.Any(f => f.Edited) || deliveries.Get(Key)?.State == DeliveryState.Failed;
+    public bool HasDraft => freeText.Length > 0 || Attachments.Count > 0 || Fields.Any(f => f.Edited) || deliveries.Get(Key)?.State == DeliveryState.Failed;
+
+    // Files with a free-text answer (#695 S3): to a host offering sessions.answer.attach, through
+    // the same attachment ops as a reply, each named by the host as an "Attached: <path>" line.
+    public HostConnection? Host { get; init; }
+    public IImageShrinker? Shrinker { get; init; }
+    public ObservableCollection<ReplyAttachment> Attachments { get; } = [];
+    // The paperclip: only on a question answered in free text, to a host that takes files with it.
+    public bool ShowAttach => Answerable && Host is not null && capabilities.Contains(Capabilities.SessionsAnswerAttach)
+        && (Fields.Count == 0 || (Fields.Count == 1 && Fields[0].Type == FieldType.Text));
+    // Files on their way to the machine, before the answer itself: Send waits for them.
+    // A file still being read or made smaller holds Send too, so the answer never goes without it.
+    public bool Uploading => Preparing || (InFlight && Attachments.Count > 0);
+    bool Preparing => preparing > 0 || ingesting > 0;
+    int preparing;
+    // A picker batch, held across its files: between two of them nothing is preparing, and a Send
+    // there would go with only the first (as ReplyViewModel.Ingesting).
+    int ingesting;
+    public IDisposable Ingesting()
+    {
+        ingesting++;
+        RaiseControls();
+        return new Ingest(this);
+    }
+    sealed class Ingest(QuestionViewModel q) : IDisposable
+    {
+        bool done;
+        public void Dispose() { if (!done) { done = true; q.ingesting--; q.RaiseControls(); } }
+    }
+    // The files the last Send offered, for Resend and for the new-id rule.
+    List<ReplyAttachment>? offered;
+
+    public async Task AddAsync(string? name, string? type, byte[] bytes)
+    {
+        Error = null;
+        if (!ShowAttach) { return; }
+        if (Attachments.Count + preparing >= AttachmentLimits.PerReply) { Error = $"An answer carries at most {AttachmentLimits.PerReply} files."; return; }
+        preparing++;
+        RaiseControls();
+        try
+        {
+            type ??= "";
+            var fileName = ReplyViewModel.Name(name, type);
+            var resized = false;
+            if (bytes.Length > AttachmentLimits.Bytes)
+            {
+                var smaller = type.StartsWith("image/", StringComparison.Ordinal) && Shrinker is not null ? await Shrinker.ShrinkAsync(bytes, AttachmentLimits.Bytes) : null;
+                if (smaller is null || smaller.Length > AttachmentLimits.Bytes)
+                {
+                    Error = $"Couldn't attach {fileName}: it is {Words.Size(bytes.Length)}, over the {Words.Size(AttachmentLimits.Bytes)} limit for a file with an answer.";
+                    return;
+                }
+                bytes = smaller;
+                resized = true;
+                type = "image/jpeg";
+                var stem = System.IO.Path.GetFileNameWithoutExtension(fileName);
+                fileName = ReplyViewModel.Name($"{(stem.Length > 0 ? stem : "image")}.jpg", type);
+            }
+            if (bytes.Length == 0) { Error = $"Couldn't attach {fileName}: it is empty."; return; }
+            Attachments.Add(new ReplyAttachment
+            {
+                Id = Guid.NewGuid().ToString(),
+                Name = fileName,
+                Type = Encoding.UTF8.GetByteCount(type) <= AttachmentLimits.Type ? type : "",
+                Bytes = bytes,
+                Sha256 = AgentBridge.Protocol.Attachments.Base64Url(System.Security.Cryptography.SHA256.HashData(bytes)),
+                Resized = resized,
+            });
+            FilesChanged();
+        }
+        finally { preparing--; RaiseControls(); }
+    }
+
+    public void Refuse(string name, long size) => Error = $"Couldn't attach {name}: it is {Words.Size(size)}, over the {Words.Size(AttachmentLimits.Bytes)} limit for a file with an answer.";
+    public void Unreadable(string name) => Error = $"Couldn't attach {name}: it could not be read.";
+
+    public void Remove(ReplyAttachment file)
+    {
+        if (InFlight || !Attachments.Remove(file)) { return; }
+        Forget(file);
+        FilesChanged();
+    }
+
+    // Cancel: the staged files go, and the host lets go of any it was offered.
+    public void DiscardFiles()
+    {
+        if (InFlight) { return; }
+        foreach (var f in Attachments.ToList()) { Forget(f); }
+        Attachments.Clear();
+        FilesChanged();
+    }
+
+    // The files differ from what a failed answer offered: that answer is not sent again under its
+    // request id (Eng R8 on #695; a same-id resend server side is #10182). The next Send is fresh.
+    void FilesChanged()
+    {
+        if (deliveries.Get(Key) is { State: DeliveryState.Failed } e && offered is { } was && !was.SequenceEqual(Attachments)) { earlier = e.Request; }
+        Refresh();
+    }
+
+    void Forget(ReplyAttachment file)
+    {
+        if (!file.Offered || Host is not { } host) { return; }
+        _ = Discard(host, file.Id);
+    }
+
+    static async Task Discard(HostConnection host, string id)
+    {
+        try { await host.CallAsync(Ops.AttachmentDiscard, new AttachmentDiscard { Attachment = id }); }
+        catch (Exception e) when (e is IOException or Local.HostErrorException or TimeoutException) { }
+    }
+
+    static async Task UploadAsync(Func<string, object?, TimeSpan?, Task<JsonElement>> call, IReadOnlyList<ReplyAttachment> files, Action<long, long> progress)
+    {
+        var total = files.Sum(f => f.Size);
+        long done = 0;
+        foreach (var f in files)
+        {
+            await ReplyViewModel.SendDirectAsync(call, f, n => progress(done + n, total));
+            done += f.Size;
+        }
+    }
 
     public bool OtherOpen { get => otherOpen; private set { if (Set(ref otherOpen, value)) { Raise(nameof(ShowSend)); } } }
 
@@ -346,7 +467,8 @@ public sealed partial class QuestionViewModel : Observable
 
     // A tap question has no Send until Other is opened.
     public bool ShowSend => !Tap || OtherOpen;
-    public bool ShowResend => !detached && current() && deliveries.Get(Key) is { State: DeliveryState.Failed } e && e.Request != earlier && !ExpiredUnsent(e);
+    // Not while a file is being prepared: Try again would go with the old files, without it.
+    public bool ShowResend => !detached && current() && !Preparing && deliveries.Get(Key) is { State: DeliveryState.Failed } e && e.Request != earlier && !ExpiredUnsent(e);
     // The answer is on its way (ui.md §5.3, Send and Answer): the button that sent it shows a
     // progress ring, which stops with the request.
     public bool InFlight => deliveries.Get(Key)?.State is DeliveryState.Sending or DeliveryState.Waiting;
@@ -388,6 +510,7 @@ public sealed partial class QuestionViewModel : Observable
         // it with its confirmation, not without, which the host would refuse (#836 review). Only
         // the same question saying the same (SaysTheSame, Escaped included) is rebuilt with it.
         escapedAnswer = old.escapedAnswer;
+        if (ShowAttach) { foreach (var a in old.Attachments) { Attachments.Add(a); } offered = old.offered; }
         Refresh();
     }
 
@@ -406,11 +529,11 @@ public sealed partial class QuestionViewModel : Observable
 
     public void Send()
     {
-        if (!Answerable || !CanAnswer) { return; }
+        if (!Answerable || !CanAnswer || Preparing) { return; }
         var (answer, problem, field) = Build();
         if (problem is null)
         {
-            problem = Answers.Check(Question, answer);
+            problem = Answers.Check(Question, WithFilesNamed(answer));
             field = problem is null ? null : ProblemField(problem);
         }
         if (problem is not null) { Fail(problem, field); return; }
@@ -422,7 +545,12 @@ public sealed partial class QuestionViewModel : Observable
         Error = null;
         escapedAnswer = null;
         // The words chosen, as this question shows them now (Delivery.Chosen).
-        var entry = deliveries.Submit(Key, Ops.SessionAnswer, request => answer with { Request = request }, outcome => outcome is not ("busy" or "refused"), payload: answer, chosen: ReceiptWords.AnsweredValue(Question, answer));
+        // Files go to the machine first, as a reply's do; a restart does not replay them (#695 S3).
+        var files = Attachments.ToList();
+        foreach (var f in files) { f.Offered = true; }
+        offered = files;
+        var entry = deliveries.Submit(Key, Ops.SessionAnswer, request => answer with { Request = request }, outcome => outcome is not ("busy" or "refused"), payload: answer,
+            before: files.Count > 0 ? (call, progress) => UploadAsync(call, files, progress) : null, replayAfterRestart: files.Count == 0, chosen: ReceiptWords.AnsweredValue(Question, answer));
         // Watched from here, not only from a change seen on its way: a fast delivery can be done
         // before the first change is posted, and its button still owes it the check.
         if (entry.State is DeliveryState.Sending or DeliveryState.Waiting) { watched = entry.Request; }
@@ -431,7 +559,9 @@ public sealed partial class QuestionViewModel : Observable
     public void Resend()
     {
         if (!ShowResend) { return; }
-        deliveries.Resend(Key, Ops.SessionAnswer, escapedAnswer ?? (request => ((AnswerRequest)deliveries.Get(Key)!.Payload!) with { Request = request }));
+        var files = offered;
+        deliveries.Resend(Key, Ops.SessionAnswer, escapedAnswer ?? (request => ((AnswerRequest)deliveries.Get(Key)!.Payload!) with { Request = request }),
+            files is { Count: > 0 } ? (call, progress) => UploadAsync(call, files, progress) : null);
     }
 
     void Fail(string message, string? field)
@@ -446,6 +576,7 @@ public sealed partial class QuestionViewModel : Observable
         // A stand-in request, the same length as the UUID the delivery gives it, so the size
         // check counts the same bytes.
         var request = new AnswerRequest { Id = sessionId, Question = Question.Id, Request = "00000000-0000-4000-8000-000000000000", Whole = Whole };
+        if (Attachments.Count > 0) { request = request with { Attachments = [.. Attachments.Select(a => new AttachmentRef { Id = a.Id })] }; }
         if (Fields.Count == 0) { return (request with { Text = WellFormed(FreeText) }, null, null); }
         var fields = new Dictionary<string, JsonElement>();
         foreach (var f in Fields)
@@ -455,6 +586,17 @@ public sealed partial class QuestionViewModel : Observable
             if (value is { } v) { fields[f.Name] = v; }
         }
         return (request with { Fields = fields }, null, null);
+    }
+
+    // Files alone are an answer: the host names them where the words would go (AnswerFiles.Line),
+    // so the check sees that line in the blank text, and the answer itself goes as typed.
+    AnswerRequest WithFilesNamed(AnswerRequest answer)
+    {
+        if (Attachments.Count == 0) { return answer; }
+        var named = "Attached: " + string.Join(", ", Attachments.Select(a => a.Name));
+        if (Fields.Count == 0) { return Invisible.Blank(answer.Text) ? answer with { Text = named } : answer; }
+        if (Fields.Count != 1 || Fields[0].Type != FieldType.Text || answer.Fields?.ContainsKey(Fields[0].Name) == true) { return answer; }
+        return answer with { Fields = new Dictionary<string, JsonElement>(answer.Fields ?? new Dictionary<string, JsonElement>()) { [Fields[0].Name] = JsonSerializer.SerializeToElement(named, ProtocolJson.Options) } };
     }
 
     string? ProblemField(string message)
@@ -516,6 +658,8 @@ public sealed partial class QuestionViewModel : Observable
         Raise(nameof(ShowResend));
         Raise(nameof(SentValue));
         Raise(nameof(InFlight));
+        Raise(nameof(Uploading));
+        Raise(nameof(ShowAttach));
     }
 
     // What an answer's progress or outcome says, on the card, in the Needs you lane and in the

@@ -508,18 +508,24 @@ public sealed class ReplyViewModel : Observable
                 done += f.Size;
                 continue;
             }
-            var state = Read(await call(Ops.AttachmentStart, new AttachmentStart { Attachment = f.Id, Name = f.Name, Type = f.Type.Length > 0 ? f.Type : null, Size = f.Size, Sha256 = f.Sha256 }, null));
-            progress(done + Math.Min(state.Received, f.Size), total);
-            while (!state.Complete)
-            {
-                var offset = state.Received;
-                if (offset >= f.Size) { throw new Local.HostErrorException($"the machine has all of {f.Name} but did not accept it"); }
-                var end = (int)Math.Min(f.Size, offset + AttachmentLimits.Chunk);
-                state = Read(await call(Ops.AttachmentChunk, new AttachmentChunk { Attachment = f.Id, Offset = offset, Data = Convert.ToBase64String(f.Bytes, (int)offset, end - (int)offset) }, null));
-                if (!state.Complete && state.Received <= offset) { throw new Local.HostErrorException($"the machine did not take the next part of {f.Name}"); }
-                progress(done + Math.Min(state.Received, f.Size), total);
-            }
+            await SendDirectAsync(call, f, n => progress(done + n, total));
             done += f.Size;
+        }
+    }
+
+    // One file through the pipe, from wherever the host has got to with it; progress is this file's bytes received.
+    internal static async Task SendDirectAsync(Func<string, object?, TimeSpan?, Task<JsonElement>> call, ReplyAttachment f, Action<long> progress)
+    {
+        var state = Read(await call(Ops.AttachmentStart, new AttachmentStart { Attachment = f.Id, Name = f.Name, Type = f.Type.Length > 0 ? f.Type : null, Size = f.Size, Sha256 = f.Sha256 }, null));
+        progress(Math.Min(state.Received, f.Size));
+        while (!state.Complete)
+        {
+            var offset = state.Received;
+            if (offset >= f.Size) { throw new Local.HostErrorException($"the machine has all of {f.Name} but did not accept it"); }
+            var end = (int)Math.Min(f.Size, offset + AttachmentLimits.Chunk);
+            state = Read(await call(Ops.AttachmentChunk, new AttachmentChunk { Attachment = f.Id, Offset = offset, Data = Convert.ToBase64String(f.Bytes, (int)offset, end - (int)offset) }, null));
+            if (!state.Complete && state.Received <= offset) { throw new Local.HostErrorException($"the machine did not take the next part of {f.Name}"); }
+            progress(Math.Min(state.Received, f.Size));
         }
     }
 
