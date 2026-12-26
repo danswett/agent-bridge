@@ -243,7 +243,8 @@ across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
 The host-local mint/persist store exists:
-`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
+`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and a start within
+`SessionProcess.StartSlack` (#8927); the row's `startedAt` is the stored start.
 The host-local durable error store exists too: `DurableSessionErrors.cs` beside
 it keys `{kind,category,code,since}` and revision by `activationId`; only Clear clears.
 The publisher fills both and publishes them under `rosterDurableErrorV1` (roster.md "Durable errors"), dark in production.
