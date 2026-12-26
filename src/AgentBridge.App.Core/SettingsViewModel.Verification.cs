@@ -73,8 +73,21 @@ public sealed partial class SettingsViewModel
     {
         RequireVerification();
         var instance = host.HostInstance ?? throw new InvalidOperationException("The host instance is not known yet.");
-        var options = Received.Read<LaunchOptions>(await host.CallAsync(LaunchProtocol.Options, null,
-            TimeSpan.FromSeconds(90), knownHost: true, onlyTo: instance, out _));
+        // The Launch page's kept answer (B2, #7697): a link drop, so any restart, makes it stale. Run still asks afresh.
+        var cache = host.LaunchOptionsCache;
+        LaunchOptions options;
+        if (cache.Fresh(host.Can(LaunchProtocol.Notice)) && cache.Options is { } held) { options = held; }
+        else
+        {
+            var asked = cache.Generation;
+            try
+            {
+                options = Received.Read<LaunchOptions>(await host.CallAsync(LaunchProtocol.Options, null,
+                    TimeSpan.FromSeconds(90), knownHost: true, onlyTo: instance, out _));
+            }
+            catch { cache.Failed(); throw; }
+            cache.Offer(options, asked);
+        }
         if (host.HostInstance != instance) { throw new HostRestartedException(); }
         verificationOptions = options;
         verificationHost = instance;

@@ -371,7 +371,7 @@ public sealed partial class LaunchViewModel
     async Task RelistAsync(Machine m, int load)
     {
         IReadOnlyList<TrustQuestion>? got = null;
-        try { got = await LocalTrustAsync(options); }
+        try { got = await LocalTrustAsync(options, force: false); }
         finally
         {
             ui.Post(() =>
@@ -388,8 +388,8 @@ public sealed partial class LaunchViewModel
     }
 
     // This machine's questions through the relay, where the pipe listed any: only then, since
-    // launch.options is costly at the host.
-    async Task<IReadOnlyList<TrustQuestion>?> LocalTrustAsync(LaunchOptions? piped)
+    // launch.options is costly at the host. Drawn from the loopback's kept answer (B2, #7697) as the pipe's is, unless forced.
+    async Task<IReadOnlyList<TrustQuestion>?> LocalTrustAsync(LaunchOptions? piped, bool force)
     {
         if (piped?.Trust is not { Count: > 0 } || main.Fleet is not { } f) { return null; }
         var lb = f.Loopback();
@@ -399,9 +399,17 @@ public sealed partial class LaunchViewModel
         {
             await lb.Host.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(20));
             if (!lb.Host.Can(TrustProtocol.Capability)) { return null; }
+            var cache = lb.Host.LaunchOptionsCache;
+            if (!force && cache.Fresh(lb.Host.Can(LaunchProtocol.Notice)) && cache.Options is { } held) { return held.Trust ?? []; }
+            var asked = cache.Generation;
             var o = await lb.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout);
+            cache.Offer(o, asked);
             return o.Trust ?? [];
         }
-        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException) { return null; }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException)
+        {
+            lb.Host.LaunchOptionsCache.Failed();
+            return null;
+        }
     }
 }
