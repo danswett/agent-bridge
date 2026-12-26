@@ -186,7 +186,17 @@ public static class AccountsCommands
 
             var target = AgentTokenTarget(name);
             string? previous;
-            try { previous = vault.Read(target); vault.Write(target, value); }
+            try
+            {
+                previous = vault.Read(target);
+                // A saved value that does not read as a token could not be put back if config.json then fails, so it is never replaced.
+                if (previous is null && vault.Exists(target))
+                {
+                    error.WriteLine($"{target} already holds a value that is not a token; remove it first (cmdkey /delete:{target}). Nothing changed.");
+                    return 1;
+                }
+                vault.Write(target, value);
+            }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException or ArgumentException)
             {
                 error.WriteLine($"Could not save token '{name}' in Credential Manager ({e.Message}); nothing changed.");
