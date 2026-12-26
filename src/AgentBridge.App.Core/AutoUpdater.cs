@@ -553,9 +553,12 @@ public sealed class AutoUpdater
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
         return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? NeedsYou(now) ?? lastWhyNot
-            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{(InTurnNames() is { } names ? $"Update waiting: {names}; " : "")}{DeliveryHold}{deliveryHoldDetail}; retrying at {retry.ToLocalTime():t}" : null)
+            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? HeldWaiting($"{DeliveryHold}{deliveryHoldDetail}; retrying at {retry.ToLocalTime():t}") : null)
             ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
+
+    string HeldWaiting(string rest) =>
+        InTurnNames(Bytes("Update waiting: ; ") + Bytes(rest)) is { } names ? $"Update waiting: {names}; {rest}" : rest;
 
     // Older hosts can still report this line; newer automatic installs carry the question through.
     public const string QuestionLine = "Update ready \u00b7 waiting for a question to be answered";
@@ -626,7 +629,8 @@ public sealed class AutoUpdater
         if (updater.InstalledVersion is not null && Held is not null && foundAt is not null && deliveryHeldLast
             && deliveryHeldFor == Held && now - deliveryHeldSince >= DeliveryHoldAtMost)
         {
-            return $"{DeliveryHold}{deliveryHoldDetail} on all {deliveryHeldCount} tries since {deliveryHeldSince.ToLocalTime():t}{(InTurnNames() is { } names ? $"; {names}" : "")}";
+            var held = $"{DeliveryHold}{deliveryHoldDetail} on all {deliveryHeldCount} tries since {deliveryHeldSince.ToLocalTime():t}";
+            return InTurnNames(Bytes(NeedsYouPrefix(now)) + Bytes(held) + Bytes("; ")) is { } names ? $"{held}; {names}" : held;
         }
         if (updater.InstalledVersion is null || Held is null || foundAt is null || now - WaitFrom(now) < WaitAtMost) { return null; }
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
@@ -650,7 +654,9 @@ public sealed class AutoUpdater
     // "Needs you: the update to X has waited since T because Y", or null (NeedsYouWhy). A reminder
     // only: nothing installs because of it.
     string? NeedsYou(DateTimeOffset now) =>
-        NeedsYouWhy(now) is { } why ? $"Needs you: the update to {Held} has waited since {WaitFrom(now).ToLocalTime():g} because {why}" : null;
+        NeedsYouWhy(now) is { } why ? $"{NeedsYouPrefix(now)}{why}" : null;
+
+    string NeedsYouPrefix(DateTimeOffset now) => $"Needs you: the update to {Held} has waited since {WaitFrom(now).ToLocalTime():g} because ";
 
     // A press from another device (UpdateReporter): Check, or Install now. A newer press of the
     // same kind takes over from an older one, whose device then sees another request under way.
@@ -2291,16 +2297,30 @@ public sealed class AutoUpdater
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
 
     // "“Title”, “Other” and session 01234567 are in a turn": each by its card title, an id not listed by its start.
-    string? InTurnNames()
+    // used: the UTF-8 bytes the rest of the message takes. Waiting is cut to UpdateProtocol.Reason bytes, so titles
+    // shorten, then fewer are listed, until the whole message fits; null when not even one name does.
+    string? InTurnNames(int used)
     {
         if (deliveryHoldInTurn is not { Count: > 0 } ids) { return null; }
-        var names = ids.Take(3).Select(id => host.Sessions.All.FirstOrDefault(s => s.Id == id) is { } s
-            ? $"\u201c{Words.Middle(!string.IsNullOrWhiteSpace(s.DisplayTitle) ? s.DisplayTitle : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, 60)}\u201d"
-            : $"session {id[..Math.Min(8, id.Length)]}").ToList();
-        if (ids.Count > 3) { names.Add($"{ids.Count - 3} more"); }
-        var list = names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}";
-        return $"{list} {(ids.Count == 1 ? "is" : "are")} in a turn";
+        var budget = UpdateProtocol.Reason - used;
+        for (var listed = Math.Min(3, ids.Count); listed >= 1; listed--)
+        {
+            foreach (var width in TitleWidths)
+            {
+                var names = ids.Take(listed).Select(id => host.Sessions.All.FirstOrDefault(s => s.Id == id) is { } s
+                    ? $"\u201c{Words.Middle(!string.IsNullOrWhiteSpace(s.DisplayTitle) ? s.DisplayTitle : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, width)}\u201d"
+                    : $"session {id[..Math.Min(8, id.Length)]}").ToList();
+                if (ids.Count > listed) { names.Add($"{ids.Count - listed} more"); }
+                var list = names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}";
+                var text = $"{list} {(ids.Count == 1 ? "is" : "are")} in a turn";
+                if (Bytes(text) <= budget) { return text; }
+            }
+        }
+        return null;
     }
+
+    static readonly int[] TitleWidths = [60, 40, 24, 12];
+    static int Bytes(string s) => System.Text.Encoding.UTF8.GetByteCount(s);
     int claimed;
     int localRestart;
     CancellationTokenSource? deliveryWait;
