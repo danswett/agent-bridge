@@ -101,6 +101,32 @@ public sealed class ConversationKeepDrawTests
         Assert.Equal([18477.0, 19475.0], view.Scroller.Targets);       // the old row anchor went on to 18435
     }
 
+    // #10103 (Copilot thread 5059623062): the first correction lands 50 px of its way during the second draw's settled layout. The turn's top read then is 50 px off where it will be once the view
+    // lands, and the restore kept that as the row anchor, so after landing at 19475 the next layout left the turn 50 px off. The kept turn is the one the first restore already noted.
+    [Fact]
+    public void A_correction_landing_during_the_next_prepends_layout_does_not_shift_the_kept_turn()
+    {
+        var view = ViewedAt17437();
+        double shifted = 0;
+        var landPartway = false;
+        view.RealizeRowsForProbe(_ => new Microsoft.UI.Xaml.FrameworkElement { Top = 100 + shifted - (view.Scroller.VerticalOffset - 17437) });
+        var extentAfter = ExtentAfterNextRows(view, () =>
+        {
+            shifted = view.Scroller.ScrollableHeight - 18000;
+            if (landPartway) { landPartway = false; view.Scroller.VerticalOffset = 17487; }       // the first correction, 50 px on its way
+        });
+
+        extentAfter(19040);
+        view.DrawEarlierForProbe();
+        extentAfter(20038);
+        landPartway = true;
+        view.DrawEarlierForProbe();
+        view.Moved(19475);
+        view.LaidOutForProbe();
+
+        Assert.Equal([18477.0, 19475.0], view.Scroller.Targets);       // a kept top read 50 px early would send the next layout to 19425
+    }
+
     // Only a prepend adds height above the view, so only a prepend counts a correction in flight: a restore for any other reason keeps the turn where it was, from the offset it has now.
     [Fact]
     public void A_restore_that_is_not_a_prepend_still_counts_from_the_offset_the_view_has()
