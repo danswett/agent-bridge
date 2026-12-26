@@ -13,7 +13,6 @@ public static class ManageProtocol
     // Held until #55: never offered by a host before it.
     public const string StopCapability = "manage.stop";
     public const string ConfigCapability = "manage.config";
-    public const string HaTokenCapability = "manage.haToken";
     // Phase 1 (#6382): the person's agent switches, set from a phone or browser on every host in one tap.
     public const string AgentsCapability = "manage.agents";
 
@@ -26,17 +25,15 @@ public static class ManageProtocol
     public const string Stop = "manage.stop";
     public const string ConfigGet = "manage.config.get";
     public const string ConfigSet = "manage.config.set";
-    public const string HaTokenSet = "manage.haToken.set";
     public const string AgentsSet = "manage.agents.set";
 
     // Every manage op: the local pipe refuses each of them, whoever asks (#67 stays as it is).
     public static readonly IReadOnlySet<string> Ops = new HashSet<string>(StringComparer.Ordinal)
-        { Get, Subscribe, Restart, HooksRepair, Stop, ConfigGet, ConfigSet, HaTokenSet, AgentsSet };
+        { Get, Subscribe, Restart, HooksRepair, Stop, ConfigGet, ConfigSet, AgentsSet };
 
-    // The ops held until #55. They are refused before their data is read at all, so a token sent
-    // to manage.haToken.set anyway is never parsed into anything.
+    // The ops held until #55. They are refused before their data is read at all.
     public static readonly IReadOnlySet<string> HeldUntilRoster = new HashSet<string>(StringComparer.Ordinal)
-        { Stop, ConfigGet, ConfigSet, HaTokenSet };
+        { Stop, ConfigGet, ConfigSet };
 
     public static bool IsOp(string op) => op.StartsWith("manage.", StringComparison.Ordinal);
 
@@ -91,16 +88,6 @@ public sealed record ManageRepairArgs(string Agent);
 
 // manage.config.set's arguments (held until #55).
 public sealed record ManageConfigArgs(string Key, JsonElement Value, JsonElement Was, string Revision);
-
-// manage.haToken.set's data (held until #55): the token travels beside the command, bound to it by
-// the body's contentSha256. A host before #55 never reads it.
-public sealed record ManageHaTokenRequest
-{
-    [Strict(Strictness.Security)]
-    public required SignedCommand Command { get; init; }
-    [Strict(Strictness.Security)]
-    public required string Secret { get; init; }
-}
 
 // accepted: the host committed its departure (a restart) and is leaving; the outcome follows from
 // the new host. done: finished here (a repair). unchanged: nothing to do. refused: not attempted.
