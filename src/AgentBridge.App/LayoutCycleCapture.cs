@@ -11,105 +11,95 @@ namespace AgentBridge.App;
 static class LayoutCycleCapture
 {
     static readonly TimeSpan ArmedFor = TimeSpan.FromMinutes(15);
-    // Bounds on the UI thread (Q17 on #8466): a cycle there only copies out the kept lines (at most the trace's capacity),
-    // at most once a minute; the parse and the app.log writes (a few entries of up to 40 lines) run on a pool thread.
-    static readonly TimeSpan FlushEvery = TimeSpan.FromMinutes(1);
-    static DebugOutputReader? reader;
-    static LayoutCycleTrace? trace;
-    static LayoutCycleTrace.Pace? pace;
-    static DispatcherQueueTimer? timer;
+    static LayoutCycleCaptureSession? session;
     static bool armed;
+    // Bumped at each arm: a reset queued by an older capture must not turn off a newer capture's level (CCR on #8530).
+    static int generation;
 
-    // For the self-test: whether a reader runs, why one did not start, and what the last flush wrote.
-    internal static bool Armed => trace is not null;
+    // For the self-test: whether a capture runs, why one did not start, and what the last flush wrote.
+    internal static bool Armed => session is { Stopped.IsCompleted: false };
     internal static string? NotArmed { get; private set; }
-    internal static IReadOnlyList<string> LastSummary { get; private set; } = [];
-    internal static Task LastFlush { get; private set; } = Task.CompletedTask;
+    internal static IReadOnlyList<string> LastSummary => session?.LastSummary ?? [];
 
-    // The self-test's cleanup: stops the capture and lets a later cycle arm it again.
-    internal static void Disarm()
+    // For the self-test: completes when the capture's queued flushes are written.
+    internal static Task WhenIdle() => session?.WhenIdle() ?? Task.CompletedTask;
+
+    // The self-test's cleanup: stops the capture, lets a later cycle arm it again, and completes once it is disarmed.
+    internal static Task Disarm()
     {
-        Stop();
+        var stopping = session;
+        stopping?.Stop();
         armed = false;
+        return stopping?.Stopped ?? Task.CompletedTask;
     }
 
-    // On the UI thread, after a layout cycle was caught.
+    // On the UI thread, after a layout cycle was caught. Returns at once; the flush runs on the thread pool.
     internal static void Cycled()
     {
         try
         {
-            if (trace is not null)
-            {
-                if (pace!.Due(DateTimeOffset.UtcNow)) { Flush("at this cycle"); }
-                return;
-            }
+            if (session is not null && !armed) { session = null; }
+            if (session is not null) { session.Cycled(); return; }
             if (armed) { return; }
             armed = true;
             var pid = Environment.ProcessId;
-            var kept = new LayoutCycleTrace(pid);
-            reader = DebugOutputReader.TryStart(pid, line => kept.Add(pid, line), out var why);
+            var trace = new LayoutCycleTrace(pid);
+            var reader = DebugOutputReader.TryStart(pid, line => trace.Add(pid, line), out var why);
             if (reader is null)
             {
                 NotArmed = why;
                 AppLog.Write($"layout cycle trace: not armed; {why} (#7529)");
                 return;
             }
-            trace = kept;
-            pace = new(FlushEvery);
-            Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.High;
-            timer = DispatcherQueue.GetForCurrentThread().CreateTimer();
-            timer.Interval = ArmedFor;
-            timer.IsRepeating = false;
-            timer.Tick += UiCallbacks.Ticks((_, _) => Stop());
-            timer.Start();
+            var ui = DispatcherQueue.GetForCurrentThread();
+            var gen = ++generation;
+            try
+            {
+                Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.High;
+                session = new LayoutCycleCaptureSession(trace, reader, AppLog.WriteLines, () => ResetLevel(ui, gen), TimeProvider.System, ArmedFor);
+            }
+            catch (Exception)
+            {
+                // Nothing owns the reader or the level yet, so this undoes both (CCR on #8530).
+                reader.Dispose();
+                _ = ResetLevel(ui, gen);
+                throw;
+            }
+            NotArmed = null;
             AppLog.Write($"layout cycle trace: armed for {ArmedFor.TotalMinutes:0} minutes; a later cycle in this run names its elements (#7529)");
         }
         catch (Exception error)
         {
             AppLog.Write($"layout cycle trace failed: {error.GetType().Name} 0x{error.HResult:X8}");
-            Stop();
+            session?.Stop();
         }
     }
 
-    static void Flush(string when)
+    // The capture may stop on the thread pool (its timer); the level belongs to the UI thread.
+    // The task completes once the level is reset and faults if it cannot be, so the capture reports "disarmed" only
+    // after a reset it can confirm.
+    static Task ResetLevel(DispatcherQueue ui, int gen)
     {
-        if (trace is null) { return; }
-        var batch = trace.Take();
-        // In order after the last flush, on a pool thread.
-        LastFlush = LastFlush.ContinueWith(_ =>
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Reset()
         {
             try
             {
-                var summary = LastSummary = LayoutCycleTrace.Summarize(batch);
-                if (summary.Count == 0) { AppLog.Write($"layout cycle trace: nothing traced {when} (#7529)"); return; }
-                foreach (var entry in LayoutCycleTrace.Entries(summary)) { AppLog.Write(entry); }
+                if (gen == generation) { Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.None; }
+                done.TrySetResult();
             }
-            catch (Exception error) { AppLog.Write($"layout cycle trace not written: {error.GetType().Name} 0x{error.HResult:X8}"); }
-        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-    }
-
-    static void Stop()
-    {
-        try
-        {
-            timer?.Stop();
-            timer = null;
-            var stopping = reader;
-            reader = null;
-            if (trace is null) { Release(stopping); return; }
-            Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.None;
-            if (trace.Count > 0) { Flush("when the capture ended"); }
-            trace = null;
-            pace = null;
-            Release(stopping);
-            LastFlush = LastFlush.ContinueWith(_ => AppLog.Write("layout cycle trace: disarmed (#7529)"), TaskScheduler.Default);
+            catch (Exception error)
+            {
+                AppLog.Write($"layout cycle trace level not reset: {error.GetType().Name} 0x{error.HResult:X8}");
+                done.TrySetException(error);
+            }
         }
-        catch (Exception error) { AppLog.Write($"layout cycle trace not disarmed: {error.GetType().Name} 0x{error.HResult:X8}"); }
-    }
-
-    // The reader's stop waits up to a second for its thread: not on the UI thread.
-    static void Release(DebugOutputReader? stopping)
-    {
-        if (stopping is not null) { ThreadPool.QueueUserWorkItem(_ => stopping.Dispose()); }
+        if (ui.HasThreadAccess) { Reset(); }
+        else if (!ui.TryEnqueueGuarded(Reset))
+        {
+            AppLog.Write("layout cycle trace level not reset: the UI thread has shut down");
+            done.TrySetException(new InvalidOperationException("the UI thread has shut down"));
+        }
+        return done.Task;
     }
 }

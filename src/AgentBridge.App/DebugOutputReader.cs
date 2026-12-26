@@ -1,3 +1,4 @@
+using AgentBridge.App.Core;
 using System.IO.MemoryMappedFiles;
 using System.Text;
 
@@ -5,7 +6,7 @@ namespace AgentBridge.App;
 
 // Reads OutputDebugString output the way DebugView does: a writer waits (up to 10 s) for BUFFER_READY, writes its process
 // id and text to the shared buffer, and sets DATA_READY. The reader must answer promptly, so it only copies the text out.
-sealed class DebugOutputReader : IDisposable
+sealed class DebugOutputReader : IDisposable, LayoutCycleCaptureSession.IReader
 {
     const int BufferSize = 4096;
     readonly EventWaitHandle bufferReady;
@@ -17,7 +18,7 @@ sealed class DebugOutputReader : IDisposable
     readonly int processId;
     readonly Action<string> received;
     readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal Task Stopped => stopped.Task;
+    public Task Stopped => stopped.Task;
     bool stopping;
 
     DebugOutputReader(EventWaitHandle bufferReady, EventWaitHandle dataReady, MemoryMappedFile buffer, int processId, Action<string> received)
@@ -89,6 +90,8 @@ sealed class DebugOutputReader : IDisposable
             stopped.TrySetResult();
         }
     }
+
+    public void Stop() => Dispose();
 
     // Asks the reader's thread to end and returns at once (it may be busy handing on a line); Stopped completes as it ends.
     public void Dispose()
