@@ -80,7 +80,7 @@ public sealed partial class SessionView
         // A live block needs the same live, untruncated reply: cutting its prefix renumbers the blocks.
         if (!saved.AtEnd && saved.Turn is null && (string.IsNullOrEmpty(saved.ResponseTurn) || saved.ResponseTurn != Card?.Session.Activity.ResponseTurn
             || saved.ResponseTurn != Card?.LiveTurn || Card?.ResponseTruncated == true))
-        { restoreReading = null; anchor = null; SetEndPin(true); return false; }
+        { restoreReading = null; anchor = null; rowAnchor = null; SetEndPin(true); return false; }
         if (history is { State: HistoryLoad.Loading } or { State: HistoryLoad.Idle, HasOlder: false, Start: null }) { return true; }
         applyingReading = true;
         try
@@ -115,6 +115,8 @@ public sealed partial class SessionView
             restoreReading = null;
             SetEndPin(saved.AtEnd);
             anchor = saved.Block;
+            // A stored turn restored is put back where it was read, the place its later settling is kept to.
+            rowAnchor = !saved.AtEnd && saved.Block is null && saved.Turn is { } turn ? (turn, saved.TurnTop) : null;
             Anchoring(scroll, target);
         }
         finally { applyingReading = false; }
@@ -126,6 +128,7 @@ public sealed partial class SessionView
     {
         restoreReading = null;
         anchor = null;
+        rowAnchor = null;
         SetEndPin(true);
         var (session, releases) = (shownHistory, pinReleases);
         // A reentrant request on DeferredPass's second pass is discarded; post a fresh turn instead.

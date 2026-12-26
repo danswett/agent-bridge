@@ -98,7 +98,7 @@ public sealed partial class SessionView
         // Nothing moved when no row or header line changed, and a scroller left from another session says nothing of where this one is.
         // A failed page or a start reached moves only the header above the turns, and the reader stays where they were (#1593).
         if ((changed || opening) && session == shownHistory && releases == pinReleases)
-        { if (atEnd) { anchor = null; } KeepPlace(atEnd, offset, reading, opening: opening); }
+        { if (atEnd) { anchor = null; rowAnchor = null; } KeepPlace(atEnd, offset, reading, opening: opening); }
         if (from > 0)
         {
             if (historyDraw is null)
@@ -173,7 +173,7 @@ public sealed partial class SessionView
         var extent = scroll?.ScrollableHeight ?? 0;
         var reading = atEnd ? null : ReadingHistory();
         var (session, releases) = (shownHistory, pinReleases);
-        if (atEnd) { SetEndPin(true); anchor = null; }
+        if (atEnd) { SetEndPin(true); anchor = null; rowAnchor = null; }
         DuringConversationLayout(() =>
         {
             for (var i = rows.Count - 1; i >= 0; i--) { historyShown.Insert(0, rows[i]); }

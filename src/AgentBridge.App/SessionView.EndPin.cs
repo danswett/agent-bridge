@@ -388,6 +388,7 @@ public sealed partial class SessionView
     {
         // An earlier correction must settle before a queued width change can be consumed.
         if (anchoring is not null) { return false; }
+        if (anchor is null && rowAnchor is { } r && ConversationScroll is { } rows && ConversationList.IsLoaded) { return KeepAnchoredRow(rows, r, widthChanged); }
         if (anchor is not { } a || ConversationScroll is not { } scroll || !ConversationList.IsLoaded
             || ConversationList.ContainerFromIndex(a.Index) is not FrameworkElement c) { return true; }
         // A layout skipped while held was drawn: the person saw the block move. After the release (which may raise no
@@ -405,6 +406,25 @@ public sealed partial class SessionView
     }
     // Set when the person held the view through a layout; a fresh anchor (TakeAnchor) clears it.
     bool anchorHeld;
+
+    // The stored turn at the top put back as KeepAnchoredBlock puts back a block, under the same gates: one move, once
+    // nothing of the person's or ours is under way (#1756, #4243). A row no longer drawn anchors nothing.
+    bool KeepAnchoredRow(ScrollViewer scroll, (string Id, double Top) kept, bool widthChanged)
+    {
+        var index = -1;
+        for (var i = 0; i < historyShown.Count; i++) { if (historyShown[i].Id == kept.Id) { index = i; break; } }
+        if (index < 0 || HistoryRows.TryGetElement(index) is not FrameworkElement row) { return true; }
+        if (panning || scrollbarPointers.Count > 0) { anchorHeld = true; return true; }
+        if (ReaderScrolling || keyTarget is not null) { return true; }
+        var top = Top(row, scroll);
+        if (anchorHeld) { anchorHeld = false; rowAnchor = (kept.Id, top); anchorAt = scroll.VerticalOffset; return true; }
+        var at = new ScrollAnchor(index, kept.Top);
+        var correction = widthChanged
+            ? at.OffsetFor(scroll.VerticalOffset, top, scroll.ScrollableHeight)
+            : at.Correction(anchorAt, scroll.VerticalOffset, top, scroll.ScrollableHeight);
+        if (correction is { } to && Math.Abs(to - scroll.VerticalOffset) >= 0.5) { Anchoring(scroll, to); }
+        return true;
+    }
 
     // Every gate FollowPinnedEnd and KeepPlace consult, for a hosted failure to name the one that held.
     // A scroll under way, or a correction of ours not yet landed: an anchor on its way, a reply's correction to the end

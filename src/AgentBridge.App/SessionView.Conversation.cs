@@ -30,6 +30,9 @@ public sealed partial class SessionView
 
     ScrollViewer? ConversationScroll { get; set; }
     ScrollAnchor? anchor;
+    // With no block across the top edge, the stored turn first in view and where it starts: rows drawn in above it settle after
+    // the prepend's correction, and that remainder is put back as a block's is (#1756).
+    (string Id, double Top)? rowAnchor;
     // The offset when the anchor was taken, or last put back: a layout that moves the anchor while
     // the offset is still this moved it under a still view.
     double anchorAt;
@@ -461,15 +464,20 @@ public sealed partial class SessionView
     void TakeAnchor()
     {
         anchor = null;
+        rowAnchor = null;
         anchorHeld = false;
-        if (ConversationScroll is not { } scroll || ConversationList.ItemsPanelRoot is not ItemsStackPanel panel || panel.FirstVisibleIndex < 0) { return; }
-        var realised = new List<(int, double, double)>();
-        for (var i = panel.FirstVisibleIndex; i <= Math.Min(panel.FirstVisibleIndex + 1, blocks.Count - 1); i++)
-        {
-            if (ConversationList.ContainerFromIndex(i) is FrameworkElement c) { realised.Add((i, Top(c, scroll), c.ActualHeight)); }
-        }
-        anchor = ScrollAnchor.At(realised);
+        if (ConversationScroll is not { } scroll) { return; }
         anchorAt = scroll.VerticalOffset;
+        if (ConversationList.ItemsPanelRoot is ItemsStackPanel { FirstVisibleIndex: >= 0 } panel)
+        {
+            var realised = new List<(int, double, double)>();
+            for (var i = panel.FirstVisibleIndex; i <= Math.Min(panel.FirstVisibleIndex + 1, blocks.Count - 1); i++)
+            {
+                if (ConversationList.ContainerFromIndex(i) is FrameworkElement c) { realised.Add((i, Top(c, scroll), c.ActualHeight)); }
+            }
+            anchor = ScrollAnchor.At(realised);
+        }
+        if (anchor is null) { rowAnchor = ReadingHistory(); }
     }
 
     static double Top(UIElement element, UIElement viewport) => element.TransformToVisual(viewport).TransformPoint(default).Y;
