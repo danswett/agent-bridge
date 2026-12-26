@@ -231,7 +231,8 @@ internal sealed partial class DeliveryLaneScheduler
                 // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated. A ring still in flight is
                 // neither: queued mail names no width refusal until it is sighted or closes unsighted (Q12, #8822); expired mail keeps it.
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked"
-                    : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow" : "";
+                    : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow"
+                    : mailed == DeliveryOfferState.Queued ? UnrungReceipt(target) : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
             var found = journal.Find(request, target);

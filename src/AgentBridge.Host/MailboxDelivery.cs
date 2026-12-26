@@ -280,6 +280,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // #8927 review: a record names the start its host estimated then; a restarted host's live bound incarnation within StartSlack is that
     // same process, so the proof, the ring and its key fences are judged against the live one.
     DoorbellTarget Bound(DoorbellTarget recorded) => Current?.Invoke(recorded.Session) is { } live && recorded.Same(live) ? live : recorded;
+    // #10113: the session's filed, unread mail and its oldest acceptance; null when there is none.
+    internal (int Count, DateTimeOffset Oldest)? Unread(string session) =>
+        journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Accepted.Header.At).ToArray() is { Length: > 0 } at ? (at.Length, at.Min()) : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>
