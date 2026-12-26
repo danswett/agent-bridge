@@ -73,6 +73,9 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
         feedback = BridgeNoticeFeedback()
     }
 
+    /// iOS push registration (#2443 A6b); nil on macOS and in tests.
+    @ObservationIgnored public var push: NativePushRegistration?
+
     public var onSelectSession: (@MainActor (String, String) -> Void)?
     public var notifyFinished: Bool {
         didSet { defaults.set(notifyFinished, forKey: "bridge.notifications.finished") }
@@ -115,6 +118,7 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
             status = "Notifications are off."
             removeAllNotices()
             updateBadge()
+            push?.stop()
             return
         }
         isRequestingPermission = true
@@ -136,12 +140,14 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
             defaults.set(authorized, forKey: "bridge.notifications.enabled")
             status = authorized ? "Notifications are on." : "Allow notifications for Agent Bridge in System Settings to turn them on."
             updateBadge()
+            push?.sync(enabled: true, permission: authorized ? .allowed : .denied)
         } catch {
             guard token == permissionGeneration else { return }
             enabled = false
             defaults.set(false, forKey: "bridge.notifications.enabled")
             status = "Could not enable notifications: \(BridgeShownError.sentence(for: error))"
             updateBadge()
+            push?.stop()
         }
     }
 
@@ -158,6 +164,13 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
             status = enabled ? "Notifications are on." : "Notifications are off."
         }
         updateBadge()
+        // Runs at launch and on return to the app, so a revoke stops push too.
+        push?.sync(enabled: enabled, permission: Self.pushPermission(authorization))
+    }
+
+    private static func pushPermission(_ authorization: UNAuthorizationStatus) -> NativePushPermission {
+        if authorization == .authorized || authorization == .provisional { return .allowed }
+        return authorization == .notDetermined ? .notDetermined : .denied
     }
 
     private func authorizationStatus() async -> UNAuthorizationStatus {

@@ -264,23 +264,25 @@ final class HostStore: Identifiable {
             let result = try await call(attempt.operation.op, data: attempt.operation.data,
                                         timeout: timeout, onlyTo: attempt.hostInstance)
             attempts[slot]?.result = result
-            if attempt.consumesReplyDraft {
-                cleanReplyDraft(attempt, result: result)
-            }
+            settleReply(attempt, result: result)
             onMutationResult?(attempt.operation, result)
         } catch { attempts[slot]?.error = "Delivery was not confirmed. Check the session before trying again." }
         attempts[slot]?.isSending = false
     }
 
-    private func cleanReplyDraft(_ attempt: MutationAttempt, result: JSONValue) {
+    /// Every reply receipt updates the repeat warning, a notification reply's too (#8944);
+    /// only the composer's own reply clears its draft and attachments.
+    private func settleReply(_ attempt: MutationAttempt, result: JSONValue) {
         let operation = attempt.operation
         guard operation.op == "session.reply", let outcome = result["outcome"]?.string,
               ["delivered", "queued", "unconfirmed"].contains(outcome),
               let request = operation.requestID,
               operation.data["request"]?.string.flatMap(UUID.init(uuidString:)) == request,
               let sessionID = operation.data["id"]?.string else { return }
-        let files = attempt.submittedFiles
-        attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
+        if attempt.consumesReplyDraft {
+            let files = attempt.submittedFiles
+            attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
+        }
         guard let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
         if outcome == "unconfirmed" {
             if !sent.isEmpty {
@@ -290,6 +292,7 @@ final class HostStore: Identifiable {
             return
         }
         if !sent.isEmpty, unconfirmedReplies[sessionID] != nil { markUnconfirmed(sessionID, nil) }
+        guard attempt.consumesReplyDraft else { return }
         cleanedReplyRequests[sessionID] = request
         // Keep everything appended while this request was pending. Compare the exact wire
         // prefix; Swift's canonically equivalent String comparison is too broad here.
@@ -402,7 +405,7 @@ final class HostStore: Identifiable {
     }
 
     private func run(generation token: UUID) async {
-        var delay = 1
+        var backoff = ReconnectBackoff(cap: ReconnectBackoff.hostCap)
         while !Task.isCancelled, token == generation {
             var opened: HostTransport?
             do {
@@ -482,7 +485,7 @@ final class HostStore: Identifiable {
                         snapshotTimer?.cancel()
                         isConnecting = false
                         isLive = true
-                        delay = 1
+                        backoff.reset()
                         let previous = sessions
                         let latest = state.orderedSessions
                         if previous != latest {
@@ -516,8 +519,7 @@ final class HostStore: Identifiable {
                 status = Task.isCancelled ? "Disconnected" : BridgeShownError.reconnectingStatus(for: error)
                 connectionID = UUID()
             }
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            delay = min(delay * 2, 15)
+            do { try await Task.sleep(for: backoff.next()) } catch { return }
         }
     }
 

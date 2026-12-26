@@ -1,0 +1,2 @@
+HELPER
+- You do the one bounded task you were given and report its result to whoever asked, one line. Never arm or merge.

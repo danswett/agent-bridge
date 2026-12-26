@@ -95,6 +95,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
     // False: the prompt could not be held, so the launch is refused before a keeper is started.
     public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
+    // #8288 row 11: a launch with attachments holds them with its first prompt (claimed now, staged into its append); null when held, else
+    // why not, and the launch is refused before a keeper is started. Unset: this host's inbox side takes none, so such a launch is refused.
+    public Func<Guid, string, string, IReadOnlyList<AttachmentRef>, string?>? HoldAttachedFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
     // N7c2: this release's keepers take a person's answer to a permission prompt through the inbox (N7c1), so Ask runs headless, but
@@ -308,7 +311,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         abandoned.TryRemove(start.Key, out _);
         // #7803: a prompt that was not held (the account signed out under the launch, or as many launches as are kept already wait for
         // their keepers) was only logged, and the launch went on to answer Started for a session that then sat idle with no instructions.
-        if (start.Request.Prompt is { Length: > 0 } prompt && HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer) == false)
+        if (start.Request.Attachments is { Count: > 0 } refs)
+        {
+            var refusal = HoldAttachedFirstPrompt is { } attach ? attach(start.Key, start.Request.Prompt ?? "", start.Peer, refs) : LaunchProtocol.NoHeadlessAttachments("copilot");
+            if (refusal is not null)
+            {
+                pending.TryRemove(new(start.Key, waiting));
+                return new(LaunchOutcome.Refused, refusal);
+            }
+        }
+        else if (start.Request.Prompt is { Length: > 0 } prompt && HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer) == false)
         {
             pending.TryRemove(new(start.Key, waiting));
             return new(LaunchOutcome.Refused, NotHeld);
@@ -489,8 +501,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return refused;
     }
 
-    // #10076: an ended headless session (its keeper proven gone by an update, a crash or a reboot, its input still the inbox's) with the
-    // spawn settings its launch kept; else why not, as a fixed code (ResumeSource).
+    // #10076: an ended headless session's kept spawn settings, or a fixed code why not.
     public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session)
     {
         try
@@ -501,15 +512,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: session {session[..Math.Min(8, session.Length)]} could not be read ({e.GetType().Name})"); return (null, "keeper-unknown"); }
     }
 
-    // #10076: that session made a launch born suspended under key with its kept settings, its ended launch given up in the same transaction
-    // (InboxStore.Adopt with from, compared with the keeper column read again now), so its input never leaves the inbox. Null, or why not.
+    // #10076: adopts it as a suspended launch, its ended launch given up atomically (InboxStore.Adopt).
     public string? Reopen(Guid key, HeadlessSuspended kept, Func<string?>? holder = null)
     {
         try
         {
             var (why, from) = ResumeSource(kept.Session);
-            // #10078 review: a key already known (the source's own, or any launch's) is refused before its spawn file is written, which would
-            // overwrite (and, refused, delete) that launch's.
+            // A known key is refused before its spawn file is written.
             why ??= from.Request != kept.Key ? "stale-source" : key == from.Request || Existing()?.Launch(key) is not null ? "known-request" : null;
             if ((why ?? Adopt(kept with { Key = key }, from, holder)) is { } refused) { return refused; }
             try { File.Delete(SpawnFile(from.Request)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
@@ -518,8 +527,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is not OutOfMemoryException) { return $"the inbox store could not adopt it ({e.GetType().Name})"; }
     }
 
-    // Where an ended headless session's resume comes from: the one launch that names it, read as the store holds it, and only once its
-    // keeper is proven gone; else why not, as a fixed code.
+    // The one launch naming an ended session whose keeper is proven gone; else a fixed code.
     (string? Refusal, AdoptSource Source) ResumeSource(string session)
     {
         if (Compose() is null || Existing() is not { } current) { return ("no-store", default); }
@@ -609,7 +617,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
-        if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        if (!pending.TryAdd(start.Key, waiting)) { return IHeadlessLauncher.AlreadyStarting; }
         var nonce = Guid.NewGuid();
         bool started;
         string? held = null;
@@ -623,9 +631,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!started)
         {
             pending.TryRemove(new(start.Key, waiting));
-            // #10078 review: held (in the store's resume, or at the spawn): nothing was started and the row stays suspended, not given up.
+            // Held, stale or cancelled at the spawn: nothing started, the row stays suspended.
             if ((held ?? waiting.Held) is { } holder) { return holder; }
-            // #10078 review (P1): a cancelled spawn (Spawn swallows the OCE as false) is not a failure: the row stays suspended.
+            if (waiting.Refusal is { } stale) { return stale; }
             ct.ThrowIfCancellationRequested();
             return Failed("its keeper could not be started", nonce);
         }
@@ -851,22 +859,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         // #9368: given up on any outcome but a keeper still up (never exited, or a throw while it runs): that one resumes at the next host start.
                         refreshing[request] = 0;
                         var held = false;
+                        KeeperHold? open = null;
                         try
                         {
                             var (busy, suspended) = store.SuspendAll([(request, keeper)]);
                             if (busy is null && suspended.Count == 1)
                             {
                                 notIdle.TryRemove(request, out _);
-                                var resumed = false;
+                                bool? resumed = false;
                                 try { resumed = await EndRefreshedAsync(request, keeper, ct); }
                                 // A throw (a send or a wait cancelled, a failed resume) keeps the launch while its keeper is still up, so a
                                 // bulk resume never starts the session beside it; that one resumes at the next host start.
                                 catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
-                                held = !resumed;
-                                return resumed ? request : null;
+                                if (resumed is { } done) { held = !done; return done ? request : null; }
+                                // Held before the refresh lets go of it, so no bulk resume starts the session beside its open turn meanwhile.
+                                open = suspended[0];
+                                Holding([open]);
                             }
                         }
                         finally { if (!held) { refreshing.TryRemove(request, out _); } }
+                        // #9148: its keeper found a turn open; the session is given back as it was and counts as not between turns.
+                        if (open is not null) { GiveBack(store, [open]); }
                     }
                 }
                 finally { if (claimed) { Gate!.Release(session, claim); } }
@@ -879,11 +892,29 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             }
             return null;
 
-            // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's).
-            async Task<bool> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's). Null when a keeper
+            // that can be asked to end only between turns (#9148) answered that a turn is open: it is not ending. Asked or sent, the end is
+            // bounded by EndSend; unanswered or unreached, the keeper may be ending, so its exit is waited for as after keeper.end.
+            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
             {
+                async Task<KeeperEndAnswer?> AskAsync()
+                {
+                    using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    bound.CancelAfter(EndSend);
+                    try { return await Channels.EndIfBetweenAsync(request, bound.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
+                }
                 var release = Channels.ReleaseOf(request) ?? "unknown";
-                using (var bound = new CancellationTokenSource(EndSend)) { await Channels.EndAsync(request, bound.Token); }
+                if (!Channels.EndsBetween(request))
+                {
+                    using var bound = new CancellationTokenSource(EndSend);
+                    await Channels.EndAsync(request, bound.Token);
+                }
+                else if (await AskAsync() is { Answered: true, Ending: false } answer)
+                {
+                    log($"[keeper-release] launch {request:D}: its keeper found turn {answer.Turn ?? "?"} open; it is not refreshed now");
+                    return null;
+                }
                 if (Process(keeper) is { } process && alive is not null)
                 {
                     var until = clock() + RefreshExit;

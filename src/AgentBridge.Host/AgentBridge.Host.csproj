@@ -14,6 +14,9 @@
     <!-- Reported to clients as hello's machine.hostVersion. -->
     <Version>0.1.0</Version>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- The approval hook trusts this image by path, SID and elevation (docs/design/claude-approval-channel.md,
+         #10181): DOTNET_STARTUP_HOOKS would let an unchanged image run injected code, so the runtime refuses them. -->
+    <StartupHookSupport>false</StartupHookSupport>
   </PropertyGroup>
 
   <ItemGroup>
