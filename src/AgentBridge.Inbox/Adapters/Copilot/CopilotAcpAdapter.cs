@@ -1243,7 +1243,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var data = p.TryGetProperty("data", out var d) ? d : default;
         var sub = p.TryGetProperty("agentId", out _);
         var malformed = false;
-        Turn? started = null; // our turn, its model turn's start already applied
+        var applied = false; // a top-level start or idle of our own prompt's turn, already applied in the first hold
         lock (gate)
         {
             // #8308: held before anything reads sessionId, so an event read while configuring is replayed whole once it is set.
@@ -1258,17 +1258,18 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                     if (agents.Count < capacity || agents.Contains(call)) { agents.Add(call); } else { overflow = true; }
                     break;
                 case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
-                case "assistant.idle" when !sub: settling = true; break;
+                case "assistant.idle" when !sub: settling = true; applied = Ours(Text(p, "type"), data); break;
                 case "session.idle" when !sub: settling = stirred = overflow = false; agents.Clear(); break;
                 // A turn start is a stir too: closure is refused from here, before the section below records the runtime turn.
                 case "user.message" or "assistant.turn_start" when !sub:
                     stirred = true;
-                    // Q25 #9644: a model turn's start supersedes our turn's idle in this first hold, so no settle can end the turn before the
-                    // hold below reads it.
-                    if (Text(p, "type") == "assistant.turn_start" && current is { } ours) { (ours.Idles, ours.Ending, started) = (ours.Idles + 1, false, ours); }
+                    if (Text(p, "type") != "assistant.turn_start") { break; }
+                    // Q25 #9644: our prompt's model-turn start and idle are applied in this first hold, so a settle never runs between the holds
+                    // on a turn a later event has superseded (a repeated idle, or a start read while our write completes).
+                    applied = Ours(Text(p, "type"), data);
                     // CCR #9644: with nothing of ours writing or running, the runtime's turn is reserved in this hold too, so no prompt is taken
                     // before the hold below reads it.
-                    else if (Text(p, "type") == "assistant.turn_start" && writing is null && current is null && runtime is null) { Run(); }
+                    if (!applied && runtime is null) { Run(); }
                     break;
             }
             if (Background != before) { Emit("background", null, null); }
@@ -1291,15 +1292,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         if (notice is not null) { Scheduled?.Invoke(notice); return; }
         lock (gate)
         {
-            if (sessionId is null || Text(p, "sessionId") != sessionId || lost) { return; }
-            // Our prompt's own turn while its write completes: its idle is kept for when the write has (#8442).
-            if (writing is not null)
-            {
-                if (Text(p, "type") == "assistant.turn_start") { earlyIdle = null; }
-                else if (Text(p, "type") == "assistant.idle" && early) { earlyIdle = Aborted(data); }
-                return;
-            }
-            if (current is { } mine) { if (mine != started) { Settling(mine, Text(p, "type"), data); } return; }
+            if (sessionId is null || Text(p, "sessionId") != sessionId || lost || applied) { return; }
+            if (writing is not null) { return; }
+            if (current is { } mine) { Settling(mine, Text(p, "type"), data); return; }
             switch (Text(p, "type"))
             {
                 case "assistant.turn_start" when runtime is null: Run(); return;
@@ -1316,6 +1311,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         Transcript?.Flush();
         _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+    }
+    // Under gate: a top-level start or idle while our prompt writes or runs is its turn's; false when neither, so the runtime may own it.
+    bool Ours(string? type, JsonElement data)
+    {
+        // Our prompt's own turn while its write completes: its idle is kept for when the write has (#8442).
+        if (writing is not null)
+        {
+            if (type == "assistant.turn_start") { earlyIdle = null; }
+            else if (type == "assistant.idle" && early) { earlyIdle = Aborted(data); }
+            return true;
+        }
+        if (current is not { } mine) { return false; }
+        Settling(mine, type, data);
+        return true;
     }
     // Under gate: the runtime's turn begins, with the prompt its user.message carried.
     void Run()
