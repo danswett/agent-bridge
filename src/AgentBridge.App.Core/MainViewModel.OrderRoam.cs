@@ -19,6 +19,7 @@ public sealed partial class MainViewModel
             {
                 made.SetEnabled(s.SyncOrder);
                 s.PreferencesChanged += () => made.SetEnabled(s.SyncOrder);
+                s.FollowRoaming(made);
             }
             return made;
         }
