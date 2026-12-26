@@ -1921,8 +1921,6 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         InboxReadAtLaunch = fleet => serveFolder is not null && MailboxRouting.CoversCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox, fleet),
         // The inbox read that prompt asks for must reach this host, not the default profile's (#5942).
         HostProfile = profileName,
-        HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,
-        HomeAssistantBaseUrl = settings.HomeAssistant.BaseUrl,
         // A session waiting to be restored keeps its worktree as a live one does (#780).
         WorktreeUsage = new RestoreWorktreeUsage(restore, new AgentWorktreeUsage(new SystemProcessInspector(), options.CopilotHome, options.ClaudeRegistrationRoots, options.CodexRegistrationRoots)),
         Transfers = transfers,
