@@ -2211,9 +2211,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // handed, so one that is missing, rejected or the wrong account is refused before a worktree or process exists, and never
     // falls back to a stored login. Agency wraps the Copilot CLI, so it takes the same sources and the same default, the
     // user-level token (owner, Dec 13 13:42; a profile is not an account, owner P0, Dec 13 19:33). Claude and Codex stay login-only until an owner call on API-key billing (Eng ruling Q3).
-    // Token: the value for the child only (null: none); never logged or kept.
+    // Token: the value for the child only (null: none); never logged or kept. A refused launch section lost its account choice, so
+    // every path refuses rather than fall back to the user-level token (Q16 on #10114).
     internal async Task<LaunchAccount> ResolveAccountAsync(Guid key, Launcher launcher, AgentAccount? source, CancellationToken ct)
     {
+        if (Config.Unread) { return LaunchAccount.Refuse("this host's launch settings could not be read, so the account they choose is unknown; no session was started"); }
         var copilotFamily = launcher.Kind == AgentKind.Copilot;
         if (source is { Token: { } named })
         {

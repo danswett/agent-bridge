@@ -442,6 +442,29 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         AssertAccount(source, Assert.Single(resuming.Resumed).Environment, accounts);
     }
 
+    // Q16 P1 on #10114: a launch section refused for any problem loses its account choice, so a suspended or refreshed resume
+    // is refused too, never resumed under the user-level token.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_refused_launch_section_refuses_a_suspended_or_refreshed_resume_before_any_account(bool refreshed)
+    {
+        var (config, problems) = LaunchConfig.Read(System.Text.Json.JsonDocument.Parse(
+            """{ "tokens": [{ "name": "bad/name", "agent": "copilot" }], "agents": { "copilot": { "account": { "source": "login" } } } }""").RootElement);
+        Assert.True(LaunchConfig.SectionUnread(problems));
+        var suspended = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", false, 1);
+        var resuming = new ResumingSuspended(suspended);
+        var accounts = new AgentAccounts();
+        var launcher = Launcher(config, headless: resuming, account: accounts);
+
+        if (refreshed) { await launcher.ResumeRefreshedAsync(suspended.Key, CancellationToken.None); }
+        else { launcher.ResumeSuspended(CancellationToken.None); }
+
+        Assert.True(SpinWait.SpinUntil(() => { lock (resuming.Resumed) lock (resuming.GivenUp) { return resuming.Resumed.Count + resuming.GivenUp.Count > 0; } }, TimeSpan.FromSeconds(10)));
+        Assert.Contains("launch settings", Assert.Single(resuming.GivenUp));
+        Assert.Equal((0, 0), (resuming.Resumed.Count, accounts.Asked.Count));
+    }
+
     [Theory]
     [InlineData("named")]
     [InlineData("login")]
