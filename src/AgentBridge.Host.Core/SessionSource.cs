@@ -451,6 +451,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         try
         {
             var before = DiscoveryDelay();
+            // #7705 E1: an explicit refresh is a wake, so the settled wait starts again at 15 s.
+            lock (_gate) { _settledWait = IdleRecovery; }
             Pass(discover: true);
             if (_loop is not null && DiscoveryDelay() < before) { Wake(activity: false); }
         }

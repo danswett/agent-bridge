@@ -63,10 +63,13 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
         while (!ct.IsCancellationRequested)
         {
             wake.Begin();
+            var started = time.GetTimestamp();
             (due, tried) = (null, false);
             try { await PassAsync(); }
             catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); tried = true; }
-            if (!await wake.WaitAsync(tried ? TimeSpan.Zero : due, ct)) { return; }
+            // A grace is counted from the pass's start: a slow pass (a veto reading git, say) must not push its end later.
+            var left = due is { } d ? d - time.GetElapsedTime(started) : (TimeSpan?)null;
+            if (!await wake.WaitAsync(tried ? TimeSpan.Zero : left < TimeSpan.Zero ? TimeSpan.Zero : left, ct)) { return; }
         }
     }
 
