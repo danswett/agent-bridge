@@ -38,6 +38,9 @@ public sealed class HostSupervisor
     // Before each start of the host, ahead of the look for a stop: the launcher makes itself
     // findable by the app (its record, #420).
     public Action BeforeStart { get; init; } = () => { };
+    // The host's process ended, with its exit code and whether that is a crash: told for the measured switch (#8398), and
+    // nothing else. It cannot change what this does next.
+    public Action<int, bool>? Exited { get; init; }
     // Started by the stable root launcher (HostLauncherContract.StableEntryVariable): host.restart
     // is passed up as HostLauncherContract.Switch rather than started again from this folder; and,
     // for the launcher started after a switch, a stop marker is left standing.
@@ -58,6 +61,8 @@ public sealed class HostSupervisor
             if (Stopped()) { return Stop(0); }
             var started = Time.GetTimestamp();
             var code = await RunHost(ct);
+            try { Exited?.Invoke(code, IsCrash(code, Windows)); }
+            catch (Exception e) when (e is not OutOfMemoryException) { Log($"switch: not measured: {e.GetType().Name}"); }
             // A Stop from the app while the host was ending, crashing or starting, or while this
             // waited to start it again, which the host's pipe could not hear (#106's review): it is
             // looked for just before every start after the first, so none follows a stop.
