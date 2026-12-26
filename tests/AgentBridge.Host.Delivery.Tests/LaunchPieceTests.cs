@@ -75,6 +75,10 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(["--session-id", "S", "--model", "opus", "--effort", "max", "--autocompact", "1m", "--dangerously-skip-permissions", "--", "--not-a-flag"],
             Launchers.Arguments(L("claude"), "S", false, "opus", "max", "1m", true, [], "", "--not-a-flag"));
         Assert.Equal(["--resume", "S"], Launchers.Arguments(L("claude"), "S", true, "", "", "", false, [], "", ""));
+        // #1008: a person's yes to Claude's Bypass Permissions warning, and only with Allow all.
+        Assert.Equal(["--session-id", "S", "--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning, "--", "go"],
+            Launchers.Arguments(L("claude"), "S", false, "", "", "", true, [], "", "go", bypassAccepted: true));
+        Assert.Equal(["--session-id", "S", "--", "go"], Launchers.Arguments(L("claude"), "S", false, "", "", "", false, [], "", "go", bypassAccepted: true));
     }
 
     [Fact]
@@ -1476,6 +1480,21 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((Id, "Copilot session", @"C:\repos\app"), (found.Id, found.Summary, found.Folder));
     }
 
+    // #8170 read: retention archived a session while a read was in flight; that read's list is not kept, so the next read omits it.
+    [Fact]
+    public void A_read_forgotten_while_in_flight_is_not_kept()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        const string Id = "00000008-0000-4000-8000-000000000000";
+        var dir = Directory.CreateDirectory(Path.Combine(copilot, "session-state", Id)).FullName;
+        File.WriteAllText(Path.Combine(dir, "workspace.yaml"), "cwd: C:\\repos\\app\nsummary: Archived meanwhile\n");
+        using var store = new ResumableStore(copilot, root, root);
+        store.Scanned = _ => { Directory.Delete(dir, true); store.Forget(); store.Scanned = null; };
+
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == Id);
+        Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == Id);
+    }
+
     // #7698: each agent's store is read once and kept until its files change, however long that is, and every asker meanwhile shares the one read.
     static string StoredSession(string copilot, int n, string summary)
     {
@@ -1562,6 +1581,42 @@ public sealed class LaunchPieceTests : IDisposable
         store.Read(["copilot"]);
         Assert.Equal(scans + 2, store.Scans("copilot"));
     }
+    // #10011: a read that could not open a file is not kept, so the next ask reads it again.
+    [Fact]
+    public void A_read_that_failed_to_open_a_file_is_read_again_on_the_next_ask()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        var id = StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, root, root);
+        Quiet(store, "copilot");
+
+        using (new FileStream(Path.Combine(copilot, "session-state", id, "workspace.yaml"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            store.Changed("copilot");
+            Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == id);
+        }
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == id);
+    }
+
+    // #10011: a watch whose watcher errored while it was being set up is not trusted, and the next ask watches again.
+    [Fact]
+    public void A_watch_that_errored_while_it_started_is_set_up_again()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, root, root);
+        store.Watching = (agent, watchers) =>
+        {
+            store.Watching = null;
+            foreach (var w in watchers) { w.Dispose(); }
+            store.Lost(agent);
+        };
+        Quiet(store, "copilot");
+
+        var second = StoredSession(copilot, 2, "Second");
+        Assert.Contains(Quiet(store, "copilot"), e => e.Id == second);
+    }
+
     [Fact]
     public void A_store_that_does_not_exist_yet_is_read_on_each_ask_until_it_does()
     {
@@ -1849,6 +1904,15 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((keep, days, warned, 0, true), (config.ResumableKeep, config.ResumableMinAgeDays, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
     }
 
+    [Theory]
+    [InlineData("""{}""", false, false)]
+    [InlineData("""{"resumableArchive":true}""", true, false)]
+    [InlineData("""{"resumableArchive":"yes"}""", false, true)]
+    public void Resumable_retention_only_counts_until_resumableArchive_is_true(string json, bool archive, bool warned)
+    {
+        var (config, problems) = Config(json);
+        Assert.Equal((archive, warned, 0, true), (config.ResumableArchive, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
+    }
 
     [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()

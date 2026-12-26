@@ -1255,9 +1255,12 @@ public sealed partial class FleetStopTests : IDisposable
     }
     // #6783: a finished session whose row still carries a stale error, or whose attention the end does not recognise,
     // is ended by the record and never refused on that state; a working one stays under the recovery rule above.
+    // Item 4: an idle row with attention and no question is what `fleet list` shows as attention.kind=unknown (FleetPublisher
+    // Evidence), the shape of the nine Dec 10 sessions; each kind is ended and nothing is refused, so no "refused: state (Agent error)".
     [Theory]
     [InlineData(SessionStatus.Idle, AttentionKind.Error)]
     [InlineData(SessionStatus.Idle, AttentionKind.SignInNeeded)]
+    [InlineData(SessionStatus.Idle, AttentionKind.NotResponding)]
     [InlineData(SessionStatus.Errored, null)]
     [InlineData(SessionStatus.Errored, AttentionKind.Error)]
     public async Task A_finished_session_with_stale_or_unknown_attention_is_ended_not_refused_on_its_state(SessionStatus status, AttentionKind? kind)
@@ -1265,9 +1268,11 @@ public sealed partial class FleetStopTests : IDisposable
         source.Sessions[0] = source.Sessions[0] with
         { Status = status, Attention = kind is { } k ? new Attention { Kind = k, Since = started, Agent = AgentKind.Copilot } : null };
         control.ExitOnTyping = false;
-        var receipt = await EndByRecord(Provenance((_, _) => false));
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs));
         Assert.Equal(("ended", null), (receipt.Outcome, receipt.Reason));
         Assert.True(control.Opens > 0);
+        Assert.Empty(logs);
     }
     // Self-review (Dec 15): the rule is rechecked at every fence. A session that turns working once authorized is refused (only an
     // explicit force ends it), and one that stops being idle just before /exit is ended without a key typed.

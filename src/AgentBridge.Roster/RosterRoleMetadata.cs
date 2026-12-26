@@ -133,8 +133,13 @@ public static class RosterRoleMetadata
                 if (payload.TryGetProperty("roleId", out var id)) { RoleId.Parse(StrictJson.String(id, "roleId"), "roleId"); }
                 break;
             case "name":
-                StrictJson.Members(payload, ["source"], ["source"], group);
-                if (!named || StrictJson.String(payload.GetProperty("source"), "source") is not ("person" or "launcher" or "import"))
+                StrictJson.Members(payload, ["source", "cleared"], ["source"], group);
+                var source = StrictJson.String(payload.GetProperty("source"), "source");
+                // A clear is the person's own versioned tombstone over a row with no name (R3b, #4971).
+                var cleared = payload.TryGetProperty("cleared", out var c) && (c.ValueKind == JsonValueKind.True
+                    ? true : throw new InvalidDataException("cleared must be true"));
+                if (cleared ? named || source != "person" || o[2].GetString() != "person-claim"
+                    : !named || source is not ("person" or "launcher" or "import"))
                 { throw new InvalidDataException("invalid name metadata"); }
                 break;
             case "launch":

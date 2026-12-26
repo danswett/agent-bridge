@@ -97,7 +97,7 @@ Gates apply to the observation and value together, per field as listed:
 
 | Group | Exact payload fields and bounds | Source; gate |
 |---|---|---|
-| name | `{source}`; source=`person`/`launcher`/`import`. Describes the existing top-level `name` (1..64 host-permitted ASCII characters); known requires that name. Person override wins until explicitly cleared. | Committed name producer; name and source C. Import is explicit, never workspace scraping. |
+| name | `{source,cleared?}`; source=`person`/`launcher`/`import`. Describes the existing top-level `name` (1..64 host-permitted ASCII characters); known requires that name. Person override wins until explicitly cleared. A clear is `{source:"person",cleared:true}` under a `person-claim` observation on a row with no `name`: the person's tombstone at that group revision, so a reconnect or an older revision cannot restore the name. `cleared` is only ever `true`. | Committed name producer; name and source C. Import is explicit, never workspace scraping. |
 | displayRole | `{role,roleId?}`; role=`lead`/`builder`/`reviewer`/`helper`/`manual`; roleId=canonical v4 uuid. Maximum role word is `reviewer` (8). No holder/binding/class/custody fields. | Person or launcher claim; role A, roleId C. Omit roleId independently when gated or unproven; do not infer absence/continuity. |
 | lifecycle | `{class,policyRef,protected,keepAlive,endWhenIdle}`; class=`persistent`/`reviewer-once`/`builder-assignment`/`manual`; policyRef=id; remaining fields bool. | Approved policy reference plus launcher claim; A. Unknown protection never means false. No stop permission. |
 | launch | `{requestId,launcherKind,launcherSessionId?,launcherActivationId?,leadSessionId?,leadActivationId?}`; IDs uuid; launcherKind=`person`/`agent`. Agent launcher and lead pairs are each both present or both absent; person forbids the launcher pair. Partial pairs reject the whole record. Only a provenance-verified session/activation pair identifies an execution; a session ID alone does not. | Committed host launch provenance; all C. Not composer provenance, grants or successor proof. |
@@ -159,6 +159,10 @@ Publish only the intersection advertised by `ready.capabilities` on THIS
 connection, with explicit producer sharing consent. Missing/malformed/unknown
 capabilities omit unsupported groups. The relay advertises every group (#4969 R2);
 no producer publishes them until reader negotiation and relay-side omission land (#8996).
+A signed record with metadata signs `sig` over its base (no session `metadata`,
+`machineMetadata` or `msig`) and `msig` over the whole record under
+`agent-bridge fleet registry metadata v1`; readers list the groups they take whole
+in `hello.registry.metadata` ([roster.md](roster.md)).
 Legacy `rosterSessionRole`, `rosterEvidence`, `rosterSessionId` stay independent;
 `rosterDisplayRole` retains the coexistence rule above.
 Readers must explicitly negotiate the same version/group projection before

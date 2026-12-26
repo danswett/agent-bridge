@@ -274,7 +274,8 @@ order-records.md §2; the writer is the device id, and counters persist with the
 3. Every holder, on each pull, wraps to each valid pending entry, puts that wrap, and then
    moves the id from `pending` to `holders` by CAS. A refused entry is dropped from `pending`.
 4. A pending device reads `keywrap/<its id>`, unwraps it with its identity key, checks the
-   commitment against the manifest, stores the key, and starts syncing.
+   commitment against the manifest, stores the key, and starts syncing. If it is still listed
+   as pending, it moves itself to `holders` by CAS, within the cap, retrying on a later pull.
 
 **Storage.** `K_epoch` and the counters live in this device's IndexedDB, never in
 localStorage, logs or any host channel. Turning sync off deletes this device's copy and
