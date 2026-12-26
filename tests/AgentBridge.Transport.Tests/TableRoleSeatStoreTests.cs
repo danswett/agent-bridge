@@ -126,6 +126,8 @@ public sealed class TableRoleSeatStoreTests
         Assert.Null((await store.QuiesceAsync(Account, Seat)).Error);
         Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
         Assert.Null((await store.RevokeHostAsync(Account, "host-b")).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
+        table.Now += RoleSeatRegistry.Lease;
         Assert.Null((await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
     }
 
@@ -198,8 +200,10 @@ public sealed class TableRoleSeatStoreTests
         Assert.Null((await store.ClaimAsync(Account, Seat, 2, A, ActA, "host-a")).Error);
     }
 
+    // Eng ruling (#7238): a removed host's bindings go pending, settled by the removal but claimable only once the lease has
+    // expired by store time, since the holder may still be running; its holder never takes them back.
     [Fact]
-    public async Task Revoking_a_host_vacates_only_its_seats()
+    public async Task Revoking_a_host_settles_only_its_seats_pending_until_their_lease_expires()
     {
         await Open(SeatId(1));
         await Open(SeatId(2));
@@ -209,6 +213,10 @@ public sealed class TableRoleSeatStoreTests
         Assert.Null((await store.ActiveHolderAsync(Account, SeatId(1))).Holder);
         Assert.Equal(B, (await store.ActiveHolderAsync(Account, SeatId(2))).Holder!.HolderSessionId);
         Assert.Equal("stale", (await store.RenewAsync(Account, SeatId(1), 1, A, ActA)).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, SeatId(1), 2, B, ActB, "host-b")).Error);
+        table.Now += RoleSeatRegistry.Lease;
+        Assert.Equal("held", (await store.ClaimAsync(Account, SeatId(1), 2, A, ActA, "host-a")).Error);
+        Assert.Null((await store.ClaimAsync(Account, SeatId(1), 2, B, ActB, "host-b")).Error);
     }
 
     [Fact]

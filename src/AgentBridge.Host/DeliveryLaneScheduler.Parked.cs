@@ -100,6 +100,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     var wire = reason is "composer-unverified" or "foreign-draft" ? reason : entry.Deferral.LaneError;
                     parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = wire } };
+                    WatchBox(session, screen(session), reason);
                     return LaneResult.Waiting;
                 }
                 // #4791 item 4: the agent recorded the host's own recovery Enter, so the parked sends end delivered, not a
@@ -118,6 +119,7 @@ internal sealed partial class DeliveryLaneScheduler
                     fences.Remove((session, header.Id));
                 }
                 parked.Remove(session);
+                boxHeld.Remove(session); // the park got through, so the box let it go: a draft from now on starts its own stretch (#7294 review)
             }
             var offered = Reoffer(session, redeliver);
             // #8504: the original's journal reason and notice still said "not retried"; each now names the fresh id it went out
@@ -195,7 +197,9 @@ internal sealed partial class DeliveryLaneScheduler
                 var saved = durable ? QueueStore?.TryLoad(Guid.Parse(header.Id)) : null;
                 // A durable send whose payload cannot be read now is never downgraded to a memory-only offer: it stays unconfirmed.
                 if (durable && saved is null) { continue; }
-                var priority = header.Priority == "fyi" ? new DeliveryPriorityRequest("fyi") : null;
+                // #6850: an owner's normal reply stays normal, so its replacement still waits for the turn the owner chose to wait for.
+                var priority = header.Priority == "fyi" ? new DeliveryPriorityRequest("fyi")
+                    : authority.Sender.Owner && header.Priority == "normal" ? new DeliveryPriorityRequest() : null;
                 if (generation > 0) { lock (sync) { if (!CountReoffer(fresh, generation)) { continue; } } }
                 try
                 {

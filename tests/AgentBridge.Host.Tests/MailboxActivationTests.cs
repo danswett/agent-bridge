@@ -179,7 +179,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         var composer = Composer();
         var mine = (42, Started.UtcTicks);
         console.Rows = Box(Ring);
-        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(2).UtcTicks))); // another incarnation's ring
         Assert.False(composer.ReenterOwn(S, Ring, () => true, (43, Started.UtcTicks)));
         console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
         console.Rows = Box("a person's words"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
@@ -227,7 +227,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         console.Rows = Box(Ring + " and more"); Assert.False(composer.ClearOwn(S, Ring, () => true));
         console.Rows = Box(Ring, 60); Assert.False(composer.ClearOwn(S, Ring, () => true)); // two rows: Ctrl+U takes only one
         console.Rows = Box(start);
-        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(2).UtcTicks))); // another incarnation's ring
         Assert.False(composer.ClearOwn(S, Ring, () => false, mine));
         source.DeliveryStatus = SessionStatus.Working; Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); source.DeliveryStatus = null;
         Assert.Empty(console.Sent);
@@ -380,6 +380,21 @@ public sealed partial class MailboxActivationTests : IDisposable
         finally { Directory.Delete(dir, true); }
     }
 
+    // #8927 review: a restarted host re-estimates the same live process's start within SessionProcess.StartSlack; the kept proof
+    // proves that live incarnation, so pre-restart mail is announced without a fresh read. Outside the slack it proves nothing.
+    [Theory, InlineData(400, true), InlineData(2000, false)]
+    public void A_kept_read_proof_proves_the_same_process_seen_again_at_a_restarts_re_estimated_start(int skewMs, bool proven)
+    {
+        var dir = Directory.CreateTempSubdirectory("ab-readers-").FullName;
+        try
+        {
+            new InboxReaderAdverts(source, dir).Read(new DoorbellTarget(S, 42, Started.UtcTicks));
+            source.Process = new(42, Started.AddMilliseconds(skewMs));
+            var gate = new ProvenReaderGate(new InboxReaderAdverts(source, dir));
+            Assert.Equal(proven, gate.Proven(new(S, 42, Started.AddMilliseconds(skewMs).UtcTicks)));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
     [Fact]
     public void A_reader_proven_long_ago_keeps_its_proof_through_a_moment_unseen_and_loses_it_only_after_seven_days_unseen()
     {
@@ -494,7 +509,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     public async Task The_lane_opens_the_host_mailbox_and_a_proven_reader_gets_mail_and_one_doorbell(string reader, string setting, string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
-        if (then == "narrow") { console.Rows = Box(cells: 100); console.Next = (97, null); }
+        if (then == "narrow") { console.Rows = Box(cells: 80); console.Next = (77, null); } // #10113: too narrow for the compact pointer too
         if (then == "notice-only") { source.Activity = new() { Turn = "before", UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)) }; }
         mode = setting; var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words); await Send("private words");
@@ -521,7 +536,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" or "notice-only" ? [] : [S], typed.Sent);
     }
 
-    [Theory, InlineData(100), InlineData(180)]
+    [Theory, InlineData(80), InlineData(100), InlineData(180)]
     public async Task Repeated_doorbell_passes_journal_nothing_unless_the_pointer_fits_one_console_row(int columns)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -530,7 +545,11 @@ public sealed partial class MailboxActivationTests : IDisposable
         await Send(lane, pump, "private words");
         for (var pass = 0; pass < 3; pass++) { time.Advance(TimeSpan.FromSeconds(2)); source.Change(); await pump.WhenIdleAsync(); }
         Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
-        if (columns == 180) { Assert.True(Assert.Single(journal.Rings(S)).Pending); Assert.Equal(2, console.Sent.Count); return; }
+        if (columns >= 100) // #10113: 100 columns are too few for the full pointer, so the compact one rings
+        {
+            Assert.True(Assert.Single(journal.Rings(S)).Pending); Assert.Equal(2, console.Sent.Count);
+            Assert.Equal(columns == 100 ? Doorbell.Compact(new(0, 1, 1, 1, S)) : Doorbell.Format(new(0, 1, 1, 1, S)), console.Sent[0].Text); return;
+        }
         Assert.Empty(journal.Rings(S)); Assert.Empty(console.Sent);
         Assert.Contains("private words", opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true)).Text);
         mode = MessageDeliverySettings.Off; await Send(lane, pump, "typed words"); Assert.Equal([S], typed.Sent);
