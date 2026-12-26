@@ -207,6 +207,8 @@ public sealed class OrderRoaming
     public bool Linked => where is not null;
     public DateTimeOffset? SyncedAt { get; private set; }
     public event Action? Changed;
+    // The latest start, so a test can wait for one that was ended meanwhile to finish.
+    internal Task Started { get; private set; } = Task.CompletedTask;
 
     // The account this roaming follows: the connected one, kept while reconnecting, none once signed out.
     public string? Account => last;
@@ -222,7 +224,7 @@ public sealed class OrderRoaming
         {
             // The opted-in account's own slot is drawn even without a device key or while reconnecting (as Connected does).
             Draw(order.UseAccount(last));
-            if (where is { Account: not null, Identity: not null }) { _ = Begin(); }
+            if (where is { Account: not null, Identity: not null }) { Started = Begin(); }
             else if (where is not null) { Report(OrderRoamState.Unavailable); }
         }
         else { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
@@ -247,7 +249,7 @@ public sealed class OrderRoaming
             if (Enabled && account is not null) { Draw(order.UseAccount(account)); }
             Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off);
         }
-        else if (Enabled) { _ = Begin(); }
+        else if (Enabled) { Started = Begin(); }
         Timers();
         Changed?.Invoke();
     }
@@ -266,7 +268,7 @@ public sealed class OrderRoaming
     {
         // One poll at a time: a pull queued behind the last would loop it and hide that cycle's failure.
         if (sync is { } s) { if (polling is null or { IsCompleted: true }) { polling = Settle(s.Pull(), run); } _ = Serve(run); }
-        else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
+        else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { Started = Begin(); }
     }
 
     // The list is quiet (MainViewModel's holds ended): what arrived is drawn now. A record staged
@@ -359,7 +361,9 @@ public sealed class OrderRoaming
         // Each pass proves its own wrap afresh: one proved by an earlier connection or pass may not back what this one keeps.
         backed = null;
         starting = true;
-        var guarded = new Guarded(this, mine, records);
+        // Every relay and storage step checks it is still this start's: one turned off, signed out or switched meanwhile
+        // publishes nothing and keeps no key (pwa/js/order-roam-wire.js #begin). The relay link follows the next account.
+        var guarded = new Guarded(this, mine, account, records);
         AccountKeyringPull got;
         var ring = new AccountKeyring(guarded, identity, account, guarded);
         try { got = await ring.PullAsync(); }
@@ -387,7 +391,7 @@ public sealed class OrderRoaming
         backed = null;
         try
         {
-            var guarded = new Guarded(this, mine, records);
+            var guarded = new Guarded(this, mine, account, records);
             var ring = new AccountKeyring(guarded, identity, account, guarded);
             if (await ring.PullAsync() is { State: AccountKeyringState.Ready, Key: { } key } && mine == run) { Backed(ring, key, account); }
         }
@@ -419,7 +423,7 @@ public sealed class OrderRoaming
 
     // One run's records, kept key and order store: once End() moves the run on, a reply still in
     // flight reads as a transport failure and nothing it carries reaches the relay, the key or the list.
-    sealed class Guarded(OrderRoaming owner, int mine, IAccountRecords records) : IAccountRecords, IKeyValueStore, IOrderStore
+    sealed class Guarded(OrderRoaming owner, int mine, string account, IAccountRecords records) : IAccountRecords, IKeyValueStore, IOrderStore
     {
         static readonly RecordResult Gone = new("transport", 0, null);
         readonly IOrderStore store = owner.order.SyncStore();
@@ -439,9 +443,24 @@ public sealed class OrderRoaming
             return Live ? r : Gone;
         }
 
-        public Task<byte[]?> GetAsync(string key) => owner.kept.GetAsync(key);
-        public Task PutAsync(string key, byte[] value) => Live ? owner.kept.PutAsync(key, value) : Task.CompletedTask;
-        public Task DeleteAsync(string key) => owner.kept.DeleteAsync(key);
+        // An ended start reads no kept key and gets none back; a null would read as "no key" and start a create.
+        public async Task<byte[]?> GetAsync(string key)
+        {
+            if (!Live) { throw new InvalidOperationException("ended"); }
+            var kept = await owner.kept.GetAsync(key);
+            return Live ? kept : throw new InvalidOperationException("ended");
+        }
+        // A write still under way when the start ends is taken back unless a start for the same account runs again,
+        // so turning off or signing out keeps no key; an ended start's write or delete fails as its read does.
+        public async Task PutAsync(string key, byte[] value)
+        {
+            if (!Live) { throw new InvalidOperationException("ended"); }
+            await owner.kept.PutAsync(key, value);
+            if (Live) { return; }
+            if (!(owner.last == account && (owner.starting || owner.sync is not null))) { await owner.kept.DeleteAsync(key); }
+            throw new InvalidOperationException("ended");
+        }
+        public Task DeleteAsync(string key) => Live ? owner.kept.DeleteAsync(key) : throw new InvalidOperationException("ended");
         // Passes over the same kept store share one gate, whichever adapter reached it.
         public object Scope => owner.kept.Scope;
 
@@ -499,6 +518,7 @@ public sealed class OrderRoaming
         pushTimer?.Dispose();
         pushTimer = null;
     }
+
 
     async Task Stop()
     {

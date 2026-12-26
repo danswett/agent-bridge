@@ -19,10 +19,12 @@ public sealed class OrderRoamingTests
         public int Calls, OrderPuts, FailOrderPuts, FailWrapPuts;
         public Func<RecordResult>? Answer;
         public TaskCompletionSource? Hold;
+        public TaskCompletionSource? HoldNext;  // only the next get waits for it
         public List<TaskCompletionSource<RecordResult>>? OrderGets;
         public async Task<RecordResult> GetAsync(string kind, string id)
         {
             Calls++;
+            if (HoldNext is { } next) { HoldNext = null; await next.Task; }
             if (Hold is { } hold) { await hold.Task; }
             if (kind == "order" && OrderGets is { } gets) { TaskCompletionSource<RecordResult> g = new(); gets.Add(g); return await g.Task; }
             return Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null));
@@ -50,14 +52,14 @@ public sealed class OrderRoamingTests
         public bool Quiet = true;
         public int Redraws, Asked;
 
-        public Device(TimeProvider time, string? bound = Account, Action<Action>? post = null)
+        public Device(TimeProvider time, string? bound = Account, Action<Action>? post = null, Func<IKeyValueStore, IKeyValueStore>? kept = null)
         {
             var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
             var p = key.ExportParameters(false);
             Identity = new(Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16)), key);
             Order.UseAccount(bound);
             Order.Arrange(List);
-            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, post, Kept);
+            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, post, kept?.Invoke(Kept) ?? Kept);
         }
 
         public Task<AccountKeyringPull> Keyring(Records records) => new AccountKeyring(records, Identity, Account, Kept).PullAsync();
@@ -187,6 +189,70 @@ public sealed class OrderRoamingTests
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         a.Roaming.SetOptedIn([]);
         Assert.Equal(((string?)null, (string?)null), (a.Order.Account, a.Order.Groups.GroupOf(K("b"))));
+    }
+
+    // #8427 review: turning back on over the same connection starts afresh, not behind the ended run's guard.
+    [Fact]
+    public async Task Turning_back_on_over_the_same_connection_syncs_again()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        a.Roaming.SetOptedIn([]);
+        a.Roaming.SetOptedIn([Account]);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(TimeSpan.FromSeconds(2));
+        await Until(() => records.OrderPuts > puts);
+        Assert.True(a.HoldsKey);
+    }
+
+    // #8421: the relay link follows the next account, so a start still in flight when roaming ends must reach neither the
+    // relay nor the kept key (pwa/js/order-roam-wire.js #begin's guard).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_start_still_in_flight_when_roaming_ends_publishes_nothing_and_keeps_no_key(bool signOut)
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        var hold = records.HoldNext = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.Connect(records);
+        var started = a.Roaming.Started;
+        Assert.Equal(1, records.Calls);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.Connected(records, a.Identity, "67890"); }
+        hold.SetResult();
+        await started;
+        Assert.Equal((1, 0, false), (records.Calls, records.Rows.Count, a.HoldsKey));
+    }
+
+    // Copilot review (#8427): a key write already under way when roaming ends must not leave the forgotten key kept.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_key_write_under_way_when_roaming_ends_leaves_no_key_kept(bool signOut)
+    {
+        HeldPuts? held = null;
+        var a = new Device(time, kept: k => held = new HeldPuts(k));
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        var started = a.Roaming.Started;
+        await Until(() => held!.Waiting);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.Connected(records, a.Identity, "67890"); }
+        held!.Release.SetResult();
+        await started;
+        Assert.False(a.HoldsKey);
+    }
+
+    sealed class HeldPuts(IKeyValueStore inner) : IKeyValueStore
+    {
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Waiting;
+        public Task<byte[]?> GetAsync(string key) => inner.GetAsync(key);
+        public async Task PutAsync(string key, byte[] value) { Waiting = true; await Release.Task; await inner.PutAsync(key, value); }
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
     }
 
     // #759 W7: a switch to another opted-in account whose device key is not available yet still leaves the first one's order.
