@@ -63,7 +63,7 @@ public sealed class SessionService
     public PausedSessions? Paused { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     // #4891: discards one queued message (session, request UUID) from the host lane; null where no lane runs.
-    internal Func<string, string, QueueActionResult>? QueueAction { get; init; }
+    internal Func<string, string, string, QueueActionResult>? QueueAction { get; init; }
     // #8288 row 16: a headless session's history, read from its keeper's transcript; null for a session no keeper owns.
     internal Func<string, string?, int, HistoryResult?>? HeadlessHistory { get; init; }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
@@ -1058,7 +1058,7 @@ public sealed class SessionService
         if (stops?.Available == true && Paused is not null) { offered.Add(Pauses.Capability); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
-        if (QueueAction is not null) { offered.Add(SessionQueueActions.DiscardCapability); }
+        if (QueueAction is not null) { offered.Add(SessionQueueActions.DiscardCapability); offered.Add(SessionQueueActions.PromoteCapability); }
         if (ToHeadless is not null) { offered.Add(SessionHeadless.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
@@ -1135,19 +1135,22 @@ public sealed class SessionService
         };
     }
 
-    // #4891: a person's discard, audited before the lane sees it; an unwritable audit refuses it. The reason stays in the audit.
+    // #4891: a person's discard or promotion, audited before the lane sees it; an unwritable audit refuses it. The reason stays in the audit.
     QueueActionResult ActOnQueue(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
     {
         if (data.ValueKind != JsonValueKind.Object || data.Deserialize<QueueActionRequest>(ProtocolJson.Options) is not
-            { Id: { Length: > 0 and <= 256 } id, Request: { } request, Action: SessionQueueActions.Discard, Reason: { } reason }
-            || !Guid.TryParseExact(request, "D", out var key) || string.IsNullOrWhiteSpace(reason) || reason.Length > AgentAuditLog.MaxReason)
-        { throw new ArgumentException("session.queue.action needs a session id, a request UUID, action \"discard\" and a reason"); }
+            { Id: { Length: > 0 and <= 256 } id, Request: { } request, Action: SessionQueueActions.Discard or SessionQueueActions.Promote, Reason: var reason } parsed
+            || !Guid.TryParseExact(request, "D", out var key) || reason?.Length > AgentAuditLog.MaxReason
+            || parsed.Action == SessionQueueActions.Discard && string.IsNullOrWhiteSpace(reason))
+        { throw new ArgumentException("session.queue.action needs a session id, a request UUID and action \"discard\" with a reason or \"promote\""); }
+        var action = parsed.Action;
         if (QueueAction is null) { return new(QueueActionOutcome.Refused, "this host cannot act on queued messages"); }
         if (source.Get(id) is null) { return new(QueueActionOutcome.Refused, "no such session"); }
         AgentAuditEntry Row(string outcome) => new(channel is SecureChannel ? "in" : "local", key.ToString("D"),
-            channel is SecureChannel relay ? $"person:{relay.PeerId}" : "person:local", [], SessionQueueActions.Op, id, outcome, $"discard: {reason.Trim()}");
-        if (audit?.Append(Row("attempted")) != true) { return new(QueueActionOutcome.Refused, "the discard cannot be audited; check at the machine"); }
-        var result = QueueAction(id, key.ToString("D"));
+            channel is SecureChannel relay ? $"person:{relay.PeerId}" : "person:local", [], SessionQueueActions.Op, id, outcome,
+            string.IsNullOrWhiteSpace(reason) ? action : $"{action}: {reason.Trim()}");
+        if (audit?.Append(Row("attempted")) != true) { return new(QueueActionOutcome.Refused, $"the {action} cannot be audited; check at the machine"); }
+        var result = QueueAction(id, key.ToString("D"), action);
         audit.Append(Row(result.Outcome.ToString().ToLowerInvariant()));
         return result;
     }
