@@ -28,6 +28,7 @@ public sealed class SessionService
     readonly ISessionReplier? replies;
     readonly PushNotifier? push;
     readonly AttachmentStore? attachments;
+    readonly AnswerFiles? answerFiles;
     readonly ISessionStopper? stops;
     readonly UsageService? usage;
     readonly ISessionLauncher? launcher;
@@ -62,6 +63,8 @@ public sealed class SessionService
     // session.pause and session.paused (Pauses): null where this host does not pause sessions.
     public PausedSessions? Paused { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    // #4891: discards one queued message (session, request UUID) from the host lane; null where no lane runs.
+    internal Func<string, string, QueueActionResult>? QueueAction { get; init; }
     // #8288 row 16: a headless session's history, read from its keeper's transcript; null for a session no keeper owns.
     internal Func<string, string?, int, HistoryResult?>? HeadlessHistory { get; init; }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
@@ -340,6 +343,7 @@ public sealed class SessionService
         this.replies = replies;
         this.push = push;
         this.attachments = attachments;
+        answerFiles = attachments is null ? null : new AnswerFiles(attachments);
         this.stops = stops;
         this.usage = usage;
         this.launcher = launcher;
@@ -413,6 +417,8 @@ public sealed class SessionService
                 if (ShowSessionWindow is null) { return new ShowWindowResult(ShowWindowOutcome.Refused, "this host cannot show session windows"); }
                 return source.Get(windowRequest.Id) is not null && source.ProcessOf(windowRequest.Id) is { Id: > 0, StartedAt: not null } windowProcess
                     ? await ShowSessionWindow(windowProcess) : new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process");
+            case SessionQueueActions.Op:
+                return ActOnQueue(channel, data, actionAudit);
             case SessionInput.Clear:
                 if (data.ValueKind != JsonValueKind.Object || data.Deserialize<ClearInputRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } clearRequest
                     || clearRequest.Confirm is { Length: > 64 })
@@ -725,6 +731,8 @@ public sealed class SessionService
         var request = data.Deserialize<AnswerRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.answer needs an id, a question and a request");
         var (watch, progress) = Watch(request.Progress);
         if (answers is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take answers; answer at the machine"); }
+        var withFiles = request.Attachments is { Count: > 0 };
+        if (withFiles && answerFiles is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take files with an answer; send them with a reply"); }
         Action<AnswerOutcome>? Prepare(Guid operation, Session session, Question question)
         {
             if (AnswerGate(session, question, operation, "person-client") is not { } gate) { return null; }
@@ -744,6 +752,7 @@ public sealed class SessionService
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
         if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
         {
+            if (withFiles) { return new AnswerResult(AnswerOutcome.Refused, AnswerFiles.NoText); }
             if (channel is SecureChannel && byPerson?.Invoke() != true) { return new AnswerResult(AnswerOutcome.Refused, "a Claude permission prompt is answered only by a person"); }
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
             var asked = source.Get(request.Id);
@@ -757,8 +766,13 @@ public sealed class SessionService
             return held;
         }
         var sender = untraced?.Invoke() == true ? AnswerService.Untraced(channel.PeerId) : channel.PeerId;
-        var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: sender)
-            : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: sender);
+        Task<AnswerResult> Answer(AnswerRequest r) => audit is null ? answers.AnswerAsync(r, watch: watch, confirmed: confirmed, sender: sender)
+            : answers.AnswerAuditedAsync(r, Prepare, watch: watch, confirmed: confirmed, sender: sender);
+        var listedNow = withFiles ? source.Get(request.Id)?.Question : null;
+        // Files are checked against the whole question a digest names, not the listing's cut one, as AnswerService checks the answer.
+        var wholeAsked = listedNow is null ? null : AnswerFiles.Whole(listedNow, source.GetUnbudgeted(request.Id)?.Question, request.Whole);
+        if (listedNow is not null && wholeAsked is null) { return new AnswerResult(AnswerOutcome.Refused, AnswerService.WholeChanged); }
+        var result = withFiles ? await answerFiles!.SendAsync(channel.PeerId, request, wholeAsked, Answer) : await Answer(request);
         // Typed from this device: it needs no notification that the question was answered.
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
@@ -1046,6 +1060,7 @@ public sealed class SessionService
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
         if (offered.Contains(Capabilities.SessionsAnswer) || offered.Contains(Capabilities.SessionsReply)) { offered.Add(Capabilities.SessionsProgress); }
         if (attachments is not null && replies?.TakesAttachments == true) { offered.Add(Capabilities.SessionsAttach); }
+        if (attachments is not null && offered.Contains(Capabilities.SessionsAnswer)) { offered.Add(Capabilities.SessionsAnswerAttach); }
         // Large files come through the blob store of the relay this channel came through; an app on
         // this machine has no use for it, and sends them in chunks over its own pipe instead.
         if (attachments is not null && replies?.TakesAttachments == true && channel is SecureChannel && attachments.BlobBytes > 0) { offered.Add(Capabilities.SessionsAttachBlob); }
@@ -1054,6 +1069,7 @@ public sealed class SessionService
         if (stops?.Available == true && Paused is not null) { offered.Add(Pauses.Capability); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
+        if (QueueAction is not null) { offered.Add(SessionQueueActions.DiscardCapability); }
         if (ToHeadless is not null) { offered.Add(SessionHeadless.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
@@ -1130,6 +1146,23 @@ public sealed class SessionService
         };
     }
 
+    // #4891: a person's discard, audited before the lane sees it; an unwritable audit refuses it. The reason stays in the audit.
+    QueueActionResult ActOnQueue(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.Deserialize<QueueActionRequest>(ProtocolJson.Options) is not
+            { Id: { Length: > 0 and <= 256 } id, Request: { } request, Action: SessionQueueActions.Discard, Reason: { } reason }
+            || !Guid.TryParseExact(request, "D", out var key) || string.IsNullOrWhiteSpace(reason) || reason.Length > AgentAuditLog.MaxReason)
+        { throw new ArgumentException("session.queue.action needs a session id, a request UUID, action \"discard\" and a reason"); }
+        if (QueueAction is null) { return new(QueueActionOutcome.Refused, "this host cannot act on queued messages"); }
+        if (source.Get(id) is null) { return new(QueueActionOutcome.Refused, "no such session"); }
+        AgentAuditEntry Row(string outcome) => new(channel is SecureChannel ? "in" : "local", key.ToString("D"),
+            channel is SecureChannel relay ? $"person:{relay.PeerId}" : "person:local", [], SessionQueueActions.Op, id, outcome, $"discard: {reason.Trim()}");
+        if (audit?.Append(Row("attempted")) != true) { return new(QueueActionOutcome.Refused, "the discard cannot be audited; check at the machine"); }
+        var result = QueueAction(id, key.ToString("D"));
+        audit.Append(Row(result.Outcome.ToString().ToLowerInvariant()));
+        return result;
+    }
+
     async Task<StopResult> StopAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
     {
         // As for answers: a request without an id or request UUID fails as a request, and
@@ -1175,11 +1208,36 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         {
             return new LaunchResult(LaunchOutcome.Refused, $"a session from another machine is brought in through the relay, from {Product.Name}");
         }
+        // #1008: a Bypass Permissions yes is a person's, from their own device through the relay; never this machine's pipe.
+        // A resend of a launch already admitted is answered by its remembered outcome once its yes has expired (#9086 review), and only
+        // then: a yes refused for anything but its age, or a request this device did not send word for word, is refused as ever. Nothing
+        // starts again for it, and BypassBy stays unset, so a launch not remembered after all keeps Claude's warning.
+        if (request.Bypass is { } bypass)
+        {
+            var refusal = channel is not SecureChannel || TrustAnswers is null ? "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"
+                : TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request);
+            Guid.TryParseExact(request.Request, "D", out var key);
+            var binding = key != Guid.Empty ? LaunchService.RequestBinding(request) : "";
+            var remembered = refusal is not null && channel is SecureChannel && TrustAnswers is not null && key != Guid.Empty
+                && bypassAdmitted.TryGetValue(key, out var admitted) && admitted == (channel.PeerId, binding)
+                && launcher!.RemembersLaunch(key) && TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request, allowExpired: true) is null;
+            if (refusal is not null && !remembered) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
+            if (refusal is null)
+            {
+                foreach (var gone in bypassAdmitted.Keys.Where(k => !launcher!.RemembersLaunch(k)).ToList()) { bypassAdmitted.TryRemove(gone, out _); }
+                if (key != Guid.Empty) { bypassAdmitted.TryAdd(key, (channel.PeerId, binding)); }
+                request = request with { BypassBy = channel.PeerId };
+            }
+        }
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
                 ingress ?? new("local", "person-client", "person:local", audit.ControlWriterRun));
         return result.Trust is null ? result : result with { Trust = ForPeer(channel, result.Trust) };
     }
+
+    // #9086 review: each launch a Bypass yes was taken for, by its request UUID: the device that sent it and the request word for word
+    // (LaunchService.RequestBinding). Kept while the launcher remembers the launch, so only that device's exact resend is answered.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Peer, string Binding)> bypassAdmitted = new();
 
     // A folder-trust question as this caller may answer it: the machine says whether it can be
     // answered at all, and this says whether by this device. Only a device a person approved at

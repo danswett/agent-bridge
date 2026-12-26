@@ -16,6 +16,8 @@ export const LAUNCH = Object.freeze({
 });
 
 export const LAUNCHERS = Object.freeze(['agency', 'copilot', 'claude', 'codex']);
+// The kinds whose headless keeper sends a launch's attachments with its first prompt (LaunchProtocol.HeadlessAttachments).
+const HEADLESS_ATTACHMENTS = Object.freeze(['copilot']);
 export const ASK = 'ask';
 export const ALLOW_ALL = 'allowAll';
 export const MAX_PROMPT = 16 * 1024;
@@ -79,8 +81,12 @@ const isAssignment = (a) => {
 export function checkLaunch(l) {
   if (l.fleetName != null && (l.resume != null || l.transfer != null)) { return 'fleetName is only for a new session'; }
   if (l.agent != null && !LAUNCHERS.includes(l.agent)) { return `unknown agent '${cut(l.agent)}'; this protocol launches ${LAUNCHERS.join(', ')}`; }
-  if (l.headless === true && (!['copilot', 'codex'].includes(l.agent) || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
-    return 'headless is only for an explicit new copilot or codex session, without oneShot or attachments';
+  // #8288 row 11: attachments go with a headless launch's first prompt only for a kind whose keeper sends them.
+  if (l.headless === true && (l.attachments?.length ?? 0) > 0 && l.agent != null && !HEADLESS_ATTACHMENTS.includes(l.agent)) {
+    return `headless ${cut(l.agent)} can't take attachments yet`;
+  }
+  if (l.headless === true && (!['copilot', 'codex'].includes(l.agent) || l.resume != null || l.transfer != null || l.oneShot === true)) {
+    return 'headless is only for an explicit new copilot or codex session, without oneShot';
   }
   // Plan mode is a headless Codex session's alone: only there does the host start the turns.
   if (l.plan === true && (l.agent !== 'codex' || l.headless !== true)) { return 'plan is only for a headless codex session'; }

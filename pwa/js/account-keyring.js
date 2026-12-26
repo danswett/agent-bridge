@@ -88,7 +88,9 @@ export class Keyring {
     const me = this.identity.deviceId;
     let key = await this.#kept(m);
     if (!key && (m.holders.includes(me) || m.pending.some((p) => p.id === me))) {
-      key = await this.#unwrap(m);
+      const unwrapped = await this.#unwrap(m);
+      if (unwrapped.error) { return { state: 'unavailable', reason: unwrapped.error }; }
+      key = unwrapped.key;
       if (key) { this.#selfWrapped = true; }
     }
     if (!key) {
@@ -113,16 +115,18 @@ export class Keyring {
     return null;
   }
 
+  // A wrap the relay refused to read is that error; a missing or unusable one is no key yet.
   async #unwrap(m) {
     const me = this.identity.deviceId;
     const wrap = await this.records.get('keywrap', me);
-    if (wrap.error || wrap.body?.length !== 163) { return null; }
+    if (wrap.error && wrap.error !== 'not-found') { return { key: null, error: wrap.error }; }
+    if (wrap.body?.length !== 163) { return { key: null, error: null }; }
     const c = this.#context(m, me, await addHash(this.identity.key.public));
     try {
       const epochKey = await unwrapEpochKey(this.identity.key.privateKey, c, wrap.body, tryBase64Url(m.commitment));
       await this.store.put({ epoch: m.epoch, epochKey });
-      return { epochKey, epoch: m.epoch };
-    } catch { return null; }
+      return { key: { epochKey, epoch: m.epoch }, error: null };
+    } catch { return { key: null, error: null }; }
   }
 
   async #create() {
