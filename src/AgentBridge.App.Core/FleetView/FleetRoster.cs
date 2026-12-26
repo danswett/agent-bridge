@@ -6,7 +6,7 @@ namespace AgentBridge.App.Core.FleetView;
 // What the Fleet page is built from: the account roster only (owner rule, Dec 15; ui.md §6.6, #7650), as fleet.list answers it
 // (agent-operations.md). No host hello, session snapshot or load feed reaches the page's figures.
 public sealed record RosterMachine(string Id, bool Online, string? Name = null, DateTimeOffset? LastSeen = null, bool Complete = false,
-    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null, string? UpdateState = null);
+    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null, string? UpdateState = null, string? Load = null);
 
 // One session row. Stale: a cached copy from a machine that is offline or has not reported lately, never a current session.
 // SessionId: the full id, only when it is canonical and names this row's node (FleetSessionId.ForNode).
@@ -62,7 +62,9 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
                 }
             }
             machines.Add(new(id, Text(m, "state") == "online", Text(m, "machineName"), seen,
-                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts, health?.UpdateState?.Value));
+                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts, health?.UpdateState?.Value,
+                // Only a measured band is a word; stale, unavailable and not-measured carry no value (§6.6.1 rule 3).
+                health?.Load is { State: "fresh" or "partial", Value: "healthy" or "tight" or "full" } band ? band.Value : null));
         }
         var sessions = new List<RosterSession>();
         foreach (var s in sessionItems)
