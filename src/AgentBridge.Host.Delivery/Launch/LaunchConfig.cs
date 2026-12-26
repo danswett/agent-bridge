@@ -127,7 +127,7 @@ public sealed record LaunchConfig
 
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
-            if (Get(l, "tokens") is { } tokens) { config = config with { Tokens = ReadTokens(tokens) }; }
+            if (Once(l, "tokens", "launch") is { } tokens) { config = config with { Tokens = ReadTokens(tokens) }; }
             if (Get(l, "copilotAuth") is { } cau)
             {
                 config = config with { CopilotAuth = Text(cau, "launch.copilotAuth") switch

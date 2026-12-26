@@ -1924,6 +1924,7 @@ public sealed class LaunchPieceTests : IDisposable
     [InlineData("""{"tokens":[{"name":"x","agent":"claude","agent":"copilot"}]}""", "launch.tokens[0]")]
     [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":"x","name":"y"}}}}""", "account")]
     [InlineData("""{"agents":{"copilot":{"account":{"source":"login","source":"login"}}}}""", "account")]
+    [InlineData("""{"tokens":[],"tokens":[{"name":"x","agent":"copilot"}]}""", "launch names tokens twice")]
     public void A_token_list_or_account_that_is_not_exactly_names_turns_launching_off_and_says_where(string json, string where)
     {
         var (config, problems) = Config(json);
