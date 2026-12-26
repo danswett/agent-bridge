@@ -186,6 +186,7 @@ const READS = {
   // attention (#800) is read from the PWA's own slice of it on; until then the status beside it is shown.
   Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation'] },
   QueueDeferral: { read: (j) => readSession({ id: SESSION_ID, queueDeferral: j }).queueDeferral },
+  MailboxStuck: { read: (j) => readSession({ id: SESSION_ID, mailboxStuck: j }).mailboxStuck },
   DiscoveryHeld: { read: readDiscoveryHeld },
   // As listAll pages through it: the cursor it reads is the one it sends for the next page.
   SessionList: {
@@ -273,9 +274,9 @@ const READS = {
   TrustQuestion: { read: readTrustQuestion },
   TrustAnswerResult: { read: readTrustResult },
   // Update now's fields (#1159) are read from its client slice (3) on.
-  UpdateState: { read: readUpdateState, unread: ['bytes', 'total', 'downloaded', 'installing', 'leaving', 'back', 'mode', 'checksHeldUntil', 'policy', 'last.step'] },
+  UpdateState: { read: readUpdateState, unread: ['bytes', 'total', 'downloaded', 'installing', 'leaving', 'back', 'mode', 'checksHeldUntil', 'policy', 'status', 'last.step'] },
   UpdateResult: { read: (j) => readUpdateState({ last: j }).last, unread: ['step'] },
-  UpdateCommandResult: { read: readUpdateCommandResult, unread: ['state.bytes', 'state.total', 'state.downloaded', 'state.installing', 'state.leaving', 'state.back', 'state.mode', 'state.checksHeldUntil', 'state.policy', 'state.last.step'] },
+  UpdateCommandResult: { read: readUpdateCommandResult, unread: ['state.bytes', 'state.total', 'state.downloaded', 'state.installing', 'state.leaving', 'state.back', 'state.mode', 'state.checksHeldUntil', 'state.policy', 'state.status', 'state.last.step'] },
   // What Update now would go over, and one session of it (#1159), as a confirmation shows them.
   UpdateBusy: { read: readBusy },
   UpdateBusySession: { read: (j) => readBusy({ working: 1, waiting: 0, sessions: [j] }).sessions[0] ?? null },
@@ -463,6 +464,7 @@ const BUILDS = {
 
 // Records the PWA neither reads nor builds through a function these tests can call, and why.
 const NOT_REPLAYED = {
+  PlanEntry: 'an entry of a history plan part; the PWA reads plan parts as unknown until APPUI renders them (#8288)',
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
   RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
   RosterSessionHealth: 'registry health fields use the signed registry schema, not a standalone PWA record reader',
@@ -507,6 +509,7 @@ const NOT_REPLAYED = {
   UpdateLeaving: 'optional update fact; the PWA progress slice of #2225 will read it',
   UpdateBack: 'optional update fact; the PWA progress slice of #2225 will read it',
   UpdatePolicy: 'optional update fact; the PWA batch slice of #2225 will read it',
+  UpdateStatusLine: 'the shared update status (#8408); the host sends it in slice 1 and the PWA shows it in slice 3',
   // #801 slice A is the host's half; the PWA's controls wait for ui.md's spec.
   ManageCommand: 'the PWA does not manage machines yet (#801)',
   ManageRepairArgs: 'the PWA does not manage machines yet (#801)',
@@ -575,6 +578,9 @@ const NOT_REPLAYED = {
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
   PausedList: 'the session.paused reply; the PWA has no relieve view yet',
   PausedSession: 'part of PausedList; the PWA has no relieve view yet',
+  LaunchAssignment: 'part of LaunchRequest, sent by fleet launchers only; the PWA checks it in checkLaunch (#9062)',
+  QuestionRequest: 'the PWA does not send session.question yet (#1010)',
+  QuestionResult: 'the PWA does not read session.question yet (#1010)',
 };
 
 // ---- the replay ----

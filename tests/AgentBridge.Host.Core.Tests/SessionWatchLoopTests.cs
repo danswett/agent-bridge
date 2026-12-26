@@ -318,4 +318,48 @@ public class SessionWatchLoopTests
         Assert.Contains(rig.Logged, l => l.Contains("IOException"));
         Assert.Empty(rig.Sent);
     }
-}
+
+    // #6579 (S5c): R5 host health runs in the same pass and joins the ONE digest; there is never a second push.
+    static WatchNotice Cpu => new(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU has been at or above 85% for 5 minutes." };
+
+    Task StartWithHost(Rig rig, CancellationToken ct, Func<CancellationToken, Task> wait, Func<DateTimeOffset, IReadOnlyList<WatchNotice>> host) =>
+        SessionWatchLoop.Start(() => rig.Snapshot(), () => rig.Held, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+            (t, b, _) => rig.Sent.Add((t, b)), rig.Logged.Add, ct, () => rig.Now, wait, host: host);
+
+    [Fact]
+    public async Task A_stuck_session_and_high_cpu_in_one_pass_send_one_digest_with_both()
+    {
+        var rig = new Rig { Snapshot = () => [Stuck("aaaaaaaa-1")] };
+        using var cts = new CancellationTokenSource();
+        await StartWithHost(rig, cts.Token, _ => { cts.Cancel(); return Task.CompletedTask; }, _ => [Cpu]);
+        var digest = Assert.Single(rig.Sent);
+        Assert.Equal("1 session needs you", digest.Title);
+        Assert.Contains("1 waiting at a prompt: aaaaaaaa", digest.Body);
+        Assert.Contains("Host CPU has been at or above 85% for 5 minutes.", digest.Body);
+    }
+
+    [Fact]
+    public async Task High_cpu_alone_sends_one_host_digest_and_a_healthy_host_sends_nothing()
+    {
+        var rig = new Rig();
+        var host = new List<WatchNotice> { Cpu };
+        using var cts = new CancellationTokenSource();
+        var passes = 0;
+        await StartWithHost(rig, cts.Token, _ => { host.Clear(); if (++passes == 2) cts.Cancel(); return Task.CompletedTask; }, _ => host.ToList());
+        var digest = Assert.Single(rig.Sent);
+        Assert.Equal("This host needs you", digest.Title);
+        Assert.Equal("Host CPU has been at or above 85% for 5 minutes.", digest.Body);
+    }
+
+    [Fact]
+    public async Task A_failing_host_evaluator_is_survived_once_per_hour_like_any_pass()
+    {
+        var rig = new Rig();
+        var calls = 0;
+        using var cts = new CancellationTokenSource();
+        await StartWithHost(rig, cts.Token, _ => { rig.Now = rig.Now.AddMinutes(1); return Task.CompletedTask; },
+            _ => ++calls switch { 1 => throw new InvalidOperationException("sampler"), 2 => [Cpu], _ => throw new InvalidOperationException("again") });
+        Assert.Equal(3, calls);
+        Assert.Equal(["This host needs you", "Session watch stopped"], rig.Sent.Select(s => s.Title));
+        Assert.Equal(2, rig.Logged.Count(l => l.Contains("a pass failed (InvalidOperationException)")));
+    }}

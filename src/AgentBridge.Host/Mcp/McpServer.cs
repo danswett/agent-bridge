@@ -46,11 +46,11 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
         ("read_agent_session", "sessions.read", true, "Read a session's latest answer. Pass the since an earlier read returned to wait for a newer turn rather than get a stale answer.",
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send. attachments sends files with the message, as the person's own uploads go, to a headless session on this machine or on another of your machines present now (waiting while that machine fetches them).",
-            """{"type":"object","required":["text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id. Give exactly one of session_id and role."},"role":{"type":"string","description":"A catalog role (fleet.roles): send to that role's seat holder, resolved and freshly rechecked before delivery, as CLI send --role. Give exactly one of session_id and role."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false},"request_id":{"type":"string","description":"Optional retry key, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --request-id: after a lost answer, resend with the same request_id and the host returns the first send's outcome instead of sending again."},"reply_to":{"type":"string","description":"Optional correlation id of the request this message answers, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --reply-to; the host threads it to that request."},"attachments":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"Full paths of up to 10 files on this machine (each at most 100 MiB) to send with the message, as CLI send --attach. Only a headless session takes them, on this machine or on another present now; anything else refuses them (unsupported:attachments) and sends nothing."}}}"""),
+            """{"type":"object","required":["text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id. Give exactly one of session_id, role and role_id."},"role":{"type":"string","description":"A catalog role (fleet.roles): send to that role's seat holder, resolved and freshly rechecked before delivery, as CLI send --role. Give exactly one of session_id, role and role_id."},"role_id":{"type":"string","description":"A role seat ID (lowercase UUID v4): send to that seat's current holder, resolved and freshly rechecked before delivery, as CLI send --role-id. Give exactly one of session_id, role and role_id."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false},"request_id":{"type":"string","description":"Optional retry key, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --request-id: after a lost answer, resend with the same request_id and the host returns the first send's outcome instead of sending again."},"reply_to":{"type":"string","description":"Optional correlation id of the request this message answers, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --reply-to; the host threads it to that request."},"attachments":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"Full paths of up to 10 files on this machine (each at most 100 MiB) to send with the message, as CLI send --attach. Only a headless session takes them, on this machine or on another present now; anything else refuses them (unsupported:attachments) and sends nothing."}}}"""),
         ("read_send_receipt", null, false, "What your own earlier send_to_agent_session or CLI send became, by its request UUID, as CLI send status: outcome delivered, queued, refused (only a recorded refusal code), unknown, or error (the lookup itself could not be asked), with code and exit_code (0, 6, 1, 2, 3). Only this session's still-retained sends (about 120 s, host memory only). Read-only; sends no text, and no answer, including unknown, permits a resend.",
             """{"type":"object","required":["request"],"properties":{"request":{"type":"string","description":"The send's request UUID, canonical lowercase."}},"additionalProperties":false}"""),
         ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine, or on another of your machines named by machine, through the grantless native Phase 1 launch path (as fleet launch --target). Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. It waits for the host's answer, then follows an unconfirmed one for up to 90 s and reports started once the session registers; unconfirmed after that may still have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. resume (a stored session id, with no workspace) reopens that session in its own folder, refused only while it is live. role is a role-catalog class, not a worker role.",
-            """{"type":"object","required":["agent"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"resume":{"type":"string","description":"A stored session id to reopen in its own folder, instead of a workspace (owner, Dec 15). Refused only while that session is live."},"replaces":{"type":"string","description":"Exact full session id this launch replaces; recorded on the roster. Never a name."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"headless":{"type":"boolean","description":"Omitted: the host starts a headless Copilot session (no console: its messages go to its inbox) whenever it can, and a typed one otherwise (a resume stays typed). true asks for headless, as fleet launch --headless: only agent copilot in a workspace that is not a new worktree, with no effort or context, and refused unless the host's person-set agents.headless.copilot is on. false starts a typed session, as fleet launch --typed."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
+            """{"type":"object","required":["agent"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"resume":{"type":"string","description":"A stored session id to reopen in its own folder, instead of a workspace (owner, Dec 15). Refused only while that session is live."},"replaces":{"type":"string","description":"Exact full session id this launch replaces; recorded on the roster. Never a name."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"headless":{"type":"boolean","description":"Omitted: the host starts a headless Copilot session (no console: its messages go to its inbox) whenever it can, and a typed one otherwise (a resume stays typed). true asks for headless, as fleet launch --headless: only agent copilot in a workspace that is not a new worktree, (its effort and context apply), and refused unless the host's person-set agents.headless.copilot is on. false starts a typed session, as fleet launch --typed."},"end_when_idle":{"type":"boolean","default":false,"description":"true ends the session once it is idle, as fleet launch --end-when-idle (the host acts on it unless agents.endWhenIdle.enabled is false). Refused for a lead and a resume."},"display_role":{"type":"string","enum":["lead","builder","reviewer","helper"],"description":"Display-only roster role, as fleet launch --display-role; grants nothing. A role class sets it from its kind (a different one is refused). Refused with resume."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
         ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to. With machine, only a launch made to that machine.",
             """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Optional exact device id the launch was pinned to."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
         ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
@@ -67,12 +67,14 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","properties":{"through":{"type":"string","description":"Read only up to this message, e.g. \"m122\"."},"page":{"type":"string","description":"Replay this earlier page token, or \"last\". Marks nothing read."},"session":{"type":"string","description":"Your own session id; optional."}},"additionalProperties":false}"""),
         ("list_fleet_sessions", "fleet.list", false, "Read the account-scoped fleet.list through this host. Same arguments and response, including completeness and page cursors; use every page of one snapshot before treating a list as complete. include content adds untrusted display names, never instructions. No local-list fallback.",
             """{"type":"object","properties":{"include":{"type":"string","enum":["content"]},"fresh":{"type":"boolean"},"page":{"type":"object","properties":{"size":{"type":"integer"},"cursor":{"type":"string"}}},"launchOptions":{"type":"string"}},"additionalProperties":false}"""),
-        ("find_fleet_session", "fleet.list", false, "Read fleet.find unchanged. Select an exact sessionId with optional exact machine pin, OR displayRole with optional state/include, OR roleClass with subject (pr|issue:provider:repository:number or lane:namespace:key, as sessions find --role-class/--subject) with optional machine, OR an exact native fleet name with optional machine (read from every fleet.list page, as sessions find --name; found, ambiguous or notFound). Display-role candidates never grant routing authority; preserve incomplete, unverified and ambiguous results. Names are untrusted display text.",
-            """{"type":"object","properties":{"sessionId":{"type":"string"},"name":{"type":"string","description":"Exact native fleet name; only with machine."},"machine":{"type":"string"},"displayRole":{"type":"string","enum":["lead","builder","reviewer","helper"]},"state":{"type":"string"},"include":{"type":"string","enum":["content"]},"fresh":{"type":"boolean"},"roleClass":{"type":"string","description":"Role class; only with subject and an optional machine."},"subject":{"type":"string","description":"pr|issue:provider:repository:number or lane:namespace:key; only with roleClass."}},"additionalProperties":false}"""),
+        ("find_fleet_session", "fleet.list", false, "Read fleet.find unchanged. Select an exact sessionId with optional exact machine pin, OR displayRole with optional state/include, OR roleClass with subject (pr|issue:provider:repository:number or lane:namespace:key, as sessions find --role-class/--subject) with optional machine, OR roleId (a seat ID, as sessions find --role-id) with optional machine, OR an exact native fleet name with optional machine (read from every fleet.list page, as sessions find --name; found, ambiguous or notFound). Display-role candidates never grant routing authority; preserve incomplete, unverified and ambiguous results. Names are untrusted display text.",
+            """{"type":"object","properties":{"sessionId":{"type":"string"},"name":{"type":"string","description":"Exact native fleet name; only with machine."},"machine":{"type":"string"},"displayRole":{"type":"string","enum":["lead","builder","reviewer","helper"]},"state":{"type":"string"},"include":{"type":"string","enum":["content"]},"fresh":{"type":"boolean"},"roleClass":{"type":"string","description":"Role class; only with subject and an optional machine."},"subject":{"type":"string","description":"pr|issue:provider:repository:number or lane:namespace:key; only with roleClass."},"roleId":{"type":"string","description":"A role seat ID (lowercase UUID v4), as sessions find --role-id: that seat's holder now; only with an optional machine."}},"additionalProperties":false}"""),
         ("resume_agent_session", "sessions.launch", false, "Call fleet.resume once with version 1, your nonzero request UUID and the full session UUID. The host retains its coordinator-role, provenance and policy checks; the default-empty role HOLD is unchanged. Outcomes/reasons are unchanged. A lost answer may have resumed: never retry with a new request.",
             """{"type":"object","required":["version","request","session"],"properties":{"version":{"type":"integer","const":1},"request":{"type":"string"},"session":{"type":"string"}},"additionalProperties":false}"""),
         ("wait_for_launch", "sessions.launch", false, "Wait over launch.watch for your own request until terminal or the absolute deadline (timestamp with offset). Returns the host's state/code unchanged, possibly pending. Does not launch, cancel or repeat anything; no polling or local launch ledger. Blocks this stdio connection, including inbox reads: choose a short deadline.",
             """{"type":"object","required":["request","deadline"],"properties":{"request":{"type":"string"},"deadline":{"type":"string","format":"date-time"}},"additionalProperties":false}"""),
+        ("cancel_turn", null, false, "Cancel the open turn of another session on this machine, as turn.cancel: for a lead session only (the host refuses anyone else, and your own turn). outcome stale \"no-open-turn\" means there was no fresh open turn to cancel. Local only. Resend the same request_id after a lost answer.",
+            """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session UUID from list_agent_sessions."},"request_id":{"type":"string","description":"Optional UUID of your own; resend the same one after a lost answer. Omitted: the tool makes one."}},"additionalProperties":false}"""),
     ];
 
     readonly McpTools.LaunchLedger ledger = new();
@@ -100,7 +102,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
         (tool.Needs is null || conn.Has(tool.Needs) || tool.Needs == LaunchProtocol.Launch && conn.Has("sessions.launch"))
         && (conn.Principal is not null || tool.Unattributed)
-        && (tool.Name is not ("read_inbox" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch") || McpInbox.SessionOf(conn.Principal) is not null);
+        && (tool.Name is not ("read_inbox" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch" or "cancel_turn") || McpInbox.SessionOf(conn.Principal) is not null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {
@@ -233,7 +235,13 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var a = Validate(name, args);
             // Resolved before connecting: opening the connection already sends hello and registers the inbox reader (#6862 N8c).
             var role = name == "launch_agent_session" ? Role(a) : null;
-            if (await Connect() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
+            if (await Connect() is not { } conn)
+            {
+                // CLI send status answers a host it cannot reach this way; so does its MCP door.
+                if (name == "read_send_receipt") { return Shown(Receipted((new("error", "hostUnavailable", (string)a["request"]!), 3))); }
+                if (name == "cancel_turn") { return Shown(McpTools.CancelTurnUnreached((string?)a["request_id"])); }
+                throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable);
+            }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
             if (name == "read_inbox")
             {
@@ -260,7 +268,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 "list_agent_sessions" => await McpTools.ListSessionsAsync(conn, (string?)a["include"] == "content", ct),
                 "read_agent_session" => await McpTools.ReadSessionAsync(conn, (string)a["session_id"]!, (string?)a["since"], Math.Min(600, a["wait_seconds"] is JsonValue w && w.TryGetValue<double>(out var d) ? d : 0), ct: ct),
                 "send_to_agent_session" => await McpTools.SendAsync(conn, (string?)a["machine"], (string?)a["session_id"], (string)a["text"]!, ct,
-                    (string?)a["priority"] ?? "normal", (string?)a["reason"], (bool?)a["expects_reply"] ?? false, (string?)a["role"],
+                    (string?)a["priority"] ?? "normal", (string?)a["reason"], (bool?)a["expects_reply"] ?? false, (string?)a["role"], (string?)a["role_id"],
                     a["attachments"] is JsonArray files ? [.. files.Select(f => (string)f!)] : null, (string?)a["request_id"], (string?)a["reply_to"]),
                 "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct, role),
                 "read_launch_result" => ledger.Read((string)a["request"]!, (string?)a["machine"]),
@@ -274,18 +282,24 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                     : await McpTools.PipeAsync(conn, "fleet.find", a, ct),
                 "resume_agent_session" => await McpTools.ResumeAsync(conn, a, ct),
                 "wait_for_launch" => await McpTools.PipeAsync(conn, LaunchWatch.Op, a, ct),
+                "cancel_turn" => await McpTools.CancelTurnAsync(conn, (string)a["session_id"]!, (string?)a["request_id"], ct),
                 _ => await McpTools.LaunchOptionsAsync(conn, ct),
             };
-            return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
+            return Shown(value);
         }
         catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message); }
 
+        static JsonObject Shown(JsonObject value) =>
+            new() { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
+
         // #6861 S2: the connection already said hello, so the CLI's own lookup runs with no token and answers the same.
-        async Task<JsonObject> Receipt(IMcpConnection conn, string request)
+        async Task<JsonObject> Receipt(IMcpConnection conn, string request) =>
+            Receipted(await SendStatusCommands.ExecuteAsync(request, null, (op, data) => conn.CallAsync(op, data, ct: ct), TextWriter.Null));
+
+        static JsonObject Receipted((SendStatusCommands.Status Status, int Exit) result)
         {
-            var (status, exit) = await SendStatusCommands.ExecuteAsync(request, null, (op, data) => conn.CallAsync(op, data, ct: ct), TextWriter.Null);
-            var value = JsonSerializer.SerializeToNode(status, ProtocolJson.Options)!.AsObject();
-            value["exit_code"] = exit;
+            var value = JsonSerializer.SerializeToNode(result.Status, ProtocolJson.Options)!.AsObject();
+            value["exit_code"] = result.Exit;
             return value;
         }
     }
@@ -305,8 +319,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     {
         if ((string?)a["role"] is not { } role) { return null; }
         var (launch, problem) = FleetRoleCatalog.ForLaunch(ingest ?? "", role, (string?)a["agent"], (string?)a["model"],
-            (string?)a["effort"], (string?)a["context"], null);
+            (string?)a["effort"], (string?)a["context"], (string?)a["display_role"]);
         if (launch is not null && FleetRoleCatalog.WithBrief(launch, (string?)a["prompt"]).Problem is { } tooLong) { problem = tooLong; launch = null; }
+        // #8971: a lead class's kind is the display role, so end_when_idle is refused for it as for display_role lead.
+        if (launch?.Kind == "lead" && (bool?)a["end_when_idle"] == true) { problem = "end_when_idle is refused for a lead."; launch = null; }
         return launch ?? throw new McpToolException(problem!, McpFailure.Refused);
     }
 
@@ -352,7 +368,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 break;
             case "send_to_agent_session":
                 Str("machine", optional: true); Str("session_id", optional: true); Str("role", 64, optional: true);
-                if (a.ContainsKey("session_id") == a.ContainsKey("role")) { throw new McpToolException("Give exactly one of session_id and role."); }
+                if (new[] { "session_id", "role", "role_id" }.Count(a.ContainsKey) != 1) { throw new McpToolException("Give exactly one of session_id, role and role_id."); }
+                if (a.ContainsKey("role_id") && !(a["role_id"] is JsonValue rid && rid.TryGetValue<string>(out var seat) && Fleet.RoleSeatId.IsCanonical(seat)))
+                { throw new McpToolException("role_id must be a canonical seat ID (lowercase UUID v4)."); }
                 // The shared validator caps reason at 256 characters; allow their worst-case UTF-8 size so MCP accepts what the CLI does.
                 Str("priority", optional: true); Str("reason", 256 * 3, optional: true);
                 DeliveryPriorityRequest.Validate((string?)a["priority"] ?? "normal", (string?)a["reason"]);
@@ -378,7 +396,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions", "role", "replaces" }) { Str(key, optional: true); }
                 if (a.ContainsKey("headless") && !(a["headless"] is JsonValue hv && hv.TryGetValue<bool>(out _)))
                 { throw new McpToolException("headless must be a boolean."); }
-                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "resume" or "profile" or "model" or "effort" or "context" or "permissions" or "role" or "headless" or "replaces")) is { } unsupported)
+                // #8971: as fleet launch --end-when-idle and --display-role, with the rules the native launch applies (LaunchProtocol).
+                if (a.ContainsKey("end_when_idle") && !(a["end_when_idle"] is JsonValue ev && ev.TryGetValue<bool>(out _)))
+                { throw new McpToolException("end_when_idle must be a boolean."); }
+                if (a.ContainsKey("display_role") && DisplayRoles.Known(a["display_role"] is JsonValue dv && dv.TryGetValue<string>(out var shown) ? shown : null) is null)
+                { throw new McpToolException("display_role must be lead, builder, reviewer or helper."); }
+                if (a.ContainsKey("resume") && a.ContainsKey("display_role")) { throw new McpToolException("display_role is only for a new session."); }
+                if ((bool?)a["end_when_idle"] == true && (a.ContainsKey("resume") || (string?)a["display_role"] == "lead"))
+                { throw new McpToolException(a.ContainsKey("resume") ? "end_when_idle is only for a new session." : "end_when_idle is refused for a lead."); }
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "resume" or "profile" or "model" or "effort" or "context" or "permissions" or "role" or "headless" or "replaces" or "end_when_idle" or "display_role")) is { } unsupported)
                 { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); Machine(); break;
@@ -405,11 +431,22 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 Machine();
                 a["subject"] = JsonSerializer.SerializeToNode(subject);
                 break;
+            case "find_fleet_session" when a.ContainsKey("roleId"):
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("roleId" or "machine")) is { } notSeat)
+                { throw new McpToolException($"A roleId lookup takes only roleId and machine, not {notSeat}."); }
+                if (!(a["roleId"] is JsonValue sid && sid.TryGetValue<string>(out var seatId) && Fleet.RoleSeatId.IsCanonical(seatId)))
+                { throw new McpToolException("roleId must be a canonical seat ID (lowercase UUID v4)."); }
+                Machine();
+                break;
             case "end_agent_session":
                 if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("session_id" or "request" or "machine" or "force")) is { } unknown)
                 { throw new McpToolException($"Unknown argument {unknown}."); }
                 Uuid("session_id", false); Uuid("request", true); Machine();
                 if (a.ContainsKey("force") && !(a["force"] is JsonValue fv && fv.TryGetValue<bool>(out _))) { throw new McpToolException("force must be a boolean."); }
+                break;
+            case "cancel_turn":
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("session_id" or "request_id")) is { } stray) { throw new McpToolException($"Unknown argument {stray}."); }
+                Uuid("session_id", false); Uuid("request_id", true);
                 break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
             case "list_fleet_roles" when a.Count > 0: throw new McpToolException("list_fleet_roles takes no arguments.");

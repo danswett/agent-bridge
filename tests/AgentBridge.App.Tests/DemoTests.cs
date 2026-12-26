@@ -32,6 +32,34 @@ public sealed class DemoTests
 
     // A completed setup moves the demo's readiness on as a real host's does (it saves intake with the
     // owned record), so the row that showed "Hooks registered…" no longer offers Set up (#705 review).
+    // The self-test's Launch gallery (#7717) draws each outcome from a real request: the next launch gets the scripted one, once,
+    // and asking again with the same request still answers it.
+    [Fact]
+    public async Task A_scripted_launch_outcome_answers_the_next_launch_only()
+    {
+        await using var demo = DemoHost.Start();
+        await using var connection = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        connection.Start();
+        await Wait.UntilAsync(() => connection.Status is not null, "the demo's status");
+        var choices = await connection.CallAsync<LaunchOptions>(LaunchProtocol.Options);
+        LaunchRequest Request() => new()
+        {
+            Request = Guid.NewGuid().ToString(), Agent = "copilot", Permissions = LaunchProtocol.AllowAll,
+            Workspace = choices.Workspaces[0].Label, Prompt = "Draw the gallery",
+        };
+        var first = Request();
+        demo.NextLaunch = new LaunchResult(LaunchOutcome.Busy, "another session is still starting");
+
+        var scripted = await connection.CallAsync<LaunchResult>(LaunchProtocol.Launch, first);
+        var again = await connection.CallAsync<LaunchResult>(LaunchProtocol.Launch, first);
+        var next = await connection.CallAsync<LaunchResult>(LaunchProtocol.Launch, Request());
+
+        Assert.Equal((LaunchOutcome.Busy, "another session is still starting"), (scripted.Outcome, scripted.Reason));
+        Assert.Equal(LaunchOutcome.Busy, again.Outcome);
+        Assert.Equal(LaunchOutcome.Started, next.Outcome);
+        Assert.Null(demo.NextLaunch);
+    }
+
     [Fact]
     public async Task A_completed_demo_setup_moves_its_agent_on_so_its_row_offers_no_set_up()
     {
@@ -176,5 +204,27 @@ public sealed class HeavyDemoTests
         Assert.Contains(text.Skip(breaks[^1] + 1), i => i is MdLink);
         Assert.DoesNotContain(text.Skip(breaks[0] + 1).Take(breaks[^1] - breaks[0]), i => i is MdLink);
         Assert.True(ConversationKeyboard.Focusable(quote));
+    }
+
+    // #6850: the demo is a host that queues, so it says which mode it used, its own reply and a
+    // scripted one alike; else the app reads the absent mode as an older host's steer and shows
+    // "can't queue a reply" under every normal reply in the self-test.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_demo_says_the_mode_it_used_for_its_own_reply_and_a_scripted_one()
+    {
+        await using var demo = DemoHost.Start();
+        await using var connection = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        connection.Start();
+        await Wait.UntilAsync(() => connection.Status is not null, "the demo's status");
+        var id = DemoHost.Examples()[0].Id;
+        Task<ReplyResult> Reply(ReplyMode mode) => connection.CallAsync<ReplyResult>(Ops.SessionReply,
+            new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("N"), Text = "Carry on", Mode = mode });
+
+        Assert.Equal(ReplyMode.Queue, (await Reply(ReplyMode.Queue)).Mode);
+        Assert.Equal(ReplyMode.Steer, (await Reply(ReplyMode.Steer)).Mode);
+        demo.Script(id, () => Task.FromResult<object?>(new ReplyResult(AnswerOutcome.Delivered)));
+        var scripted = await Reply(ReplyMode.Queue);
+        Assert.Equal((AnswerOutcome.Delivered, ReplyMode.Queue), (scripted.Outcome, scripted.Mode));
     }
 }
