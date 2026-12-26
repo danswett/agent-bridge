@@ -985,7 +985,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // and never over a newer notice already waiting for it.
         if (o.Kind == NoticeKind.Finished && sessions.TryGetValue(o.Session, out var t) && t.Replaced is { } replaced
             && t.Last is { } last && last.Question?.Id != replaced && shownOn.GetValueOrDefault(key) == replaced
-            && !outbox.Any(x => x.Device == o.Device && x.Session == o.Session))
+            && !outbox.Any(x => x.Device == o.Device && x.Session == o.Session && x.Native == null))
         {
             Enqueue(last, NoticeKind.Resolved, replaced, [sub], ended: t.Removed);
         }

@@ -1927,6 +1927,29 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(["question", "resolved"], Received().Where(r => r.Device == Laptop).Select(r => Kind(r.Notification)));
     }
 
+    // #9849: a native notice pending for the same device does not withdraw the browser's notification.
+    [Fact]
+    public async Task A_refused_finished_push_is_resolved_on_its_browser_while_a_native_notice_is_pending()
+    {
+        Start();
+        Subscribe(Phone);
+        Native(ApnsPushRequest.Subscribe);
+        var phone = 0;
+        sender.Respond = e => e.EndsWith(Phone) && ++phone % 2 == 1 ? new PushResult(403, "forbidden") : new PushResult(201, null);
+        source.Upsert(S("s1", SessionStatus.Working, turns: 0));
+        source.Upsert(S("s1", SessionStatus.Idle, response: "Earlier.", turns: 1));
+        await After(TimeSpan.FromSeconds(3));
+        source.Upsert(S("s1", SessionStatus.Waiting, response: "Earlier.", turns: 1, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        source.Upsert(S("s1", SessionStatus.Working, response: "Earlier.", turns: 1));
+        source.Upsert(S("s1", SessionStatus.Idle, response: "Done.", turns: 2));
+
+        await After(TimeSpan.FromSeconds(3));
+        await After(new PushOptions().FinishedCollapse);
+
+        Assert.Equal(["question", "resolved"], Received().Where(r => r.Device == Phone).Select(r => Kind(r.Notification)));
+    }
+
     // Still asked: nothing is resolved.
     [Fact]
     public async Task A_question_asked_again_is_not_resolved_when_a_finished_push_is_withdrawn()
