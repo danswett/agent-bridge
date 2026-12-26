@@ -320,6 +320,44 @@ public class TranscriptFileSizeTests
         Assert.Equal(new FileInfo(path).Length, tracker.TranscriptConsumed);
     }
 
+    // #10267 thread at SessionState.cs:180: an undated status change after a dated idle leaves the status undated, so its idle gives no reading.
+    [Fact]
+    public void An_undated_turn_after_a_dated_idle_gives_no_reading()
+    {
+        using var f = new Fixture();
+        const string id = "6c6c6c6c-6c6c-46c6-86c6-6c6c6c6c6c6c";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        Assert.NotNull(tracker.TranscriptConsumed);
+        Fixture.Append(path,
+            "{\"type\":\"assistant.turn_start\",\"data\":{\"turnId\":\"u1\"},\"id\":\"" + Guid.NewGuid() + "\",\"parentId\":null}",
+            "{\"type\":\"assistant.turn_end\",\"data\":{\"turnId\":\"u1\"},\"id\":\"" + Guid.NewGuid() + "\",\"parentId\":null}");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.Null(tracker.TranscriptConsumed);
+    }
+
+    // #10267 thread at TranscriptParser.cs:151: a tool start the parser skips (no toolCallId) is lost work, so the transcript reads as malformed.
+    [Fact]
+    public void A_skipped_tool_start_gives_no_reading()
+    {
+        using var f = new Fixture();
+        const string id = "6d6d6d6d-6d6d-46d6-86d6-6d6d6d6d6d6d";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        Assert.NotNull(tracker.TranscriptConsumed);
+        Fixture.Append(path, Copilot.User("more", 4), Copilot.TurnStart(5), Copilot.Event("tool.execution_start", new { toolName = "x" }, 6), Copilot.TurnEnd(7));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.Null(tracker.TranscriptConsumed);
+    }
+
     // Q8's P1 at dfb20a52, again on #8458's threads: a metadata event (session.start, session.resume) changes no status, so the default Idle it
     // dates is not the runtime's own idle. A cold start or a reset transcript that holds only metadata gives no consumed length.
     [Theory]
