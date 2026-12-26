@@ -247,6 +247,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
     [InlineData("unlisted", "holders-unknown")]
     [InlineData("holder-appears", "other-holder")]
     [InlineData("wrapper-outlives", null)]
+    [InlineData("log-dir-holder", "other-holder")]
     [InlineData("resumes-it", "other-holder")]
     [InlineData("continues", "holders-unknown")]
     [InlineData("continues-elsewhere", "holders-unknown")]
@@ -264,7 +265,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         // Other runtimes holding the same session: never typed into, signalled or adopted beside.
         const int Other = 9100;
         var otherLock = Path.Combine(f.CopilotHome, "session-state", Id, $"inuse.{Other}.lock");
-        if (kind is "second-holder" or "unread-holder" or "holder-appears") { File.WriteAllText(otherLock, ""); }
+        if (kind is "second-holder" or "unread-holder" or "holder-appears" or "log-dir-holder") { File.WriteAllText(otherLock, ""); }
         if (kind == "second-holder") { f.Processes.Run(AgentKind.Copilot, Other, "copilot", DateTimeOffset.UtcNow.AddMinutes(-1)); }
         if (kind == "named-elsewhere") { f.Processes.Run(AgentKind.Copilot, Other, $"copilot --session-id {Id}", DateTimeOffset.UtcNow.AddMinutes(-1)); }
         if (kind == "unread-holder") { f.Processes.Run(AgentKind.Copilot, Other, "copilot"); f.Processes.Unidentify(AgentKind.Copilot, Other, DateTimeOffset.UtcNow.AddMinutes(-1)); }
@@ -279,6 +280,8 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         if (kind == "command-unread") { f.Processes.Run(AgentKind.Copilot, Other, null, DateTimeOffset.UtcNow.AddMinutes(-1)); }
         // A self-relaunched console's wrapper (#7432) is the same console, not another holder.
         if (kind == "wrapper-outlives") { f.Processes.Run(AgentKind.Copilot, Other, $"copilot --session-id {Id}", Started.AddSeconds(-1)); f.Processes.Relaunches[Pid] = Other; }
+        // #919: a copilot tied only by one --log-dir proves no identity, so it stays another holder.
+        if (kind == "log-dir-holder") { f.Processes.Run(AgentKind.Copilot, Other, "copilot --log-dir D", Started.AddSeconds(-1)); f.Processes.Restarts[Pid] = Other; }
         var control = new Control(f);
         var injector = new StalledInjector { Keys = true, Screen = kind == "draft" ? StalledInjector.Draft : StalledInjector.Empty };
         if (kind != "stays") { injector.Exit = () => control.Exited = true; }

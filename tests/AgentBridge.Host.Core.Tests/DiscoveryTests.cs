@@ -1,4 +1,4 @@
-﻿using System.Runtime.ExceptionServices;
+using System.Runtime.ExceptionServices;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Discovery;
 using AgentBridge.Host.Core.Intake;
@@ -129,6 +129,216 @@ public class DiscoveryTests
 
         Assert.Equal(7100, source.ProcessOf(B)?.Id);
         Assert.Equal(42120, source.ProcessOf(A)?.Id);
+    }
+
+    // #919: a /restart child that once held the wrapper's session (a historical lock there) but now resolves to another (its lock and
+    // newer transcript): the wrapper is not the child's session, so it stays listed (or is held), never dropped unheld.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_restart_child_that_moved_to_another_session_never_hides_the_wrappers(bool wrapperFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        var old = Path.Combine(f.CopilotHome, "session-state", A, "inuse.42120.lock");
+        File.WriteAllText(old, "42120");
+        File.SetLastWriteTimeUtc(old, born.AddMinutes(31).UtcDateTime);
+        var b = f.CopilotSession(B, lockPid: 42120, lockWrite: born.AddMinutes(40));
+        Fixture.Append(b, Copilot.User("moved", 1));
+        File.SetLastWriteTimeUtc(b, Fixture.T0.UtcDateTime);
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, "copilot --log-dir D --yolo", born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Equal(42120, source.ProcessOf(B)?.Id);
+        Assert.True(source.ProcessOf(A)?.Id == 7100 || source.Held is not null, "A is absent and unheld");
+    }
+
+    // #919: the same, but the child names the wrapper's session and holds no lock there: discovery puts it in the newer session it resumed,
+    // so the wrapper's session is still the wrapper's.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_restart_child_named_without_a_lock_that_moved_on_never_hides_the_wrappers(bool wrapperFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        var b = f.CopilotSession(B, lockPid: 42120, lockWrite: born.AddMinutes(40));
+        Fixture.Append(b, Copilot.User("moved", 1));
+        File.SetLastWriteTimeUtc(b, Fixture.T0.UtcDateTime);
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, $"copilot --log-dir D --yolo --session-id {A}", born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Equal(42120, source.ProcessOf(B)?.Id);
+        Assert.True(source.ProcessOf(A)?.Id == 7100 || source.Held is not null, "A is absent and unheld");
+    }
+
+    // #919 positive: an in-place /restart without --session-id, the child back in the wrapper's session. The child owns it and nothing
+    // holds discovery, whichever order the processes are listed in (a SessionSource that ignored CopilotRestartOf would hold).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_unnamed_restart_shows_its_one_session_in_the_child_and_holds_nothing(bool wrapperFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        var a = f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        var again = Path.Combine(f.CopilotHome, "session-state", A, "inuse.42120.lock");
+        File.WriteAllText(again, "42120");
+        File.SetLastWriteTimeUtc(again, born.AddMinutes(31).UtcDateTime);
+        Fixture.Append(a, Copilot.User("restarted", 1));
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, "copilot --log-dir D --yolo", born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Null(source.Held);
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+        Assert.Equal(42120, source.ProcessOf(A)?.Id);
+    }
+
+    // #919: a chain of unnamed restarts whose middle link holds no lock (7100 -> 42120 -> 50000, A locked by the first and last) is one
+    // session in the last child, not the waiting first wrapper, in every listing order and whichever pid's lock is enumerated first.
+    [Theory]
+    [InlineData(7100, 42120, 50000, true)]
+    [InlineData(7100, 42120, 50000, false)]
+    [InlineData(50000, 42120, 7100, true)]
+    [InlineData(50000, 42120, 7100, false)]
+    public async Task An_unnamed_restart_chain_through_a_lockless_link_is_one_session_in_its_last_child(int top, int middle, int last, bool topFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        var a = f.CopilotSession(A, lockPid: top, lockWrite: born.AddMinutes(1));
+        var again = Path.Combine(f.CopilotHome, "session-state", A, $"inuse.{last}.lock");
+        File.WriteAllText(again, $"{last}");
+        File.SetLastWriteTimeUtc(again, born.AddMinutes(41).UtcDateTime);
+        Fixture.Append(a, Copilot.User("restarted twice", 1));
+        var runs = new List<Action>
+        {
+            () => f.Processes.Run(AgentKind.Copilot, top, "copilot --log-dir D", born),
+            () => f.Processes.Run(AgentKind.Copilot, middle, "copilot --log-dir D --yolo", born.AddMinutes(20)),
+            () => f.Processes.Run(AgentKind.Copilot, last, "copilot --log-dir D", born.AddMinutes(40)),
+        };
+        if (!topFirst) { runs.Reverse(); }
+        runs.ForEach(r => r());
+        f.Processes.Restarts[middle] = top;
+        f.Processes.Restarts[last] = middle;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Null(source.Held);
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+        Assert.Equal(last, source.ProcessOf(A)?.Id);
+    }
+
+    // #919: log dirs compare as the platform's paths do, so /tmp/logs/A and /tmp/logs/a are two dirs on Linux, one on Windows.
+    [Fact]
+    public void Log_dirs_compare_by_the_platforms_path_case()
+    {
+        var windows = OperatingSystem.IsWindows();
+        Assert.Equal(windows, CommandLine.SameLogDir("/tmp/logs/A", "/tmp/logs/a"));
+        Assert.True(CommandLine.SameLogDir("/tmp/logs/a", "/tmp/logs/a"));
+        Assert.Equal(windows, CommandLine.CopilotLogDir("copilot --log-dir /tmp/logs/A --log-dir=/tmp/logs/a") is not null);
+    }
+
+    public static IEnumerable<object[]> RelaunchShapes() =>
+        from wrapperFirst in new[] { true, false }
+        from childLockInA in new[] { true, false }
+        from bNewer in new[] { true, false }
+        from childNamed in new[] { true, false }
+        select new object[] { wrapperFirst, childLockInA, bNewer, childNamed };
+
+    // #919: one rule. Whatever session discovery shows the /restart child in, the wrapper is settled against that same session, so the
+    // wrapper's live session A is hidden only when the child is shown in A; otherwise A stays the wrapper's or the source holds.
+    [Theory]
+    [MemberData(nameof(RelaunchShapes))]
+    public async Task A_restart_wrapper_is_settled_against_the_session_the_child_is_shown_in(bool wrapperFirst, bool childLockInA, bool bNewer, bool childNamed)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        var a = f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        if (childLockInA)
+        {
+            var old = Path.Combine(f.CopilotHome, "session-state", A, "inuse.42120.lock");
+            File.WriteAllText(old, "42120");
+            File.SetLastWriteTimeUtc(old, born.AddMinutes(31).UtcDateTime);
+        }
+        var b = f.CopilotSession(B, lockPid: 42120, lockWrite: born.AddMinutes(40));
+        Fixture.Append(a, Copilot.User("wrapper", 1));
+        Fixture.Append(b, Copilot.User("child", 1));
+        File.SetLastWriteTimeUtc(a, (bNewer ? born.AddMinutes(35) : Fixture.T0).UtcDateTime);
+        File.SetLastWriteTimeUtc(b, (bNewer ? Fixture.T0 : born.AddMinutes(45)).UtcDateTime);
+        var child = childNamed ? $"copilot --log-dir D --yolo --session-id {A}" : "copilot --log-dir D --yolo";
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, child, born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        var held = source.Held is not null;
+        Assert.True(held || source.ProcessOf(A)?.Id is 7100 or 42120, "A is absent and unheld");
+        Assert.True(held || source.ProcessOf(A)?.Id == 42120 || source.ProcessOf(B)?.Id == 42120, "the child is shown nowhere");
+    }
+
+    // #919 invariant, over every /restart chain of 1-4 links (each named or not, locked in A, in B or nowhere; B's transcript newest):
+    // the session each live process resolves to (its lock, else its --session-id) is shown, or the source holds.
+    [Fact]
+    public async Task Every_restart_chain_keeps_each_live_session_shown_or_held()
+    {
+        (string? Named, string? Lock)[] kinds = [(null, A), (null, B), (A, null), (A, A), (A, B)];
+        IEnumerable<(string? Named, string? Lock)[]> Chains(int n) =>
+            n == 0 ? [[]] : from c in Chains(n - 1) from k in kinds select (c.Append(k).ToArray());
+        var failures = new List<string>();
+        foreach (var chain in Enumerable.Range(1, 4).SelectMany(Chains))
+        {
+            using var f = new Fixture();
+            var born = Fixture.T0.AddHours(-2);
+            foreach (var (id, at) in new[] { (A, Fixture.T0.AddMinutes(-10)), (B, Fixture.T0) })
+            {
+                var t = f.CopilotSession(id, lockPid: null);
+                Fixture.Append(t, Copilot.User(id, 1));
+                File.SetLastWriteTimeUtc(t, at.UtcDateTime);
+            }
+            for (var i = 0; i < chain.Length; i++)
+            {
+                var pid = 1000 + i;
+                var start = born.AddMinutes(10 * i);
+                if (chain[i].Lock is { } held)
+                {
+                    var file = Path.Combine(f.CopilotHome, "session-state", held, $"inuse.{pid}.lock");
+                    File.WriteAllText(file, $"{pid}");
+                    File.SetLastWriteTimeUtc(file, start.AddMinutes(1).UtcDateTime);
+                }
+                f.Processes.Run(AgentKind.Copilot, pid, chain[i].Named is { } n ? $"copilot --log-dir D --session-id {n}" : "copilot --log-dir D", start);
+                if (i > 0) { f.Processes.Restarts[pid] = pid - 1; }
+            }
+            await using var source = f.Source();
+            await source.RefreshAsync();
+            string Short(string? id) => id is null ? "-" : id == A ? "A" : "B";
+            var name = string.Join(" -> ", chain.Select(k => $"({Short(k.Named)},{Short(k.Lock)})"));
+            foreach (var id in chain.Select(k => k.Lock ?? k.Named!).Distinct())
+            {
+                if (source.ProcessOf(id) is null && source.Held is null) { failures.Add($"{name}: {Short(id)} unheld"); }
+            }
+        }
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
     [Fact]
@@ -1144,6 +1354,50 @@ public class DiscoveryTests
         Assert.Equal(new Dictionary<int, int> { [42120] = 7100 }, observation.CopilotRelaunchOf);
     }
 
+    // #919: an in-place /restart of a copilot started with no --session-id: the old copilot.exe stays, waiting on its one child, which
+    // keeps the --log-dir. Read as a restart: the edge joins the two for discovery and counting, but unlike an id relaunch (#7432) it
+    // never vouches for a lock holder, since a shared dir is not proof. Another dir, two such children, an unknown start, an older
+    // child, a wrapper with a --session-id (ids decide: different ones under one dir are two sessions), or a --log-dir seen only
+    // after `--` or inside a prompt is no restart.
+    [Fact]
+    public void A_copilot_restarted_in_place_into_a_child_with_its_log_dir_is_read_as_one()
+    {
+        var t = DateTimeOffset.Parse("2026-11-02T21:08:10Z", System.Globalization.CultureInfo.InvariantCulture);
+        const string Cli = @"C:\Users\u\AppData\Local\GitHubCopilotCLI\copilot.exe";
+        const string Dir = @"C:\Users\u\AppData\Local\agency\logs\session_20261102_130810_19304";
+        const string X = "fda163a6-d439-416d-b081-2789c3aba15b", Y = "9838438a-039c-46c8-8fbf-98da076e4d51";
+        var listing = new SystemProcessInspector.ListedProcess[]
+        {
+            new("copilot", 2076, t, $"{Cli} --log-dir {Dir}", Parent: 19304),
+            new("copilot", 31164, t.AddDays(3), $"{Cli} --log-dir={Dir}\\ --yolo", Parent: 2076),
+            new("copilot", 200, t, $"{Cli} --log-dir {Dir}", Parent: 1), // another dir below it
+            new("copilot", 201, t.AddMinutes(1), $"{Cli} --log-dir {Dir}_2", Parent: 200),
+            new("copilot", 300, t, $"{Cli} --log-dir {Dir}", Parent: 1), // two such children
+            new("copilot", 301, t.AddMinutes(1), $"{Cli} --log-dir {Dir}", Parent: 300),
+            new("copilot", 302, t.AddMinutes(1), $"{Cli} --log-dir {Dir}", Parent: 300),
+            new("copilot", 400, null, $"{Cli} --log-dir {Dir}", Parent: 1), // no start time to tell
+            new("copilot", 401, t, $"{Cli} --log-dir {Dir}", Parent: 400),
+            new("copilot", 500, t.AddMinutes(5), $"{Cli} --log-dir {Dir}", Parent: 1), // a child older than it
+            new("copilot", 501, t, $"{Cli} --log-dir {Dir}", Parent: 500),
+            new("copilot", 600, t, $"{Cli} --session-id {X} --log-dir {Dir}", Parent: 1), // ids differ, the dir is the same
+            new("copilot", 601, t.AddMinutes(1), $"{Cli} --session-id {Y} --log-dir {Dir}", Parent: 600),
+            new("copilot", 700, t, $"{Cli} --session-id {X} --log-dir {Dir}", Parent: 1), // an id above, none below
+            new("copilot", 701, t.AddMinutes(1), $"{Cli} --log-dir {Dir}", Parent: 700),
+            new("copilot", 800, t, $"{Cli} --log-dir {Dir}", Parent: 1), // the dir only after `--`
+            new("copilot", 801, t.AddMinutes(1), $"{Cli} -- --log-dir={Dir}", Parent: 800),
+            new("copilot", 900, t, $"{Cli} --log-dir {Dir}", Parent: 1), // the dir only inside a prompt
+            new("copilot", 901, t.AddMinutes(1), $"{Cli} -p \"--log-dir={Dir}\"", Parent: 900),
+            new("copilot", 1000, t, $"{Cli} --log-dir {Dir}_3", Parent: 1), // the real dir comes first; the prompt's is ignored
+            new("copilot", 1001, t.AddMinutes(1), $"{Cli} --log-dir {Dir}_3 -i \"--log-dir={Dir}\"", Parent: 1000),
+        };
+
+        var (observation, _) = SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false);
+
+        Assert.Equal(listing.Select(p => p.Id), observation.Processes.Select(p => p.Id));
+        Assert.Equal(new Dictionary<int, int> { [31164] = 2076, [1001] = 1000 }, observation.CopilotRestartOf);
+        Assert.Empty(observation.CopilotRelaunchOf);
+    }
+
     [Fact]
     public void A_copilot_that_is_not_its_childs_launcher_stays_counted()
     {
@@ -1172,6 +1426,10 @@ public class DiscoveryTests
         var (observation, _) = SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false);
 
         Assert.Equal([100, 200, 201, 300, 301, 400, 401, 500, 501, 510, 511, 600, 601], observation.Processes.Select(p => p.Id));
+        // #919: a CLI with no --session-id waiting on one younger child under the same --log-dir is the /restart shape, so 500/501
+        // and 600/601 are each read as one restarted session; both stay counted.
+        Assert.Equal(new Dictionary<int, int> { [501] = 500, [601] = 600 }, observation.CopilotRestartOf);
+        Assert.Empty(observation.CopilotRelaunchOf);
 
         var codex = new SystemProcessInspector.ListedProcess[]
         {

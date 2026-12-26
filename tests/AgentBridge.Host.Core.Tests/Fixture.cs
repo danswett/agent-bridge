@@ -230,6 +230,8 @@ internal sealed class FakeProcesses : IProcessInspector
 
     // A Copilot CLI that relaunched itself (child pid -> the wrapper above it, both naming one --session-id), as Classify reads it.
     public Dictionary<int, int> Relaunches { get; } = [];
+    // #919: the same tied only by one --log-dir (a /restart without --session-id).
+    public Dictionary<int, int> Restarts { get; } = [];
 
     // image: the process's image name without its extension, which the host lists only when it is one of the
     // agent's (the real inspector's own test): a process of any other image runs but is not listed.
@@ -338,6 +340,7 @@ internal sealed class FakeProcesses : IProcessInspector
             Unidentified = unidentified,
             Launchers = launchers,
             CopilotRelaunchOf = new Dictionary<int, int>(Relaunches),
+            CopilotRestartOf = new Dictionary<int, int>(Restarts),
         };
     }
 

@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Core.Processes;
@@ -188,31 +188,72 @@ internal static class CopilotDiscovery
 
         var live = new Dictionary<string, DiscoveredSession>(StringComparer.OrdinalIgnoreCase);
         var settled = new HashSet<int>();
-        var wrappers = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value)).Select(r => r.Value).ToHashSet();
+        var childOf = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value))
+            .GroupBy(r => r.Value).ToDictionary(g => g.Key, g => g.First().Key);
+        var wrappers = childOf.Keys.ToHashSet();
+        var wrapperChild = new Dictionary<int, string?>();
+        string? NamedOf(AgentProcess p) => CommandLine.CopilotSessionId(p.CommandLine)
+            ?? (keeperNamed?.GetValueOrDefault(p.Id) is { } kept && Guid.TryParseExact(kept, "D", out var g) ? g.ToString("D") : null);
+        // #919: the one rule for where a named process lives: its lock in the named folder (a synthetic candidate when it holds none
+        // there and the folder is present), then ResolveResume. Both the loop and EffectiveId use it, so they cannot disagree.
+        Candidate? Resolve(AgentProcess p, string named, out Folder folder)
+        {
+            folder = Folder.Present;
+            var own = candidates.FirstOrDefault(c => c.Pid == p.Id && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
+            if (own is null)
+            {
+                var dir = Path.Combine(root, named);
+                folder = ProbeFolder(dir);
+                if (folder != Folder.Present) { return null; }
+                own = Candidate.Of(dir, p.Id, DateTime.MinValue);
+            }
+            return ResolveResume(own, candidates, p.StartedAt?.UtcDateTime);
+        }
+        // The session discovery shows for a relaunch child. An unnamed /restart wrapper with no lock of its own is waiting on its child,
+        // so it resolves to what its child does, link by link down a chain (#919).
+        string? EffectiveId(int pid, int depth = 0)
+        {
+            var p = byPid[pid];
+            var named = NamedOf(p);
+            if (named is null)
+            {
+                return candidates.Where(c => c.Pid == pid).OrderByDescending(c => c.TranscriptWrite).FirstOrDefault()?.Id
+                    ?? (depth < byPid.Count && childOf.TryGetValue(pid, out var child) ? EffectiveId(child, depth + 1) : null);
+            }
+            return Resolve(p, named, out _)?.Id ?? named;
+        }
         foreach (var process in processes)
         {
-            var named = CommandLine.CopilotSessionId(process.CommandLine)
-                ?? (keeperNamed?.GetValueOrDefault(process.Id) is { } kept && Guid.TryParseExact(kept, "D", out var g) ? g.ToString("D") : null);
+            var named = NamedOf(process);
+            // #919: a /restart wrapper started without --session-id names none. It is passed over like a named one, unless it holds a
+            // lock in a folder its child neither holds nor names.
+            if (named is null && wrappers.Contains(process.Id))
+            {
+                // Only the session the child resolves to counts: a lock the child left behind in a folder it has since moved off is history,
+                // and settling on it hid the wrapper still live in that folder.
+                var childId = EffectiveId(childOf[process.Id]);
+                wrapperChild[process.Id] = childId;
+                if (candidates.Where(c => c.Pid == process.Id).All(c => string.Equals(c.Id, childId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    settled.Add(process.Id);
+                    partOf?.Add(process.Id);
+                }
+                continue;
+            }
             if (named is null) { continue; }
-            if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase)))
+            // #919 invariant: every session id a live process anywhere in a relaunch chain resolves to stays shown or held. So a wrapper is
+            // elided only when it resolves to the same session as its child; the caller's accounting then follows the chain link by link.
+            if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase))
+                && string.Equals(EffectiveId(process.Id), EffectiveId(childOf[process.Id]), StringComparison.OrdinalIgnoreCase))
             {
                 settled.Add(process.Id);
                 partOf?.Add(process.Id);
                 continue;
             }
-            var dir = Path.Combine(root, named);
-            var winner = candidates.FirstOrDefault(c => c.Pid == process.Id && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
-            if (winner is null)
-            {
-                switch (ProbeFolder(dir))
-                {
-                    case Folder.Present: winner = Candidate.Of(dir, process.Id, DateTime.MinValue); break;
-                    case Folder.Link: holds?.Add("a copilot session folder is a link"); break;
-                    case Folder.Unreadable: holds?.Add("a copilot session folder could not be read"); break;
-                }
-            }
+            var winner = Resolve(process, named, out var folder);
+            if (folder == Folder.Link) { holds?.Add("a copilot session folder is a link"); }
+            if (folder == Folder.Unreadable) { holds?.Add("a copilot session folder could not be read"); }
             if (winner is null) { continue; }
-            winner = ResolveResume(winner, candidates, process.StartedAt?.UtcDateTime);
             live[winner.Id] = winner.ToSession(process.StartedAt);
             settled.Add(process.Id);
         }
@@ -220,7 +261,8 @@ internal static class CopilotDiscovery
         // One CLI owns one live session. A process that resumed a different session leaves
         // its old lock behind, so the same pid can hold locks in several folders; showing
         // all of them made phantom sessions. The most recently written transcript wins.
-        foreach (var group in candidates.Where(c => !settled.Contains(c.Pid)).GroupBy(c => c.Pid))
+        foreach (var group in candidates.Where(c => !settled.Contains(c.Pid)
+            && !(wrapperChild.TryGetValue(c.Pid, out var childId) && string.Equals(c.Id, childId, StringComparison.OrdinalIgnoreCase))).GroupBy(c => c.Pid))
         {
             var winner = group.OrderByDescending(c => c.TranscriptWrite).First();
             live.TryAdd(winner.Id, winner.ToSession(byPid[winner.Pid].StartedAt));
