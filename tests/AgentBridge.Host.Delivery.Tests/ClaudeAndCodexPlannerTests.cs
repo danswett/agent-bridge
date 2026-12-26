@@ -95,9 +95,13 @@ public partial class ClaudeAndCodexPlannerTests
         Assert.Null(Answers.Check(alone.Question, CopilotPlannerTests.Answer(own)));
         Assert.True(ClaudeOther.Asked(alone.Form, CopilotPlannerTests.Answer(own)));
         Assert.Equal([("Which database?", "MySQL")], ClaudeOther.Expected(alone.Form, CopilotPlannerTests.Answer(own))!.Fields);
-        // A list of several choices, and a question among several, are not offered it, and its words are refused before any key.
-        Assert.All(Ask(input).Question.Fields, f => Assert.Null(f.AllowOther));
+        // A list of several choices asked by itself offers it too (#42), as words beside its ticks.
+        Assert.True(Assert.Single(Ask(input).Question.Fields).AllowOther);
+        var listed = CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which features?"] = new object[] { "Auth", new { other = "Search" } } });
+        Assert.Null(Answers.Check(Ask(input).Question, listed));
+        Assert.True(ClaudeOther.Asked(Ask(input).Form, listed));
         Assert.Contains("expected a list", Answers.Check(Ask(input).Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which features?"] = new { other = "Search" } })));
+        // A question among several is not offered it, and its words are refused before any key.
         var two = Ask(Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite"]), ("Which size?", false, ["Small", "Large"])));
         Assert.All(two.Question.Fields, f => Assert.Null(f.AllowOther));
         Assert.Contains("no other answer", Answers.Check(two.Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" })));
@@ -365,6 +369,11 @@ public class AttemptLedgerTests
         Assert.Contains(logged, l => l.Contains(aside!, StringComparison.Ordinal));
         Assert.True(ledger.IsClaimed(Waiting("early", -1)));
         Assert.False(ledger.IsClaimed(Waiting("late", 1)));
+        // A time the host only guessed (a line with none) may be later than the ask was: it counts as by the floor.
+        var guessed = Waiting("guessed", 1);
+        guessed = guessed with { Question = guessed.Question! with { AskedAtGuessed = true } };
+        Assert.True(ledger.IsClaimed(guessed));
+        Assert.Null(AttemptLedger.Asked(guessed.Question!));
         Assert.Contains("already typed", ledger.Claim(AttemptLedger.Key("claude", "s1", "early"), Guid.NewGuid(), Asked("early", -1)));
         Assert.Null(ledger.Claim(AttemptLedger.Key("claude", "s1", "late"), Guid.NewGuid(), Asked("late", 1)));
 

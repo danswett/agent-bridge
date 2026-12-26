@@ -101,7 +101,8 @@ public class ReleaseOneAtATimeTests
         var turn = steps.FindIndex(s => Name(s) == "A release that waited its turn isn't one already out");
         Assert.Equal(guard + 1, turn);
         Assert.Equal(turn + 1, steps.FindIndex(s => s.Children.ContainsKey("uses")));
-        Assert.Equal("github.event_name == 'workflow_dispatch'", steps[turn]["if"].ToString());
+        // A Ring (release none, not critical) publishes nothing, so a ring of a just-released head isn't "already out".
+        Assert.Equal("github.event_name == 'workflow_dispatch' && (inputs.critical-release || inputs.release != 'none')", steps[turn]["if"].ToString());
         Assert.False(steps[turn].Children.ContainsKey("continue-on-error"));
         // It reads, and never writes: plan's token stays read-only, so nothing here can cancel another run.
         Assert.DoesNotContain("-X", steps[turn]["run"].ToString(), StringComparison.Ordinal);

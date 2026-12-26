@@ -22,6 +22,7 @@ public sealed partial class SessionsPage : UserControl
     public SessionsPage()
     {
         InitializeComponent();
+        bindings = new(() => Bindings.Update(), () => Bindings.StopTracking());
         ListColumn.Width = new GridLength(DesignLayout.List);
         Motion.Banner(FleetNote);
         ListPane.SizeChanged += OnListPaneSized;
@@ -109,7 +110,7 @@ public sealed partial class SessionsPage : UserControl
             value.NeedsYou.CollectionChanged += OnLaneChanged;
             WatchSignIns(value);
             BuildMachineTabs();
-            Bindings.Update();
+            bindings.Update();
             Measure();
         }
     }
@@ -118,7 +119,7 @@ public sealed partial class SessionsPage : UserControl
     public LaunchViewModel? Launch
     {
         get => launch;
-        set { launch = value; Bindings.Update(); }
+        set { launch = value; bindings.Update(); }
     }
     LaunchViewModel? launch;
 
@@ -342,6 +343,7 @@ public sealed partial class SessionsPage : UserControl
     {
         if (args.ItemContainer?.ContentTemplateRoot is not SessionRow row) { return; }
         row.ListVisible = !args.InRecycleQueue && Layout is { ShowList: true, OnScreen: true } && IsCurrentRow(row);
+        row.Hidden = Layout is { OnScreen: false };
         // A row put aside or given to another session shows that one as it is.
         Motion.Settle(args.ItemContainer);
         if (SelectionBar(args.ItemContainer) is { } bar) { Motion.Settle(bar); }
@@ -789,11 +791,24 @@ public sealed partial class SessionsPage : UserControl
         Session.Reactivated();
     }
 
+    readonly ShownBindings bindings;
+
+    // Off screen (another page, or the window minimised or in the tray) the page and its rows stop
+    // listening to the sessions (#7700); back on screen each row draws its session as it is now,
+    // settled, with none of the motion of the changes it missed.
+    void ShowOnScreen(bool shown)
+    {
+        if (bindings.Shown == shown) { return; }
+        bindings.Shown = shown;
+        foreach (var row in RowsUnder(List)) { row.Hidden = !shown; }
+    }
+
     // The list back on screen (the Sessions page chosen again, the window shown from the tray, the
     // list popped back) puts the lane under a pointer aimed at what was there.
     void OnLaneShown(object? sender, PropertyChangedEventArgs e)
     {
         if (Layout is null || e.PropertyName is not (nameof(PaneLayoutViewModel.ShowList) or nameof(PaneLayoutViewModel.OnScreen) or "" or null)) { return; }
+        ShowOnScreen(Layout.OnScreen);
         SyncQueueRows();
         if (laneGuard.Shown(Layout.ShowList && Layout.OnScreen, DateTimeOffset.UtcNow)) { GuardLane(); }
     }

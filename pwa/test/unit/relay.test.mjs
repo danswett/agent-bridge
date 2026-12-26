@@ -15,7 +15,7 @@ const mac = async (secret, ...parts) => {
 
 // A relay's end of the socket: early, it sends the challenge as the socket opens when asked to.
 // Every message either way is noted, in order, to count round trips after the opening.
-function fakeRelay({ early, feedback = 0, capabilities } = {}) {
+function fakeRelay({ early, feedback = 0, capabilities, seats } = {}) {
   const flights = [];
   const relay = { flights, url: null, proofOk: null, feedbackRequest: null, socket: null, frames: [], registryGets: [] };
   class FakeSocket {
@@ -62,6 +62,9 @@ function fakeRelay({ early, feedback = 0, capabilities } = {}) {
       } else if (m.t === 'feedback-put') {
         relay.feedbackRequest = m;
         this.#reply({ t: 'feedback-result', id: m.id, url: 'https://blob.example/once', expires: '2026-11-07T01:00:00Z' });
+      } else if (m.t === 'seat-read') {
+        (relay.seatReads ??= []).push(m);
+        this.#reply({ t: 'seat-result', id: m.id, ...seats.shift() });
       } else if (m.t === 'registry-get') {
         relay.registryGets.push(m.id);
       }
@@ -165,5 +168,20 @@ test('a connected relay that keeps no role seats reads as none, so seats held be
   const r = await new Relay({ base: 'https://relay.example', key, deviceId: await deviceIdOf(key.public), name: 'Phone' }).connect('token');
 
   assert.deepEqual(await r.seatRead(), []);
+  r.close?.();
+});
+
+test('a relay that keeps role seats is asked for them, and its refusal carries its reason', async (t) => {
+  const seat = { role: 'r1', holder: 'Phone' };
+  const { relay, FakeSocket } = fakeRelay({ early: true, capabilities: ['roleSeatsV1'], seats: [{ seats: [seat] }, { error: 'too-many' }] });
+  const real = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  t.after(() => { globalThis.WebSocket = real; });
+  const key = await P256KeyPair.generate();
+  const r = await new Relay({ base: 'https://relay.example', key, deviceId: await deviceIdOf(key.public), name: 'Phone' }).connect('token');
+
+  assert.deepEqual(await r.seatRead(), [seat]);
+  await assert.rejects(r.seatRead(), (e) => e.relayReason === 'too-many' && /seat request/.test(e.message));
+  assert.deepEqual(relay.seatReads.map((m) => m.t), ['seat-read', 'seat-read']);
   r.close?.();
 });

@@ -102,7 +102,7 @@ public sealed class AgentPipeLaunch
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
     {
         try { LocalApi.AuditRefusal(AgentProtocol.Principal(device, "unmatched"), [], LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-        catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
+        catch (InvalidOperationException) { Write(Log, $"fleet launch {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
         return reason;
     }
     async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
@@ -128,7 +128,7 @@ public sealed class AgentPipeLaunch
             if (e is not FleetLaunchDenied && reason == "policy") { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             // Owner (Dec 14): nothing launches either way, so an unwritten refusal row is logged and the refusal keeps its own reason.
-            catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused {reason}; its refusal audit row was not written"); }
+            catch (InvalidOperationException) { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused {reason}; its refusal audit row was not written"); }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
@@ -222,7 +222,19 @@ public sealed class AgentPipeLaunch
         try { held = store.Enqueue(key, binding, request); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { throw Refusal("the launch request record could not be written; nothing was launched"); }
-        if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!, LaunchId(principal, request.Request)); }
+        if (held.Status == EnqueueStatus.Existing)
+        {
+            // #9431: one a restart left failed "restarted" is matched to its audited start (same launcher id and binding) and settled.
+            // #9821: the start it proved is told even when settling its record cannot be written.
+            if (held.Record is { State: LaunchRequestState.Failed, Code: "restarted" }
+                && await sessions.RecoverAgentLaunchAsync(request with { Request = LaunchId(principal, request.Request).ToString("D") },
+                    principal, audit, fleet?.Input.Grant.ToString()) is { Outcome: LaunchOutcome.Started, Session: { } recovered })
+            {
+                Save(() => store.Recovered(key, recovered));
+                return new(LaunchOutcome.Started) { Session = recovered };
+            }
+            return Told(store.Get(key) ?? held.Record!, LaunchId(principal, request.Request));
+        }
         if (held.Status != EnqueueStatus.Added)
         {
             throw Refusal(held.Status switch
