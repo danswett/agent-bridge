@@ -1040,6 +1040,36 @@ static partial class SelfTest
         var awayCard = away is null ? null : Card(away.Name);
         check(awayCard is not null && ById<TextBlock>(awayCard, "MachineStatus")?.Text == "Offline" && ById<FrameworkElement>(awayCard, "MachineHealth") is { } health && AutomationProperties.GetName(health) == away!.HealthText && away.HealthText.Contains("ago", StringComparison.Ordinal),
             $"draws an offline machine's card with when it was last seen ({away?.HealthText})");
+        await CheckFleetRefresh(window, main, check);
+    }
+
+    // A roster refresh (§6.6.1 rule 14, #7651) keeps the page where the person left it: the same cards in place, each its height,
+    // the scroll offset and the focused button.
+    static async Task CheckFleetRefresh(MainWindow window, MainViewModel main, Action<bool, string> check)
+    {
+        var scroll = ById<ScrollViewer>(window.RootElement, "MachinesPane");
+        List<Grid> Rows() => Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && Visible(g)).ToList();
+        var target = Rows().LastOrDefault() is { } last ? Find<Button>(last).LastOrDefault(b => b.Visibility == Visibility.Visible && b.ActualHeight > 0 && b.IsEnabled) : null;
+        if (scroll is null || target is null) { check(false, "keeps the Fleet page's scroll offset, focus and card heights across a roster refresh (no page or button)"); return; }
+        target.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+        target.Focus(FocusState.Keyboard);
+        // StartBringIntoView scrolls asynchronously: capture the offset only once two polls agree (#9523).
+        double settled = double.NaN;
+        await Until(() => { window.RootElement.UpdateLayout(); var o = scroll.VerticalOffset; var same = o == settled; settled = o; return same && ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(target.XamlRoot), target); }, TimeSpan.FromSeconds(5));
+        var offset = scroll.VerticalOffset;
+        var cards = Rows();
+        var heights = cards.Select(c => c.ActualHeight).ToList();
+        var source = main.FleetCards.ToList();
+        await main.ReadRosterAsync();
+        window.RootElement.UpdateLayout();
+        var after = Rows();
+        var why = offset <= 0 ? "no offset to keep"
+            : !main.FleetCards.SequenceEqual(source) ? "cards replaced"
+            : !after.SequenceEqual(cards) ? "card elements redrawn"
+            : after.Select(c => c.ActualHeight).Zip(heights).FirstOrDefault(h => h.First != h.Second) is { First: > 0 } h ? $"height {h.Second} -> {h.First}"
+            : scroll.VerticalOffset != offset ? $"offset {offset} -> {scroll.VerticalOffset}"
+            : !ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(target.XamlRoot), target) ? "focus" : null;
+        check(why is null, $"keeps the Fleet page's scroll offset, focus and card heights across a roster refresh{(why is null ? "" : $" ({why})")}");
     }
 
     // At the smallest window (360×600, ui.md §5.2), every control on every page, the Sessions page's
