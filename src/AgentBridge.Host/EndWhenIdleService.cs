@@ -56,40 +56,18 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     // #7705: what the last pass left to wake for: the nearest grace still running, or an end it just tried (read again after Poll).
     TimeSpan? due;
     bool tried;
-    TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public async Task RunAsync(CancellationToken ct)
     {
-        void Nudge(object? sender, SessionChange change) => Volatile.Read(ref changed).TrySetResult();
-        source.Changed += Nudge;
-        try
+        using var wake = new ChangeWake(source, time, Poll, Bound);
+        while (!ct.IsCancellationRequested)
         {
-            while (!ct.IsCancellationRequested)
-            {
-                var began = time.GetTimestamp();
-                var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                Volatile.Write(ref changed, signal);
-                (due, tried) = (null, false);
-                try { await PassAsync(); }
-                catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); tried = true; }
-                var wait = tried ? Poll : due is { } d && d < Bound ? d : Bound;
-                if (wait > Poll && !signal.Task.IsCompleted)
-                {
-                    using var cut = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    await Task.WhenAny(signal.Task, Task.Delay(wait, time, cut.Token));
-                    await cut.CancelAsync();
-                    if (ct.IsCancellationRequested) { return; }
-                }
-                // Poll stays the floor between passes: a burst of changes is read once per Poll, never sooner.
-                var rest = Poll - time.GetElapsedTime(began);
-                if (rest > TimeSpan.Zero)
-                {
-                    try { await Task.Delay(rest, time, ct); }
-                    catch (OperationCanceledException) { return; }
-                }
-            }
+            wake.Begin();
+            (due, tried) = (null, false);
+            try { await PassAsync(); }
+            catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); tried = true; }
+            if (!await wake.WaitAsync(tried ? TimeSpan.Zero : due, ct)) { return; }
         }
-        finally { source.Changed -= Nudge; }
     }
 
     internal async Task PassAsync()
