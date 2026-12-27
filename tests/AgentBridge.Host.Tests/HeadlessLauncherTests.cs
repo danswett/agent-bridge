@@ -59,6 +59,32 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.False(launching.IsCompleted);
     }
 
+    // #8288 row 11: a launch's attachments are held with its first prompt (an empty prompt too); an inbox side that takes none, or a claim
+    // the attachments fail, refuses the launch by name before a keeper is started.
+    [Fact]
+    public async Task A_launchs_attachments_are_held_with_its_first_prompt_or_it_is_refused_before_a_keeper_starts()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = Guid.NewGuid();
+        var start = Start(key) with { Request = Start(key).Request with { Prompt = null, Attachments = [new() { Id = "a1" }] } };
+
+        Assert.Equal((LaunchOutcome.Refused, "headless copilot can't take attachments yet"),
+            (await headless.LaunchAsync(start, CancellationToken.None)) is var off ? (off.Outcome, off.Reason) : default);
+        string? why = "one of the attachments is not on this machine";
+        var asked = new List<(Guid, string, string, string)>();
+        headless.HoldAttachedFirstPrompt = (request, prompt, peer, refs) => { asked.Add((request, prompt, peer, refs.Single().Id)); return why; };
+        Assert.Equal((LaunchOutcome.Refused, why), (await headless.LaunchAsync(start, CancellationToken.None)) is var bad ? (bad.Outcome, bad.Reason) : default);
+        Assert.Empty(spawned);
+
+        why = null;
+        var launching = headless.LaunchAsync(start, CancellationToken.None);
+        Assert.Single(spawned);
+        Assert.False(launching.IsCompleted);
+        Assert.Equal([(key, "", "phone", "a1"), (key, "", "phone", "a1")], asked);
+        Assert.Empty(held); // never held as a text-only prompt
+    }
+
     HeadlessLauncher Watch(HeadlessLauncher headless, bool bind = true)
     {
         if (!bind) { return headless; }
@@ -610,6 +636,111 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Empty(headless.SessionsOf([runtime]));
     }
 
+    // #10076 (owner P1): a session whose keeper an update, a crash or a reboot ended is reopened from the launch that named it, with that
+    [Fact]
+    public async Task A_session_whose_keeper_is_proven_gone_is_reopened_once_under_a_new_launch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var launcher = Open();
+        var (key, _, launching) = await Begin(launcher);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(launcher.Launch()!.CommitSession(key, Keeper.Identity, session));
+        launcher.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+
+        Assert.Equal((null, "live"), Open(alive: _ => true, gone: _ => false).Reopenable(session));
+        Assert.Equal((null, "keeper-unknown"), Open(gone: _ => false).Reopenable(session));
+        Assert.Equal((null, "not-headless"), Open(gone: _ => true).Reopenable(Guid.NewGuid().ToString("D")));
+        var headless = Open(gone: _ => true);
+        var (kept, why) = headless.Reopenable(session);
+        Assert.Null(why);
+        Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0), kept);
+
+        var reopened = Guid.NewGuid();
+        Assert.Equal("stale-source", headless.Reopen(reopened, kept! with { Key = Guid.NewGuid() }));
+        // #10078 review: the source's own request as the new key is refused, its spawn settings left as they were.
+        Assert.Equal("known-request", headless.Reopen(key, kept!));
+        Assert.Equal((kept, (string?)null), headless.Reopenable(session));
+        Assert.Null(headless.Reopen(reopened, kept!));
+        Assert.True(Store()!.Launch(reopened)!.Suspended);
+        Assert.True(Store()!.Launch(key)!.GivenUp);
+        Assert.Equal((reopened, InputOwner.Inbox), (Store()!.LaunchOf(session), Store()!.OwnerOf(session)));
+        Assert.Equal(kept with { Key = reopened }, Assert.Single(headless.Suspended()));
+        Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        // Its ended launch is no longer its source: a second resume is not adopted again.
+        Assert.Equal("resuming", headless.Reopen(Guid.NewGuid(), kept with { Key = reopened }));
+        Assert.Equal((null, "resuming"), headless.Reopenable(session));
+    }
+
+    // #10078 review (P1): a holder that appeared after the caller's check is read again in the adoption, last before it commits; it refuses
+    [Fact]
+    public async Task A_reopen_whose_session_is_held_at_the_adoption_leaves_its_ended_launch_reopenable()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var launcher = Open();
+        var (key, _, launching) = await Begin(launcher);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(launcher.Launch()!.CommitSession(key, Keeper.Identity, session));
+        launcher.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+        var headless = Open(gone: _ => true);
+        var (kept, _) = headless.Reopenable(session);
+
+        var reopened = Guid.NewGuid();
+        Assert.Equal("it is running again", headless.Reopen(reopened, kept!, () => "it is running again"));
+        Assert.Null(Store()!.Launch(reopened));
+        Assert.False(Store()!.Launch(key)!.GivenUp);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        Assert.False(File.Exists(Path.Combine(root, "launches", reopened.ToString("N") + ".json")));
+        Assert.Equal((kept, (string?)null), headless.Reopenable(session));
+        Assert.Null(headless.Reopen(reopened, kept!, () => null));
+        Assert.True(Store()!.Launch(reopened)!.Suspended);
+    }
+
+    // #10078 review (P1): a resume's holder (HeadlessStart.Holder), in the store's resume or at the keeper's spawn, starts no keeper and gives
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_resume_whose_session_is_held_stays_suspended_and_is_not_given_up(int heldAtRead)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        var spawns = spawned.Count;
+        var reads = 0;
+
+        var why = await headless.ResumeAsync(Start(key) with { Holder = () => ++reads >= heldAtRead ? "held by pid 7300" : null }, session, CancellationToken.None);
+        Assert.Equal("held by pid 7300", why);
+        Assert.Equal(heldAtRead, reads);
+        Assert.Equal(spawns, spawned.Count);
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+    }
+
+    // #10078 review (P1, r5059932119): a stale slot proof (HeadlessStart.StillFresh) at a resume's spawn starts no keeper and gives nothing up:
+    [Fact]
+    public async Task A_resume_whose_slot_proof_went_stale_stays_suspended_and_is_not_given_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        var spawns = spawned.Count;
+
+        var why = await headless.ResumeAsync(Start(key) with { StillFresh = () => "refused: the source's slot went stale" }, session, CancellationToken.None);
+        Assert.Equal("refused: the source's slot went stale", why);
+        Assert.Equal(spawns, spawned.Count);
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {
@@ -634,6 +765,29 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Store()!.LaunchOf(session));
     }
 
+    // #10078 review (P1, r5060660530): a second resume of a launch already starting leaves the first alone; it gives nothing up.
+    [Fact]
+    public async Task A_second_resume_of_a_starting_launch_gives_nothing_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Equal(IHeadlessLauncher.AlreadyStarting, await headless.ResumeAsync(Start(key), session, CancellationToken.None));
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Equal(key, Store()!.LaunchOf(session));
+    }
+
     // A resumed keeper that ends without loading its session (the CLI could not load it): the row is marked resume-failed, never loaded
     // again, its spawn settings dropped, and the host raises the session's error.
     [Fact]
@@ -655,6 +809,26 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Contains(lines, l => l.StartsWith(AgentBridge.Inbox.Keeper.KeeperServe.ResumeFailedCode, StringComparison.Ordinal));
         Assert.Empty(headless.Suspended());
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
+    // #10078 review (P1): a resume cancelled at its spawn (the lower Spawn turns the cancellation into false) is not given up: it throws,
+    [Fact]
+    public async Task A_resume_cancelled_at_its_spawn_stays_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<(string, string)>();
+        using var cts = new CancellationTokenSource();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { cts.Cancel(); throw new OperationCanceledException(cts.Token); }, alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, why) => failed.Add((s, why));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => headless.ResumeAsync(Start(key), session, cts.Token));
+        Assert.Empty(failed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
@@ -751,7 +925,10 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
         now = now.AddMinutes(10);
-        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+        var past = await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);
+        Assert.Equal(1, past.Busy);
+        // #9044: the session still in its turn is named, not only counted.
+        Assert.Equal([busy.Session], past.InTurn);
         // The idle keeper stays held for the retry: it starts no turn meanwhile.
         Assert.True(Store()!.Launch(idle.Key)!.Suspended);
         Assert.Null(headless.TurnWaiting);
@@ -837,6 +1014,8 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         var turn = Turn(busy.Session);
         var now = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} has work in flight its keeper has not reported finished; none was interrupted)", now.Message);
+        // #9044: carried in full beside the reason (inTurn on the error frame), so the app can say which session by its title and offer to pause it.
+        Assert.Equal([busy.Session], now.InTurn);
         Assert.False(Store()!.Launch(idle.Key)!.Suspended);
 
         Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
@@ -845,6 +1024,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Turn(late.Session);
         var began = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync(held));
         Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (1 headless session began a turn while the update waited; none was interrupted, and every session held was resumed)", began.Message);
+        Assert.Equal([late.Session], began.InTurn);
         Assert.Equal((false, false), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
         Assert.Empty(idle.Channel.Sent);
         Assert.Empty(busy.Channel.Sent);
