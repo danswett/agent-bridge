@@ -187,9 +187,14 @@ public sealed class OrderRoaming
 
     public void SignedOut() { End(); where = null; _ = Stop(); last = null; Timers(); }
 
+    // The last periodic pull's cycle, so a test can await it settling.
+    internal Task Ticked { get; private set; } = Task.CompletedTask;
+
     public void Tick()
     {
-        if (sync is { } s) { _ = Settle(s.Pull(), run); _ = Serve(run); }
+        // A pending edit's push pulls first, so the periodic pull waits for it: pulling now would
+        // publish the edit before its debounce.
+        if (sync is { } s) { Ticked = pushTimer is null ? Settle(s.Pull(), run) : Task.CompletedTask; _ = Serve(run); }
         else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
     }
 

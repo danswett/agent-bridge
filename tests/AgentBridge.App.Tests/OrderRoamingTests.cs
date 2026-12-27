@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using AgentBridge.App.Core;
 using AgentBridge.Roster;
@@ -13,19 +14,39 @@ public sealed class OrderRoamingTests
     static OrderEntry E(string id, int minute) => new("h1", Make.Session(id, updated: Make.T0.AddMinutes(minute)));
     static string K(string id) => SessionOrder.KeyOf("h1", id);
 
-    sealed class Records : IAccountRecords
+    // Fired whenever a record call finishes or the roaming reports, so tests await a signal rather than a clock.
+    sealed class Pulse
+    {
+        TaskCompletionSource t = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Current => Volatile.Read(ref t).Task;
+        public void Fire() => Interlocked.Exchange(ref t, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+    }
+
+    sealed class Records(Pulse pulse) : IAccountRecords
     {
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
-        public int Calls, OrderPuts, FailOrderPuts;
+        public int Calls, OrderPuts, FailOrderPuts, GetsStarted, GetsDone, OrderGets;
         public Func<RecordResult>? Answer;
         public TaskCompletionSource? Hold;
         public async Task<RecordResult> GetAsync(string kind, string id)
         {
-            Calls++;
-            if (Hold is { } hold) { await hold.Task; }
-            return Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null));
+            Interlocked.Increment(ref GetsStarted);
+            if (kind == "order") { Interlocked.Increment(ref OrderGets); }
+            try
+            {
+                Calls++;
+                if (Hold is { } hold) { pulse.Fire(); await hold.Task; }
+                return Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null));
+            }
+            finally { Interlocked.Increment(ref GetsDone); pulse.Fire(); }
         }
         public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
+        {
+            var r = Put(kind, id, expected, body);
+            pulse.Fire();
+            return r;
+        }
+        Task<RecordResult> Put(string kind, string id, long expected, byte[] body)
         {
             Calls++;
             if (Answer is not null) { return Task.FromResult(Answer()); }
@@ -47,13 +68,14 @@ public sealed class OrderRoamingTests
         public bool Quiet = true;
         public int Redraws, Asked;
 
-        public Device(TimeProvider time)
+        public Device(TimeProvider time, Pulse pulse)
         {
             var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
             var p = key.ExportParameters(false);
             Identity = new(Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16)), key);
             Order.Arrange(List);
-            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, kept: Kept);
+            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => { Redraws++; pulse.Fire(); }, kept: Kept);
+            Roaming.Changed += pulse.Fire;
         }
 
         public Task<AccountKeyringPull> Keyring(Records records) => new AccountKeyring(records, Identity, Account, Kept).PullAsync();
@@ -66,20 +88,28 @@ public sealed class OrderRoamingTests
         }
     }
 
-    // OrderSync yields once per cycle, so what it settles lands a moment later.
-    static async Task Until(Func<bool> done)
+    // OrderSync yields once per cycle, so what it settles lands a moment later: wait for the next pulse.
+    async Task Until(Func<bool> done, [CallerArgumentExpression(nameof(done))] string what = "")
     {
-        for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); }
-        Assert.True(done());
+        while (true)
+        {
+            var next = pulse.Current;
+            if (done()) { return; }
+            try { await next.WaitAsync(TimeSpan.FromSeconds(60)); }
+            catch (TimeoutException) { Assert.Fail($"timed out waiting for {what}"); }
+        }
     }
 
     readonly FakeTimeProvider time = new();
-    readonly Records records = new();
+    readonly Pulse pulse = new();
+    readonly Records records;
+
+    public OrderRoamingTests() => records = new(pulse);
 
     [Fact]
     public void Off_does_nothing()
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         a.Connect(records);
         a.Order.SetPinned(K("b"), true);
         time.Advance(TimeSpan.FromMinutes(1));
@@ -89,9 +119,9 @@ public sealed class OrderRoamingTests
     [Fact]
     public async Task A_device_no_holder_has_wrapped_to_waits_and_pushes_nothing()
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         Assert.Equal(AccountKeyringState.Ready, (await a.Keyring(records)).State);
-        var b = new Device(time);
+        var b = new Device(time, pulse);
         b.Roaming.SetEnabled(true);
         b.Connect(records);
         Assert.Equal(OrderRoamState.Waiting, b.Roaming.State);
@@ -104,7 +134,7 @@ public sealed class OrderRoamingTests
     [Fact]
     public async Task Own_edits_are_pushed_once_a_second_after_the_last()
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         a.Roaming.SetEnabled(true);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
@@ -116,14 +146,32 @@ public sealed class OrderRoamingTests
         Assert.Equal(puts, records.OrderPuts);
         time.Advance(TimeSpan.FromMilliseconds(1));
         await Until(() => records.OrderPuts == puts + 1);
-        await Task.Delay(50);
         Assert.Equal(puts + 1, records.OrderPuts);
+    }
+
+    [Fact]
+    public async Task The_periodic_pull_does_not_publish_an_edit_before_the_debounce()
+    {
+        var a = new Device(time, pulse);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        time.Advance(OrderRoaming.PullEvery - TimeSpan.FromMilliseconds(500));
+        a.Order.SetPinned(K("b"), true);
+        var (gets, puts) = (records.OrderGets, records.OrderPuts);
+        time.Advance(TimeSpan.FromMilliseconds(600)); // the 30s pull falls inside the edit's debounce
+        await a.Roaming.Ticked.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(puts, records.OrderPuts);
+        time.Advance(TimeSpan.FromMilliseconds(400)); // the debounce ends: the push runs
+        await Until(() => records.OrderPuts > puts && records.GetsStarted == records.GetsDone);
+        // Only the push read and wrote: a pull inside the debounce would have published the edit early.
+        Assert.Equal((1, puts + 1), (records.OrderGets - gets, records.OrderPuts));
     }
 
     [Fact]
     public async Task What_arrives_waits_while_the_list_is_held_and_is_drawn_at_release()
     {
-        Device a = new(time), b = new(time);
+        Device a = new(time, pulse), b = new(time, pulse);
         await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
         a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
         a.Connect(records); b.Connect(records);
@@ -147,7 +195,7 @@ public sealed class OrderRoamingTests
     [InlineData(true)]
     public async Task Turning_off_or_signing_out_forgets_the_key_and_stops_the_timers(bool signOut)
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         a.Roaming.SetEnabled(true);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
@@ -162,7 +210,7 @@ public sealed class OrderRoamingTests
     [Fact]
     public async Task A_push_whose_put_failed_is_retried_on_the_next_pull()
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         a.Roaming.SetEnabled(true);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
@@ -179,25 +227,26 @@ public sealed class OrderRoamingTests
     [Fact]
     public async Task A_running_holder_serves_a_device_that_joins_later()
     {
-        Device a = new(time), b = new(time);
+        Device a = new(time, pulse), b = new(time, pulse);
         a.Roaming.SetEnabled(true);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         b.Roaming.SetEnabled(true);
         b.Connect(records);
         Assert.Equal(OrderRoamState.Waiting, b.Roaming.State);
-        for (var i = 0; i < 4 && b.Roaming.State != OrderRoamState.Synced; i++)
-        {
-            time.Advance(OrderRoaming.PullEvery);
-            await Task.Delay(50);
-        }
+        // The first tick's Serve wraps the key to b (b's own pass that tick may run first and still wait);
+        // the next tick's pass finds the wrap and syncs.
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => records.Rows.ContainsKey($"{AccountKeyring.KeywrapKind}/{b.Identity.DeviceId}"));
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => b.Roaming.State == OrderRoamState.Synced);
         Assert.Equal((OrderRoamState.Synced, OrderRoamState.Synced), (a.Roaming.State, b.Roaming.State));
     }
 
     [Fact]
     public async Task Signing_out_after_the_link_dropped_still_forgets_the_key()
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         a.Roaming.SetEnabled(true);
         var relay = new object();
         void Saw(FleetState s) => a.Roaming.Saw(s, s == FleetState.Connected ? relay : null, s == FleetState.Connected ? Account : null, () => (records, a.Identity));
@@ -212,7 +261,7 @@ public sealed class OrderRoamingTests
     [Fact]
     public async Task What_arrived_before_a_reconnect_is_still_drawn_at_release()
     {
-        Device a = new(time), b = new(time);
+        Device a = new(time, pulse), b = new(time, pulse);
         await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
         a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
         a.Connect(records); b.Connect(records);
@@ -238,7 +287,7 @@ public sealed class OrderRoamingTests
     [Fact]
     public async Task What_was_staged_before_a_restart_is_drawn_at_the_first_release()
     {
-        Device a = new(time), b = new(time);
+        Device a = new(time, pulse), b = new(time, pulse);
         await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
         a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
         a.Connect(records); b.Connect(records);
@@ -262,21 +311,23 @@ public sealed class OrderRoamingTests
     [InlineData(true)]
     public async Task A_keyring_reply_that_lands_after_turning_off_keeps_no_key(bool signOut)
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         a.Roaming.SetEnabled(true);
         var hold = records.Hold = new();
         a.Connect(records);
         if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
         records.Hold = null;
+        var g = records.GetsDone;
         hold.SetResult();
-        await Task.Delay(100);
+        // The late reply is dropped by Guarded, so its finishing is the only event to await.
+        await Until(() => records.GetsDone > g && records.GetsStarted == records.GetsDone);
         Assert.Equal((false, 0), (a.HoldsKey, records.Rows.Count));
     }
 
     [Fact]
     public async Task An_order_reply_that_lands_after_signing_out_pushes_nothing()
     {
-        var a = new Device(time);
+        var a = new Device(time, pulse);
         a.Roaming.SetEnabled(true);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
@@ -287,8 +338,10 @@ public sealed class OrderRoamingTests
         await Until(() => records.Calls > calls);
         a.Roaming.SignedOut();
         records.Hold = null;
+        var g = records.GetsDone;
         hold.SetResult();
-        await Task.Delay(100);
+        // The late reply is dropped by Guarded, so its finishing is the only event to await.
+        await Until(() => records.GetsDone > g && records.GetsStarted == records.GetsDone);
         Assert.Equal(puts, records.OrderPuts);
     }
 
