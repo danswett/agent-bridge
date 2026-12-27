@@ -798,3 +798,61 @@ test('a stop after another tab recovered the key drops this tab\'s own stale hol
   assert.equal(await a.kept.get(), null, 'a recoverable key goes');
   assert.equal((await a.floors.get())?.hold, undefined);
 });
+// #9559 review (order-roam.js:178): a floor read that fails only after the pull settles the start as unavailable.
+test('a start whose last stop-mark read fails after its pull returns unavailable, not a rejection (#9559 review)', async () => {
+  const records = relayRecords(), a = await device(records), get = records.get, floors = a.floors;
+  assert.equal((await a.start()).state, 'ready');
+  let pulled = false;
+  records.get = async (...args) => { if (args[0] === 'keywrap' && args[1] === a.deviceId) { pulled = true; } return get(...args); };
+  a.floors = { ...floors, get: async () => { if (pulled) { throw new Error('idb'); } return floors.get(); } };
+  const r = await startOrderRoam({ records, account: ACCOUNT, identity: a.identity, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } });
+  assert.equal(r.state, 'unavailable');
+  assert.equal(r.sync, null);
+});
+
+// #9560 review (order-roam.js:262): another tab's stop that lands after the start's last mark check, before it
+// releases its hold, still has the overtaken create forget its recoverable key.
+test('another tab\'s stop between a committed create\'s mark check and its release still forgets the key (#9560 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx-release');
+  const records = relayRecords(), a = await device(records), get = records.get, floors = a.floors, checked = gate();
+  let armed = false, paused = false;
+  records.get = async (...args) => {
+    if (!paused && args[0] === 'keywrap' && args[1] === a.deviceId && records.rows.has(`keywrap/${a.deviceId}`)) { armed = true; }
+    return get(...args);
+  };
+  a.floors = { ...floors, get: async () => { const v = await floors.get(); if (armed && !paused) { paused = true; checked.reached(); await checked.held; } return v; } };
+  const starting = startOrderRoam({ records, account: ACCOUNT, identity: a.identity, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } });
+  await checked.arrived;
+  const stopped = await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors }).then(() => 'forgot', (e) => e.code);
+  checked.open();
+  assert.notEqual((await starting).state, 'ready');
+  assert.equal(stopped, 'kept', 'the stop found the create\'s hold');
+  assert.equal(await a.kept.get(), null, 'the overtaken create forgets the key its own wrap recovers');
+  assert.equal((await floors.get())?.hold, undefined, 'and leaves no hold');
+});
+
+// #9560 review (order-roam.js:275): once an overtaken create forgets its key, this window drops its own hold too.
+test('an overtaken create whose cleanup forgot the key leaves no stale hold in this window (#9560 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx-stale-hold');
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put, get = records.get, floors = a.floors;
+  let wrapped = false, probing = false;
+  records.put = async (...args) => {
+    if (args[0] === 'manifest') { published.reached(); await published.held; }
+    const r = await put(...args);
+    if (args[0] === 'keywrap' && args[1] === a.deviceId) { wrapped = true; }
+    return r;
+  };
+  records.get = async (...args) => {
+    if (wrapped && args[0] === 'keywrap' && args[1] === a.deviceId && probing !== null) { probing = true; return { error: 'transport', version: 0, body: null }; }
+    return get(...args);
+  };
+  a.floors = { ...floors, get: async () => { if (probing) { probing = null; } return floors.get(); } };
+  const starting = startOrderRoam({ records, account: ACCOUNT, identity: a.identity, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } });
+  await published.arrived;
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors }).catch(() => {});
+  published.open();
+  assert.notEqual((await starting).state, 'ready');
+  assert.equal(await a.kept.get(), null, 'the cleanup forgot the key this device\'s wrap recovers');
+  await stopOrderRoam(a);
+  assert.equal((await floors.get())?.hold, undefined, 'a later stop here keeps no hold for a key already gone');
+});
