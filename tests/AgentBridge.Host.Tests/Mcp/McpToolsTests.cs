@@ -275,6 +275,10 @@ public sealed class McpToolsTests
         Assert.Equal(("fleet.end", machine, force ? true : null), (op, (string?)data!["target"], (bool?)data["force"]));
         Assert.Equal(("refused", "working", machine), ((string?)answer["outcome"], (string?)answer["reason"], (string?)answer["machine"]));
         Assert.Equal(machine is null ? null : TimeSpan.FromSeconds(45), host.Timeouts[0]);
+        Assert.Null(answer["next"]);
+        // #9129: a refusal with a known cause says what to check next.
+        host.Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"), ["generation"] = 0, ["outcome"] = "refused", ["reason"] = "scope" };
+        Assert.Equal(FleetEndCommands.Hint("scope"), (string?)(await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", null, default, machine, force))["next"]);
         // A remote end that timed out is unconfirmed at the host: the tool says unknown, to resend the same request.
         host.Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"), ["generation"] = 0, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
         Assert.Equal("unknown", (string?)(await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", default, machine, force))["outcome"]);
@@ -447,5 +451,27 @@ public sealed class McpToolsTests
         Assert.Equal("22222222-2222-4222-8222-222222222222", (string?)u["request"]);
         var denied = new FakeHost { Answer = (op, d) => throw new McpToolException("not allowed", McpFailure.Refused) };
         Assert.Equal("refused", (string?)(await McpTools.EndAsync(denied, Session1, null))["outcome"]);
+    }
+
+    sealed class ConnHost(params string[] caps) : IMcpConnection
+    {
+        public string? Principal => "p";
+        public bool IsOpen => true;
+        public bool Has(string capability) => caps.Contains(capability);
+        public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
+            Task.FromResult(JsonSerializer.SerializeToElement(new JsonObject { ["outcome"] = "refused", ["reason"] = "policy" }));
+    }
+
+    // #10155/#10240: only a caller below read+reply+launch is told how to adopt at it; one that has it is refused for another reason.
+    [Fact]
+    public async Task End_refused_for_policy_points_a_lower_scope_caller_at_the_read_reply_launch_adoption()
+    {
+        var low = await McpTools.EndAsync(new ConnHost("sessions.read", "sessions.reply"), Session1, null);
+        Assert.Equal("policy", (string?)low["reason"]);
+        Assert.Contains("agents adopt", (string?)low["next"]);
+        Assert.Contains("--scope read+reply+launch", (string?)low["next"]);
+        Assert.Null((await McpTools.EndAsync(new ConnHost("sessions.launch"), Session1, null))["next"]);
+        var plain = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "refused", ["reason"] = "policy" } };
+        Assert.Null((await McpTools.EndAsync(plain, Session1, null))["next"]);
     }
 }

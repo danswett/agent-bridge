@@ -78,6 +78,7 @@ public sealed class SystemProcesses : IProcesses
     {
         var start = new ProcessStartInfo(path) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(path)! };
         foreach (var a in arguments) { start.ArgumentList.Add(a); }
+        AgentBridge.Local.HostEnvironment.Scrub(start.Environment);
         var p = Process.Start(start) ?? throw new InvalidOperationException($"{path} did not start");
         started[p.Id] = p;
         return p.Id;
@@ -229,7 +230,9 @@ public sealed partial class HostManager
         PackageKeepers = () => [.. NativeHostProcesses.Keepers(layout.AppFolder, NativeHostProcesses.Running()).Select(p => p.Pid)];
     }
 
-    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
+    // A host replaying a large journal answers late: 30 s on one VM (#8992), where 20 s called a slow start a failed one.
+    // As long as AutoUpdater.HostStartWait, which bounds the update tick's own start of the host.
+    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(60);
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
     public TimeSpan RecoveryReportTimeout { get; init; } = TimeSpan.FromMinutes(10);
@@ -276,6 +279,63 @@ public sealed partial class HostManager
             if (owner.TaskEnabled) { owner.SetStartAtSignIn(true); routed++; }
         }
         return routed;
+    }
+
+    // #8416: Setup over an existing install replaces the whole root, root alias included, so a logon task D3c routed
+    // through it names a missing file. After install, every profile's enabled task that names this install is registered
+    // again through LauncherExe (the alias if it exists, current if not). A disabled task and another copy's stay as they are.
+    public int RegisterSignInForThisInstall()
+    {
+        var registered = 0;
+        foreach (var owner in ProfileManagers())
+        {
+            try
+            {
+                if (owner.TaskEnabled && owner.TaskNamesThisInstall() == true) { owner.SetStartAtSignIn(true); registered++; }
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                Log($"install: the {owner.layout.Profile} logon task was not registered again: {e.Message}");
+            }
+        }
+        return registered;
+    }
+
+    // #8416: before uninstall, every profile's logon task that names this install is deleted, another copy's is left.
+    // This profile's own task goes even when it cannot be read, as it always did.
+    public int RemoveSignInForThisInstall()
+    {
+        var removed = 0;
+        foreach (var owner in ProfileManagers())
+        {
+            try
+            {
+                if (!owner.StartsAtSignIn) { continue; }
+                if (owner.TaskNamesThisInstall() ?? ReferenceEquals(owner, this)) { owner.SetStartAtSignIn(false); removed++; }
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                Log($"uninstall: the {owner.layout.Profile} logon task stays: {e.Message}");
+            }
+        }
+        return removed;
+    }
+
+    // Whether this profile's registered logon task runs a program under this install's root; null when it cannot be read.
+    bool? TaskNamesThisInstall()
+    {
+        string command, root;
+        try
+        {
+            if (tasks.Xml(TaskName) is not { } xml) { return null; }
+            var ns = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/windows/2004/02/mit/task");
+            if (System.Xml.Linq.XDocument.Parse(xml).Root?.Descendants(ns + "Command").FirstOrDefault()?.Value is not { } value) { return null; }
+            command = Path.GetFullPath(value.Trim().Trim('"'));
+            root = Path.GetFullPath(SlotEntry.RootForPayload(layout.AppFolder) ?? layout.AppFolder);
+        }
+        // Task Scheduler's own read can fail too (a COM or Win32 error): that is unreadable, not fatal.
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return null; }
+        return command.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     // This profile's manager, then one for each other profile on the machine.
@@ -1257,7 +1317,7 @@ public sealed partial class HostManager
                     timeout: replacement ? HostStopRequest.ReplacementCall + (turnWait ?? TimeSpan.Zero) : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
-            catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
+            catch (HostErrorException e) { throw new HostRefusedException(e.Message, e.InTurn); }
             catch (Exception e) when (e is IOException or TimeoutException)
             {
                 // The reply may have been lost after the host accepted and began stopping.
@@ -1787,8 +1847,12 @@ public sealed class WindowsLogonTasks : ILogonTasks
     }
 }
 
-// The host answered a stop or restart with no, and is still running.
-public sealed class HostRefusedException(string reason) : InvalidOperationException(reason);
+// The host answered a stop or restart with no, and is still running. InTurn: the sessions it named as in a turn
+// (#9044), or null when it named none (unknown, never "none busy").
+public sealed class HostRefusedException(string reason, IReadOnlyList<string>? inTurn = null) : InvalidOperationException(reason)
+{
+    public IReadOnlyList<string>? InTurn { get; } = inTurn;
+}
 
 // The host was not stopped: a usage probe tied to it is still finishing, or it could not say (#238).
 public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner)

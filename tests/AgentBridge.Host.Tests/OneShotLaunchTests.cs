@@ -111,6 +111,9 @@ public sealed class OneShotLaunchTests : LaunchFlowFixture
             var events = f.CopilotSession(args[args.IndexOf("--session-id") + 1], null);
             Fixture.Append(events, Copilot.User("Review this head", 1).Replace(Copilot.At(1), process.StartedAt.ToString("O")));
             if (exited) { starter.Exit(process.ProcessId); }
+            // The follow's 2 s budget is not under test: on a slow runner it ran out before the test's late Register, and the record
+            // stayed bound to the launcher's process, never the agent's.
+            else { clock.Freeze(); }
         };
         var launcher = Launcher(Config(), wait: TimeSpan.FromSeconds(1), follow: TimeSpan.FromSeconds(2));
         var first = await launcher.LaunchAsync(Request() with { SessionRole = SessionRoles.OneShot }, "fixture").WaitAsync(Patience);

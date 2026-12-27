@@ -128,9 +128,12 @@ departure without a plan means it wasn't meant, and each path has a test that sh
 * **The app's update hook** sends witness `updating` before it hands a host over to the package
   (including a host it doesn't ask to stop first, because its usage probes are busy). Test:
   "The app's update hook witnesses updating before the package replaces the host."
-* **`agent-bridge-host stop`** writes the stop marker too (today only `HostManager.MarkStopped`
-  does), and the host it stops announces `stop`. Test: "agent-bridge-host stop writes the stop
-  marker and the host announces stop."
+* **Ctrl+C or Ctrl+Break at the host's console** is a person's Stop too, and the host announces
+  `stop` before it leaves, with the app's Stop's bounded wait. Closing the console, logging off
+  and shutting down are not: they keep their own purposes or none, and never announce `stop`.
+  (`agent-bridge-host stop` ends an agent session, not the host.) Tests: "Ctrl+C or Ctrl+Break
+  announces stop before the host stops." "Closing the console, logging off or shutting down
+  doesn't announce stop."
 
 **A merge condition, not a promise (Engineering, #1022).** A change that adds or alters a path
 that stops the host on purpose **cannot merge without that path's announce test**, and the
@@ -491,7 +494,7 @@ through the ingress run, with their results on #970
 - **1a. Every deliberate stop announces first, and lands first.** The host announces `stop`,
   `restart` or `update` through #815's `host-planned-state` before it leaves, on every path:
   the app's Stop, the app's update hook, #801's stop and restart (their tests are a merge
-  condition on #801, [above](#classifying-a-departure)), and `agent-bridge-host stop`, which also writes the stop marker. The
+  condition on #801, [above](#classifying-a-departure)), and Ctrl+C or Ctrl+Break at the host's console. The
   app sends the two **deliberate** witness states, `stopped` before any fallback that kills a
   host too slow to stop and `updating` before it hands a host to an update, with the
   `host-local-app` binding under Connection's conditions. One test per path
@@ -537,7 +540,8 @@ families.
 * "A remote restart announces restart before the host leaves."
 * "The app's Stop announces stop, and witnesses stopped before it kills a slow host."
 * "The app's update hook witnesses updating before the package replaces the host."
-* "agent-bridge-host stop writes the stop marker and the host announces stop."
+* "Ctrl+C or Ctrl+Break announces stop before the host stops."
+* "Closing the console, logging off or shutting down doesn't announce stop."
 * "A host that doesn't advertise host-gone-v1 is never shown as gone."
 * "Every path that stops the host on purpose is in one list, and each entry has an announce test: a path added without one fails this test."
 * "An update witnessed by the app that never comes back gets #805's no-return notice, not #970's."

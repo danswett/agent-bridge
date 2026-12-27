@@ -445,6 +445,7 @@ static partial class SelfTest
             if (!Stage("themes")) { goto signin; }
             await CheckMachinesPage(window, main, Check, outFile);
                 await CheckResumeHeld(window, launch, remote, Check, outFile);
+            await CaptureLaunchGallery(window, launch, remote, Check, outFile);
             await CheckMachineDiagnosis(window, remote, Check);
             await CheckNarrowest(window, Check, outFile);
             // The theme passes draw the Sessions page with a delegate in its strip and inspector.
@@ -1024,10 +1025,51 @@ static partial class SelfTest
         var idleCard = idle is null ? null : Card(idle.Name);
         check(idleCard is not null && ById<TextBlock>(idleCard, "RunningLine")?.Text == "No sessions running" && Drawn(idleCard) == 0 && ById<Button>(idleCard, "RunningShowAll") is not { Visibility: Visibility.Visible },
             $"says No sessions running on a machine with none (rule 13; {idle?.Name}: {(idleCard is null ? null : ById<TextBlock>(idleCard, "RunningLine")?.Text)})");
+        // Can run (rule 4): drawn with its line and every agent when reported, hidden where not (the spare reports none).
+        int Agents(FrameworkElement? card) => card is null ? -1 : Find<FrameworkElement>(card).Count(e => AutomationProperties.GetAutomationId(e) == "CanRunAgent" && e.ActualHeight > 0);
+        var offers = main.FleetCards.FirstOrDefault(c => c.HasCanRun);
+        await Until(() => offers is not null && Agents(Card(offers.Name)) == offers.CanRunAgents.Count, TimeSpan.FromSeconds(3));
+        var offersCard = offers is null ? null : Card(offers.Name);
+        check(offersCard is not null && ById<TextBlock>(offersCard, "CanRunLine")?.Text == offers!.CanRunLine && offers.CanRunLine.Length > 0
+            && Agents(offersCard) == offers.Card.CanRun!.Agents.Count && ById<DisclosureButton>(offersCard, "CanRunDisclosure") is { ActualHeight: >= 44 },
+            $"draws Can run with its line and every agent ({offers?.Name}: {offers?.CanRunLine}, {Agents(offersCard)} agents)");
+        var unreported = main.FleetCards.FirstOrDefault(c => c.Online && !c.HasCanRun);
+        check(unreported is not null && Card(unreported.Name) is { } uc && ById<FrameworkElement>(uc, "MachineCanRun") is not { Visibility: Visibility.Visible },
+            $"hides Can run on a machine that reports none ({unreported?.Name})");
         var away = main.FleetCards.FirstOrDefault(c => !c.Online);
         var awayCard = away is null ? null : Card(away.Name);
         check(awayCard is not null && ById<TextBlock>(awayCard, "MachineStatus")?.Text == "Offline" && ById<FrameworkElement>(awayCard, "MachineHealth") is { } health && AutomationProperties.GetName(health) == away!.HealthText && away.HealthText.Contains("ago", StringComparison.Ordinal),
             $"draws an offline machine's card with when it was last seen ({away?.HealthText})");
+        await CheckFleetRefresh(window, main, check);
+    }
+
+    // A roster refresh (§6.6.1 rule 14, #7651) keeps the page where the person left it: the same cards in place, each its height,
+    // the scroll offset and the focused button.
+    static async Task CheckFleetRefresh(MainWindow window, MainViewModel main, Action<bool, string> check)
+    {
+        var scroll = ById<ScrollViewer>(window.RootElement, "MachinesPane");
+        List<Grid> Rows() => Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && Visible(g)).ToList();
+        var target = Rows().LastOrDefault() is { } last ? Find<Button>(last).LastOrDefault(b => b.Visibility == Visibility.Visible && b.ActualHeight > 0 && b.IsEnabled) : null;
+        if (scroll is null || target is null) { check(false, "keeps the Fleet page's scroll offset, focus and card heights across a roster refresh (no page or button)"); return; }
+        target.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+        target.Focus(FocusState.Keyboard);
+        // StartBringIntoView scrolls asynchronously: capture the offset only once two polls agree (#9523).
+        double settled = double.NaN;
+        await Until(() => { window.RootElement.UpdateLayout(); var o = scroll.VerticalOffset; var same = o == settled; settled = o; return same && ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(target.XamlRoot), target); }, TimeSpan.FromSeconds(5));
+        var offset = scroll.VerticalOffset;
+        var cards = Rows();
+        var heights = cards.Select(c => c.ActualHeight).ToList();
+        var source = main.FleetCards.ToList();
+        await main.ReadRosterAsync();
+        window.RootElement.UpdateLayout();
+        var after = Rows();
+        var why = offset <= 0 ? "no offset to keep"
+            : !main.FleetCards.SequenceEqual(source) ? "cards replaced"
+            : !after.SequenceEqual(cards) ? "card elements redrawn"
+            : after.Select(c => c.ActualHeight).Zip(heights).FirstOrDefault(h => h.First != h.Second) is { First: > 0 } h ? $"height {h.Second} -> {h.First}"
+            : scroll.VerticalOffset != offset ? $"offset {offset} -> {scroll.VerticalOffset}"
+            : !ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(target.XamlRoot), target) ? "focus" : null;
+        check(why is null, $"keeps the Fleet page's scroll offset, focus and card heights across a roster refresh{(why is null ? "" : $" ({why})")}");
     }
 
     // At the smallest window (360×600, ui.md §5.2), every control on every page, the Sessions page's
@@ -1047,10 +1089,10 @@ static partial class SelfTest
                 window.ShowPage(tag);
                 await Task.Delay(500);
                 if (ById<FrameworkElement>(root, pane) is not { } page) { cut.Add($"{tag}: no page"); continue; }
-                // Every action a machine's row can offer, at once: the demo offers no updates, so
+                // Every action a machine's card can offer, in both its rows (Actions, then Check and Install), at once: the demo offers no updates, so
                 // Check and Install never show beside Show sessions on their own. Shown here, the
                 // row must wrap them, not run them off its edge.
-                var hidden = tag != "machines" ? [] : Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) == "MachineButtons")
+                var hidden = tag != "machines" ? [] : Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) is "MachineActions" or "MachineButtons")
                     .SelectMany(p => p.Children.OfType<Button>()).Where(b => b.Visibility == Visibility.Collapsed).ToList();
                 foreach (var b in hidden) { b.Visibility = Visibility.Visible; }
                 try
@@ -1098,7 +1140,7 @@ static partial class SelfTest
                     }
                     if (tag == "machines")
                     {
-                        var most = Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) == "MachineButtons").Select(p => p.Children.OfType<Button>().Count(b => Shown(b, page))).DefaultIfEmpty().Max();
+                        var most = Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) is "MachineActions" or "MachineButtons").GroupBy(p => p.DataContext).Select(g => g.Sum(p => p.Children.OfType<Button>().Count(b => Shown(b, page)))).DefaultIfEmpty().Max();
                         check(most >= 4, $"draws a machine row with all its actions at once in a {DesignLayout.MinWidth:0} px window ({most} buttons)");
                     }
                     foreach (var control in Find<Control>(page).Where(c => c is Button or ComboBox or TextBox or ToggleSwitch && Shown(c, page)))

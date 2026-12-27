@@ -473,7 +473,8 @@ public sealed partial class FleetStopTests
             Assert.False(first.IsCompleted);
             if (batches) { waiters = Enumerable.Range(0, 8).Select(_ => handler.HandleBatchAsync(caller, new(Guid.NewGuid(), Guid.Empty, [id]))).ToArray(); }
             second = EndSecondAsync();
-            Assert.Equal("ended", await second.WaitAsync(TimeSpan.FromSeconds(batches ? 5 : 15)));
+            // A held slot would block until release; 15 s only absorbs slow runners' serial batch bindings.
+            Assert.Equal("ended", await second.WaitAsync(TimeSpan.FromSeconds(15)));
             Assert.Equal((2, 0), (injector.Calls, control.Terminations));
         }
         finally
@@ -645,10 +646,10 @@ public sealed partial class FleetStopTests
     [Fact]
     public async Task A_batch_checks_caller_grant_and_kill_switch_before_reserving_and_again_before_replay()
     {
-        var path = Path.Combine(Folder, HostSettings.FileName); // #6392: restrictions "on" refuses a nested or adopted caller here; off, it ends by record
+        var path = Path.Combine(Folder, HostSettings.FileName); // #6392: restrictions "on" refuses a nested or adopted read+reply caller here; off, it ends by record
         File.WriteAllText(path, File.ReadAllText(path).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
         foreach (var ineligible in new[] { caller with { Depth = 1 }, caller with { Kind = "script" },
-            caller with { Scope = AgentProtocol.ScopeRead }, caller with { LaunchId = AgentCredentials.AdoptedLaunch } })
+            caller with { Scope = AgentProtocol.ScopeRead }, caller with { LaunchId = AgentCredentials.AdoptedLaunch, Scope = AgentProtocol.ScopeReadReply } })
         { Assert.Equal("caller", (await Open().HandleBatchAsync(ineligible, new(Guid.NewGuid(), Guid.Empty, [id]))).Reason); }
         Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == FleetEndBatch.Op);
         Settings();
@@ -663,5 +664,35 @@ public sealed partial class FleetStopTests
         Assert.True(store.Revoke(grant.Id, 1).Usable);
         Assert.Equal("grant-revoked", (await handler.HandleBatchAsync(caller, request)).Reason);
         Assert.Equal(1, injector.Calls);
+    }
+
+    [Fact]
+    public async Task An_adopted_read_reply_launch_caller_ends_under_restrictions()
+    {
+        // #10155: a person may adopt a session (the Chief) at read+reply+launch; it then ends sessions like a launch would.
+        Settings();
+        Own();
+        var path = Path.Combine(Folder, HostSettings.FileName);
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
+        var adopted = caller with { LaunchId = AgentCredentials.AdoptedLaunch };
+        // By record (empty grant), so the restrictions adopted-caller check is what decides.
+        Assert.Equal("ended", (await Open().HandleBatchAsync(adopted, new(Guid.NewGuid(), Guid.Empty, [id]))).Results.Single().Outcome);
+    }
+
+    [Fact]
+    public async Task A_low_scope_batch_by_record_is_refused_before_reserving_with_restrictions_off()
+    {
+        // #10262 (after #10240): restrictions off, only read+reply+launch ends by record; a refused caller leaves no reservation.
+        Settings();
+        Own();
+        foreach (var low in new[] { caller with { Scope = AgentProtocol.ScopeRead }, caller with { Scope = AgentProtocol.ScopeReadReply },
+            caller with { LaunchId = AgentCredentials.AdoptedLaunch, Scope = AgentProtocol.ScopeReadReply } })
+        {
+            var receipt = await Open().HandleBatchAsync(low, new(Guid.NewGuid(), Guid.Empty, [id]));
+            Assert.Equal("policy", receipt.Reason);
+            Assert.Empty(receipt.Results);
+        }
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == FleetEndBatch.Op);
+        Assert.Equal(0, injector.Calls);
     }
 }

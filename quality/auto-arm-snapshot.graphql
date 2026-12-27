@@ -3,6 +3,7 @@
 # carries its totalCount, so one cut short refuses. GitHub's GraphQL has no previousPath; the
 # workflow adds it from REST for a renamed or copied file, and arm-check refuses one without it.
 # main's merge-rule-generation checkpoint names the generation a merge-rule success must be tagged with to arm.
+# history's receipts (state, description) let a CLEAN DELTA at the head count after a CLEAN FULL on an earlier commit (#9875).
 # main's last 100 commits let arm-check name the base a stale pull request's CI tested (FRESHNESS_RULE=on), when it is that recent.
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -10,7 +11,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       status { context(name: "merge-rule-generation") { state description creator { login } } }
       history(first: 100) { nodes { oid committedDate } } } } }
     pullRequest(number: $number) {
-      id number title state isDraft isCrossRepository baseRefName headRefOid mergeStateStatus
+      id number title state isDraft isCrossRepository baseRefName headRefName headRefOid mergeStateStatus
       autoMergeRequest { enabledAt }
       labels(first: 100) { totalCount nodes { name } }
       closingIssuesReferences(first: 50) { totalCount nodes { number } }
@@ -27,7 +28,7 @@ query($owner: String!, $name: String!, $number: Int!) {
           checkRuns(last: 60) { totalCount nodes { databaseId name status conclusion } }
         } }
       } } }
-      history: commits(first: 100) { totalCount nodes { commit { oid status { contexts { context creator { login } } } } } }
+      history: commits(first: 100) { totalCount nodes { commit { oid status { contexts { context state description creator { login } } } } } }
     }
   }
 }

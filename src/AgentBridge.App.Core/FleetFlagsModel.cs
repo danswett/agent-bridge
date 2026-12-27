@@ -14,6 +14,17 @@ public sealed class FleetFlagsModel(HostConnection host)
     public FleetFlagsRead? Here => host.State == LinkState.Connected ? host.Hello?.Machine.FleetFlags : null;
     public string? Notice { get; private set; }
 
+    // #7700 (Battery B5): raised on the UI thread when a host's link, hello or presence changed, so the shown section redraws then
+    // rather than on a timer that wakes to find nothing new.
+    public event Action? Changed;
+
+    // Every machine the app shows (MainViewModel), followed as it changes.
+    public void Follow(MainViewModel main)
+    {
+        Hosts = () => main.AllMachines.Select(m => (m.Name, m.Host.Hello?.Machine, !m.Offline && m.Host.State == LinkState.Connected));
+        main.MachinesUpdated += () => Changed?.Invoke();
+    }
+
     public IReadOnlyList<string> Rows => [.. Hosts().Select(h => $"{h.Name}: {Text(h.Machine?.FleetFlags)}{(h.Live ? "" : " - not connected, last said")}")];
 
     static string Text(FleetFlagsRead? read) => read switch

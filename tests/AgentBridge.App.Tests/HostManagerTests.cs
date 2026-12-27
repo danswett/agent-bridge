@@ -1600,6 +1600,29 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.Empty(processes.Killed);
     }
 
+    // One VM, Dec 20 (#8992): the host replayed a 22.7k-record journal and answered on its pipe 30 s after it started;
+    // the app had given up at 20 s, logged "the host did not start", and the update tick then refused it NotRunning.
+    // The default start timeout covers a host that slow, as AutoUpdater.HostStartWait already does.
+    [Fact]
+    public async Task A_host_that_answers_30_s_after_its_start_has_started()
+    {
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var m = new HostManager(manager.Layout, tasks, processes,
+            ct => clock.GetUtcNow() < Make.T0 + TimeSpan.FromSeconds(30)
+                ? throw new IOException("not listening")
+                : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        Hermetic(m);
+        processes.OnStart = () => host.Start();
+        tasks.OnRun = () => host.Start();
+
+        await m.StartAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(m.StartTimeout >= AutoUpdater.HostStartWait);
+        Assert.True(await m.IsRunningAsync());
+    }
+
     sealed class UnreadableTaskState(ILogonTasks inner, Exception failure) : ILogonTasks
     {
         public bool Exists(string name) => inner.Exists(name);

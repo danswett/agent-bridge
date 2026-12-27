@@ -1911,9 +1911,11 @@ public partial class MergeRuleTests
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
     //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
+    //   CI after review             status only: a status run belongs to the default branch's tip, never a pull request's head;
+    //                               it re-runs CI, whose own finish re-judges (merge-rule.yml's workflow_run of CI).
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "CI after review", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1929,13 +1931,16 @@ public partial class MergeRuleTests
     //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
     //   Attest train provenance (dispatch only, by CI's attest job on a release tag: attests a train behind main's head, #9009).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
+    //   Codex clear lab (dispatch only: presses Clear in a live Codex on a hosted runner, judges no pull request).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
-    //   Publish pending release (schedule every 5 min, CI-on-main workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
+    //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
+    //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
-        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
-        "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Codex clear lab", "Flake hunt",
+        "Lab nightly (held)", "Lab release verification (held)",
+        "FULL app preparation", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
@@ -1969,6 +1974,19 @@ public partial class MergeRuleTests
             .Children[new YamlScalarNode("workflows")]).Children.Select(n => n.ToString()).Order(StringComparer.Ordinal);
 
         Assert.Equal(names, listed);
+    }
+
+    // The Codex clear lab is excluded because it is dispatch only and its one job runs only from the default branch; the
+    // shared loop below accepts schedules too and never reads a job's if, so it is held to both here.
+    [Fact]
+    public void The_codex_clear_lab_is_dispatch_only_and_runs_only_from_the_default_branch()
+    {
+        var workflow = LoadWorkflow(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "codex-clear-lab.yml"));
+        Assert.Equal(["workflow_dispatch"], ((YamlMappingNode)workflow.Children[new YamlScalarNode("on")]).Children.Keys.Select(k => k.ToString()));
+        var jobs = (YamlMappingNode)workflow.Children[new YamlScalarNode("jobs")];
+        Assert.Equal(["lab"], jobs.Children.Keys.Select(k => k.ToString()));
+        Assert.Equal("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+            ((YamlMappingNode)jobs.Children[new YamlScalarNode("lab")]).Children[new YamlScalarNode("if")].ToString());
     }
 
     // The exclusions above hold only while each of those workflows still cannot reach a pull request's head.
@@ -2006,6 +2024,11 @@ public partial class MergeRuleTests
                 Assert.Equal(["main"], ((YamlSequenceNode)push.Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString()));
                 Assert.Contains("is an open pull request's head", File.ReadAllText(file!), StringComparison.Ordinal);
             }
+            else if (name == "CI after review")
+            {
+                Assert.Equal(["status", "workflow_run"], triggers);
+                Assert.Equal(["CI"], ((YamlSequenceNode)((YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")]).Children[new YamlScalarNode("workflows")]).Children.Select(n => n.ToString()));
+            }
             else
             {
                 Assert.Equal(["workflow_run"], triggers);
@@ -2022,7 +2045,9 @@ public partial class MergeRuleTests
             if (on.Children.TryGetValue(new YamlScalarNode("workflow_run"), out var run))
             {
                 var branches = ((YamlSequenceNode)((YamlMappingNode)run).Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString());
-                Assert.Equal(["main"], branches);
+                // publish-pending also wakes on the train's FULL run by hand on train/<sha>, a ref it makes at a main commit; its job
+                // takes only push runs and workflow_dispatch runs there (#9170).
+                Assert.Equal(name == "Publish pending release" ? ["main", "train/**"] : ["main"], branches);
             }
             Assert.DoesNotMatch(@"(statuses|checks):\s*write", File.ReadAllText(file!));
         }
@@ -2043,14 +2068,18 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void Only_completed_workflow_runs_dispatch_and_start_events_fail_the_pin()
+    // Completions, and starts only so CI starting on main can sweep (the evaluate job's if admits no other start, #6326).
+    // GitHub refuses this workflow a push trigger: every push run ended in startup_failure and main's generation went
+    // unrecorded until the cron sweep (#9909).
+    public void Only_completed_and_requested_workflow_runs_dispatch_and_other_events_fail_the_pin()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        foreach (var types in new[] { "in_progress, completed", "requested, completed", "requested, in_progress, completed" })
-            Assert.Throws<Xunit.Sdk.EqualException>(() => RequireCompletionOnly($"on:\n  workflow_run:\n    types: [{types}]\n"));
-        RequireCompletionOnly(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
+        foreach (var types in new[] { "completed", "requested", "in_progress, completed", "completed, requested, in_progress" })
+            Assert.ThrowsAny<Exception>(() => RequirePinnedTriggers($"on:\n  workflow_run:\n    types: [{types}]\n"));
+        Assert.ThrowsAny<Exception>(() => RequirePinnedTriggers("on:\n  workflow_run:\n    types: [completed, requested]\n  push:\n    branches: [main]\n"));
+        RequirePinnedTriggers(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
 
-        static void RequireCompletionOnly(string yaml)
+        static void RequirePinnedTriggers(string yaml)
         {
             var stream = new YamlStream();
             stream.Load(new StringReader(yaml));
@@ -2058,7 +2087,8 @@ public partial class MergeRuleTests
             var trigger = (YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")];
             var types = ((YamlSequenceNode)trigger.Children[new YamlScalarNode("types")]).Children.Select(n => n.ToString());
 
-            Assert.Equal(["completed"], types);
+            Assert.Equal(["completed", "requested"], types);
+            Assert.False(on.Children.ContainsKey(new YamlScalarNode("push")), "GitHub refuses merge-rule.yml a push trigger (#9909)");
         }
     }
 
@@ -4224,17 +4254,20 @@ public partial class MergeRuleTests
     }
 
     // CI finishing on main must re-judge every pull request, so their verdicts follow main to red
-    // and back; main's other runs still start nothing, and nor does CI starting on main: main's verdict
-    // is its newest COMPLETED evidence, so a start changes none (#4104, the sweep backlog).
+    // and back; main's other runs still start nothing. CI starting on main (a push run) sweeps too: it is how
+    // the rule learns main moved and records its generation, once per move, since GitHub refuses this workflow
+    // a push trigger (#9909). No other start judges anything (#6326).
     [Theory]
     [InlineData("workflow_run", "completed", "CI", "main", "push", "danswett/agent-bridge", null, true)]
-    [InlineData("workflow_run", "requested", "CI", "main", "push", "danswett/agent-bridge", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "main", "push", "danswett/agent-bridge", null, true)]
+    [InlineData("workflow_run", "requested", "CI", "main", "push", "someone/fork", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "topic", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "in_progress", "CI", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "requested", "Pages", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "completed", "Pages", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "completed", "CI", "main", "workflow_dispatch", "danswett/agent-bridge", null, false)]
-    [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, true)]
-    [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, true)]
+    [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, false)]
     [InlineData("workflow_run", "in_progress", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("workflow_run", "completed", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("status", null, null, null, null, null, "merge-rule", false)]
@@ -4243,6 +4276,7 @@ public partial class MergeRuleTests
     [InlineData("status", null, null, null, null, null, "independent-review", true)]
     [InlineData("schedule", null, null, null, null, null, null, true)]
     [InlineData("workflow_dispatch", null, null, null, null, null, null, true)]
+    [InlineData("push", null, null, "main", null, null, null, true)]
     [InlineData("pull_request_target", null, null, null, null, null, null, true)]
     [InlineData("check_suite", null, null, "main", null, null, null, false)]
     [InlineData("check_suite", null, null, "topic", null, null, null, true)]
@@ -4296,7 +4330,7 @@ public partial class MergeRuleTests
             github["github.event.check_suite.head_branch"] = branch;
             github["github.event.workflow_run.head_sha"] = eventName == "workflow_run" ? head : null;
             var sweep = eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch"
-                : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
+                : eventName == "push" || eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
             // Scoped admission cancels queued jobs, while the running writer's job guard survives cancellation.
@@ -4681,11 +4715,12 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return Convert.ToString(text, System.Globalization.CultureInfo.InvariantCulture) is { } s && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
                 }
-                if (token is "always" or "cancelled" or "failure")
+                if (token is "always" or "cancelled" or "failure" or "success")
                 {
                     Assert.Equal("(", tokens[position++]);
                     Assert.Equal(")", tokens[position++]);
-                    return token == "always" || context.TryGetValue(token, out var state) && state == "true";
+                    bool Is(string name) => context.TryGetValue(name, out var state) && state == "true";
+                    return token == "always" || (token == "success" ? !Is("failure") && !Is("cancelled") : Is(token));
                 }
                 if (token.StartsWith('\''))
                     return token[1..^1].Replace("''", "'", StringComparison.Ordinal);
@@ -6387,6 +6422,8 @@ public partial class MergeRuleTests
         public Func<string, string>? CommitHistoryFor { get; init; }
         /// <summary>Answers any REST path it returns JSON for (or throws for) before the defaults.</summary>
         public Func<string, string?>? RestFor { get; init; }
+        /// <summary>Fails any GraphQL query it returns an exception for.</summary>
+        public Func<string, Exception?>? GraphQLFails { get; init; }
         /// <summary>quality/merge-rule.yml at a commit (the ref asked for); null, or unset, fails the read; "!base64 " sends the rest as the content.</summary>
         public Func<string, string?>? MergeRuleAt { get; init; }
         public bool RespectLightQueries { get; init; } = true;
@@ -6473,6 +6510,7 @@ public partial class MergeRuleTests
         JsonDocument GraphQLCore(string query, IReadOnlyDictionary<string, object> variables)
         {
             queries.Add(query);
+            if (GraphQLFails?.Invoke(query) is { } boom) throw boom;
             if (failChecks && query.Contains("checkSuites", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             if (variables.TryGetValue("number", out var number))

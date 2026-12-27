@@ -45,7 +45,8 @@ export class ReplyState {
           if (!['hostId', 'sessionId', 'request', 'text'].every((p) => typeof entry[p] === 'string')
             || entry.questionId !== '' || !Array.isArray(entry.attachments) || entry.attachments.some((id) => typeof id !== 'string')
             || !Number.isFinite(entry.firstSentAt) || entry.firstSentAt < 0 || key(this.account, entry) !== k
-            || (entry.unconfirmed !== undefined && typeof entry.unconfirmed !== 'string')) { throw new Error('invalid pending reply'); }
+            || (entry.unconfirmed !== undefined && typeof entry.unconfirmed !== 'string')
+            || (entry.mode !== undefined && !['queue', 'steer'].includes(entry.mode))) { throw new Error('invalid pending reply'); }
         } catch {
           if (!slotOf(this.account, k)) { throw new Error('unplaceable pending reply'); }
           this.storage.setItem(k, JSON.stringify({ unreadable: true, since: this.now() }));
@@ -67,7 +68,8 @@ export class ReplyState {
     else if (this.now() - m.since > REPLY_MEMORY_MS) { this.storage.removeItem(k); }
     return null;
   }
-  async claim(entry, uuid) {
+  // replace: the request of a reply this tab knows was settled unconfirmed, which a new send replaces as it would a queued one.
+  async claim(entry, uuid, replace = null) {
     if (this.problem) { throw this.problem; }
     if (!this.locks?.request) { throw new Error('This browser needs Web Locks to send replies safely. Nothing was sent.'); }
     try {
@@ -82,11 +84,13 @@ export class ReplyState {
           this.storage.removeItem(key(this.account, entry));
           saved = null;
         }
-        // A queued one is the host's to type now: a new send replaces it, with its own request.
-        if (saved && !saved.queued) { return saved; }
+        // A queued one is the host's to type now: a new send replaces it, with its own request. So does an unconfirmed one (#8908), which
+        // nothing sends again: the new send is a new reply.
+        if (saved && !saved.queued && saved.unconfirmed === undefined && saved.request !== replace) { return saved; }
         const record = {
           hostId: entry.hostId, sessionId: entry.sessionId, questionId: '', request: uuid(),
           text: entry.text, attachments: entry.attachments.map((file) => file.id), firstSentAt: this.now(),
+          ...(entry.mode ? { mode: entry.mode } : {}),
         };
         this.storage.setItem(key(this.account, entry), JSON.stringify(record));
         return record;

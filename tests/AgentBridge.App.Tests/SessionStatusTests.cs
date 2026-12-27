@@ -65,7 +65,27 @@ public sealed class SessionStatusTests(ITestOutputHelper output)
                 Assert.Equal([.. before.Facts, "Delivery lane parked; clear the input box at the machine"], shown.Facts);
                 Assert.Contains("Delivery lane parked", shown.Label(null, null));
                 Assert.Equal(shown.Text, Said(parked with { QueueDeferral = parked.QueueDeferral with { Reason = "busy", DraftBlocked = false } }).Text);
+                // Chief S54: a doorbell park has no draft to clear.
+                var held = Said(parked with { QueueDeferral = parked.QueueDeferral with { Reason = "doorbell-parked" } });
+                Assert.Equal([.. before.Facts, "Delivery held until the session takes its notification"], held.Facts);
+                Assert.DoesNotContain("clear the input box", held.Label(null, null));
             }
+    }
+
+    // #6853: the phone said "15 queued, oldest 25m" of a session whose own machine's app showed no queue at all.
+    // Both read the host's QueueDeferral; the app now says the same figure, in pwa/js/status.js's words
+    // ("waiting to be typed", in both since #6853).
+    [Fact]
+    public void A_pending_queue_reads_as_the_phone_reads_it_parked_or_not()
+    {
+        var session = Session(question: Make.Free());
+        var queued = new QueueDeferral("busy", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, 1500, false) { PendingCount = 15 };
+        Assert.Equal("Waiting on you · 15 waiting to be typed, oldest 25m", Said(session with { QueueDeferral = queued }).Text);
+        Assert.Equal("Waiting on you · 15 waiting to be typed, oldest 25m · Delivery lane parked; clear the input box at the machine",
+            Said(session with { QueueDeferral = queued with { LaneError = "foreign-draft" } }).Text);
+        Assert.Equal("Waiting on you · 1 waiting to be typed, oldest 0s · Queue blocked by a draft in the input box",
+            Said(session with { QueueDeferral = queued with { Reason = "composerNotEmpty", DraftBlocked = true, PendingCount = 1, OldestAgeSeconds = 0 } }).Text);
+        Assert.Equal("Waiting on you · 3 waiting to be typed", Said(session with { QueueDeferral = queued with { PendingCount = 3, OldestAgeSeconds = -1 } }).Text);
     }
 
     [Fact]
