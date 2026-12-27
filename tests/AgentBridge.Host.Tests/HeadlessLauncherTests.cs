@@ -748,15 +748,19 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         var headless = Open();
-        var spawns = spawned.Count;
         var reads = 0;
         var fresh = 0;
-        await headless.ResumeAsync(Start(key) with { StillFresh = () => { ++fresh; return null; } }, session, CancellationToken.None);
+        var first = headless.ResumeAsync(Start(key) with { StillFresh = () => { ++fresh; return null; } }, session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await first);
         (key, session) = await Suspended(Open());
         headless = Open();
-        spawns = spawned.Count;
+        var spawns = spawned.Count;
 
-        var why = await headless.ResumeAsync(Start(key) with { StillFresh = () => ++reads >= fresh ? "stale at spawn" : null }, session, CancellationToken.None);
+        var why = await headless.ResumeAsync(Start(key) with { StillFresh = () => ++reads >= fresh ? "stale at spawn" : null }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal("stale at spawn", why);
         Assert.Equal(spawns, spawned.Count);
         Assert.True(Store()!.Launch(key)!.Suspended);
