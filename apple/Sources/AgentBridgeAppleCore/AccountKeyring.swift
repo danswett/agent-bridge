@@ -267,10 +267,11 @@ public actor AccountKeyring {
         guard var manifest = AccountKeyP1.read(got.body ?? Data(), account: account) else { return .unavailable("manifest") }
         let hash = try AccountKeyP1.manifestHash(manifest), me = device.deviceID
         let known = manifest.holders.contains(me) || manifest.pending.contains { $0.id == me }
-        var key = try await kept(manifest)
+        let held = try await kept(manifest)
+        var key = held?.key, staged = held?.staged == true
         if key == nil, known {
             switch try await unwrap(manifest, hash: hash) {
-            case let .key(unwrapped): key = unwrapped; selfWrapped = true
+            case let .key(unwrapped): key = unwrapped; selfWrapped = true; staged = false
             case let .refused(error): return .unavailable(error)
             case .missing: break
             }
@@ -287,12 +288,18 @@ public actor AccountKeyring {
             if put.error == nil { manifest = promoted; got.version = put.version }
         }
         if manifest.holders.contains(me), !selfWrapped { try await repairSelfWrap(manifest, hash: hash, key: key) }
+        // A staged key is promoted only once its self-wrap is on the relay (or none can be), so a store that
+        // forgets every promoted key never drops the only copy of a committed epoch key.
+        if staged, selfWrapped || !manifest.holders.contains(me) {
+            try await store.put(AccountKey.raw(manifest.epoch, 16) + key, name: AccountKeyP1.storeName(account))
+        }
         if manifest.holders.contains(me), !manifest.pending.isEmpty || manifest.dropped > 0 { try await serve(manifest, version: got.version, hash: hash, key: key) }
         return .ready(epochKey: key, epoch: manifest.epoch)
     }
 
     /// A kept key counts only for the manifest's epoch and commitment; any other is stale and goes.
-    private func kept(_ manifest: AccountKeyManifest) async throws -> Data? {
+    /// A staged candidate the manifest commits to is the account's key, but stays staged until pass() sees its self-wrap.
+    private func kept(_ manifest: AccountKeyManifest) async throws -> (key: Data, staged: Bool)? {
         let name = AccountKeyP1.storeName(account)
         guard let value = try await store.get(name) else { return nil }
         let bytes = [UInt8](value), staged = bytes.count == 49 && bytes[48] == 1
@@ -300,9 +307,7 @@ public actor AccountKeyring {
         if bytes.count == 48 || staged, RelayWire.hex(Data(bytes.prefix(16))) == manifest.epoch,
            let commitment = try? AccountKey.keyCommitment(epochKey: key, context: keyContext(manifest.epoch)),
            let expected = BridgeBase64URL.decode(manifest.commitment), AccountKey.sameCommitment(commitment, expected) {
-            // A staged candidate the manifest commits to is the account's key now.
-            if staged { try await store.put(Data(bytes.prefix(48)), name: name) }
-            return key
+            return (key, staged)
         }
         try await store.delete(name); return nil
     }
@@ -334,7 +339,7 @@ public actor AccountKeyring {
     }
 
     /// The candidate is kept staged before the put, so a put that commits but whose reply is lost still has its key:
-    /// a retry reuses it (same key and epoch, same manifest) and kept() promotes it, as AccountKeyring.cs.
+    /// a retry reuses it (same key and epoch, same manifest) and a later pass promotes it, as AccountKeyring.cs.
     private func create() async throws -> AccountKeyringPull {
         let name = AccountKeyP1.storeName(account)
         let candidate = try await store.get(name).map { [UInt8]($0) }
@@ -353,10 +358,11 @@ public actor AccountKeyring {
         // Another device created it first: its key is the account's, so this candidate goes unused.
         if put.error == "conflict" { return try await pass() }
         if let error = put.error { return .unavailable(error) }
-        // Its own wrap (§4) before the store write, so the key is recoverable if that write fails or storage is cleared; a failed wrap is repaired on a later pull.
+        // Its own wrap (§4) before the store write, so the key is recoverable if that write fails or storage is cleared.
+        // A failed wrap leaves the key staged; a later pass repairs the wrap and promotes it.
         let wrapped = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
         selfWrapped = wrapped == true
-        try await store.put(rawEpoch + key, name: name)
+        if selfWrapped { try await store.put(rawEpoch + key, name: name) }
         return .ready(epochKey: key, epoch: epoch)
     }
 

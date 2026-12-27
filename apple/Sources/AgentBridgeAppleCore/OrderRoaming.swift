@@ -171,7 +171,8 @@ public final class OrderRoaming {
 
     /// A staged first key (49 bytes, last byte 1) stays: its manifest PUT may still commit after the run ended,
     /// and then it is the only copy of the epoch key. The next pass promotes it if the manifest holds it, reuses
-    /// it if not, and `kept()` deletes it once a manifest names another key.
+    /// it if not, and `kept()` deletes it once a manifest names another key. It stays staged until its self-wrap
+    /// is on the relay, so a promoted 48-byte key always has a wrap to recover it from.
     private func forget(_ account: String) async {
         floors = nil
         let name = AccountKeyP1.storeName(account)

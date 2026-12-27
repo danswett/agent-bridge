@@ -139,15 +139,32 @@ private func device(_ order: SessionOrder, account: String? = account, keys: any
     #expect(await relay.traffic == after)
 }
 
-/// The relay with its first manifest PUT held at the door until released, as a slow reply would hold it.
+/// The relay with its first manifest PUT held at the door until released, as a slow reply would hold it;
+/// a keywrap GET can be held the same way once armed.
 private actor HeldManifest: AccountRecords {
     let relay = Relay()
     private(set) var reached = false
     private var held: CheckedContinuation<Void, Never>?
     private var released = false
+    private var wrapArmed = false
+    private(set) var wrapReached = false
+    private var wrapHeld: CheckedContinuation<Void, Never>?
+    private var wrapReleased = false
 
     func recordGet(kind: String, id: String) async -> AccountRecordResult {
-        await relay.recordGet(kind: kind, id: id)
+        if kind == "keywrap", wrapArmed {
+            wrapArmed = false; wrapReached = true
+            if !wrapReleased { await withCheckedContinuation { wrapHeld = $0 } }
+        }
+        return await relay.recordGet(kind: kind, id: id)
+    }
+
+    func holdNextWrapGet() { wrapArmed = true }
+
+    func releaseWrap() {
+        wrapReleased = true
+        wrapHeld?.resume()
+        wrapHeld = nil
     }
 
     func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
@@ -179,4 +196,29 @@ private actor HeldManifest: AccountRecords {
     await roam.setEnabled(true)
     await roam.tick()
     #expect(roam.state == .synced, "the committed manifest's key was kept, not orphaned")
+}
+
+/// A second Off while the restart repairs the missing self-wrap keeps the staged key: it is promoted only once
+/// its wrap is on the relay, so forget() never deletes the only copy of the committed epoch key (#8261 Q23).
+@MainActor @Test func aSecondOffDuringTheSelfWrapRepairKeepsTheOnlyKey() async {
+    let relay = HeldManifest(), keys = MemoryAccountKeyStore()
+    let roam = device(SessionOrder(), keys: keys, prefs: freshPrefs())
+    await roam.connected(records: relay, relayAccount: account)
+    let first = Task { await roam.setEnabled(true) }
+    while !(await relay.reached) { await Task.yield() }
+    await roam.setEnabled(false)
+    await relay.release()
+    await first.value
+
+    await relay.holdNextWrapGet()
+    let second = Task { await roam.setEnabled(true) }
+    while !(await relay.wrapReached) { await Task.yield() }
+    await roam.setEnabled(false)
+    await relay.releaseWrap()
+    await second.value
+    #expect(await keys.values[AccountKeyP1.storeName(account)] != nil, "the second Off kept the only key")
+
+    await roam.setEnabled(true)
+    await roam.tick()
+    #expect(roam.state == .synced, "the committed manifest's key survived both Offs")
 }
