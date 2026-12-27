@@ -69,20 +69,36 @@ static class PublishPendingCommand
                 // that waits for its window sleeps toward it within the budget, then chains the next check (#10362): Dec 27, GitHub's
                 // schedule gapped about 4 hours and the train missed its 09:35Z window.
                 var begun = clock();
-                // Each pass reads the clock once: a runner preempted between two reads at the budget's edge would sleep a negative span.
                 var now = begun;
-                var said = Train(repository, workflow, pool == "release", execute, now, out var window);
-                while (window is { } wait && now - begun < budget)
+                while (true)
                 {
+                    var said = Train(repository, workflow, pool == "release", execute, now, out var window);
+                    // The window is due from the pass's start. The clock is read once after Train, so slow API calls are charged to the
+                    // budget and both spans come from one read: a runner preempted between two reads at the budget's edge would sleep a
+                    // negative span.
+                    DateTimeOffset? due = window is { } wait ? now + wait : null;
+                    var after = clock();
                     output.WriteLine(said);
-                    var left = budget - (now - begun);
-                    sleep(wait < left ? wait : left);
+                    if (due is not { } at) return 0;
+                    var left = budget - (after - begun);
+                    if (left <= TimeSpan.Zero)
+                    {
+                        output.WriteLine(NextCheck(repository, execute, at));
+                        return 0;
+                    }
+                    var span = at - after;
+                    if (span < TimeSpan.Zero) span = TimeSpan.Zero;
+                    if (span > left)
+                    {
+                        // The due time is past the budget: spend it, then chain without re-reading, since nothing is due yet. A chained run
+                        // starts its own retry, so a red ring is re-read about once per run (every 16 minutes) while the train waits.
+                        sleep(left);
+                        output.WriteLine(NextCheck(repository, execute, at));
+                        return 0;
+                    }
+                    sleep(span);
                     now = clock();
-                    said = Train(repository, workflow, pool == "release", execute, now, out window);
                 }
-                output.WriteLine(said);
-                if (window is { } next) output.WriteLine(NextCheck(repository, execute, now + next));
-                return 0;
             }
             var start = clock();
             var message = Pending(repository, workflow, prefix, execute, start, out var opens);

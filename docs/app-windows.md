@@ -1566,7 +1566,7 @@ connector's Install button on a machine the dashboard drives.
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
   `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
-  (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
+  (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check, unless the train waits; GitHub
   can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
   `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
   with `release=train` and `use_ab_ci` (the release pool) for the newest fully green main commit (its R0 and R1 passed; up to 8 hours behind
@@ -1574,8 +1574,8 @@ connector's Install button on a machine the dashboard drives.
   release is 4 hours old, the daily ring isn't red, that commit follows the latest release, no release run is going and no train for it got past
   the plan guard (one the guard refused may go again after an hour). A train waiting for its window (any wake, the schedule's
   or a dispatch's too) sleeps toward it within `--wait-minutes`, then chains the next check by dispatching `publish-pending.yml`
-  unless a schedule or dispatch run of it is queued already (#10362; the schedule gapped over 4 hours on Dec 27). A red, stale
-  or missing daily ring waits likewise: rechecked every 30 minutes, chaining the same way, since a later scheduled CI or Ring
+  unless a schedule or dispatch run of it is queued already (#10362; the schedule gapped over 4 hours on Dec 27). Its own API reads count against the budget, so a run ends within the job's 25-minute timeout. A red, stale
+  or missing daily ring waits likewise (a 30-minute retry, so the run sleeps its whole budget and chains; each chained run re-reads the ring, about every 16 minutes), since a later scheduled CI or Ring
   isn't a wake (#10375). The job's
   `publish-pending` concurrency group runs one check at a time; a wake whose job its `if:` skips never enters it. Otherwise
   it takes main's newest finished CI run whose

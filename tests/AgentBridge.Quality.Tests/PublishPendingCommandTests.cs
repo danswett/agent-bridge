@@ -481,7 +481,6 @@ public sealed class PublishPendingCommandTests
         Assert.Equal(string.Join(Environment.NewLine,
             "woken by schedule",
             "the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z",
-            "the train waits: v0.1.19 was published 3.3 hours ago; the next may leave from 2026-12-01 21:00Z",
             "dispatched the next check; the window opens at 2026-12-01 21:00Z"), output);
         Assert.Single(f.Calls, c => c.SequenceEqual(Train.Chain));
         // No budget: it chains at once.
@@ -489,10 +488,10 @@ public sealed class PublishPendingCommandTests
         Assert.EndsWith("dispatched the next check; the window opens at 2026-12-01 21:00Z", now.Check());
         Assert.Empty(now.Sleeps);
         Assert.Single(now.Calls, c => c.SequenceEqual(Train.Chain));
-        // A slow clock read at the budget's edge still sleeps a whole step and chains: each pass reads the clock once.
+        // Slow API calls are charged to the budget: the clock is read after Train, so 9 minutes of reads leave a 7-minute sleep.
         var slow = new Train { Releases = Release("v0.1.19", minutes: 3 * 60), Tick = TimeSpan.FromMinutes(9) };
         Assert.EndsWith("dispatched the next check; the window opens at 2026-12-01 21:00Z", slow.CheckWaiting("--wait-minutes", "16"));
-        Assert.Equal([TimeSpan.FromMinutes(16)], slow.Sleeps);
+        Assert.Equal([TimeSpan.FromMinutes(7)], slow.Sleeps);
         // A check already queued (a schedule or dispatch run waiting on the job's concurrency group) is the next check.
         var queued = new Train { Releases = Release("v0.1.19", minutes: 3 * 60), Pending = """{"id":1}""" };
         Assert.EndsWith("the next check is queued already (run 1)", queued.Check());
@@ -503,7 +502,7 @@ public sealed class PublishPendingCommandTests
     }
 
     // Once the window is open a red daily ring held the train with no next check, and a later scheduled CI or Ring isn't a wake
-    // (the job's if:), so an idle main stayed held until cron. The ring rechecks every 30 minutes and chains like a window (#10375).
+    // (the job's if:), so an idle main stayed held until cron. The ring waits like a window and chains, so each run re-reads it (#10375).
     [Fact]
     public void A_red_daily_ring_rechecks_and_chains_the_next_check()
     {
@@ -512,8 +511,7 @@ public sealed class PublishPendingCommandTests
         Assert.Equal([TimeSpan.FromMinutes(16)], f.Sleeps);
         Assert.Equal(string.Join(Environment.NewLine,
             "the latest daily whole ring is failure; the train waits for it to pass",
-            "the latest daily whole ring is failure; the train waits for it to pass",
-            "dispatched the next check; the window opens at 2026-12-01 20:46Z"), output);
+            "dispatched the next check; the window opens at 2026-12-01 20:30Z"), output);
         Assert.Single(f.Calls, c => c.SequenceEqual(Train.Chain));
     }
 
