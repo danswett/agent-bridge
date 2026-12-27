@@ -40,6 +40,9 @@ public sealed class SessionReaperService : IAsyncDisposable
     Task? loop;
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     DateTimeOffset? due;
+    // #9142: an unavailable reason is logged when it changes, then at most every Safety while it stands, not every pass.
+    string? reported;
+    DateTimeOffset reportedAt;
     int started, disposed;
     // Never more often than the former fixed pass; the bound catches what no event reports (config, git and PR state).
     static readonly TimeSpan Floor = TimeSpan.FromMinutes(1), Safety = TimeSpan.FromMinutes(15);
@@ -144,10 +147,11 @@ public sealed class SessionReaperService : IAsyncDisposable
                 var fault = e is InvalidDataException && Faults.Contains(e.Message) ? $"{e.GetType().Name}: {e.Message}" : e.GetType().Name;
                 receipt = receipt with { Problem = $"evidence unavailable ({fault}); all sessions kept" };
                 health.Invalidate();
-                log($"session reaper: {receipt.Problem}");
+                Report(receipt.Problem);
                 // Retention needs only the settings: a failed evidence read must not stop pruning, or failed cycles fill the budget.
                 retentionSettings ??= loaded;
             }
+            if (receipt.Problem is null && reported is not null) { reported = null; log("session reaper: evidence available again"); }
             ct.ThrowIfCancellationRequested();
             stop.Token.ThrowIfCancellationRequested();
             try { WriteReceipt(receipt, retentionSettings); }
@@ -171,6 +175,14 @@ public sealed class SessionReaperService : IAsyncDisposable
         // A cycle that ends without a written receipt leaves a gap; no state age may cross it.
         catch { health.Invalidate(); throw; }
         finally { gate.Release(); }
+    }
+
+    void Report(string problem)
+    {
+        var now = clock.GetUtcNow();
+        if (problem == reported && now - reportedAt < Safety) { return; }
+        (reported, reportedAt) = (problem, now);
+        log($"session reaper: {problem}");
     }
 
     // Proposals only, except that with supervisor actions on a notify-session intent files one system notice per episode.
