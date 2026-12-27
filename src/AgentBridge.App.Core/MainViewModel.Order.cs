@@ -18,7 +18,14 @@ public sealed partial class MainViewModel
     public ObservableCollection<GroupHeader> TrailingGroupHeaders { get; } = [];
     public bool HasTrailingGroupHeaders => TrailingGroupHeaders.Count > 0;
 
-    public void SetGroupCollapsed(string id, bool collapsed) { Order.SetGroupCollapsed(id, collapsed); Refold(); }
+    public void SetGroupCollapsed(string id, bool collapsed)
+    {
+        if (!HasGroup(id)) { return; }
+        Order.SetGroupCollapsed(id, collapsed);
+        Refold();
+    }
+
+    bool HasGroup(string id) => Order.Groups.Items.Any(g => g.Id == id);
 
     // A group folded or unfolded, or the open session in a folded one changing: rows come and go, and Most recent's holds stand.
     void Refold() => Rearrange(chosen: Order.Sort != SessionSort.Recent);
@@ -438,8 +445,10 @@ public sealed partial class MainViewModel
     }
 
     // A header's press says whether the group is now to show its rows. The header is drawn again, so it keeps the focus it had.
+    // A header drawn before an account switch can outlive its group while the list is held: its press does nothing.
     void ShowGroup(string id, bool show)
     {
+        if (!HasGroup(id)) { return; }
         Order.SetGroupCollapsed(id, !show);
         FocusHeader(id, "");
     }

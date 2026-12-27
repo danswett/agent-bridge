@@ -414,6 +414,29 @@ public sealed class GroupMenuTests
         Assert.Empty(main.Order.Groups.Items);
     }
 
+    // #8242 review: a switch while the list is held leaves the old account's headers drawn. Pressing one is a no-op, not a throw
+    // (four throws in ten seconds would end the App).
+    [Fact]
+    public async Task A_header_an_account_switch_left_drawn_while_held_does_nothing_when_pressed()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        main.Order.UseAccount("A");
+        var row = Card(main, "b").Row!;
+        row.NewGroup("Work", row.OrderAccount);
+        var id = Assert.Single(main.Groups).Id;
+        var header = Assert.Single(main.Sessions.SelectMany(c => c.GroupHeaders).Concat(main.TrailingGroupHeaders), h => h.Id == id);
+        main.Hold(ListHold.Focus, true);
+        main.Order.UseAccount("B");
+        Assert.Empty(main.Order.Groups.Items);
+        for (var i = 0; i < 4; i++) { header.Toggle(); }
+        main.SetGroupCollapsed(header.Id, true);
+        main.Hold(ListHold.Focus, false);
+        Assert.Empty(main.Groups);
+        main.Order.UseAccount("A");
+        Assert.False(main.Order.IsGroupCollapsed(header.Id));
+    }
+
     [Fact]
     public async Task Remove_from_group_is_offered_only_for_a_grouped_row_and_pin_keeps_the_group()
     {
