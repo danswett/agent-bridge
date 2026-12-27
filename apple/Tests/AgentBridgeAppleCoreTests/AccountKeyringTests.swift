@@ -9,14 +9,18 @@ private actor MemoryRecords: AccountRecords {
     private var keywrapRefusal: String?
     private var manifestPutRefusal: String?
     private var manifestReplyLost = false
-    init(_ rows: [String: (version: Int64, body: Data)] = [:], refusal: String? = nil) { (self.rows, self.refusal) = (rows, refusal) }
+    /// Suspends at every call, as a network round trip does, so concurrent pulls can interleave.
+    private let yields: Bool
+    init(_ rows: [String: (version: Int64, body: Data)] = [:], refusal: String? = nil, yields: Bool = false) { (self.rows, self.refusal, self.yields) = (rows, refusal, yields) }
 
-    func recordGet(kind: String, id: String) -> AccountRecordResult {
+    func recordGet(kind: String, id: String) async -> AccountRecordResult {
+        if yields { await Task.yield() }
         if kind == "keywrap", let keywrapRefusal { return AccountRecordResult(error: keywrapRefusal, version: 0, body: nil) }
         return rows[kind + "/" + id].map { AccountRecordResult(error: refusal, version: $0.version, body: refusal == nil ? $0.body : nil) } ?? AccountRecordResult(error: refusal ?? "not-found", version: 0, body: nil)
     }
 
-    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) throws -> AccountRecordResult {
+    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async throws -> AccountRecordResult {
+        if yields { await Task.yield() }
         let current = rows[kind + "/" + id]?.version ?? 0
         if kind == "manifest", let manifestPutRefusal { return AccountRecordResult(error: manifestPutRefusal, version: current, body: nil) }
         guard refusal == nil, current == expectedVersion else { return AccountRecordResult(error: refusal ?? "conflict", version: current, body: nil) }
@@ -175,4 +179,23 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     #expect(!AccountKey.sameCommitment(Data(), Data()))
     var other = commitment; other[31] ^= 1
     #expect(!AccountKey.sameCommitment(commitment, other))
+}
+
+/// A pending device that unwraps its key promotes itself to holder, so the manifest stops asking for it (#8259 Q32 P2).
+@Test func aServedPendingDevicePromotesItselfToHolder() async throws {
+    let records = MemoryRecords(["keywrap/\(P1.holder)": (1, P1.holderWrap), "keywrap/\(P1.asker)": (1, P1.askerWrap), "manifest/p1": (2, P1.pending)])
+    #expect(try await keyring(records, P1.device(2)).pull() == P1.ready)
+    #expect(await records.body("manifest/p1") == P1.served)
+}
+
+/// Two first pulls for one account at once keep one key: the second waits for the first's pass (#8259 Q32 P1).
+@Test func concurrentFirstPullsKeepOneKey() async throws {
+    let records = MemoryRecords(yields: true), device = NoiseKeyPair(), store = MemoryAccountKeyStore()
+    async let a = keyring(records, device, store).pull()
+    async let b = keyring(records, device, store).pull()
+    guard case .ready(let first, _) = try await a, case .ready(let second, _) = try await b else { Issue.record("a concurrent first pull was not ready"); return }
+    #expect(first == second)
+    #expect(await store.values[AccountKeyP1.storeName(P1.account)]?.count == 48)
+    guard case .ready(let third, _) = try await keyring(records, device, store).pull() else { Issue.record("the kept key was lost"); return }
+    #expect(third == first)
 }
