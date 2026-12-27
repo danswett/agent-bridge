@@ -4,7 +4,11 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host.Delivery.Claude;
 
 // One question of Claude Code's AskUserQuestion prompt, as the keys have to drive it.
-public sealed record ClaudeField(string Name, bool Multi, IReadOnlyList<string> Options);
+public sealed record ClaudeField(string Name, bool Multi, IReadOnlyList<string> Options)
+{
+    // The question's tab label, which names its answer on a form's review screen (#42).
+    public string? Header { get; init; }
+}
 
 // The prompt read from the tool call's own input, the way agent-ha-bridge reads it
 // (ConvertFrom-ClaudeAskUserQuestion), rather than from the Question a client saw.
@@ -35,7 +39,7 @@ public sealed record ClaudeForm(IReadOnlyList<ClaudeField> Fields)
                 }
             }
             var multi = q.TryGetProperty("multiSelect", out var m) && m.ValueKind == JsonValueKind.True;
-            fields.Add(new ClaudeField(text, multi, options));
+            fields.Add(new ClaudeField(text, multi, options) { Header = Str(q, "header") });
         }
         if (fields.Count is 0 or > MaxFields) { return (null, "Claude's prompt has more questions than the host drives; answer it at the machine"); }
         if (fields.Select(f => f.Name).Distinct(StringComparer.Ordinal).Count() != fields.Count) { return (null, "two of Claude's questions read the same; answer it at the machine"); }

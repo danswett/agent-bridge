@@ -130,7 +130,7 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Null(store.NameSession(request, "keeper-2", session));
         Assert.Equal((false, true), (store.Launch(request)!.Loading, store.Launch(request)!.Registered));
         Assert.Empty(store.LoadingLaunches());
-        Assert.Equal([("keeper-2", session)], store.NamedKeepers());
+        Assert.Equal([(request, "keeper-2", session)], store.NamedKeepers());
         Assert.True(store.Suspend(request, "keeper-2"));
         var again = Guid.NewGuid();
         Assert.True(store.Resume(request, again));

@@ -41,6 +41,11 @@ public sealed class CardTests : IAsyncLifetime
         Time = clock,
     };
 
+    CardContext Whole(HostConnection c) => new()
+    {
+        Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => c.Capabilities, MachineName = () => "Test PC", Host = c, Time = clock,
+    };
+
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
     [Fact]
@@ -1885,6 +1890,167 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal(first, host.Sent(Ops.AttachmentDiscard)[0].GetProperty("attachment").GetString());
     }
 
+    QuestionViewModel Attaching(Question q, bool attach = true) => new(q, "s1", AgentKind.Copilot,
+        attach ? [.. connection.Capabilities, Capabilities.SessionsAnswerAttach] : [.. connection.Capabilities], deliveries, "Test PC") { Host = connection };
+
+    [Fact]
+    public async Task A_free_text_answer_sends_its_files_first_and_names_them_in_the_answer()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        Assert.True(q.ShowAttach);
+        await q.AddAsync("notes.txt", "text/plain", [1, 2, 3]);
+        Assert.True(q.HasDraft);
+        q.FreeText = "see the file";
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer");
+
+        Assert.Single(host.Sent(Ops.AttachmentStart));
+        var sent = host.Sent(Ops.SessionAnswer)[0];
+        Assert.Equal("see the file", sent.GetProperty("text").GetString());
+        Assert.Equal(q.Attachments[0].Id, sent.GetProperty("attachments")[0].GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task An_answer_of_files_alone_sends_them_with_no_words()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        await q.AddAsync("notes.txt", "text/plain", [1, 2, 3]);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer");
+        Assert.Null(q.Error);
+        Assert.Single(host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Send_waits_while_a_picture_for_the_answer_is_made_smaller()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var shrinker = new HeldShrinker();
+        var q = new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")
+        { Host = connection, Shrinker = shrinker };
+        q.FreeText = "look";
+        var adding = q.AddAsync("big.png", "image/png", new byte[AttachmentLimits.Bytes + 1]);
+        Assert.True(q.Uploading);
+        q.Send();
+        Assert.Empty(host.Sent(Ops.SessionAnswer));
+        shrinker.Result.SetResult([1, 2]);
+        await adding;
+        Assert.False(q.Uploading);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer with the picture");
+        Assert.Single(host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Try_again_waits_while_a_picture_for_the_failed_answer_is_made_smaller()
+    {
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("the host failed"));
+        var shrinker = new HeldShrinker();
+        var q = new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")
+        { Host = connection, Shrinker = shrinker };
+        q.FreeText = "look";
+        q.Send();
+        await Wait.UntilAsync(() => q.ShowResend, "the failure");
+        var adding = q.AddAsync("big.png", "image/png", new byte[AttachmentLimits.Bytes + 1]);
+        Assert.False(q.ShowResend);
+        q.Resend();
+        Assert.Single(host.Sent(Ops.SessionAnswer));
+        shrinker.Result.SetResult([1, 2]);
+        await adding;
+    }
+
+    [Fact]
+    public async Task A_picker_batch_holds_Send_between_its_files()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var q = Attaching(Make.Free());
+        q.FreeText = "both";
+        using (q.Ingesting())
+        {
+            await q.AddAsync("a.txt", "text/plain", [1]);
+            Assert.True(q.Uploading);
+            q.Send();
+            Assert.Empty(host.Sent(Ops.SessionAnswer));
+            await q.AddAsync("b.txt", "text/plain", [2]);
+        }
+        Assert.False(q.Uploading);
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "the answer with both");
+        Assert.Equal(2, host.Sent(Ops.SessionAnswer)[0].GetProperty("attachments").GetArrayLength());
+    }
+
+    [Fact]
+    public void The_paperclip_shows_only_for_free_text_to_a_host_that_takes_files_with_an_answer()
+    {
+        Assert.False(Attaching(Make.Free(), attach: false).ShowAttach);
+        Assert.False(Attaching(Make.Choice(options: ["a", "b"])).ShowAttach);
+        Assert.False((new QuestionViewModel(Make.Free(), "s1", AgentKind.Copilot, [.. connection.Capabilities, Capabilities.SessionsAnswerAttach], deliveries, "Test PC")).ShowAttach);
+        Assert.True(Attaching(Make.Free()).ShowAttach);
+    }
+
+    [Fact]
+    public async Task An_answer_takes_at_most_its_limit_of_files_and_adding_or_removing_one_keeps_the_text()
+    {
+        var q = Attaching(Make.Free());
+        q.FreeText = "kept";
+        for (var i = 0; i < AttachmentLimits.PerReply; i++) { await q.AddAsync($"f{i}.txt", "text/plain", [1]); }
+        await q.AddAsync("one-more.txt", "text/plain", [1]);
+        Assert.Equal(AttachmentLimits.PerReply, q.Attachments.Count);
+        Assert.Equal($"An answer carries at most {AttachmentLimits.PerReply} files.", q.Error);
+        q.Remove(q.Attachments[0]);
+        Assert.Equal(AttachmentLimits.PerReply - 1, q.Attachments.Count);
+        q.DiscardFiles();
+        Assert.Empty(q.Attachments);
+        Assert.Equal("kept", q.FreeText);
+        Assert.Empty(host.Sent(Ops.SessionAnswer));
+    }
+
+    [Fact]
+    public async Task A_failed_answer_whose_files_change_goes_again_under_a_new_request_and_lets_the_old_file_go()
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(0, false));
+        host.On(Ops.AttachmentChunk, d => new AttachmentState(Convert.FromBase64String(d.GetProperty("data").GetString()!).Length, true));
+        host.On(Ops.AttachmentDiscard, _ => new { discarded = true });
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("the host failed after reading it"));
+        var q = Attaching(Make.Free());
+        q.FreeText = "text only";
+        q.Send();
+        await Wait.UntilAsync(() => q.ShowResend, "the text-only failure");
+        var first = host.Sent(Ops.SessionAnswer)[0].GetProperty("request").GetString();
+
+        // Unchanged, Try again keeps the request.
+        q.Resend();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 2 && q.ShowResend, "the second failure");
+        Assert.Equal(first, host.Sent(Ops.SessionAnswer)[1].GetProperty("request").GetString());
+
+        // A file added after a text-only send: never the same request with another payload.
+        await q.AddAsync("notes.txt", "text/plain", [1]);
+        Assert.False(q.ShowResend);
+        host.On(Ops.SessionAnswer, _ => throw new InvalidOperationException("again"));
+        q.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 3 && q.ShowResend, "the answer with the file");
+        var withFile = host.Sent(Ops.SessionAnswer)[2];
+        Assert.NotEqual(first, withFile.GetProperty("request").GetString());
+        Assert.Single(withFile.GetProperty("attachments").EnumerateArray());
+
+        // Removing the offered file changes the payload again, and the host lets that file go.
+        var file = q.Attachments[0];
+        q.Remove(file);
+        Assert.False(q.ShowResend);
+        await Wait.UntilAsync(() => host.Sent(Ops.AttachmentDiscard).Count == 1, "the file let go");
+        Assert.Equal(file.Id, host.Sent(Ops.AttachmentDiscard)[0].GetProperty("attachment").GetString());
+    }
+
     [Fact]
     public async Task A_delivered_reply_shows_Sends_check_for_about_a_second_with_nothing_on_the_line_and_keeps_its_room_until_the_box_is_typed_in()
     {
@@ -2827,6 +2993,304 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal("t2", card.Question!.Id);
         card.DismissOrphan();
         Assert.False(card.HasOrphan);
+    }
+
+    // #1010: a question the listed session cut to fit is fetched whole, answered whole, and the
+    // answer names it by its digest so the host checks it against what was shown.
+    [Fact]
+    public async Task A_truncated_question_is_fetched_whole_and_answered_naming_its_digest()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var whole = Make.Choice() with { Message = "Which database? All of it." };
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = whole, Digest = "abc" });
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
+            var asked = Assert.Single(host.Sent(QuestionProtocol.Op));
+            Assert.Equal("q1", asked.GetProperty("question").GetString());
+            Assert.Null(card.OrphanText);
+            card.Question.Choose(card.Question.Fields[0].Options[1]);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+            Assert.Equal("abc", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+            // Listed again unchanged, it is not asked for again.
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
+            Assert.Single(host.Sent(QuestionProtocol.Op));
+        }
+        finally { card.Detach(); }
+    }
+
+    // The digest covers Waiting (QuestionProtocol.Digest): another prompt queuing behind this one
+    // changes it, so the whole is asked for again rather than answered with the old digest.
+    [Fact]
+    public async Task A_whole_question_is_asked_for_again_when_its_waiting_count_changes()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        // The fake host answers with whatever is listed now, so an extra ask (a re-sync or a
+        // reconnect) can't hand back a Waiting the listing never had (#10264).
+        var listed = 1;
+        host.On(QuestionProtocol.Op, _ => { var n = Volatile.Read(ref listed); return new QuestionResult { Question = Make.Choice() with { Waiting = n }, Digest = $"d{n}" }; });
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 1 }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            var before = host.Sent(QuestionProtocol.Op).Count;
+            Volatile.Write(ref listed, 2);
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 2 }));
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count > before, "asked again");
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question again");
+            card.Question!.Choose(card.Question.Fields[0].Options[1]);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+            Assert.Equal("d2", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+        }
+        finally { card.Detach(); }
+    }
+
+    // A whole whose Waiting differs from the listing (a prompt queued between the two reads) is not
+    // taken: its digest names a question other than the one shown. The next listing asks again.
+    [Fact]
+    public async Task A_whole_question_whose_waiting_count_differs_from_the_listing_is_not_taken()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var asked = 0;
+        host.On(QuestionProtocol.Op, _ => { asked++; return new QuestionResult { Question = Make.Choice() with { Waiting = 2 }, Digest = $"d{asked}" }; });
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 1 }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 1, "asked");
+            await Task.Delay(300);
+            Assert.False(card.Question?.Answerable == true, "a whole for another Waiting was taken");
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 2 }));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question once listed alike");
+            card.Question!.Choose(card.Question.Fields[0].Options[1]);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+            Assert.Equal("d2", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+        }
+        finally { card.Detach(); }
+    }
+
+    // The whole and its digest belong to the connection that gave them: after a reconnect the host
+    // may be another process, so the whole is asked for again, and a failure is not kept either.
+    [Fact]
+    public async Task A_whole_question_or_its_failure_is_asked_for_again_after_a_reconnect()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Outcome = QuestionProtocol.Cut });
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("only part") == true, "the failure");
+            var before = c.ConnectionNumber;
+            host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "new" });
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question from the new connection");
+            Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
+            Assert.Equal(2, host.Sent(QuestionProtocol.Op).Count);
+        }
+        finally { card.Detach(); }
+    }
+
+    // Capabilities can be known before the connection is ready (an early host event): when it is,
+    // only CurrentChanged comes, and the whole is asked for then rather than at the next listing.
+    [Fact]
+    public async Task A_truncated_question_is_fetched_whole_once_the_connection_is_ready()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect(start: false);
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "abc" });
+        IReadOnlyList<string> caps = [.. host.Capabilities];
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), new CardContext { Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => caps, MachineName = () => "Test PC", Host = c, Time = clock });
+        try
+        {
+            Assert.Empty(host.Sent(QuestionProtocol.Op));
+            c.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+            card.CurrentChanged();
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
+        }
+        finally { card.Detach(); }
+    }
+
+    // A reconnect drops the whole and shows the listing, which may carry no fields: what was typed
+    // into the whole is held and comes back with it, not lost to the fieldless listing.
+    [Fact]
+    public async Task A_draft_in_a_whole_question_survives_a_reconnect_through_a_fieldless_listing()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var whole = Make.Form(new Field { Name = "why", Type = FieldType.Text, Title = "Why?" });
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = whole, Digest = "abc" });
+        var listed = Make.Form() with { Truncated = true };
+        var card = new SessionCardViewModel(Make.Session(question: listed), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            card.Question!.Fields[0].Text = "because";
+            var before = c.ConnectionNumber;
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: listed));
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2 && card.Question is { Fields.Count: 1 }, "the whole question again");
+            Assert.Equal("because", card.Question!.Fields[0].Text);
+        }
+        finally { card.Detach(); }
+    }
+
+    // #9122: while the whole is refetched, the words live only in the held draft: the card still has a draft,
+    // and a replacement question keeps them as orphan text rather than dropping them.
+    [Fact]
+    public async Task A_held_whole_draft_counts_as_a_draft_and_survives_the_question_changing_during_the_refetch()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var whole = Make.Form(new Field { Name = "why", Type = FieldType.Text, Title = "Why?" });
+        var asks = 0;
+        host.On(QuestionProtocol.Op, _ => ++asks == 1 ? new QuestionResult { Question = whole, Digest = "abc" } : throw new InvalidOperationException("refused: not now"));
+        var listed = Make.Form() with { Truncated = true };
+        var card = new SessionCardViewModel(Make.Session(question: listed), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            card.Question!.Fields[0].Text = "because";
+            var before = c.ConnectionNumber;
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: listed));
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2, "the refetch");
+            Assert.True(card.HasDraft);
+
+            card.Update(Make.Session(question: Make.Choice() with { Id = "other" }));
+            Assert.Contains("because", card.OrphanText);
+            Assert.True(card.HasDraft);
+        }
+        finally { card.Detach(); }
+    }
+
+    // #9122: the whole comes back after a reconnect relabelled ("Keep files" now "Delete files"): the held choice is
+    // not carried into it by value; the typed words are kept as orphan text.
+    [Fact]
+    public async Task A_held_whole_draft_is_not_carried_into_a_whole_that_came_back_saying_something_else()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        AgentBridge.Protocol.Question Whole2(string keep) => Make.Form(
+            new Field { Name = "files", Type = FieldType.Choice, Title = "Files?", Options = [new Option("a", keep), new Option("b", "Ask me")] },
+            new Field { Name = "why", Type = FieldType.Text, Title = "Why?" });
+        var asks = 0;
+        host.On(QuestionProtocol.Op, _ => ++asks == 1 ? new QuestionResult { Question = Whole2("Keep files"), Digest = "abc" } : new QuestionResult { Question = Whole2("Delete files"), Digest = "def" });
+        var listed = Make.Form() with { Truncated = true };
+        var card = new SessionCardViewModel(Make.Session(question: listed), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            card.Question!.Fields[0].Options[0].IsSelected = true;
+            card.Question.Fields[1].Text = "because";
+            var before = c.ConnectionNumber;
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: listed));
+            await Wait.UntilAsync(() => card.Question is { } q && q.Fields.Count == 2 && q.Fields[0].Options[0].Label == "Delete files", "the relabelled whole");
+            Assert.False(card.Question!.Fields[0].Options[0].IsSelected);
+            Assert.Equal("", card.Question.Fields[1].Text);
+            Assert.Contains("because", card.OrphanText);
+        }
+        finally { card.Detach(); }
+    }
+
+    // A whole question is read as a session's is (Received): one it can't read is never shown.
+    [Fact]
+    public async Task A_malformed_whole_question_is_dropped_and_the_cut_one_stays()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var bad = JsonSerializer.SerializeToNode(new QuestionResult { Question = Make.Choice(), Digest = "abc" }, ProtocolJson.Options)!;
+        bad["question"]!["fields"] = new System.Text.Json.Nodes.JsonArray((System.Text.Json.Nodes.JsonNode?)null);
+        host.On(QuestionProtocol.Op, _ => bad);
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 1, "asked");
+            await Task.Delay(300);
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
+            Assert.NotNull(card.Question);
+            Assert.False(card.Question!.Answerable);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_truncated_question_too_large_to_fetch_says_how_large()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = 3 * 1024 * 1024, MaxBytes = 1024 * 1024 });
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("3,072 KB") == true, "the size");
+            Assert.False(card.Question!.Answerable);
+            Assert.Contains("1,024 KB", card.Question.ReadOnlyNote);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_whole_question_too_long_to_draw_or_still_cut_stays_unanswerable()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = new string('x', Limits.QuestionMessage + 1) }, Digest = "abc" });
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 1, "asked");
+            await Task.Delay(200);
+            Assert.False(card.Question!.Answerable);
+            Assert.Equal("Which database?", card.Question.Question.Message);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_host_without_the_capability_is_never_asked_for_the_whole_question()
+    {
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Context());
+        try
+        {
+            await Task.Delay(200);
+            Assert.Empty(host.Sent(QuestionProtocol.Op));
+            Assert.False(card.Question!.Answerable);
+        }
+        finally { card.Detach(); }
     }
 
     [Fact]

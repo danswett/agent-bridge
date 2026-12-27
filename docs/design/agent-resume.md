@@ -24,7 +24,7 @@ narrows that row (and the grant-launch refusal in `FleetLaunchGrant.cs`, which s
 - **Built (#4460): the launch field and app tick can mint the required scope.** A person's new supported session with
   `agentScope: read+reply+launch` reaches `AgentCredentials.PrepareScoped`, which mints that scope at depth 0 after the
   combined `agents.enabled` / `agents.launch.enabled` check. Unticked sessions get `read`, fleet workers `read+reply`,
-  and adoption at most `read+reply`. `agents.issue.launched` is still unused. The tick grants no lane isolation.
+  and adoption at most `read+reply+launch` (#10155). `agents.issue.launched` is still unused. The tick grants no lane isolation.
 - **The owner's "own lane" limit is NOT enforced.** Owner decision, Nov 24 (about 08:15 PT, slipgates-fleet
   `docs/owner-decisions.md`): the owner chose "Leads only (Recommended)". The meaning, as relayed there: the Chief, Engineering and
   Quality leads may resume sessions in their own lane; builders may not. The host checks no lane: a caller that passed every other check could resume any eligible fleet worker.
@@ -40,7 +40,7 @@ The Nov 23 decision above, on which coordinators may resume, is narrowed by the 
 ## What it is
 
 One host operation, `fleet.resume {version:1, request:<uuid>, session:<full uuid>}`, on the agent's local pipe, beside
-`fleet.end` (same pattern: a live agent session credential with `read+reply+launch` scope at depth 0, not adopted; never a
+`fleet.end` (same pattern: a live agent session credential with `read+reply+launch` scope at depth 0; `fleet.end` admits an adopted caller (#10155), resume does not; never a
 script, the app or the CLI). It resumes the session **in place**: the same session id, the same folder and worktree, so its
 open pull requests stay attached. It is the host's existing resume path (`ISessionResumer.ResumeAsync`, the one a restore
 after a reboot uses), so every check a resume already meets still holds: agent-ha-bridge, `launch.enabled`, held discovery,
