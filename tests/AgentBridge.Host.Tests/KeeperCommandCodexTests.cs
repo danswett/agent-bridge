@@ -24,6 +24,9 @@ public sealed class KeeperCommandCodexTests
         // The model and the mode are the thread's, never the command line's; what KeeperMain then checks is exactly this.
         Assert.Equal(["app-server"], codex.ArgumentList);
         Assert.Same(codex, CodexPermissions.Apply(codex, AcpPermissions.AllowAll));
+        // #8457: an effort is the turn's too, never the command line's.
+        var effort = KeeperCommand.Runtime(new KeeperArguments(Request, Nonce, @"C:\work", AcpPermissions.AllowAll, null, Agent: KeeperArguments.Codex, Effort: "high"), Both);
+        Assert.Equal(["app-server"], effort.ArgumentList);
     }
 
     sealed class Lines : AgentBridge.Inbox.Adapters.Copilot.IAcpLines
@@ -59,6 +62,30 @@ public sealed class KeeperCommandCodexTests
         plain.Reply(0, """{"userAgent":"codex"}""");
         await plain.Next();
         Assert.Equal("""{"id":1,"method":"thread/start","params":{"cwd":"C:\\work","approvalPolicy":"never"}}""", await plain.Next());
+    }
+
+    // #8457: the launch's effort reaches Codex on the turn the keeper's adapter starts.
+    [Fact]
+    public async Task The_launchs_effort_reaches_Codex_on_its_turn()
+    {
+        var lines = new Lines();
+        var adapter = KeeperCommand.CodexAdapter(new KeeperArguments(Request, Nonce, @"C:\work", AcpPermissions.AllowAll, null, Agent: KeeperArguments.Codex, Effort: "xhigh"), lines);
+        var negotiate = adapter.NegotiateAsync(default);
+        await lines.Next();
+        lines.Reply(0, """{"userAgent":"codex"}""");
+        await lines.Next();
+        await lines.Next();
+        lines.Reply(1, """{"thread":{"id":"thr_1"}}""");
+        await negotiate;
+
+        var bytes = System.Text.Encoding.UTF8.GetBytes("go");
+        var envelope = AgentBridge.Inbox.Contract.Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AgentBridge.Inbox.Contract.AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1,
+            AgentBridge.Inbox.Contract.Verb.Append, AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(AgentBridge.Inbox.Contract.OriginKind.Person, "pc", null));
+        var send = adapter.SendAsync(envelope, default);
+        Assert.Equal("""{"id":2,"method":"turn/start","params":{"threadId":"thr_1","input":[{"type":"text","text":"go"}],"effort":"xhigh"}}""", await lines.Next());
+        lines.Reply(2, """{"turn":{"id":"turn_1"}}""");
+        await send;
     }
 
     [Fact]

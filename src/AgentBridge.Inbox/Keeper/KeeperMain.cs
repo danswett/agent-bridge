@@ -12,6 +12,7 @@ namespace AgentBridge.Inbox.Keeper;
 // Codex runs `codex app-server`; Plan (`--mode plan`, Codex only) starts its turns in Plan mode, an explicit launch
 // choice (owner-approved Dec 16) because Codex asks its blocking questions only there and works differently in it. On a Copilot
 // keeper `--mode` is Mode, the ACP mode it sets like effort and context; on a Codex keeper it is Plan, and only `plan` is taken.
+// Effort on a Codex keeper (#8457): only a name the launch tuning offers, sent as every turn's effort, never on Codex's command line.
 public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingDirectory, string Permissions, string? Model, string? Resume = null,
     string Agent = KeeperArguments.Copilot, bool Plan = false, string? Effort = null, string? Mode = null, string? Context = null)
 {
@@ -64,7 +65,9 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
             // Claude's model goes on its command line, where a value shaped like a flag would be read as one.
             || agent == Claude && model is not null && !ClaudePermissions.Model(model)
             // Plan is the only mode there is to ask a Codex keeper for; a Claude keeper takes none; a Copilot keeper's mode is any it names (its ACP mode).
-            || values.TryGetValue("--mode", out var mode) && (agent == Codex ? mode != "plan" : agent == Claude || string.IsNullOrWhiteSpace(mode)))
+            || values.TryGetValue("--mode", out var mode) && (agent == Codex ? mode != "plan" : agent == Claude || string.IsNullOrWhiteSpace(mode))
+            // An effort (#8457) reaches Codex only as a name the host's launch tuning offers.
+            || agent == Codex && effort is not null && !AgentBridge.Protocol.LaunchProtocol.IsEffort(effort))
         {
             throw new ArgumentException(Bad, nameof(args));
         }

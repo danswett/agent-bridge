@@ -91,6 +91,22 @@ public sealed class CodexPlanModeTests
         Assert.DoesNotContain("collaborationMode", plainTurn);
     }
 
+    // #8457: the launch's effort is on every turn/start (the schema's TurnStartParams.effort), and in Plan mode the mode's own too.
+    [Fact]
+    public async Task The_launchs_effort_is_the_turns_and_the_plans()
+    {
+        var adapter = new CodexAppServerAdapter(new CodexClient(server), @"C:\work", model: "gpt-chosen", effort: "high");
+
+        var (_, threadStart, turnStart) = await Wire(adapter);
+
+        Assert.DoesNotContain("effort", threadStart);
+        Assert.Equal("""{"id":2,"method":"turn/start","params":{"threadId":"thr_1","input":[{"type":"text","text":"plan it"}],"effort":"high"}}""", turnStart);
+        var planning = new CodexPlanModeTests();
+        var (_, _, planTurn) = await planning.Wire(new CodexAppServerAdapter(new CodexClient(planning.server), @"C:\work", model: "gpt-chosen", plan: true, effort: "high"));
+        Assert.Contains("\"settings\":{\"model\":\"gpt-chosen\",\"reasoning_effort\":\"high\",", planTurn);
+        Assert.EndsWith(",\"effort\":\"high\"}}", planTurn);
+    }
+
     // The launch's permissions reach Codex as the thread's approval policy (CodexPermissions.Policy), and only when given.
     [Fact]
     public async Task The_approval_policy_is_the_threads()
