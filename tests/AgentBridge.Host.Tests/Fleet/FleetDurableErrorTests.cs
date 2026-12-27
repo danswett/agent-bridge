@@ -157,6 +157,18 @@ public sealed class FleetDurableErrorTests : IDisposable
         Assert.Equal("2026-12-12T08:55:02Z", Row.GetProperty("startedAt").GetString());
     }
 
+    // #9672: claim/release look up the current activation with the same StartSlack as Get, so a restart's re-estimate keeps it.
+    [Fact]
+    public void Current_finds_the_activation_across_a_re_estimated_start_within_the_slack_only()
+    {
+        var started = new DateTimeOffset(2026, 12, 12, 8, 55, 0, 900, TimeSpan.Zero);
+        var activation = new FleetActivations(folder, time).Get("s1", new SessionProcess(10, started));
+        var restarted = new FleetActivations(folder, time);
+        Assert.Equal(activation, restarted.Current("s1", new SessionProcess(10, started.AddMilliseconds(400))));
+        Assert.Null(restarted.Current("s1", new SessionProcess(10, started.AddSeconds(2))));
+        Assert.Null(restarted.Current("s1", new SessionProcess(11, started)));
+    }
+
     // #6398 store generation: a lost error file must not let an activation minted before it publish a fresh no-error-known,
     // since its record may be what was lost; a new process binds to the new generation and reads as usual.
     [Fact]
