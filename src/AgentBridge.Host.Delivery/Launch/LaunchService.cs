@@ -2232,7 +2232,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Committed = session =>
             {
                 if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); }
-                if (adopting) { _ = FollowHeadless(s.Key, session, null, null, null); }
+                // A live reopen binds its own keyed follow (owner, audit, SessionStarted); only recovery binds here.
+                if (adopting && !reopening.ContainsKey(s.Key)) { _ = FollowHeadless(s.Key, session, null, null, null); }
             },
             Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
             StillFresh = keepHeld && stillFresh is not null ? () => stale = stillFresh() : stillFresh,
