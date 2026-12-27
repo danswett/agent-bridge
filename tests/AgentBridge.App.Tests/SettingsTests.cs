@@ -214,15 +214,25 @@ public sealed partial class SettingsTests : IAsyncLifetime
         host.Capabilities.Add(LaunchProtocol.Notice);
         host.On(LaunchProtocol.Options, _ => VerificationOptions());
         await Connected();
+        // A connect-time gap or reconnect can overtake the first answer, which then rightly asks again; count from a fresh one.
+        for (var tries = 0; tries < 50; tries++)
+        {
+            await settings.LoadVerificationChoicesAsync();
+            if (connection.LaunchOptionsCache.Fresh(true)) break;
+            await Task.Delay(100);
+        }
+        Assert.True(connection.LaunchOptionsCache.Fresh(true), "a fresh launch.options answer");
+        var asked = OptionsAsked();
         await settings.LoadVerificationChoicesAsync();
-        await settings.LoadVerificationChoicesAsync();
-        Assert.Single(host.Received, r => r.Op == LaunchProtocol.Options);
+        Assert.Equal(asked, OptionsAsked());
         Assert.Single(settings.VerificationAgents);
 
         await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 2 });
         await Wait.UntilAsync(() => !connection.LaunchOptionsCache.Fresh(true), "the notice");
         await settings.LoadVerificationChoicesAsync();
-        Assert.Equal(2, host.Received.Count(r => r.Op == LaunchProtocol.Options));
+        Assert.True(OptionsAsked() > asked, "the notice should make Load choices ask again");
+
+        int OptionsAsked() => host.Received.Count(r => r.Op == LaunchProtocol.Options);
     }
 
     [Fact]
