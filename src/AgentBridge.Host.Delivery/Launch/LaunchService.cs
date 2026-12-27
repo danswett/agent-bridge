@@ -2592,22 +2592,22 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<LaunchAccount> CheckNamedToken(Guid key, string agent, string name, string? fallbackLogin, CancellationToken ct)
     {
         if (Config.Tokens.FirstOrDefault(t => t.Name == name) is not { } listed || listed.Agent is not ("copilot" or "agency"))
-        { return LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{name}', which is not a token listed for copilot or agency in launch.tokens; no Copilot session was started"); }
-        if (options.TokenStore is not { } store) { return LaunchAccount.Refuse($"token '{name}' needs Windows' credential store, which this host does not have; no Copilot session was started"); }
+        { return LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{AgentToken.LogName(name)}', which is not a token listed for copilot or agency in launch.tokens; no Copilot session was started"); }
+        if (options.TokenStore is not { } store) { return LaunchAccount.Refuse($"token '{AgentToken.LogName(name)}' needs Windows' credential store, which this host does not have; no Copilot session was started"); }
         if (launchAccount is null) { return LaunchAccount.Refuse("this host has no way to check the Copilot account, so no Copilot session was started"); }
         string? value;
         try { value = store.Read(listed.Target); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            log($"launch {Short(key)}: reading token '{name}' failed: {e.GetType().Name}");
-            return LaunchAccount.Refuse($"could not read token '{name}' from this user's credential store; no Copilot session was started");
+            log($"launch {Short(key)}: reading token '{AgentToken.LogName(name)}' failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse($"could not read token '{AgentToken.LogName(name)}' from this user's credential store; no Copilot session was started");
         }
-        if (string.IsNullOrWhiteSpace(value)) { return LaunchAccount.Refuse($"token '{name}' is listed but missing or not a valid token in this user's credential store; no Copilot session was started"); }
+        if (string.IsNullOrWhiteSpace(value)) { return LaunchAccount.Refuse($"token '{AgentToken.LogName(name)}' is listed but missing or not a valid token in this user's credential store; no Copilot session was started"); }
         try { return await launchAccount.CheckTokenAsync(name, value, listed.ExpectedLogin ?? fallbackLogin, ct); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            log($"launch {Short(key)}: the account check for token '{name}' failed: {e.GetType().Name}");
-            return LaunchAccount.Refuse($"could not check the account for token '{name}'; no Copilot session was started");
+            log($"launch {Short(key)}: the account check for token '{AgentToken.LogName(name)}' failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse($"could not check the account for token '{AgentToken.LogName(name)}'; no Copilot session was started");
         }
     }
 

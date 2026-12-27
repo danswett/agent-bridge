@@ -79,8 +79,8 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
     public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken)
     {
         token = token.Trim();
-        return CopilotCredentials.LooksLikeToken(token) ? Verify(token, $"token '{name}'", CopilotAuth.Pat, expectedLogin, cancellationToken)
-            : Task.FromResult(LaunchAccount.Refuse($"token '{name}' in the credential store is not a token ({token.Length} characters), so no Copilot session was started"));
+        return CopilotCredentials.LooksLikeToken(token) ? Verify(token, $"token '{Launch.AgentToken.LogName(name)}'", CopilotAuth.Pat, expectedLogin, cancellationToken)
+            : Task.FromResult(LaunchAccount.Refuse($"token '{Launch.AgentToken.LogName(name)}' in the credential store is not a token ({token.Length} characters), so no Copilot session was started"));
     }
 
     async Task<LaunchAccount> Verify(string token, string source, CopilotAuth auth, string? expectedLogin, CancellationToken cancellationToken)

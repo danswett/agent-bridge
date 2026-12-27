@@ -415,6 +415,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
+    public async Task A_token_shaped_token_name_is_withheld_from_the_refusal_and_host_log()
+    {
+        var pasted = "ghp_" + new string('a', 18) + new string('1', 18);
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/" + pasted] = "fake-pat" });
+
+        var unknown = await Launcher(WithAccount("copilot", new(false, pasted)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+        var unsaved = await Launcher(WithAccount("copilot", new(false, pasted), new AgentToken(pasted, "copilot", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new FakeTokenStore([])).LaunchAsync(LaunchOf(), "phone");
+        var broken = await Launcher(WithAccount("copilot", new(false, pasted), new AgentToken(pasted, "copilot", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new ThrowingTokenStore()).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.All(new[] { unknown, unsaved, broken }, r => Assert.Equal(LaunchOutcome.Refused, r.Outcome));
+        Assert.All(new[] { unknown, unsaved, broken }, r => Assert.DoesNotContain(pasted, r.Reason));
+        Assert.DoesNotContain(logged, l => l.Contains(pasted));
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
     public async Task A_Copilot_token_that_is_listed_but_not_saved_or_a_host_with_no_credential_store_refuses_and_starts_nothing()
     {
         var config = WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null));

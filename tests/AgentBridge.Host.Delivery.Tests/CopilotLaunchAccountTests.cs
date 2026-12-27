@@ -269,6 +269,26 @@ public sealed class CopilotLaunchAccountTests
     }
 
     [Fact]
+    public async Task A_token_shaped_name_is_withheld_from_every_refusal_and_log_line()
+    {
+        var pasted = "ghp_" + new string('a', 18) + new string('1', 18);
+        var log = new List<string>();
+        var quota = """{"quota_snapshots":{"premium_interactions":{"remaining":5}}}""";
+
+        var results = new[]
+        {
+            await Account(Answers("dswett", quota), token: null, log: log).CheckTokenAsync(pasted, "fake-named-pat-not-a-secret", null, CancellationToken.None),
+            await Account(Answers("danswett", quota), token: null, log: log).CheckTokenAsync(pasted, "fake-named-pat-not-a-secret", "dswett", CancellationToken.None),
+            await Account(Answers("dswett", quota), token: null, log: log).CheckTokenAsync(pasted, "not a token", null, CancellationToken.None),
+            await Account(new Http(_ => new UsageHttpResponse(502, "")), token: null, log: log).CheckTokenAsync(pasted, "fake-named-pat-not-a-secret", null, CancellationToken.None),
+        };
+
+        Assert.DoesNotContain(log, l => l.Contains(pasted));
+        Assert.DoesNotContain(results, r => r.Refusal?.Contains(pasted) == true);
+        Assert.Contains(results, r => r.Refusal?.Contains("(withheld: not a token name)") == true);
+    }
+
+    [Fact]
     public async Task A_named_token_check_that_cannot_complete_names_the_token()
     {
         const string Named = "fake-named-pat-not-a-secret";
