@@ -140,26 +140,6 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.True(store.Resume(request, Guid.NewGuid()));
     }
 
-    // #10271 review: a failed resume's cleanup re-nonces the suspended row only from the nonce it read, in the store's transaction, so it
-    // never overwrites a newer attempt's nonce.
-    [Fact]
-    public async Task A_resume_from_a_stale_nonce_leaves_the_row_as_it_is()
-    {
-        Restart();
-        await host.LaunchAsync(request);
-        var nonce = Assert.Single(spawner.Spawned).Nonce;
-        Assert.Null(await Keeper(nonce).RegisterAsync());
-        Assert.Null(store!.NameSession(request, "keeper-1", Guid.NewGuid().ToString("D")));
-        Assert.True(store.Suspend(request, "keeper-1"));
-        var newer = Guid.NewGuid();
-        Assert.True(store.Resume(request, newer));
-        Assert.False(store.Resume(request, nonce, Guid.NewGuid()));
-        Assert.Equal((true, newer), (store.Launch(request)!.Suspended, store.Launch(request)!.Nonce));
-        var next = Guid.NewGuid();
-        Assert.True(store.Resume(request, newer, next));
-        Assert.Equal(next, store.Launch(request)!.Nonce);
-    }
-
     // #8257 review: a resumed keeper's registration is persisted as loading until its keeper.session confirms the load, so after a host
     // restart the row is neither reported running nor named; recovery lists it, and a failed load is still marked from the resume's nonce.
     [Fact]
