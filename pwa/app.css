@@ -1829,7 +1829,7 @@ summary {
 .reply-box .reply-urgent {
   display: inline-flex; align-items: center; gap: 4px; min-height: 32px; margin: 0 auto 0 0; padding: 0 var(--ab-space-2);
   border: 1px solid var(--ab-stroke2); border-radius: 999px; background: none; color: var(--ab-text2);
-  font: inherit; font-size: 13px; line-height: 18px; cursor: pointer;
+  font: inherit; font-size: max(11px, calc(13px * var(--text-scale))); line-height: calc(18px * var(--text-scale)); cursor: pointer;
 }
 .reply-box .reply-urgent[aria-pressed="true"] { background: var(--ab-danger); border-color: var(--ab-danger); color: var(--ab-shell); }
 .reply-box .reply-urgent:focus-visible { outline: 2px solid var(--ab-bridge); outline-offset: 2px; }

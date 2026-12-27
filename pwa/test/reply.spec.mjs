@@ -728,6 +728,17 @@ test.describe('normal or urgent', () => {
     expect((await log(page)).map((r) => [r.text, r.mode])).toEqual([['normal', 'queue'], ['urgent', 'steer'], ['normal again', 'queue']]);
   });
 
+  // The chip's label follows the text size like the rest of the app (ui.md 4.4): 13/18 at Default.
+  test('the Urgent chip scales with Larger text', async ({ page }) => {
+    await openDemo(page);
+    const size = () => urgent(page).evaluate((el) => [parseFloat(getComputedStyle(el).fontSize), parseFloat(getComputedStyle(el).lineHeight)]);
+    expect(await size()).toEqual([13, 18]);
+    await page.evaluate(() => { document.documentElement.dataset.textSize = 'larger'; });
+    const [font, line] = await size();
+    expect(font).toBeCloseTo(13 * 1.15, 1);
+    expect(line).toBeCloseTo(18 * 1.15, 1);
+  });
+
   test('a machine that cannot queue says the reply went as urgent', async ({ page }) => {
     await openDemo(page);
     await send(page, 'normal');
