@@ -216,7 +216,7 @@ subject, and the target applies these same rules to its own launch record ([flee
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0,
 adopted or not (#10155; the same subject check as a granted launch). A `read` or `read+reply` caller is refused
-`policy` whether `agents.restrictions` is on or off, for a local end and one sent to another host alike (#10240). Phase 1 is grantless (owner, Dec 15, "don't make it overly
+`policy` whether `agents.restrictions` is on or off, for a local end and one sent to another host alike (#10240); a batch end by record refuses it before reserving any Standing entry, so nothing leaks (#10262). Phase 1 is grantless (owner, Dec 15, "don't make it overly
 restrictive"): any such session may end any session on this host whose process the host knows, whoever started it. No launch
 record, role, display role, standing, workspace or provenance is asked for, and uncommitted or unpushed work does not refuse it.
 The only guard is a working (mid-turn) session: it is refused `working` unless the end says `force` (`fleet end --force`). A

@@ -44,6 +44,8 @@ lives only in the OS credential store: on Windows a generic credential `AgentBri
 current user. Phase 1 is Windows only; elsewhere a `token` source refuses with a plain reason. Settings never hold
 a value. A value is never logged, put in an argument or reason, shown in the UI, sent to the relay or a phone, or
 written to a file the host owns.
+A token-shaped name (a known token prefix such as `ghp_`, `github_pat_` or `sk-`, or a run of 32+ mixed letters and
+digits) is refused as a name and never repeated; a name reaches a log only through `AgentToken.LogName` (Q35 P1).
 
 **A launch section that cannot be read** (launching is off) has lost its account choice, so a session resumed after an
 update or a keeper refresh, or converted to headless, refuses with a plain reason rather than use the user-level token.

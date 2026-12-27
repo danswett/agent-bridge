@@ -2127,12 +2127,14 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Placeholder:** "Message the main agent". Replies only ever go to the main agent.
 - **A collaborator's session has none** (#519): the reply box is absent, and the read-only line
   stands in its place (§6.7).
-- **Controls:** Attach, then Send (Bridge, icon only, with a tooltip naming the shortcut:
-  Ctrl+Enter, or ⌘↩ on Apple).
+- **Controls:** one toolbar row under the text: Attach, Urgent, then Send at the far end (Bridge,
+  icon only, with a tooltip naming the shortcut: Ctrl+Enter, or ⌘↩ on Apple). The text has the
+  box's full width on every size (#10325).
 - **Normal or urgent** (#6850): a reply is normal by default and waits for the session's turn
-  (`mode: "queue"`); Urgent, with a bolt, before Attach sends it now (`mode: "steer"`, what every
-  reply did before). On a phone the bolt is hidden and the word alone stands, so the text keeps
-  its width and an empty box doesn't wrap its placeholder and scroll. A normal reply a machine
+  (`mode: "queue"`); Urgent sends it now (`mode: "steer"`, what every reply did before). Urgent is
+  a chip with a bolt and the word, a toggle button with `aria-pressed`: outlined while off, filled
+  in the danger colour while on, reached by Tab and pressed with Space or Enter (#10325, which
+  replaced #9990's checkbox). Sending resets it to off. A normal reply a machine
   delivered as urgent anyway (an older host, which names no mode) says "Sent as urgent: this
   machine can't queue it". A queued reply keeps its mode once it settles, as the demo's do.
 - **Send answer shares Send's edge and receipt** (#773): a question card's Send answer, and an
@@ -2144,9 +2146,9 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Phone: three lines when expanded (the owner, 2026-11-23 about 23:30 PT, relayed by the
   Chief; was one line at rest, #935, 2026-11-05).** The owner: "It's supposed to collapse when
   scrolling to make more space, but the expanded version isn't tall enough. I think it should be
-  [three] lined to fill the space." Below 760 the expanded box is three lines of text, 100 tall
-  (the text 92), with Attach before the text and Send after it, both at its foot, as the native
-  composers do. The stylesheet holds the three lines from the first paint, so no frame is
+  [three] lined to fill the space." Below 760 the expanded box is three lines of text at the
+  box's full width (the text 92), over the toolbar row of Attach, Urgent and Send: 144 tall (100
+  before #10325 put the controls under the text so Urgent could be a chip, not a checkbox). The stylesheet holds the three lines from the first paint, so no frame is
   shorter and nothing changes height after layout to move the conversation: the box's height is
   never a scroll, so a wheel or a trackpad moves the conversation exactly as far as it says
   (#4243). It grows a line at a time from the fourth to six lines of text (164), then scrolls
