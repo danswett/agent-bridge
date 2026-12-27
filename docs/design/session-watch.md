@@ -73,7 +73,7 @@ re-arm R3: the watch must see the session live with an owner again. Any live obs
 | R1 | At a prompt | `Status == Waiting` (a `Question` is pending) for N min | person; owner agent if any | 5 min |
 | R2 | Idle with work | `Status == Idle` for N min, session has an owner record, and it has NOT delivered (see below) | owner | 20 min |
 | R3 | Missing | an owner record exists, the session is absent from the snapshot, `Held` is false, and no end source explains it (below) | owner | next pass |
-| R4 | Finished and idle | the session has DELIVERED (see below), has no owner (#10326: a fleet session between tasks is not finished) and has been idle past the limit | person and owner (offer only) | 30 min |
+| R4 | Finished and idle | the session has DELIVERED (see below), has no owner and was not launched by an agent (#10326: a fleet session between tasks is not finished; fleet membership comes from the always-on launch owner log, so this holds with `sessionWatch.ownerRules` off) and has been idle past the limit | person and owner (offer only) | 30 min |
 | R5 | Host health | CPU over a limit, an update pending, or online-but-not-receiving | person | CPU 85% for 5 min; update pending 60 min |
 
 `Attention` (for example a sign-in need) is not R1: it does not set `Waiting`, and it already has its own notice.

@@ -35,8 +35,10 @@ public sealed record WatchSettings
 // The pure decision for R1 (at a prompt), R2 (idle with work that never delivered), R3 (an owned session that vanished) and R4 (delivered,
 // then idle: an offer) in docs/design/session-watch.md. It reads sessions and says what to notice; it never sends, answers, types or ends
 // anything. ownerOf is the host's durable owner record (S1b); null means no owner, so the person only. ended says whether a session's
-// end is explained (a stop or `fleet end` on record, or a clean exit); with no end source (null) R3 stays off.
-public sealed class SessionWatch(WatchSettings settings, Func<string, string?> ownerOf, Func<string, bool>? ended = null)
+// end is explained (a stop or `fleet end` on record, or a clean exit); with no end source (null) R3 stays off. launched says whether an agent
+// launched the session (the always-on launch owner log); it keeps fleet sessions out of R4 even when the owner rules are off (#10326).
+public sealed class SessionWatch(WatchSettings settings, Func<string, string?> ownerOf, Func<string, bool>? ended = null,
+    Func<string, bool>? launched = null)
 {
     // Pending: a new idle episode first seen with the previous answer; unlike Unknown (a restart), a later answer resolves it.
     enum Delivery { Unknown, No, Yes, Pending }
@@ -66,8 +68,8 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
             {
                 SessionStatus.Waiting when inState >= settings.PromptAfter => WatchRule.Prompt,
                 SessionStatus.Idle when owner is not null && delivery == Delivery.No && inState >= settings.IdleAfter => WatchRule.Idle,
-                // Unowned only: an owned fleet session idle between tasks is not finished (#10326).
-                SessionStatus.Idle when owner is null && delivery == Delivery.Yes && inState >= settings.FinishedAfter => WatchRule.Finished,
+                // Person sessions only: a fleet session idle between tasks is not finished, owner rules on or off (#10326).
+                SessionStatus.Idle when owner is null && launched?.Invoke(s.Id) != true && delivery == Delivery.Yes && inState >= settings.FinishedAfter => WatchRule.Finished,
                 _ => null,
             };
             if (rule is not { } r || !settings.Rules.Contains(r)) continue;
