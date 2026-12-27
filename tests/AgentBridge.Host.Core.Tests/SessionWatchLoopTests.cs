@@ -54,8 +54,8 @@ public class SessionWatchLoopTests
         });
 
         var notice = Assert.Single(rig.Sent);
-        Assert.Equal("150 sessions need you", notice.Title);
-        Assert.Equal("150 finished and idle (end them?): " +
+        Assert.Equal("150 sessions finished/idle", notice.Title);
+        Assert.Equal("150 finished and idle: " +
             string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.Body);
         Assert.Equal(150, rig.Notices.Count);
         Assert.All(rig.Notices, n => { Assert.Equal(WatchRule.Finished, n.Rule); Assert.Null(n.Owner); });
@@ -112,7 +112,7 @@ public class SessionWatchLoopTests
             if (passes == 4) cts.Cancel();
             return Task.CompletedTask;
         });
-        Assert.Contains("finished and idle (end them?)", Assert.Single(rig.Sent).Body);
+        Assert.StartsWith("1 finished and idle: ", Assert.Single(rig.Sent).Body);
         Assert.Empty(rig.Logged);
     }
 

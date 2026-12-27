@@ -66,7 +66,8 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
             {
                 SessionStatus.Waiting when inState >= settings.PromptAfter => WatchRule.Prompt,
                 SessionStatus.Idle when owner is not null && delivery == Delivery.No && inState >= settings.IdleAfter => WatchRule.Idle,
-                SessionStatus.Idle when delivery == Delivery.Yes && inState >= settings.FinishedAfter => WatchRule.Finished,
+                // Unowned only: an owned fleet session idle between tasks is not finished (#10326).
+                SessionStatus.Idle when owner is null && delivery == Delivery.Yes && inState >= settings.FinishedAfter => WatchRule.Finished,
                 _ => null,
             };
             if (rule is not { } r || !settings.Rules.Contains(r)) continue;
