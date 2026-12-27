@@ -212,6 +212,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate) { return [.. Sorted().Select(e => e.ListForm)]; }
     }
 
+    // False while the session's transcript has not been read cleanly, or the session is unknown.
+    public bool TranscriptRead(string id)
+    {
+        lock (_gate) { return _entries.TryGetValue(id, out var entry) && entry.TranscriptRead; }
+    }
+
     public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()
     {
         lock (_gate) { return (_revision, [.. Sorted().Select(e => e.ListForm)]); }

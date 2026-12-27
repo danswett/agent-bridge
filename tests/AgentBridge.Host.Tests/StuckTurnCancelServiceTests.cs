@@ -17,7 +17,7 @@ public sealed class StuckTurnCancelServiceTests
         public readonly FakeTimeProvider Time = new(Start);
         public Session Row = Make(SessionStatus.Idle);
         public KeeperTurn? Turn = new("t1", Start, 2, 0, Epoch);
-        public bool Owned = true, Enabled = true;
+        public bool Owned = true, Enabled = true, Read = true;
         public AnswerOutcome Answer = AnswerOutcome.Queued;
         public readonly List<(string Session, Guid Key, string Turn, Guid Epoch, Origin Origin)> Cancels = [];
         public readonly List<string> Logs = [];
@@ -27,7 +27,7 @@ public sealed class StuckTurnCancelServiceTests
         {
             Cancels.Add((s, k, t, e, o));
             return new ReplyResult(Answer);
-        }, Time, Logs.Add);
+        }, Time, Logs.Add, _ => Read);
 
         public void After(TimeSpan by) { Time.Advance(by); Service.Pass(); }
     }
@@ -53,6 +53,21 @@ public sealed class StuckTurnCancelServiceTests
         rig.After(StuckTurnCancelService.Hold);
         Assert.Single(rig.Cancels);
         Assert.Contains(rig.Logs, l => l.Contains("stuck turn: 6bae8de9 turn t1") && l.Contains("cancel Queued"));
+    }
+
+    [Fact]
+    public void A_session_whose_transcript_read_failed_is_never_cancelled_and_its_hold_starts_once_the_read_succeeds()
+    {
+        // #10267 Q33: a failed replay keeps the last good build, so its Idle is not evidence the turn is stuck.
+        var rig = new Rig { Read = false };
+        rig.After(TimeSpan.Zero);
+        rig.After(TimeSpan.FromHours(1));
+        Assert.Empty(rig.Cancels);
+        rig.Read = true;
+        rig.After(StuckTurnCancelService.Hold - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Cancels);
+        rig.After(TimeSpan.FromSeconds(1));
+        Assert.Single(rig.Cancels);
     }
 
     [Fact]

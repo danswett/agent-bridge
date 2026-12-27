@@ -18,7 +18,7 @@ namespace AgentBridge.Host;
 // The quiet clock is the host's own observation, so a host restart starts it again. agents.headless.cancelStuckTurns false turns it off.
 internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessions, Func<string, bool> owns,
     Func<string, DateTimeOffset, KeeperTurn?> turnOf, Func<bool> enabled, Func<string, Guid, string, Guid, Origin, ReplyResult> cancel,
-    TimeProvider time, Action<string> log)
+    TimeProvider time, Action<string> log, Func<string, bool>? transcriptRead = null)
 {
     public static readonly TimeSpan Hold = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan Poll = TimeSpan.FromSeconds(30);
@@ -68,7 +68,8 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
             seen.Add(session.Id);
             if (!watched.TryGetValue(session.Id, out var watch) || watch.Turn != turn.Turn || watch.Epoch != epoch) { watched[session.Id] = watch = new(turn.Turn, epoch, at); }
             if (watch.Done) { continue; }
-            if (!Quiet(session)) { watched[session.Id] = new(turn.Turn, epoch, at); continue; }
+            // A failed replay keeps the last good build, so its Idle is not evidence (#10267 Q33).
+            if (!Quiet(session) || transcriptRead?.Invoke(session.Id) == false) { watched[session.Id] = new(turn.Turn, epoch, at); continue; }
             var left = new[] { Hold - time.GetElapsedTime(watch.QuietFrom, at), Hold - (now - turn.Since), Hold - (now - session.StatusSince) }.Max();
             if (left > TimeSpan.Zero) { Due(left); continue; }
             var result = cancel(session.Id, Key(session.Id, turn.Turn, epoch), turn.Turn, epoch, Host);
