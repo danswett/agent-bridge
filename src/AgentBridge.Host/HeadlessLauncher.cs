@@ -193,7 +193,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
                 if (loading) { loading = RecoverLoading(); }
                 if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
-                if (!launch.Waiting && !loading) { break; }
+                if (!launch.Waiting) { break; }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
