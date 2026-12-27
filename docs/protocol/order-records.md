@@ -5,9 +5,10 @@ order; version compare-and-swap writes, client rebase via the existing merge fun
 offline cache and pending-edit queue; collapse stays per device. Sync stays off pending roster
 enforcement and the [account key](account-key.md) activation prerequisites. What roams is in
 [session-order-roaming.md](../design/session-order-roaming.md) §§2-5 and §9; this file is the byte
-level. The relay's store for these records is slice S3 (#3044), the epoch key and its wrap are K1
-([account-key.md](account-key.md)), and sealing and opening them in code is K2. **This slice holds no relay
-code and no key code.** The worked examples are [vectors/order-records.json](vectors/order-records.json).
+level. The relay's store for these records is slice S3 (#3044, `AccountRecords.cs`), the epoch key and its
+wrap are K1 ([account-key.md](account-key.md)), and sealing and opening them in code is K2 (`RecordSeal.cs`
+and `pwa/js/record-seal.js`; the Apple port in #8231 matches them byte for byte). This file is the
+contract all of them follow. The worked examples are [vectors/order-records.json](vectors/order-records.json).
 
 The relay sees ciphertext, a size, a version and a time, nothing else. Hosts never hold the key.
 
