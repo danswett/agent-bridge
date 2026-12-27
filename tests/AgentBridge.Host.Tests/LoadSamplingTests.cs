@@ -23,13 +23,14 @@ public sealed class LoadSamplingTests
         public IReadOnlyList<ProcessReading> Read() => [];
     }
 
+    // #3045: the retired HA connector never starts (#7684), so a legacy homeAssistant.enabled no longer keeps the five-second cadence.
     [Theory]
-    [InlineData(true, false, false, 5)]
+    [InlineData(true, false, false, 60)]
     [InlineData(false, true, false, 5)]
     [InlineData(false, false, false, 60)]
     // #9712 review: the R5 host health watch rejects samples over 30 seconds old, so it keeps the five-second cadence on its own.
     [InlineData(false, false, true, 5)]
-    public async Task Disabled_relay_sharing_preserves_HA_and_local_session_collection(bool ha, bool session, bool watch, int seconds)
+    public async Task Disabled_relay_sharing_keeps_local_session_collection_and_ignores_retired_HA(bool ha, bool session, bool watch, int seconds)
     {
         using var f = new Fixture();
         if (session)
