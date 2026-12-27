@@ -111,9 +111,10 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (input.WatchUntil is not null && input.Grant != Guid.Empty) { return "watchUntil"; }
         if (string.IsNullOrWhiteSpace(input.Name)) { return "name"; }
         if (input.Workspace is null || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)) { return "workspace"; }
-        // A resume reopens a stored session as it was, so any member it cannot carry refuses the resume itself.
+        // A resume reopens a stored session as it was, so any member it cannot carry refuses the resume itself; headless may ask
+        // for a headless resume (#8257).
         if (input.Resume is { } resume && (resume.Length is 0 or > 128 || resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
-            || input.Grant != Guid.Empty || !string.IsNullOrEmpty(input.Workspace) || input.Isolated || input.Headless is not null
+            || input.Grant != Guid.Empty || !string.IsNullOrEmpty(input.Workspace) || input.Isolated
             || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null))
         { return "resume"; }
         if (!LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal)) { return "agent"; }
