@@ -2131,8 +2131,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                             () => Reopened() is { } r ? Keep + r : (unfinished ? ResumeUnsettled(s) : null), keepHeld: true);
                     }
                     else if (now != "it was reopened") { log($"launch {Short(s.Key)}: not resumed, {now}; it stays suspended"); }
-                    else if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : HeldBy(s.Session), keepHeld: true) is null)
-                    { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
+                    else
+                    {
+                        // A reopen left unfinished by a crash is a new launch too: its policy is checked again before it starts.
+                        if (ResumeUnsettled(s) is { } unsettled)
+                        {
+                            log($"launch {Short(s.Key)}: its unfinished reopen is no longer allowed ({unsettled}); it is given up");
+                            headless.GiveUpResume(s.Key, s.Session, unsettled);
+                            AbandonGivenUp(headless, s.Key);
+                            continue;
+                        }
+                        if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : (HeldBy(s.Session) is var h && h == "holders-unknown" ? Unsure + h : h) ?? ResumeUnsettled(s), keepHeld: true) is null)
+                        { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
+                    }
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }

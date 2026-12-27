@@ -48,6 +48,7 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.Equal(same, reopened.Matches(request, Session, live));
         Assert.Equal(same, reopened.Contains(Session, live));
         Assert.Equal(same, reopened.LaunchedBy(request, Session, live));
+        Assert.Equal(same, reopened.BoundTo(request, Session, live));
         Assert.Equal(same, reopened.IsFleetWorker(Session, live));
         Assert.Equal(same, reopened.IsAgentLaunched(Session, live));
         Assert.Equal(same, reopened.RecoveryHeld(Session, live));
