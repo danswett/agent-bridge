@@ -1406,7 +1406,9 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .response .reply-break { padding-bottom: var(--ab-space-2); margin-bottom: var(--ab-space-3); border-bottom: 1px solid var(--ab-stroke2); }
 .msg-time { position: relative; margin: 0; padding: 0; border: 0; background: none; font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; text-align: start; }
 /* A 44px target that does not grow the row. */
-.msg-time::after { content: ""; position: absolute; inset: calc((var(--type-meta-line) - 44px) / 2) 0; }
+.msg-time::after { content: ""; position: absolute; inset-block: calc((var(--type-meta-line) - 44px) / 2); inset-inline-start: auto; inset-inline-end: 0; width: 100%; min-width: 44px; }
+/* A short time grows its target away from the row edge it is pinned to (#10241). */
+.prompt-age .msg-time::after, .speaker-age .msg-time::after, .history-origin-label .msg-time::after { inset-inline-start: 0; inset-inline-end: auto; }
 .history-origin-label .msg-time { margin-inline-start: var(--ab-space-2); }
 .history-tool .msg-time, .history-meta .msg-time { margin-inline-start: auto; flex: none; }
 .history-meta .msg-time { margin-inline-start: var(--ab-space-2); }
