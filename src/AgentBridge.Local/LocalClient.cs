@@ -193,9 +193,16 @@ public sealed class HostErrorException(string reason, IReadOnlyList<string>? inT
         var ids = new List<string>();
         foreach (var id in list.EnumerateArray())
         {
-            if (id.ValueKind != JsonValueKind.String || id.GetString() is not { Length: > 0 } s) { return null; }
+            if (id.ValueKind != JsonValueKind.String || ReadOrNull(id) is not { Length: > 0 } s) { return null; }
             ids.Add(s);
         }
         return ids;
+    }
+
+    // A lone surrogate is valid JSON but not a readable string: the whole list is unknown, the error stays a host error.
+    static string? ReadOrNull(JsonElement id)
+    {
+        try { return id.GetString(); }
+        catch (InvalidOperationException) { return null; }
     }
 }

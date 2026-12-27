@@ -194,6 +194,7 @@ public sealed class LocalPipeTests : IAsyncDisposable
     [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":[]}""")]
     [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":["s-1",2]}""")]
     [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":["s-1",""]}""")]
+    [InlineData("""{"re":1,"ok":false,"error":"x","inTurn":["s-1","\uD800"]}""")]
     public void An_error_frame_without_a_readable_inTurn_leaves_who_is_in_a_turn_unknown(string frame)
     {
         using var doc = JsonDocument.Parse(frame);
