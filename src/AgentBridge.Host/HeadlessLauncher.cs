@@ -853,7 +853,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
-                if (!Gone(waiting) && waiting.Keeper is { } slow) { End(start.Key, slow, "loaded no session in time"); }
+                // A keeper that could not be ended may still load: a retry would start a second load, so the row is left as it is.
+                if (!Gone(waiting) && waiting.Keeper is { } slow && !End(start.Key, slow, "loaded no session in time") && start.Retry)
+                {
+                    log($"launch {start.Key.ToString("D")[..8]}: its still loading keeper could not be ended; its row is left as it is");
+                    return why + "; its keeper could not be ended";
+                }
                 return Failed(why, nonce);
             }
         }
@@ -865,7 +870,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             try // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
             {
                 if (Existing() is { } s && !(at is { } nonceAt && s.Resuspend(start.Key, nonceAt, Guid.NewGuid()))
-                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, Guid.NewGuid()); }
+                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, row.Nonce, Guid.NewGuid()); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})"); }
             log($"launch {start.Key.ToString("D")[..8]}: not resumed yet, {why}");
