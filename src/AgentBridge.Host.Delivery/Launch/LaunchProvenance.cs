@@ -151,7 +151,7 @@ internal sealed class LaunchProvenance
     {
         lock (gate)
         {
-            return !unavailable && process is not null && origins.TryGetValue(request, out var o) && o.Process == process
+            return !unavailable && process is not null && origins.TryGetValue(request, out var o) && Same(o.Process, process)
                 && string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase);
         }
     }
