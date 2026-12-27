@@ -170,6 +170,7 @@ public sealed class FleetTests : IAsyncLifetime
     {
         const string role = "0f9c2b0e-7d1a-4c55-9a3e-1b2c3d4e5f60";
         var successor = Guid.NewGuid().ToString();
+        remoteHost.Sessions.Add(Make.Session(successor, updated: Make.T0));
         TestUi.Read(() => { main.Order.SetPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, role), true); return 0; });
         var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         link.SeatsHeld = held;
@@ -177,9 +178,12 @@ public sealed class FleetTests : IAsyncLifetime
         await BothMachinesAsync();
         await Wait.UntilAsync(() => { clock.Advance(Fleet.SeatsDelay); return link.SeatReads > 0; }, "the seats asked");
         link.Switch();
+        link.Set(FleetState.Connected, ("host-id", "Test PC"), ("remote-id", "Build server"));
         held.SetResult();
-        await Wait.UntilAsync(() => link.SeatsReplied > 0, "the seats replied");
-        await Task.Delay(250);
+        // The clock is not advanced, so no new read starts: the only reply is the overtaken one. SeatsReplied counts
+        // before the reply is posted to the UI, so wait for the UI to run it too, not just for the count.
+        await Wait.UntilAsync(() => link.SeatsReplied > 0, "the overtaken read replied");
+        for (var i = 0; i < 5; i++) { TestUi.Read(() => 0); await Task.Delay(20); }
         Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", successor))));
     }
 
