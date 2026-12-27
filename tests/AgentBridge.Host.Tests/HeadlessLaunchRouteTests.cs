@@ -471,7 +471,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Reopening(HeadlessSuspended kept, Fixture f) : IHeadlessLauncher
     {
         public bool Composed => true; public bool AnswersPermissions { get; init; }
-        public string? Refusal, ReopenAnswer, ResumeAnswer; public Action? AtReopen, AtResume; public bool ResumeThrows, Stale;
+        public string? Refusal, ReopenAnswer, ResumeAnswer; public Action? AtReopen, AtResume; public bool ResumeThrows, Stale, Commits;
         public readonly List<string> Asked = [], GivenUp = []; public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
@@ -483,7 +483,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Resumed.Add((start, session)); AtResume?.Invoke();
             if (ResumeThrows) { throw new InvalidOperationException("resume threw (test)"); }
             if ((start.Holder?.Invoke() ?? (Stale ? start.StillFresh?.Invoke() : null)) is { } refused) { return Task.FromResult<string?>(refused); }
-            if (ResumeAnswer is null) { var started = DateTimeOffset.UtcNow; f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1)); f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started); }
+            if (ResumeAnswer is null) { var started = DateTimeOffset.UtcNow; f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1)); f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started); if (Commits) { start.Committed?.Invoke(session); } }
             return Task.FromResult(ResumeAnswer);
         }
         public bool Owns(Guid key, SessionProcess process) => Resumed is [.., var (start, _)] && start.Key == key && process.Id == 7100;
@@ -561,6 +561,20 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var key = reopening.Reopened[0].Key;
         Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(key));
         Assert.Empty(reopening.GivenUp);
+    }
+
+    // #9858 review (Q33 R3): a live reopen's keeper commits mid-resume while its launch record is still preparing; the recovery follow
+    // must not bind first and drop the reopen's own follow, its owner and its registration.
+    [Fact]
+    public async Task A_reopen_whose_keeper_commits_mid_resume_keeps_its_own_follow()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f) { Commits = true };
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var registered = Registered(launcher);
+        var result = await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal([(reopening.Reopened[0].Key, Session)], registered);
     }
 
     // #10078 review (r5059932119): a reopen whose slot proof goes stale before the keeper spawns leaves the launch suspended, with its
