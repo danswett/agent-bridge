@@ -267,7 +267,7 @@ public sealed class LaunchTests : IAsyncLifetime
             {
                 ui.Post(() => { launch.Prompt = prompt; launch.Launch(); });
                 // Receiving the request is not its outcome or the reload it starts. Opened skips a reload while one is still running.
-                await refreshed.Task.WaitAsync(FakeHost.Patience);
+                await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(10));
             }
             finally { launch.PropertyChanged -= Changed; }
         }
@@ -961,7 +961,7 @@ public sealed class LaunchTests : IAsyncLifetime
             return new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
         };
         ui.Post(launch.Launch);
-        await gate.Task.WaitAsync(FakeHost.Patience);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await host.StopAsync();
         host.Start();
 
@@ -982,7 +982,7 @@ public sealed class LaunchTests : IAsyncLifetime
             return new LaunchResult(LaunchOutcome.Busy, "Busy: Copilot in bridge is waiting for a person to answer whether to trust that folder");
         };
         ui.Post(launch.Launch);
-        await gate.Task.WaitAsync(FakeHost.Patience);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await host.StopAsync();
         host.Start();
 
@@ -1663,18 +1663,37 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task Switching_back_to_a_machine_draws_its_held_choices_without_asking_it_again()
     {
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm && launch.Workspace?.Value == "here" && launch.CanReload, "both machines");
+        // Counted before the first switch away, so the first switch back cannot hide an extra request.
+        var asked = localHost.Sent(LaunchProtocol.Options).Count;
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && launch.CanReload, "the other machine's choices");
         Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
         ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "here" && launch.CanReload, "this machine's choices");
-        var asked = localHost.Sent(LaunchProtocol.Options).Count;
+        Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
 
-        string? drawn = null;
-        ui.Post(() => { launch.SelectedMachine = launch.Machines[1]; drawn = launch.Workspace?.Value; });
-        await Wait.UntilAsync(() => drawn is not null && launch.CanReload, "back on the other machine");
-        Assert.Equal("there", drawn);
+        // Every draw during the switch back shows the held choice: no empty or stale frame. The UI draws only
+        // once the setter returns, so the frame after it and every change after that are the draws.
+        var draws = new List<(bool Form, string? Workspace, string Workspaces)>();
+        var drawing = false;
+        void Draw(object? s, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (drawing) draws.Add((launch.ShowForm, launch.Workspace?.Value, string.Join(",", launch.Workspaces.Select(w => w.Value))));
+        }
+        var switched = new TaskCompletionSource();
+        ui.Post(() =>
+        {
+            launch.PropertyChanged += Draw;
+            launch.SelectedMachine = launch.Machines[1];
+            drawing = true;
+            Draw(null, new(null));
+            switched.SetResult();
+        });
+        await switched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Wait.UntilAsync(() => launch.CanReload, "back on the other machine");
+        ui.Post(() => launch.PropertyChanged -= Draw);
+        Assert.All(draws, d => Assert.Equal((true, "there", "there,there-2"), d));
         Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
         ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "here" && launch.CanReload, "back on this machine");
@@ -1697,7 +1716,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         // Listed is not choosable: picking one that cannot launch changes nothing.
         var picked = new TaskCompletionSource();
         ui.Post(() => { launch.SelectedMachine = launch.Machines[2]; launch.SelectedMachine = launch.Machines[4]; picked.SetResult(); });
-        await picked.Task.WaitAsync(FakeHost.Patience);
+        await picked.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(Machine.LocalKey, launch.SelectedMachine?.Value);
         Assert.True(launch.ShowForm);
     }
@@ -1719,7 +1738,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.True(launch.ShowResumeIncomplete);
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
-        await waiting.Task.WaitAsync(FakeHost.Patience);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.False(launch.ShowResumeIncomplete);
         Assert.False(launch.ShowForm);
         release.SetResult();
