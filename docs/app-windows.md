@@ -1576,7 +1576,8 @@ connector's Install button on a machine the dashboard drives.
   or a dispatch's too) sleeps toward it within `--wait-minutes`, then chains the next check by dispatching `publish-pending.yml`
   unless a schedule or dispatch run of it is queued already (#10362; the schedule gapped over 4 hours on Dec 27). Its own API reads count against the budget, so a run ends within the job's 25-minute timeout. A red, stale
   or missing daily ring waits likewise (a 30-minute retry, so the run sleeps its whole budget and chains; each chained run re-reads the ring, about every 16 minutes), since a later scheduled CI or Ring
-  isn't a wake (#10375). The job's
+  isn't a wake (#10375). A release run still going waits likewise (rechecked every 10 minutes), and a transient read
+  failure after a sleep is retried each minute within the budget, then chains toward the last known window. The job's
   `publish-pending` concurrency group runs one check at a time; a wake whose job its `if:` skips never enters it. Otherwise
   it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is

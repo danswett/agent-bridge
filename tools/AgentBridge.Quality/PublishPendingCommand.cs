@@ -17,6 +17,9 @@ static class PublishPendingCommand
     // An open window held only by a red, stale or missing daily ring: the train checks again this soon, chaining as for the window
     // (#10375), since the ring's fix may be a scheduled CI or Ring run that wakes no check, and an idle main would wait on the schedule.
     static readonly TimeSpan RingRetry = TimeSpan.FromMinutes(30);
+    // A release run still going is rechecked this often; a re-read that fails after a sleep is retried this often within the budget.
+    static readonly TimeSpan ReleaseRetry = TimeSpan.FromMinutes(10);
+    static readonly TimeSpan ReadRetry = TimeSpan.FromMinutes(1);
     // A compare's workflow files (#9490), or its whole list when GitHub cut it at 300 and one may hide; ci.yml's plan guard reads the same.
     internal const string WorkflowChanges = """if (.files | length) >= 300 then "over 300 files" else ([.files[].filename | select(startswith(".github/workflows/"))] | join(" ")) end""";
     [QualityCommand("publish-pending", Usage)]
@@ -70,9 +73,30 @@ static class PublishPendingCommand
                 // schedule gapped about 4 hours and the train missed its 09:35Z window.
                 var begun = clock();
                 var now = begun;
+                DateTimeOffset? known = null;
                 while (true)
                 {
-                    var said = Train(repository, workflow, pool == "release", execute, now, out var window);
+                    string said;
+                    TimeSpan? window;
+                    try
+                    {
+                        said = Train(repository, workflow, pool == "release", execute, now, out window);
+                    }
+                    catch (Exception e) when (known is { } deadline && Transient(e))
+                    {
+                        // A failed re-read after a sleep keeps the known deadline: retry each minute within the budget, then chain, so a
+                        // transient API failure doesn't end the chain and leave quiet main to cron.
+                        output.WriteLine($"::warning::couldn't re-read the train: {e.Message}; retrying");
+                        var remaining = budget - (clock() - begun);
+                        if (remaining <= TimeSpan.Zero)
+                        {
+                            output.WriteLine(NextCheck(repository, execute, deadline));
+                            return 0;
+                        }
+                        sleep(remaining < ReadRetry ? remaining : ReadRetry);
+                        now = clock();
+                        continue;
+                    }
                     // The window is due from the pass's start. The clock is read once after Train, so slow API calls are charged to the
                     // budget and both spans come from one read: a runner preempted between two reads at the budget's edge would sleep a
                     // negative span.
@@ -80,6 +104,7 @@ static class PublishPendingCommand
                     var after = clock();
                     output.WriteLine(said);
                     if (due is not { } at) return 0;
+                    known = at;
                     var left = budget - (after - begun);
                     if (left <= TimeSpan.Zero)
                     {
@@ -110,13 +135,15 @@ static class PublishPendingCommand
             }
             output.WriteLine(message);
         }
-        catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException
-            or JsonException or OverflowException or KeyNotFoundException or IOException or System.ComponentModel.Win32Exception)
+        catch (Exception e) when (Transient(e))
         {
             output.WriteLine($"::warning::nothing re-run this time: {e.Message}; the next check tries again");
         }
         return 0;
     }
+
+    static bool Transient(Exception e) => e is ArgumentException or FormatException or InvalidOperationException
+        or JsonException or OverflowException or KeyNotFoundException or IOException or System.ComponentModel.Win32Exception;
 
     static string Pending(string repository, string workflow, string prefix,
         Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now, out TimeSpan? opens)
@@ -269,7 +296,11 @@ static class PublishPendingCommand
             ".workflow_runs[] | {id, display_title, status, conclusion, created_at}", "the release runs", true);
         foreach (var run in dispatched)
             if (Text(run, "display_title").StartsWith("Release ", StringComparison.Ordinal) && !Equal(Text(run, "status"), "completed"))
+            {
+                // A temporary hold: a release finishing on main doesn't wake this workflow, so recheck later rather than stop the chain.
+                opens = ReleaseRetry;
                 return $"release run {Number(run, "id")} ({Text(run, "display_title")}) is still going";
+            }
         var (head, latest, released) = Tip();
         if (released == head) return $"{head} is released already as {latest}";
         // One page each: 100 commits and 100 push runs cover 8 hours of main many times over.

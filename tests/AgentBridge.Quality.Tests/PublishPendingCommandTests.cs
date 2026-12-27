@@ -289,6 +289,9 @@ public sealed class PublishPendingCommandTests
         public List<TimeSpan> Sleeps = [];
         // How far the clock moves on each read, as if the runner were preempted between reads.
         public TimeSpan Tick;
+        // Which reads of the releases list fail (1-based), as a transient API error would.
+        public HashSet<int> FailReleaseReads = [];
+        int releaseReads;
         public string Check(string train = "true", string? pool = null)
         {
             using var output = new StringWriter(CultureInfo.InvariantCulture);
@@ -310,6 +313,7 @@ public sealed class PublishPendingCommandTests
         {
             Calls.Add(args.ToArray());
             var path = args[1] == "-X" ? args[3] : args[1];
+            if (path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) && FailReleaseReads.Contains(++releaseReads)) return (1, "");
             return (0, path.Contains("/publish-pending.yml/", StringComparison.Ordinal) ? Pending :
                 args[^1] == PublishPendingCommand.WorkflowChanges ? (path.StartsWith($"repos/o/r/compare/{Fresh}...", StringComparison.Ordinal) ? "" : Workflows) :
                 path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
@@ -515,12 +519,43 @@ public sealed class PublishPendingCommandTests
         Assert.Single(f.Calls, c => c.SequenceEqual(Train.Chain));
     }
 
+    // A release run still going left no due time, so the chain stopped and an idle main waited for cron. It rechecks in 10 minutes (#10375).
+    [Fact]
+    public void A_running_release_rechecks_and_chains_the_next_check()
+    {
+        var running = Dispatch("Release critical " + Sha, "in_progress");
+        var f = new Train { Dispatches = running };
+        Assert.Equal($"release run 7 (Release critical {Sha}) is still going" + Environment.NewLine +
+            "dispatched the next check; the window opens at 2026-12-01 20:10Z", f.Check());
+        Assert.Single(f.Calls, c => c.SequenceEqual(Train.Chain));
+        var waiting = new Train { Dispatches = running };
+        Assert.EndsWith("dispatched the next check; the window opens at 2026-12-01 20:20Z", waiting.CheckWaiting("--wait-minutes", "16"));
+        Assert.Equal([TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(6)], waiting.Sleeps);
+        Assert.Single(waiting.Calls, c => c.SequenceEqual(Train.Chain));
+    }
+
+    // A re-read after the sleep that failed ended the run with a warning and no next check (#10375). It retries each minute within
+    // the budget, then chains to the window it knew.
+    [Fact]
+    public void A_failed_re_read_after_a_sleep_retries_then_chains()
+    {
+        var f = new Train { Releases = Release("v0.1.19", minutes: 3 * 60 + 50), FailReleaseReads = [2, 3, 4, 5, 6, 7, 8] };
+        var output = f.CheckWaiting("--wait-minutes", "16");
+        Assert.Equal([TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(5), .. Enumerable.Repeat(TimeSpan.FromMinutes(1), 5), TimeSpan.FromSeconds(55)], f.Sleeps);
+        Assert.Contains("::warning::couldn't re-read the train:", output);
+        Assert.EndsWith("dispatched the next check; the window opens at 2026-12-01 20:10Z", output);
+        Assert.Single(f.Calls, c => c.SequenceEqual(Train.Chain));
+        // One failed re-read, then the window is open: the train leaves.
+        var once = new Train { Releases = Release("v0.1.19", minutes: 3 * 60 + 50), FailReleaseReads = [2] };
+        Assert.Contains("dispatched the release train for " + Head, once.CheckWaiting("--wait-minutes", "16"));
+        Assert.Equal([TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(5), TimeSpan.FromMinutes(1)], once.Sleeps);
+    }
+
     [Fact]
     public void Train_waits_without_dispatching_until_main_head_would_pass_the_release_guard()
     {
         // Main's head is the release already: nothing to wait for, so nothing is chained.
         new Train { Releases = Release("v0.1.19", minutes: 3 * 60), Tagged = Head }.Waits("the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z");
-        new Train { Dispatches = Dispatch("Release critical " + Sha, "in_progress") }.Waits($"release run 7 (Release critical {Sha}) is still going");
         new Train { Dispatches = Dispatch("Release train " + Head) }.Waits($"the train ran for {Head} already (run 7, failure); it waits for a newer green commit");
         new Train { Dispatches = Dispatch("Release train " + Head, hours: 0.5), Plan = "" }.Waits($"the train ran for {Head} less than an hour ago (run 7, failure)");
         // The guard refused that head's train (main had moved on when it was dispatched): it may go again.
