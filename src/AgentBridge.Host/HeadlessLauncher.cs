@@ -447,16 +447,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         else { reply = await headless.LaunchAsync(start.Key, ct); }
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
-        // #9860 review P2: held at spawn, no keeper ran, so the launch is refused with its holder, not left Unconfirmed.
-        if (waiting.Held is { } lateHeld)
-        {
-            try
-            {
-                if (start.Request.Resume is not null && (tookHold || Existing()?.Launch(start.Key) is null)) { ReleaseFirstPrompt?.Invoke(start.Key); }
-            }
-            finally { pending.TryRemove(new(start.Key, waiting)); }
-            return new(LaunchOutcome.Refused, lateHeld);
-        }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             try
