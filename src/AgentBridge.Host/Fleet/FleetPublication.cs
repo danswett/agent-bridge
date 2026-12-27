@@ -1,4 +1,4 @@
-﻿using System.Net.WebSockets;
+using System.Net.WebSockets;
 using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.Host.Core;
@@ -29,11 +29,12 @@ public sealed class FleetPublication
         Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null,
         Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null,
         Func<string, SessionProcess?, string?>? cliVersion = null, Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
-        Func<string, SessionProcess?, string?>? replaces = null, Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null, Func<string, SessionProcess?, string?>? doorbell = null)
+        Func<string, SessionProcess?, string?>? replaces = null, Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null, Func<string, SessionProcess?, string?>? doorbell = null,
+        Func<string, SessionProcess, string, bool>? activated = null, Func<string, ContextWindowUse?>? contextUse = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;
-        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health, screen, activations, errors, cliVersion, turnHold, replaces, stopIntents, doorbell);
+        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health, screen, activations, errors, cliVersion, turnHold, replaces, stopIntents, doorbell, activated, contextUse);
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);

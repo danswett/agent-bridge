@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Host.Migration;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -23,7 +24,6 @@ public sealed class FleetAssignments
     public const int MaxEntries = 4096;
     public const string Person = "person";
     const string Schema = "agent-bridge.fleet-assignments/v1";
-    const int MaxReferences = 4;
     const long MaxRevision = long.MaxValue / 2;
     static readonly TimeSpan Skew = TimeSpan.FromMinutes(5);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -118,13 +118,7 @@ public sealed class FleetAssignments
     static bool Activation(string? id) => id is { Length: 32 } && id.All(char.IsAsciiHexDigitLower);
 
     static bool Valid(FleetAssignment a) =>
-        Name(a.Project) && a.Repository?.Split('/') is [var owner, var name] && Name(owner) && Name(name)
-        && a.WorkItems is not null && a.Prs is not null && a.WorkItems.Count + a.Prs.Count <= MaxReferences
-        && Numbers(a.WorkItems) && Numbers(a.Prs);
-
-    static bool Name(string? s) => s is { Length: > 0 and <= 100 } && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
-
-    static bool Numbers(IReadOnlyList<int> n) => n.All(i => i > 0) && n.Distinct().Count() == n.Count;
+        a.WorkItems is not null && a.Prs is not null && LaunchProtocol.IsAssignment(a.Project, a.Repository, a.WorkItems, a.Prs);
 
     // Null when unreadable, malformed, another schema or written in the future: unknown, never no assignment.
     static (Dictionary<string, Entry>, long)? Load(string path, DateTimeOffset now)

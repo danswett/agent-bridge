@@ -37,6 +37,9 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.forms (L1, Eng R5 Dec 18): the person's switch for the forms a headless session's agent may open. On unless
+    // stated false; set at the machine only (config set), never by manage.agents.set; read at each keeper registration.
+    public bool HeadlessForms { get; init; } = true;
     // agents.roster.shareMetadata (#4972 R4a-0; docs/protocol/fleet-registry-extension.md, consent): the person's consent to publish
     // session metadata groups. Off unless stated true, whatever agents.restrictions says; read fresh for each publish.
     public bool RosterShareMetadata { get; init; }
@@ -48,6 +51,8 @@ public sealed record AgentPolicy
     // verdict folder it reads, never writes, to prove no verdict was posted; unset, nothing is released.
     public int ReviewClaimMinutes { get; init; } = ReviewClaimSweeper.DefaultMinutes;
     public string? ReviewVerdictFolder { get; init; }
+    // agents.reviewClaims.relaunchWorkspace (#6894 P2b): the workspace a released claim's reader is relaunched in; unset, none is.
+    public string? ReviewRelaunchWorkspace { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -116,6 +121,7 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else if (h.Name == "forms") { policy = policy with { HeadlessForms = Bool(h.Value, "agents.headless.forms", problems) }; }
                         else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
@@ -228,6 +234,9 @@ public sealed record AgentPolicy
                         else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
                         { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
                         else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }
+                        else if (r.Name == "relaunchWorkspace" && r.Value.ValueKind == JsonValueKind.String && r.Value.GetString() is { Length: > 0 } relaunchIn)
+                        { policy = policy with { ReviewRelaunchWorkspace = relaunchIn }; }
+                        else if (r.Name == "relaunchWorkspace") { problems.Add("agents.reviewClaims.relaunchWorkspace is not a workspace name; no reader is relaunched"); }
                         else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
                     }
                     break;

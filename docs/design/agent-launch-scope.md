@@ -119,9 +119,12 @@ This grants no lane isolation: `agents.resume.roles` stays unset/empty until tru
 * **Per session:** a person's launch may set `agentScope` (additive field on `session.launch`, as
   agent-principals.md §3.3 planned). Only a person client (the app, the PWA, the Windows app) may
   set it. An agent connection or a connector that sends `agentScope` is refused. With the switch
-  off, `agentScope` above `read+reply` is refused with that reason. **Adopted sessions never get
-  launch in v1**: their permission mode is unknown (agent-principals.md §5.3), so adoption gives
-  at most `read+reply`.
+  off, `agentScope` above `read+reply` is refused with that reason. Adoption gives `read`, `read+reply`
+  or, by the person's choice, `read+reply+launch` (#10155, so an adopted Chief can launch and end
+  sessions; depth stays 0, and resume and `CaptureLocal` still refuse an adopted caller). Ending
+  another session needs `read+reply+launch` whether `agents.restrictions` is on or off, on the local
+  and the remote path alike (#10240). A batch end by record refuses such a caller with `policy` before it
+  reserves any Standing entry, so a refused caller leaves nothing behind (#10262).
 
 **Turning it off.** With the switch off, new scoped credential issuance and the next agent grant launch this machine receives are refused: the gate reads the
 file on every check. An agent's pipe launch with no grant is refused whatever the switch says. Script fleet launches and

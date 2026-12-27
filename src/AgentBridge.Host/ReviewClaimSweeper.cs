@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core.Launch;
 
@@ -11,9 +12,10 @@ namespace AgentBridge.Host;
 // host's list says nothing about; its session is gone from this host (launched, and not live) or it never registered (refused, failed
 // or still launching); and no verdict for that head and family is in agents.reviewClaims.verdictFolder or its processed folder, which
 // is read and never written. An unset or unreadable folder releases nothing. A live session, a posted verdict or anything unproven is
-// left alone, and verdicts and receipts are never touched. P2 adds the one relaunch per head and family and escalation to Quality.
+// left alone, and verdicts and receipts are never touched. P2 (FollowAsync) adds the one relaunch per head and family and escalation.
 internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchRequestRecord>> launches, Func<string, bool> placedElsewhere,
-    Func<IReadOnlyCollection<string>> live, Func<(TimeSpan Timeout, string? VerdictFolder)> settings, TimeProvider time, Action<string> log)
+    Func<IReadOnlyCollection<string>> live, Func<(TimeSpan Timeout, string? VerdictFolder)> settings, TimeProvider time, Action<string> log,
+    ReviewRelaunchLedger? ledger = null, IReviewClaimActions? actions = null)
 {
     public const int DefaultMinutes = 45;
     public static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
@@ -66,6 +68,52 @@ internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchReques
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
 
+    // P2: after a release, the one relaunch per key at the same head, or, if that one died too, one send to Quality. A moved or
+    // unreadable PR head, or an unreadable ledger, relaunches nothing; every outcome is one log line.
+    public async Task FollowAsync(Claim claim, CancellationToken ct)
+    {
+        if (ledger is null || actions is null) { return; }
+        if (actions.RelaunchOff) { log($"review-claim not relaunched claim={claim.Key} reason=off"); return; }
+        var (read, entry) = ledger.Get(claim.Key);
+        if (!read) { log($"review-claim not relaunched claim={claim.Key} reason=ledger-unreadable"); return; }
+        if (entry is { EscalatedAt: not null }) { return; }
+        if (entry is not null)
+        {
+            // Send first and mark the ledger only once sent: an unsent escalation stays pending, so a later sweeper sends it.
+            var sent = await actions.EscalateAsync(claim,
+                $"Review claim {claim.Key} died twice and was not relaunched again. A reader is needed for {claim.Repository}#{claim.Pr} "
+                + $"at {claim.Head[..8]} ({claim.Family}).", ct);
+            log(!sent ? $"review-claim escalation pending claim={claim.Key}"
+                : ledger.Escalated(claim.Key) ? $"review-claim escalated claim={claim.Key} sent=True new=-"
+                : $"review-claim escalated claim={claim.Key} sent=True new=- ledger=unwritable");
+            return;
+        }
+        var head = await actions.HeadAsync(claim, ct);
+        var reason = head is null ? "head-unread" : !string.Equals(head, claim.Head, StringComparison.OrdinalIgnoreCase) ? "moved"
+            : !ledger.Relaunched(claim.Key) ? "ledger-unwritable" : null;
+        if (reason is not null) { log($"review-claim not relaunched claim={claim.Key} reason={reason}"); return; }
+        var id = await actions.RelaunchAsync(claim,
+            $"Review {claim.Repository} PR #{claim.Pr} at head {claim.Head} as the {claim.Family} reader (claim {claim.Key}).", ct);
+        log($"review-claim relaunched claim={claim.Key} new={id ?? "-"}");
+    }
+
+    // The PR's head now, or null when GitHub does not say (an error, a refusal or a private repository): then nothing is relaunched.
+    internal static async Task<string?> LiveHeadAsync(HttpClient http, Claim claim, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{claim.Repository}/pulls/{claim.Pr.ToString(CultureInfo.InvariantCulture)}");
+        request.Headers.UserAgent.ParseAdd("agent-bridge-host");
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        try
+        {
+            using var response = await http.SendAsync(request, ct);
+            if (!response.IsSuccessStatusCode) { return null; }
+            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), default, ct);
+            return doc.RootElement.TryGetProperty("head", out var h) && h.ValueKind == JsonValueKind.Object && h.TryGetProperty("sha", out var s)
+                && s.ValueKind == JsonValueKind.String && s.GetString() is { Length: 40 } sha && sha.All(char.IsAsciiHexDigitLower) ? sha : null;
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException or IOException or TaskCanceledException && !ct.IsCancellationRequested) { return null; }
+    }
+
     public async Task RunAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(Interval, time);
@@ -73,9 +121,9 @@ internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchReques
         {
             while (await timer.WaitForNextTickAsync(ct))
             {
-                try { Sweep(); }
+                try { foreach (var claim in Sweep()) { await FollowAsync(claim, ct); } }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
-                { log($"review-claim: a pass failed ({e.GetType().Name}); nothing was released"); }
+                { log($"review-claim: a pass failed ({e.GetType().Name})"); }
             }
         }
         catch (OperationCanceledException) { }

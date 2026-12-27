@@ -27,6 +27,10 @@ public interface IHeadlessLauncher
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 
+    // N7c2: whether this path's keepers report their permission prompts to be answered through the inbox (N7c1). A path that does not
+    // runs Allow all only (#8539): an Ask session would wait on its first prompt for good.
+    bool AnswersPermissions => false;
+
     // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
     // #8439 part 2: the one launch a keeper refresh suspended, which Suspended leaves out so only the refresh resumes it.
@@ -35,9 +39,11 @@ public interface IHeadlessLauncher
     // protects them). Null when a store could not be read.
     IReadOnlySet<string>? SuspendedSessions() => Suspended().Select(s => s.Session).ToHashSet(StringComparer.OrdinalIgnoreCase);
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
-    // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume). start.Holder (#8257 review)
-    // is read inside the nonce update: its refusal is returned as it is and the row is left suspended, for the caller to decide.
+    // Null once the keeper named the session again; else why not (given up unless held: then suspended). start.Holder (#8257 review) is read
+    // inside the nonce update: its refusal is returned as it is and the row is left suspended, for the caller to decide.
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
+    // A resume of a launch already starting: nothing is given up (the starting one owns the row).
+    const string AlreadyStarting = "its launch is already starting";
     // Whether this request's row is a suspended one (an adoption, or an update's keeper, not yet resumed): RecoverHeadless keeps its record.
     bool Adopting(Guid key) => false;
     // #8257 review: whether this request's resume is still owned (suspended, or claimed by an attempt whose keeper is loading the session): an
@@ -50,6 +56,9 @@ public interface IHeadlessLauncher
     // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
     // inbox's. Null, or why not (then nothing is kept).
     string? Adopt(HeadlessSuspended s) => "unsupported";
+    // #10076: an ended session's kept settings (or why not); Reopen adopts them under key, giving the old launch up atomically.
+    (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) => (null, "unsupported");
+    string? Reopen(Guid key, HeadlessSuspended kept, Func<string?>? holder = null) => "unsupported";
 }
 
 // A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
@@ -73,7 +82,8 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
     public Func<string?>? StillFresh { get; init; }
-    // A headless resume's: why another runtime may hold its session now, asked last thing before the adopt commits; a refusal adopts nothing.
+    // A resume's current holder (why another runtime may hold its session), read in the store and at the spawn, last thing before the adopt
+    // commits: held, it stays suspended and adopts nothing.
     public Func<string?>? Holder { get; init; }
     // The session's agent depth (an agent's launch 1, a person's 0), kept with the spawn so a resume issues its credential at the same depth.
     public int Depth { get; init; }

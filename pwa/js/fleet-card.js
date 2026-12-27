@@ -24,7 +24,8 @@ export function rosterCard(entry) {
   const complete = record.truncated !== true;
   // A total under the retained rows ("64 of 10") is malformed: the partial total is unknown.
   const total = !complete && Number.isInteger(record.total) && record.total >= sessions.length ? record.total : null;
-  return { sessions, health: loadBand(record.health?.load), complete, total };
+  // Unsigned until hostSign (#1776): the card labels the record unverified (fleet-session-registry.md).
+  return { sessions, health: loadBand(record.health?.load), complete, total, verified: entry.verified === true };
 }
 
 // The host's health band and when it was measured; never a figure (roster.md, `health.load`).
