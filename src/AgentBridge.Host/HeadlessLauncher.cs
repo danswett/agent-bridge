@@ -618,6 +618,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
         if (!pending.TryAdd(start.Key, waiting)) { return IHeadlessLauncher.AlreadyStarting; }
+        abandoned.TryRemove(start.Key, out _);
         var nonce = Guid.NewGuid();
         bool started;
         string? held = null;
@@ -657,16 +658,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         string Failed(string why, Guid? at = null)
         {
             if (!start.Retry) { GiveUpResume(start.Key, session, why, at); return why; }
-            // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
-            try
+            try // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
             {
                 if (Existing() is { } s && !(at is { } nonceAt && s.Resuspend(start.Key, nonceAt, Guid.NewGuid()))
-                    && s.Launch(start.Key) is { Suspended: true }) { s.Resume(start.Key, Guid.NewGuid()); }
+                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, Guid.NewGuid()); }
             }
-            catch (Exception e) when (e is not OutOfMemoryException)
-            {
-                log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})");
-            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})"); }
             log($"launch {start.Key.ToString("D")[..8]}: not resumed yet, {why}");
             return HeadlessStart.RetryPrefix + why;
         }

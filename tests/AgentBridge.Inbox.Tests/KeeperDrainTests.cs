@@ -265,9 +265,12 @@ public sealed class KeeperDrainTests : IDisposable
             return op;
         }
         var older = Ingested();
+        var olderApplied = Ingested(); // ingested before the turn, applied in it: still not the turn's (thread 252)
         now = now.AddMinutes(30);
         var since = now;
         now = now.AddSeconds(2);
+        var a = store.Outcome(olderApplied)!.Value;
+        Assert.Null(store.Transition(olderApplied, a.Revision, a.Receipt.Move(S.Applied)));
         var reconciled = Ingested(reconciling: true);
         var turn = Ingested();
         now = now.AddMinutes(11);
@@ -275,6 +278,7 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(1, store.CloseTurnByHost(session, since));
         Assert.Equal(InboxStore.TurnClosedByHost, store.Outcome(turn)!.Value.Receipt.Reason);
         Assert.Equal(new Receipt(S.RuntimeIngested, false, null), store.Outcome(older)!.Value.Receipt);
+        Assert.Null(store.Outcome(olderApplied)!.Value.Receipt.Reason);
         Assert.Equal((S.RuntimeIngested, true), (store.Outcome(reconciled)!.Value.Receipt.State, store.Outcome(reconciled)!.Value.Receipt.Reconciling));
         Assert.Equal(0, store.CloseTurnByHost(session, since));
     }
