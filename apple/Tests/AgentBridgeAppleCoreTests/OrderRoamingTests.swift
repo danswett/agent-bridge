@@ -138,3 +138,45 @@ private func device(_ order: SessionOrder, account: String? = account, keys: any
     await mine.tick()
     #expect(await relay.traffic == after)
 }
+
+/// The relay with its first manifest PUT held at the door until released, as a slow reply would hold it.
+private actor HeldManifest: AccountRecords {
+    let relay = Relay()
+    private(set) var reached = false
+    private var held: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func recordGet(kind: String, id: String) async -> AccountRecordResult {
+        await relay.recordGet(kind: kind, id: id)
+    }
+
+    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
+        if kind == "manifest", !reached {
+            reached = true
+            if !released { await withCheckedContinuation { held = $0 } }
+        }
+        return await relay.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
+    }
+
+    func release() {
+        released = true
+        held?.resume()
+        held = nil
+    }
+}
+
+@MainActor @Test func offWhileTheFirstManifestPutIsInFlightKeepsTheStagedKeySoTheNextStartSyncs() async {
+    let relay = HeldManifest(), keys = MemoryAccountKeyStore()
+    let roam = device(SessionOrder(), keys: keys, prefs: freshPrefs())
+    await roam.connected(records: relay, relayAccount: account)
+    let first = Task { await roam.setEnabled(true) }
+    while !(await relay.reached) { await Task.yield() }
+    await roam.setEnabled(false)
+    await relay.release()
+    await first.value
+    #expect(await keys.values[AccountKeyP1.storeName(account)] != nil, "the staged key outlives the ended run")
+
+    await roam.setEnabled(true)
+    await roam.tick()
+    #expect(roam.state == .synced, "the committed manifest's key was kept, not orphaned")
+}

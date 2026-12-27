@@ -60,7 +60,7 @@ public final class OrderRoaming {
     }
 
     /// Turning it on starts at once when connected. Turning it off forgets this device's key and floors
-    /// for the account; the record stays for the other devices.
+    /// for the account (a staged first key stays; see `forget`); the record stays for the other devices.
     public func setEnabled(_ on: Bool) async {
         guard on != enabled, let account else { return }
         enabled = on
@@ -90,7 +90,8 @@ public final class OrderRoaming {
         records = nil
     }
 
-    /// Signing out takes the account's key and floors off this device, as turning it off does.
+    /// Signing out takes the account's key and floors off this device, as turning it off does; a first key still staged
+    /// for an in-flight manifest PUT stays, so a committed manifest is never orphaned (see `forget`).
     public func signedOut() async {
         end()
         records = nil
@@ -168,9 +169,14 @@ public final class OrderRoaming {
         (sync, keyring, starting) = (nil, nil, false)
     }
 
+    /// A staged first key (49 bytes, last byte 1) stays: its manifest PUT may still commit after the run ended,
+    /// and then it is the only copy of the epoch key. The next pass promotes it if the manifest holds it, reuses
+    /// it if not, and `kept()` deletes it once a manifest names another key.
     private func forget(_ account: String) async {
         floors = nil
-        try? await keys.delete(AccountKeyP1.storeName(account))
+        let name = AccountKeyP1.storeName(account)
+        if let value = try? await keys.get(name), value.count == 49, value.last == 1 { return }
+        try? await keys.delete(name)
     }
 
     private func report(_ next: State) {
@@ -181,7 +187,7 @@ public final class OrderRoaming {
 }
 
 /// One start's relay and key-store steps (the run guard in order-roam-wire.js): once ended each throws, so a
-/// start turned off or signed out midway publishes nothing more and keeps no key.
+/// start turned off or signed out midway publishes nothing more and saves no key beyond one it already staged.
 private final class RoamRun: AccountRecords, AccountKeyStore {
     private let records: any AccountRecords
     private let keys: any AccountKeyStore
