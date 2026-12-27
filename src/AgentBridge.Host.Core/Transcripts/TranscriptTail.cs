@@ -76,6 +76,8 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
     internal int Opens { get; private set; }
     // Tests: run once a read has parsed what it found, before it notes where it stopped.
     internal Action? AfterParse { get; set; }
+    // Tests: run once a replay has parsed what it found, before it counts as parsed through.
+    internal Action? BeforeReplayEnd { get; set; }
     // Tests: the wall clock a look is timed by, compared with the file system's own times.
     internal Func<DateTime> UtcNow { get; set; } = static () => DateTime.UtcNow;
 
@@ -178,6 +180,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         // A trailing line with no newline yet stays unread: the offset stops just past the
         // last newline, so it is read whole once it is finished.
         (_offset, _aligned) = Scan(stream, position, length, aligned, stopAtLineStart: long.MaxValue, sink.Parse, sink);
+        BeforeReplayEnd?.Invoke();
         Replaying = false;
         AfterParse?.Invoke();
         _anchorLength = ReadAnchor(stream, _offset, _anchor);

@@ -16,9 +16,9 @@ namespace AgentBridge.Host;
 // Each turn is cancelled at most once (a busy inbox is tried again at the next pass), as the host (OriginKind.Host), through the
 // same fenced CancelTurn as turn.cancel, keyed by session, turn and epoch so a retry after a host restart is the same operation.
 // The quiet clock is the host's own observation, so a host restart starts it again. agents.headless.cancelStuckTurns false turns it off.
-internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessions, Func<string, bool> owns,
+internal sealed class StuckTurnCancelService(Func<IReadOnlyList<(Session Session, bool Read)>> sessions, Func<string, bool> owns,
     Func<string, DateTimeOffset, KeeperTurn?> turnOf, Func<bool> enabled, Func<string, Guid, string, Guid, Origin, ReplyResult> cancel,
-    TimeProvider time, Action<string> log, Func<string, bool>? transcriptRead = null)
+    TimeProvider time, Action<string> log)
 {
     public static readonly TimeSpan Hold = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan Poll = TimeSpan.FromSeconds(30);
@@ -62,14 +62,14 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         TimeSpan? due = null;
         void Due(TimeSpan left) { if (due is not { } d || left < d) { due = left; } }
-        foreach (var session in sessions())
+        foreach (var (session, read) in sessions())
         {
             if (!owns(session.Id) || turnOf(session.Id, now) is not { Held: > 0, Epoch: { } epoch } turn) { continue; }
             seen.Add(session.Id);
             if (!watched.TryGetValue(session.Id, out var watch) || watch.Turn != turn.Turn || watch.Epoch != epoch) { watched[session.Id] = watch = new(turn.Turn, epoch, at); }
             if (watch.Done) { continue; }
             // A failed replay keeps the last good build, so its Idle is not evidence (#10267 Q33).
-            if (!Quiet(session) || transcriptRead?.Invoke(session.Id) == false) { watched[session.Id] = new(turn.Turn, epoch, at); continue; }
+            if (!Quiet(session) || !read) { watched[session.Id] = new(turn.Turn, epoch, at); continue; }
             var left = new[] { Hold - time.GetElapsedTime(watch.QuietFrom, at), Hold - (now - turn.Since), Hold - (now - session.StatusSince) }.Max();
             if (left > TimeSpan.Zero) { Due(left); continue; }
             var result = cancel(session.Id, Key(session.Id, turn.Turn, epoch), turn.Turn, epoch, Host);

@@ -270,6 +270,28 @@ public class TranscriptFileSizeTests
         Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
     }
 
+    // #8458 Q33 P1 at a68f9032: a replay that parses a new running turn and then fails must not show the last build's Idle (the
+    // idle end, a fleet stop and the stuck-turn cancel all trust it).
+    [Fact]
+    public void A_failed_replay_that_parsed_a_running_turn_is_not_shown_idle()
+    {
+        using var f = new Fixture();
+        const string id = "6b6b6b6b-6b6b-46b6-86b6-6b6b6b6b6b6b";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 7), Copilot.TurnStart(8));
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        Assert.False(tracker.TranscriptRead);
+        tracker.Tail.BeforeReplayEnd = null;
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        Assert.True(tracker.TranscriptRead);
+    }
+
     // #8458 Hp5Kx: a malformed line after a dated Idle may have been a turn start, a tool or a question: no consumed length (no recovery
     // reading), even once a later event dates the status (Hsma8 below).
     [Fact]

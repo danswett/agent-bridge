@@ -23,11 +23,11 @@ public sealed class StuckTurnCancelServiceTests
         public readonly List<string> Logs = [];
         public readonly StuckTurnCancelService Service;
 
-        public Rig() => Service = new(() => [Row], _ => Owned, (_, _) => Turn, () => Enabled, (s, k, t, e, o) =>
+        public Rig() => Service = new(() => [(Row, Read)], _ => Owned, (_, _) => Turn, () => Enabled, (s, k, t, e, o) =>
         {
             Cancels.Add((s, k, t, e, o));
             return new ReplyResult(Answer);
-        }, Time, Logs.Add, _ => Read);
+        }, Time, Logs.Add);
 
         public void After(TimeSpan by) { Time.Advance(by); Service.Pass(); }
     }

@@ -212,10 +212,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate) { return [.. Sorted().Select(e => e.ListForm)]; }
     }
 
-    // False while the session's transcript has not been read cleanly, or the session is unknown.
-    public bool TranscriptRead(string id)
+    // Each session with whether its transcript has been read cleanly, under one lock so the pair is consistent.
+    public IReadOnlyList<(Session Session, bool Read)> ReadSnapshot()
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var entry) && entry.TranscriptRead; }
+        lock (_gate) { return [.. Sorted().Select(e => (e.ListForm, e.TranscriptRead))]; }
     }
 
     public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()
@@ -719,12 +719,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 if (_restoreMarks.TryGetValue(discovered.Id, out var read) && tracker.QuestionsFrom == read.Given.At) { read.Interrupted = tracker.InterruptedQuestions; }
             }
             entry ??= new Entry(tracker);
-            entry.TranscriptRead = tracker.TranscriptRead;
-            entry.TranscriptComplete = tracker.TranscriptComplete;
-            entry.TranscriptConsumed = tracker.TranscriptConsumed;
-            entry.TranscriptAnchor = tracker.TranscriptAnchor;
-            entry.LastEventAt = tracker.LastEventAt;
-            Commit(entry, full);
+            Commit(entry, full, (tracker.TranscriptRead, tracker.TranscriptComplete, tracker.TranscriptConsumed, tracker.TranscriptAnchor, tracker.LastEventAt));
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
@@ -1555,7 +1550,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // A headless session idle between its own turns while background agents work: its ACP prompt is still open.
     bool HeldOpen(Session full) => full.Status == SessionStatus.Idle && full.Activity.Background is { Agents: > 0 } && Headless?.Invoke(full.Id) == true;
 
-    void Commit(Entry entry, Session full)
+    // The transcript flags are published under _gate with the snapshot, so no reader pairs a new flag with an old snapshot.
+    static void ApplyTranscript(Entry entry, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt)? transcript)
+    {
+        if (transcript is not { } t) { return; }
+        entry.TranscriptRead = t.Read;
+        entry.TranscriptComplete = t.Complete;
+        entry.TranscriptConsumed = t.Consumed;
+        entry.TranscriptAnchor = t.Anchor;
+        entry.LastEventAt = t.LastEventAt;
+    }
+
+    void Commit(Entry entry, Session full, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt)? transcript = null)
     {
         entry.Full = full;
         DateTimeOffset? endingSince;
@@ -1631,6 +1637,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             lock (_gate)
             {
+                ApplyTranscript(entry, transcript);
                 if (_entries.TryGetValue(full.Id, out var current) && current == entry && !_recovery.ContainsKey(full.Id)) { return; }
             }
         }
@@ -1720,6 +1727,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         bool rosterMoved = false, unbudgetedMoved = false;
         lock (_gate)
         {
+            ApplyTranscript(entry, transcript);
             entry.GuardForm = guardForm;
             if (json == entry.Json && _entries.ContainsKey(full.Id))
             {
