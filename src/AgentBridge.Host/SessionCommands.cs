@@ -124,6 +124,10 @@ public static class SessionCommands
         { return Fail(submitted ? 3 : 1, submitted ? "unconfirmed; do not retry with a new request UUID" : "local host unavailable"); }
     }
 
+    // Offline `watch --json` (no host: this reads the CLIs' files itself) strips Question.Input, as offline `get` and `sessions` do.
+    internal static string OfflineWatchJson(SessionEvent ev) =>
+        JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data is Session s ? SensitiveFields.ForOthers(s) : ev.Data }, ProtocolJson.Options);
+
     internal static string Describe(SessionEvent ev) => ev.Data switch
     {
         Session s => $"{DateTimeOffset.UtcNow:HH:mm:ss.fff} upsert {s.Id} {s.Agent} {s.Status} since {s.StatusSince:HH:mm:ss} tool={s.Activity.CurrentTool?.Name ?? "-"} question={(s.Question is null ? "-" : s.Question.Kind.ToString())} \"{s.Title}\"",

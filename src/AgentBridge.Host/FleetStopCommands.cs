@@ -151,6 +151,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 // The stop journal reads a refusal naming its own request as its target as unbound (SessionReaperStopIntents).
                 || input.Request.ToString("N").StartsWith(input.Session.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
             { input = null; return Refused("bad-argument"); }
+            // #10240: ending another session by record needs read+reply+launch whether restrictions are on or off, here or sent on.
+            if (caller.Credential is { } cc && input.Grant == Guid.Empty && cc.Scope != AgentProtocol.ScopeReadReplyLaunch)
+            { return Refused(Policy("caller-scope")); }
             // Owner (Dec 15): another host of this account is sent the end, signed by this host for its caller; the target's own rule (the
             // same as here: any session, only a working one needs force), switches and audit then decide.
             if (caller.Credential is { } sender && RemoteEnd is { } remoteEnd && IsRemote?.Invoke(input.Target) == true)
@@ -182,7 +185,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (problem is not null || settings.SectionProblems.Any()) { return Policy("settings"); }
                 if (caller.Credential is { } live && !credentials.IsLive(live)) { return Policy("caller-credential"); }
                 // The restrictions-off opening for a nested caller is rechecked at dispatch, so turning restrictions on refuses one already admitted.
-                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
+                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch && c.Scope != AgentProtocol.ScopeReadReplyLaunch)) { return Policy("restrictions-caller"); }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
             var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);

@@ -89,10 +89,21 @@ public sealed class AdoptSessionViewModelTests
     }
 
     [Fact]
-    public async Task Launch_scope_is_never_offered()
+    public async Task Launch_scope_confirm_text_says_it_can_launch()
     {
         var model = Make();
-        Assert.Throws<ArgumentException>(() => model.Open(AgentProtocol.ScopeReadReplyLaunch));
+        model.Open(AgentProtocol.ScopeReadReplyLaunch);
+        Assert.Contains("launch", model.ConfirmText);
+        Assert.DoesNotContain("cannot", model.ConfirmText);
+        await model.ConfirmAsync();
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Assert.Single(sent).Scope);
+    }
+
+    [Fact]
+    public async Task Scopes_beyond_launch_are_never_offered()
+    {
+        var model = Make();
+        Assert.Throws<ArgumentException>(() => model.Open("admin"));
         await model.ConfirmAsync();
         Assert.Empty(sent);
     }

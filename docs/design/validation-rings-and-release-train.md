@@ -384,7 +384,9 @@ timing for now, not its design. With the variable unset, nothing changes.
   own R0 and R1 aren't required. The release notes say `built from main at SHA, N commits behind main's head HEAD`.
   The train sets `use_ab_ci`, so its plan, Windows product shards, product-complete and light jobs run on the dedicated
   release pool (`ab-ci-release`, docs/design/ci-runners.md) instead of queueing behind PR and main CI; packing, signing and
-  publishing stay on fresh hosted runners.
+  publishing stay on fresh hosted runners. With the repository variable `AB_CI_TRAIN_POOL` set to `hosted` (Dec 23) the train
+  leaves `use_ab_ci` off and all of it runs on hosted runners: a Windows product shard took 6.4 minutes hosted, and the
+  release pool's two Windows runners take the nine shards in turn. Delete the variable to go back to the pool.
 - **One release at a time** (Dec 17; on Dec 16 run 49925559263's re-run ran beside run 49935890097, a newer commit's
   release, and published nothing, 109 minutes in all; on Dec 17 run 50029815534 was a second dispatch of one commit).
   Every release dispatch of main
@@ -419,6 +421,9 @@ timing for now, not its design. With the variable unset, nothing changes.
   writes a `waived leg failed` warning and a summary line, and the run's conclusion follows everything else. The gates
   are unchanged; `product-complete`'s shard gate takes the leg's uploaded result either way GitHub reports the job.
   The daily ring's leg, and `app (win-arm64)` and `app-installer (win-arm64)` everywhere, still fail their run.
+  Since Dec 23 the train (`release=train`) does not run that leg at all: its plan's whole ring is the two x64 systems, as a
+  push's is. Over Dec 22-23 the leg failed its first attempt in 6 of 9 dispatched and daily runs, and one train was still
+  open after 100 minutes with it failed. A `dev` dispatch, a `Ring` run and the daily ring still run it.
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 
