@@ -16,7 +16,12 @@ public sealed class LandingTrainTests
     readonly List<string> open = [], closed = [], writes = [], steps = [];
     // Branches a dead run left: any other landing branch the train deletes before it builds does not exist.
     readonly HashSet<string> left = [];
+    // Tips CI has not finished on. Every candidate was opened at Opened, and a run's clock is `age` minutes after it.
+    readonly HashSet<string> unfinished = [];
+    const string Opened = "2026-01-01T00:00:00Z";
     int made;
+    // Closed candidates (by number) whose title carries the deadline's mark.
+    readonly HashSet<string> noVerdict = [];
 
     // A candidate on main: one single-parent commit a member, messages as landing-candidate writes them. Returns its tip.
     string Chain(params string[] members)
@@ -31,7 +36,7 @@ public sealed class LandingTrainTests
         return at;
     }
 
-    (int Exit, string Log) Run(string mode = "on", string verdict = "pending", string plan = "", string failing = "", string land = "landing: complete main=x tree=y", string max = "8")
+    (int Exit, string Log) Run(string mode = "on", string verdict = "pending", string plan = "", string failing = "", string land = "landing: complete main=x tree=y", string max = "8", int age = 30, string deadline = "")
     {
         (int, string, string) Gh(IReadOnlyList<string> a)
         {
@@ -39,7 +44,7 @@ public sealed class LandingTrainTests
             var method = a.Contains("-X") ? a[a.ToList().IndexOf("-X") + 1] : "GET";
             var kind = method == "GET" ? path.StartsWith("pulls?", StringComparison.Ordinal) ? path.Contains("state=open") ? "open" : "closed"
                     : path == "git/ref/heads/main" ? "main" : path.StartsWith("git/commits/", StringComparison.Ordinal) ? "commit" : path.StartsWith("actions/runs/", StringComparison.Ordinal) ? "gates" : path.StartsWith("actions/workflows/ci.yml/runs?head_sha=", StringComparison.Ordinal) ? "runs" : "other"
-                : method == "PATCH" && a.Contains("state=closed") ? "close " + path : method == "DELETE" ? "delete " + path
+                : method == "PATCH" && a.Contains("state=closed") ? "close " + path + (a.FirstOrDefault(x => x.StartsWith("title=", StringComparison.Ordinal)) is { } title ? " " + title : "") : method == "DELETE" ? "delete " + path
                 : method == "POST" && path.EndsWith("/comments", StringComparison.Ordinal) ? "comment " + path : method == "POST" && path == "pulls" ? "pull " + a.First(x => x.StartsWith("head=", StringComparison.Ordinal)) : "other";
             Assert.NotEqual("other", kind);
             if (kind.StartsWith("delete git/refs/heads/landing", StringComparison.Ordinal) && !failing.Split(' ').Contains("delete") && !left.Remove(kind[22..]) && !open.Any(o => o.Split(' ')[1] == kind[22..]))
@@ -57,7 +62,8 @@ public sealed class LandingTrainTests
             }
             return (0, kind switch
             {
-                "open" => string.Join('\n', open), "closed" => string.Join('\n', closed.Where(c => c.Split(' ')[1] == path.Split("head=o:")[1])), "main" => Main, "commit" => commits[path[12..]], "runs" => $"{Ran(path.Split("head_sha=")[1].Split('&')[0])}:1:completed",
+                "open" => string.Join('\n', open.Select(c => $"{c} {Opened} false")), "closed" => string.Join('\n', closed.Where(c => c.Split(' ')[1] == path.Split("head=o:")[1]).Select(c => $"{c} {Opened} {(noVerdict.Contains(c.Split(' ')[0]) ? "true" : "false")}")), "main" => Main, "commit" => commits[path[12..]],
+                "runs" => path.Split("head_sha=")[1].Split('&')[0] is var tip && unfinished.Contains(tip) ? $"{Ran(tip)}:1:in_progress" : $"{Ran(tip)}:1:completed",
                 "gates" => gates[ran[int.Parse(path.Split('/')[2]) - 1]], _ when kind.StartsWith("pull ", StringComparison.Ordinal) => "40", _ => "",
             } + "\n", "");
         }
@@ -76,7 +82,8 @@ public sealed class LandingTrainTests
             return 0;
         }
         using var log = new StringWriter();
-        var exit = LandingTrainCommand.Run(["--repository", "o/r", "--repo", "DIR", "--login", Bot, "--mode", mode, "--max", max, "--output", "OUT"], log, Gh, Step);
+        var exit = LandingTrainCommand.Run(["--repository", "o/r", "--repo", "DIR", "--login", Bot, "--mode", mode, "--max", max, .. deadline.Length > 0 ? new[] { "--deadline", deadline } : [], "--output", "OUT"], log, Gh, Step,
+            () => DateTimeOffset.Parse(Opened, System.Globalization.CultureInfo.InvariantCulture).AddMinutes(age));
         return (exit, log.ToString().ReplaceLineEndings("\n"));
     }
 
@@ -252,6 +259,59 @@ public sealed class LandingTrainTests
         Assert.Contains("landing: deleted landing-scratch/abcdefab-1, left by a run that opened no pull request\n", run.Log, StringComparison.Ordinal);
     }
 
+    // The deadline (section 6): a candidate with no verdict would hold the only train, so it is closed, not waited on.
+    [Theory]
+    [InlineData(90, "", 0)]
+    [InlineData(91, "", 3)]
+    [InlineData(11, "10", 3)]
+    [InlineData(600, "1440", 0)]
+    public void A_candidate_still_pending_after_the_deadline_is_closed(int age, string deadline, int written)
+    {
+        open.Add($"30 landing/abcdefab-1 {Chain("7@" + H7)}");
+
+        var run = Run(age: age, deadline: deadline);
+
+        Assert.Equal((0, 1, written), (run.Exit, steps.Count, writes.Count));
+        if (written > 0) Assert.Contains($"landing: closing candidate #30 (landing/abcdefab-1): no verdict {(deadline.Length > 0 ? deadline : "90")} minutes after it was opened (landing: verdict pending pr=#30 ", run.Log, StringComparison.Ordinal);
+    }
+
+    // The deadline's close is marked in the candidate's title, and the mark is what counts afterwards, not what CI says of that
+    // tip later. Once: the same members are built again, even if the closed run has since gone green (nothing landed).
+    // Twice: they count as red on this main, so a batch is halved and one member is left out, and the train goes on.
+    [Fact]
+    public void Members_closed_without_a_verdict_are_built_once_more_and_the_second_time_count_as_red()
+    {
+        open.Add($"30 landing/abcdefab-1 {Chain("7@" + H7, "8@" + H8)}");
+        Run(age: 91);
+        Assert.Equal("close pulls/30 title=landing: candidate abcdefab-1 (no verdict)", writes[^1]);
+        open.Clear();
+
+        // Closed by the deadline, and its run ended green afterwards: built again all the same.
+        Closed(21, "green", "7@" + H7, "8@" + H8);
+        noVerdict.Add("21");
+        Assert.Contains($" --members 7@{H7},8@{H8} --name abcdefab-2 ", (Run(plan: $"#7@{H7},#8@{H8}"), steps[^1]).Item2, StringComparison.Ordinal);
+        // Not marked, the same green candidate is not built again (a landing that stopped).
+        noVerdict.Clear();
+        Assert.Contains("landing: no batch: this batch was already green on this main\n", Run(plan: $"#7@{H7},#8@{H8}").Log, StringComparison.Ordinal);
+
+        // A second close without a verdict, the run still unfinished: the batch is halved, as after a red run.
+        noVerdict.Add("21");
+        Closed(22, "green", "7@" + H7, "8@" + H8);
+        noVerdict.Add("22");
+        unfinished.Add(closed[^1].Split(' ')[2]);
+        var run = Run(plan: $"#7@{H7},#8@{H8}");
+        Assert.Contains("landing: #7, #8 got no verdict twice on this main and counts as red here\n", run.Log, StringComparison.Ordinal);
+        Assert.Contains($" --members 7@{H7} --name abcdefab-3 ", steps[^1], StringComparison.Ordinal);
+
+        // The builder may drop a planned member, so the count goes by what each candidate was built with: #7 alone, twice,
+        // is left out of the plan, whatever else was planned beside it.
+        closed.Clear(); noVerdict.Clear();
+        foreach (var n in new[] { 23, 24 }) { Closed(n, "green", "7@" + H7); noVerdict.Add(n.ToString()); }
+        steps.Clear();
+        Run(plan: $"#8@{H8}");
+        Assert.Contains($" --except 7@{H7} ", steps[0] + " ", StringComparison.Ordinal);
+    }
+
     // Each candidate of a main is read again on every run that plans, so one main gets a bounded number of them.
     [Fact]
     public void A_main_that_has_had_its_fill_of_candidates_gets_no_more()
@@ -285,6 +345,8 @@ public sealed class LandingTrainTests
     [InlineData("--login", "x\" or true or \"[bot]")]
     [InlineData("--mode", "off")]
     [InlineData("--max", "51")]
+    [InlineData("--deadline", "9")]
+    [InlineData("--deadline", "1441")]
     public void A_bad_argument_is_usage_and_nothing_is_read(string name, string value)
     {
         var args = new Dictionary<string, string> { ["--repository"] = "o/r", ["--repo"] = "DIR", ["--login"] = Bot, ["--mode"] = "on", [name] = value };

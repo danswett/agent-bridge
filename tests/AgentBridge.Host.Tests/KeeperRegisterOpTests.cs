@@ -172,9 +172,12 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Same(failed, attentions.Get(Session));
         Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-prompt-stalled")), "result"));
         Assert.Equal("keeper:acp-prompt-stalled", attentions.Get(Session)!.Code);
+        // #8493: a turn with no runtime activity (TurnSettle), report-only.
+        Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-turn-silent")), "result"));
+        Assert.Equal(("keeper:acp-turn-silent", "This session's turn has shown no activity for a while."), (attentions.Get(Session)!.Code, attentions.Get(Session)!.Message));
         Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, null)), "result"));
         Assert.Null(attentions.Get(Session));
-        Assert.Equal([Session, Session, Session], changed);
+        Assert.Equal([Session, Session, Session, Session], changed);
 
         // A session no longer inbox-owned (ended, or back at the console) takes none, as keeper.session names none for it.
         Assert.Null(store!.SetOwner(Session, InputOwner.Inbox, InputOwner.Legacy));
@@ -236,19 +239,43 @@ public sealed class KeeperRegisterOpTests : IDisposable
         var ack = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(("registered", "acct", @"C:\store", @"C:\tools\copilot.exe"), (ack.GetProperty("result").GetString(),
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
+        Assert.True(ack.GetProperty("forms").GetBoolean());
     }
 
-    // X4 (K2): the ack names a codex only on a host that serves Codex keepers; otherwise it is exactly the ack it was.
+    // L1: the person's agents.headless.forms, read at each registration, goes on the ack; the keeper protocol version is unchanged.
+    [Fact]
+    public async Task The_ack_carries_the_persons_forms_switch_without_a_version_bump()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, forms: () => false);
+        var ack = JsonSerializer.SerializeToElement(await op.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(("registered", false), (ack.GetProperty("result").GetString(), ack.GetProperty("forms").GetBoolean()));
+        Assert.Equal(1, KeeperRegisterOp.Version);
+    }
+
+    // #8491 review: with no forms callback, the switch the host details carry goes on the ack.
+    [Fact]
+    public async Task Without_a_forms_callback_the_ack_carries_the_details_forms_switch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Forms = false });
+        var ack = JsonSerializer.SerializeToElement(await op.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(("registered", false), (ack.GetProperty("result").GetString(), ack.GetProperty("forms").GetBoolean()));
+    }
+
+    // X4 (K2): the ack names a codex only on a host that serves Codex keepers; otherwise it is exactly the ack it was (forms is on both, L1).
     [WindowsFact("keeper registration runs on Windows")]
     public async Task The_ack_names_a_codex_only_when_the_host_has_one()
     {
         var (registration, nonce) = await Spawned();
         var plain = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
-        Assert.Equal(["result", "account", "store", "copilot"], plain.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(["result", "account", "store", "copilot", "forms"], plain.EnumerateObject().Select(p => p.Name));
 
         var serving = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Codex = @"C:\tools\codex.exe" });
         var ack = JsonSerializer.SerializeToElement(await serving.HandleAsync(new Chan(), Body(request, nonce)));
-        Assert.Equal(["result", "account", "store", "copilot", "codex"], ack.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(["result", "account", "store", "copilot", "codex", "forms"], ack.EnumerateObject().Select(p => p.Name));
         Assert.Equal(@"C:\tools\codex.exe", ack.GetProperty("codex").GetString());
     }
     // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
@@ -515,6 +542,40 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
         Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.HeadlessCopilot: true });
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
+    }
+
+    // L1: agents.headless.forms is on unless the person states false or null, set at the machine only; manage.agents.set (the app's agent
+    // switches and every remote press) cannot name it.
+    [Theory]
+    [InlineData("""{"version":1}""", true)]
+    [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
+    [InlineData("""{"agents":{"headless":{"forms":false}}}""", false)]
+    [InlineData("""{"agents":{"headless":{"forms":"false"}}}""", false)]
+    [InlineData("""{"agents":{"headless":{"forms":null}}}""", false)]
+    public void Headless_forms_are_on_unless_the_person_states_false(string config, bool on)
+    {
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
+        Assert.Equal(on, KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+    }
+
+    [Fact]
+    public void A_person_sets_headless_forms_at_the_machine_and_the_agent_switches_cannot()
+    {
+        Directory.CreateDirectory(root);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.forms", "false"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.False(KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+        Assert.True(HostSettings.CurrentAgents(root).Policy.HeadlessCopilot);
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.forms"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+        Assert.True(ConfigCommands.Writes(["config", "set", "agents.headless.forms", "true"]));
+        foreach (var named in new[] { """{"forms":true}""", """{"headlessForms":true}""", """{"headless":{"forms":true}}""" })
+        {
+            using var args = JsonDocument.Parse(named);
+            Assert.Null(ManageAgents.Parse(args.RootElement).Change);
+        }
     }
 
     // FABLE step 9: the host's stuck-turn cancel is on unless stated false (or null), and config set and unset take it.

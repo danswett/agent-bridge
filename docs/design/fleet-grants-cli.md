@@ -112,6 +112,19 @@ error too, so an ordinary end never terminates a parked lane.
 - The only reason to resend an id is to ask again about the **same** operation
   (see [Uncertain outcomes](#uncertain-outcomes-never-auto-retry)). The same id with
   the same binding returns the recorded outcome and acts at most once.
+- A grant's Started evidence binds the process generation observed at the first
+  accepted registration, before readiness. Missing or changed identity cannot be
+  upgraded by a later discovery read; the grant remains unconfirmed.
+- A legacy Started record without a cap snapshot still replays its recorded
+  session and permissions, including null permissions, with `reason: policy`.
+  Caps remain null; current policy supplies no replacements and replay never
+  launches again, including after revocation. `fleet launch` shows a registered
+  replay as `started` (exit 0) with `reason` null and no `remaining`; a registered
+  receipt without caps and without that marker stays invalid (exit 7).
+  If recorded permissions are null, the replay stays unregistered: `fleet launch`
+  retains `sessionId` but reports `unconfirmed` (exit 7), without filling in
+  permissions or `remaining`.
+  Failed/refused/unconfirmed records retain their outcomes.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
   Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full grant counter store
   refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding. The host's
@@ -157,7 +170,7 @@ also exits 2.
 
 Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
 started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
-agent scope, attachments, or launch profile, permissions `allowAll` (#8539: a headless session cannot answer a permission prompt yet, so an `ask` launch runs typed), the headless path composed,
+agent scope, attachments, or launch profile, permissions `allowAll` or a headless path whose keepers answer permission prompts (#8539, N7c2: on one that cannot, an `ask` launch runs typed), the headless path composed,
 `agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
 reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
 headless (only a store filled by another launch in between still refuses). The keeper sets the launch's model, effort and
@@ -316,6 +329,9 @@ including refusals. Batch end uses the text/`--json` shapes above.
 - A launch receipt missing `result.outcome`, or supplying incomplete usage counters
   (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
   Raw peer fields are checked before the sender normalizes a remote receipt.
+  Invalid non-null caps are unconfirmed; a registered granted legacy receipt with no caps
+  must already carry the exact `policy` reason before normalization. Grantless
+  receipts carry neither caps nor a reason.
   Receipt field names are case-insensitive, but duplicate names differing only in case are rejected in the receipt root, `result` and `usage` objects.
   Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.

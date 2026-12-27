@@ -140,7 +140,8 @@ public sealed class KeeperMainTests
         { "default-mode", "keeper:bad-arguments", Codex("allowAll", "--mode", "default") },
         { "mode-twice", "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
         { "agent-twice", "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
-        { "unknown-agent", "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
+        { "unknown-agent", "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "gemini"] },
+        { "claude-mode", "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "ask", "--agent", "claude", "--mode", "plan"] },
         // #8457: a Codex effort is only a name the launch tuning offers (LaunchProtocol.IsEffort), so nothing else ever reaches Codex.
         { "effort-empty", "keeper:bad-arguments", Codex("allowAll", "--effort", "") },
         { "effort-upper", "keeper:bad-arguments", Codex("allowAll", "--effort", "HIGH") },

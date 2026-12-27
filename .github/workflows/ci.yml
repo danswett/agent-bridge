@@ -143,9 +143,9 @@ jobs:
       light-pwa: ${{ steps.select.outputs.light-pwa }}
       suites: ${{ steps.select.outputs.suites }}
       test-projects: ${{ steps.select.outputs.test-projects }}
-      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2).
+      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2), and not the release train: the leg is waived, and a train waited on it (Dec 23).
       whole-solution: ${{ steps.whole-ring.outputs.whole-ring == 'true' && 'true' || steps.select.outputs.whole-solution }}
-      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
       product-ref: ${{ steps.reuse-head.outputs.ref }}
       # Main's trusted open flaky issues, compacted (KnownFlakes); empty elsewhere or when the read failed.
