@@ -39,6 +39,12 @@ const THUMBNAIL_MAX = 16 * 1024 * 1024;
 // after layout to move the conversation; only a phone with less room than that lowers it.
 const REST = 92;
 const GROW_MAX = 164;
+// The conversation kept above the box on a short screen: the jump pill with its gap, so the pill
+// never covers the session's top.
+const PILL_ROOM = 60;
+// A screen this short (a phone held sideways) rests at one line, as app.css does, so the pane keeps
+// room above the box for the jump pill and the conversation.
+const SHORT = '(max-height: 500px)';
 
 // After busy, Send comes back after this long, as for an answer.
 export const REPLY_BUSY_PAUSE_MS = 2000;
@@ -268,12 +274,22 @@ export class ReplyBox {
     t.style.height = '0px';
     const full = t.scrollHeight;
     const slot = t.closest('.reply-slot'), conversation = t.closest('.conversation');
-    const max = iphone && slot && conversation
-      ? Math.max(44, Math.min(GROW_MAX, conversation.clientHeight - (slot.offsetHeight - t.offsetHeight)))
+    // An installed phone held sideways is short: the box stops where the jump pill above it would meet the session's top.
+    const view = t.closest('.session-view');
+    const floating = [...(view?.querySelectorAll('.jump-latest, .question-waiting') ?? [])].some((el) => !el.hidden && el.getClientRects().length);
+    const cover = view?.querySelector('.session-top')?.getBoundingClientRect().bottom ?? 0;
+    const pad = slot ? slot.offsetHeight - t.offsetHeight : 0;
+    const room = iphone && slot && conversation
+      ? Math.max(44, Math.min(GROW_MAX, conversation.clientHeight - pad))
       : GROW_MAX;
+    const rest = globalThis.matchMedia?.(SHORT).matches ? 44 : REST;
+    // The short-screen stop only limits growth: the box never goes below its rest for it.
+    const max = iphone && slot && floating
+      ? Math.max(Math.min(rest, room), Math.min(room, slot.getBoundingClientRect().bottom - Math.max(0, cover) - PILL_ROOM - pad))
+      : room;
     // Less room than three lines (an installed phone with its keyboard up on a short screen) lowers the least height to it.
-    const floor = Math.min(REST, max);
-    if (floor < REST) { t.style.minHeight = `${floor}px`; } else { t.style.removeProperty('min-height'); }
+    const floor = Math.min(rest, max);
+    if (floor < rest) { t.style.minHeight = `${floor}px`; } else { t.style.removeProperty('min-height'); }
     t.style.height = `${Math.max(floor, Math.min(full, max))}px`;
     t.style.overflowY = full > max ? 'auto' : 'hidden';
     t.scrollTop = top;

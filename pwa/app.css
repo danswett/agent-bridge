@@ -2165,6 +2165,7 @@ summary {
     height: var(--tap); min-height: 92px; max-height: 164px; padding: 10px 0; line-height: 24px;
     border-radius: 0; overflow-y: hidden;
   }
+  @media (max-height: 500px) { .reply .reply-input { min-height: var(--tap); } }
   .reply-box .reply-urgent { min-height: var(--tap); }
   .reply .button.send {
     width: var(--tap); min-height: var(--tap); height: var(--tap);
@@ -2289,6 +2290,8 @@ summary {
   :root[data-platform="ios"][data-standalone="true"] .reply-box { padding: 2px var(--ab-space-1) 3px; }
   :root[data-platform="ios"][data-standalone="true"] .reply-tools { padding: 0; }
   :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: 92px; }
+  /* Held sideways the screen is short: the box rests at one line so the jump pill keeps its room (#10328). */
+  @media (max-height: 500px) { :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: var(--tap); } }
   :root[data-platform="ios"][data-standalone="true"] .reply-box .reply-urgent { min-height: var(--tap); }
   :root[data-platform="ios"][data-standalone="true"] .reply-bar { display: flex; position: absolute; inset: auto 0 0; min-height: max(3rem, 48px); align-items: center; padding: var(--ab-space-1) var(--ab-space-4); pointer-events: none; z-index: 3; isolation: isolate; }
   :root[data-platform="ios"][data-standalone="true"] .reply-slot:empty + .reply-bar { display: none; }
