@@ -1277,6 +1277,8 @@ controls consume that same contract; this extraction does not disable or remove 
     ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
     version until their next start. The host's unattended update stop still waits for busy headless keepers;
     a person's press waits only up to its bound, then stops over them (#9043, inbox-contract.md §7.6).
+    Either way nothing is installed until every keeper has exited: one still running past the app's
+    keeper wait refuses the install whatever the trigger (#10128).
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
