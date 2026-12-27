@@ -294,19 +294,14 @@ public sealed partial class InboxStore
     // Keeper-turn-never-ends (Eng R5, Fable): the host closed the session's turn. What its runtime ingested or applied since the turn began
     // (keeper clock; CloseSlack) is ended, outcome unknown, marked with this reason, so nothing redispatches or re-sends it and it stops
     // holding an update; admitted, held, older, reconciling and final (LiveRow) receipts are untouched. The count marked.
-    public int CloseTurnByHost(string session, DateTimeOffset since) => CloseTurnByHost(ClosedByHost(session, since));
-
-    // The WAL it needs is reserved up front, one history row per receipt it marks, as EndSession does (#10271 review).
-    static (string Where, object?[] Args) ClosedByHost(string session, DateTimeOffset since) => (" FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
-        " AND r.state IN ($1, $2) AND r.reconciling = 0 AND (r.reason IS NULL OR r.reason <> $3) AND " + LiveRow() +
-        " AND (SELECT min(h.at) FROM receipt_history h WHERE h.op = r.op AND h.state IN ($1, $2)) >= $4",
-        [session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, TurnClosedByHost, (since - CloseSlack).UtcTicks]);
-
-    int CloseTurnByHost((string Where, object?[] Args) q) => Progress(() =>
+    public int CloseTurnByHost(string session, DateTimeOffset since) => Progress(() =>
     {
         using var t = Begin();
-        var open = Rows("SELECT r.op, r.state, r.revision" + q.Where,
-            r => (Op: r.GetGuid(0), State: (Contract.ReceiptState)r.GetInt32(1), Revision: r.GetInt64(2)), q.Args);
+        var open = Rows("SELECT r.op, r.state, r.revision FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
+            " AND r.state IN ($1, $2) AND r.reconciling = 0 AND (r.reason IS NULL OR r.reason <> $3) AND " + LiveRow() +
+            " AND (SELECT min(h.at) FROM receipt_history h WHERE h.op = r.op AND h.state IN ($1, $2)) >= $4",
+            r => (Op: r.GetGuid(0), State: (Contract.ReceiptState)r.GetInt32(1), Revision: r.GetInt64(2)),
+            session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, TurnClosedByHost, (since - CloseSlack).UtcTicks);
         var closed = 0;
         foreach (var (op, state, revision) in open.Where(o => o.Revision + 1 < MaxRevisions)) // the last revision stays free for a terminal move
         {
@@ -315,7 +310,7 @@ public sealed partial class InboxStore
         }
         Commit();
         return closed;
-    }, () => EndWalFor(Rows("SELECT count(*)" + q.Where, r => r.GetInt64(0), q.Args)[0]));
+    });
 
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
@@ -430,15 +425,6 @@ public sealed partial class InboxStore
     {
         using var t = Begin();
         if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return false; }
-        Commit();
-        return true;
-    });
-
-    // #10271 review: from expected only (checked in the transaction), so a cleanup never overwrites a newer attempt's nonce.
-    public bool Resume(Guid requestId, Guid expected, Guid fresh) => Progress(() =>
-    {
-        using var t = Begin();
-        if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND nonce = $2 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh, expected) != 1) { return false; }
         Commit();
         return true;
     });

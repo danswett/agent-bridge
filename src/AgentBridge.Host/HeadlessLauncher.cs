@@ -879,7 +879,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             try // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
             {
                 if (Existing() is { } s && !(at is { } nonceAt && s.Resuspend(start.Key, nonceAt, Guid.NewGuid()))
-                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, row.Nonce, Guid.NewGuid()); }
+                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, Guid.NewGuid()); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})"); }
             log($"launch {start.Key.ToString("D")[..8]}: not resumed yet, {why}");
