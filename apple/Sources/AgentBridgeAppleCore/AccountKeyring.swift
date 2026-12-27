@@ -200,6 +200,30 @@ public struct KeychainAccountKeyStore: AccountKeyStore {
     public func delete(_ name: String) throws { try BridgeKeychain.remove(name) }
 }
 
+/// One pull pass per account at a time, across keyrings in this process; waiters go in arrival order.
+final class AccountKeyringGate: @unchecked Sendable {
+    static let shared = AccountKeyringGate()
+    private let lock = NSLock()
+    private var busy: Set<String> = []
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func enter(_ account: String) async {
+        await withCheckedContinuation { (next: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if busy.insert(account).inserted { lock.unlock(); next.resume(); return }
+            waiters[account, default: []].append(next); lock.unlock()
+        }
+    }
+
+    func leave(_ account: String) {
+        lock.lock()
+        guard var queue = waiters[account], !queue.isEmpty else { busy.remove(account); lock.unlock(); return }
+        let next = queue.removeFirst()
+        waiters[account] = queue.isEmpty ? nil : queue
+        lock.unlock(); next.resume()
+    }
+}
+
 /// `waiting`: no holder has wrapped to this device yet.
 public enum AccountKeyringPull: Sendable, Equatable { case ready(epochKey: Data, epoch: String), waiting, unavailable(String) }
 
@@ -219,11 +243,23 @@ public actor AccountKeyring {
     private func keyContext(_ epoch: String) -> AccountKeyContext { AccountKeyContext(account: account, generation: AccountKeyP1.generation, epoch: epoch) }
 
     /// One pass. A relay read that throws propagates, as the PWA's rejection does.
+    /// Passes for one account run one at a time, as AccountKeyring.cs: an actor reenters at each await,
+    /// so two first pulls could otherwise stage different keys and one could delete the key the other committed.
     public func pull() async throws -> AccountKeyringPull {
-        let got = try await records.recordGet(kind: "manifest", id: AccountKeyP1.id)
+        await AccountKeyringGate.shared.enter(account)
+        do {
+            let result = try await pass()
+            AccountKeyringGate.shared.leave(account); return result
+        } catch {
+            AccountKeyringGate.shared.leave(account); throw error
+        }
+    }
+
+    private func pass() async throws -> AccountKeyringPull {
+        var got = try await records.recordGet(kind: "manifest", id: AccountKeyP1.id)
         if got.error == "not-found" { return try await create() }
         if let error = got.error { return .unavailable(error) }
-        guard let manifest = AccountKeyP1.read(got.body ?? Data(), account: account) else { return .unavailable("manifest") }
+        guard var manifest = AccountKeyP1.read(got.body ?? Data(), account: account) else { return .unavailable("manifest") }
         let hash = try AccountKeyP1.manifestHash(manifest), me = device.deviceID
         let known = manifest.holders.contains(me) || manifest.pending.contains { $0.id == me }
         var key = try await kept(manifest)
@@ -237,6 +273,13 @@ public actor AccountKeyring {
         guard let key else {
             if !known, let refused = try await ask(manifest, version: got.version) { return .unavailable(refused) }
             return .waiting
+        }
+        // A pending device that unwrapped moves itself to holders (§6 Flow 4); a conflict leaves it for the next pass.
+        if manifest.pending.contains(where: { $0.id == me }), manifest.holders.count < AccountKeyP1.maximumHolders {
+            var promoted = manifest; promoted.holders.append(me)
+            promoted.pending.removeAll { $0.id == me }; promoted.dropped = 0
+            let put = try await records.recordPut(kind: "manifest", id: AccountKeyP1.id, expectedVersion: got.version, body: AccountKeyP1.encode(promoted))
+            if put.error == nil { manifest = promoted; got.version = put.version }
         }
         if manifest.holders.contains(me), !selfWrapped { try await repairSelfWrap(manifest, hash: hash, key: key) }
         if manifest.holders.contains(me), !manifest.pending.isEmpty || manifest.dropped > 0 { try await serve(manifest, version: got.version, hash: hash, key: key) }
@@ -303,7 +346,7 @@ public actor AccountKeyring {
         let manifest = AccountKeyManifest(account: account, epoch: epoch, commitment: commitment, holders: [device.deviceID], pending: [])
         let put = try await records.recordPut(kind: "manifest", id: AccountKeyP1.id, expectedVersion: 0, body: AccountKeyP1.encode(manifest))
         // Another device created it first: its key is the account's, so this candidate goes unused.
-        if put.error == "conflict" { return try await pull() }
+        if put.error == "conflict" { return try await pass() }
         if let error = put.error { return .unavailable(error) }
         // Its own wrap (§4) before the store write, so the key is recoverable if that write fails or storage is cleared; a failed wrap is repaired on a later pull.
         let wrapped = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
