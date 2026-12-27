@@ -3106,6 +3106,23 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(stoppedFirst);
     }
 
+    // #9043 Q2: Settings' Install is a person's press, so its stop asks to go over a turn past the person's wait;
+    // the host still never installs over a keeper running past it (#10128).
+    [Fact]
+    public async Task Settings_install_is_a_persons_press_that_goes_over_turns_past_the_persons_wait()
+    {
+        await Connected();
+
+        await settings.CheckForUpdatesAsync();
+        await settings.InstallUpdateAsync();
+
+        Assert.True(updater.Applied);
+        var stop = Assert.Single(host.Sent(HostOps.Stop));
+        Assert.True(stop.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True);
+        Assert.Equal(HostStopRequest.PersonTurnWait,
+            TimeSpan.Parse(stop.GetProperty("turnWait").GetString()!, System.Globalization.CultureInfo.InvariantCulture));
+    }
+
     [Fact]
     public async Task A_check_GitHub_is_limiting_says_when_the_next_one_is_as_the_status_not_as_an_error_or_up_to_date()
     {
