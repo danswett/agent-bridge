@@ -4051,6 +4051,29 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("it stays down", StringComparison.Ordinal));
     }
 
+    // #8992 (one VM, Dec 19): the host gone with no stop marker and every start failing must not hold updates silently.
+    // Within a bound the release installs without it ("a host not running holds nothing to lose"), or Needs you is told.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_down_for_good_still_lets_the_update_install_or_says_Needs_you_within_an_hour()
+    {
+        InstallBetweenTurns();
+        // The settle timer's ticks are recorded, not run: every tick here is DownTickAsync's, its host start run out on held.
+        updaterUi = new Recording([]);
+        await StartAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+
+        for (var i = 0; i < 60 && !updater.Applied && auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) != true; i++)
+        {
+            await DownTickAsync();
+            time.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        Assert.True(updater.Applied || auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) == true,
+            $"neither installed nor Needs you after an hour; waiting: {auto.State.Waiting ?? "(none)"}");
+    }
+
     // node-b's case (#800): the host alive, the app's link to it stuck in an attempt that never ends.
     [Fact]
     [Trait("Category", "Network")]

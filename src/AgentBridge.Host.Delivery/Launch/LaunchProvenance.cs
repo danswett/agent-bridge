@@ -185,7 +185,7 @@ internal sealed class LaunchProvenance
             if (!origins.TryGetValue(request, out var earlier) || earlier.Process is not null) { return false; }
             origins[request] = earlier with { Session = session, Process = process, Supersedes = false };
             prepared.Remove(request);
-            // A headless worker's resume (Preparing's resumes) replaces the fleet records of the session it reopened, as Bound does.
+            // A reopened fleet session's earlier records (#10078 review) and a headless worker's resume (Preparing's resumes) are superseded here too, as Bound does.
             if (superseding.Remove(request) | earlier.Supersedes)
             {
                 RemoveSuperseded(request, session);

@@ -711,6 +711,10 @@ public sealed record Question
     // read it: a healed answer ledger then takes the question as asked by its floor. Never sent.
     [JsonIgnore]
     public bool AskedAtGuessed { get; init; }
+    // An approval's tool call, as the host read it (N7c1 part 2, #9730): what addresses its answer to an inbox-owned session. Never sent, never
+    // read from a client, never persisted, so a question that crossed the wire has none and its approval is refused.
+    [JsonIgnore]
+    public string? ToolCall { get; init; }
     // Set when the host had to cut the message or drop the fields to fit the size budget;
     // a client then says to answer at the machine instead.
     [Strict(Strictness.Security)]
@@ -897,6 +901,10 @@ public sealed record AnswerRequest
     public required string Request { get; init; }
     public IReadOnlyDictionary<string, JsonElement>? Fields { get; init; }
     public string? Text { get; init; }
+    // Files sent first with attachment.start, as on session.reply (#695). Sent only to a host offering
+    // sessions.answer.attach: an older host ignores the field and would type the answer without them.
+    // The host names each in the answer's text as one line "Attached: <path>" (v1-sessions.md).
+    public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // The session id the person's card showed, as the CLIENT reports it (ha-audit-client-field.md, owner decision on #4044). Evidence only:
     // the host records it in the audit row and never reads it for a decision. Older hosts ignore it.
     public string? CardTarget { get; init; }
@@ -913,6 +921,9 @@ public sealed record AnswerRequest
     // With Approve on a question that has Input: QuestionInputs.Shown of the Input the client showed the person. Without it, or for
     // other text, the host refuses Approve (P6a): a client that does not render Input must not approve what the person never saw.
     public string? InputShown { get; init; }
+    // The approval's tool call (Question.ToolCall), set by the host only when it routes the answer to an inbox-owned session. Never read from a client.
+    [JsonIgnore]
+    public string? ToolCall { get; init; }
 }
 
 public sealed record AnswerResult(AnswerOutcome Outcome, string? Reason = null, AnswerStage? Stage = null)
@@ -1209,6 +1220,8 @@ public static class Capabilities
     // AttachmentLimits.Bytes: offered with sessions.attach on a direct channel (the local pipe),
     // where the bytes cost the relay nothing.
     public const string SessionsAttachDirect = "sessions.attach.direct";
+    // session.answer takes attachments, for a written answer (#695). Offered with sessions.attach and sessions.answer.
+    public const string SessionsAnswerAttach = "sessions.answer.attach";
     // Copilot permission prompts are approved or denied through session.answer on this host.
     public const string SessionsApprove = "sessions.approve";
     // session.reply and session.answer take progress: true, and report DeliveryProgress before

@@ -109,30 +109,35 @@ public sealed partial class InboxStore
         .Where(x => x.Row.GivenUp || x.Row is { Suspended: false, Session: { } session } && OwnerOf(session) != InputOwner.Inbox)
         .Select(x => (Guid?)x.Request).FirstOrDefault();
 
+    // At the cap, prunes the oldest finished row (false when none is), in the caller's transaction.
+    bool MakeRoom()
+    {
+        if (Scalar<long>("SELECT count(*) FROM launches") < MaxLaunches) { return true; }
+        if (Finished() is not { } old) { return false; }
+        // #8306: a pruned ended row still fences late appends (Admit); the memory is bounded like the rows it outlives.
+        if (Launch(old) is { Ended: true, Session: { } gone })
+        {
+            Exec("INSERT OR IGNORE INTO ended VALUES($0, (SELECT coalesce(max(at), 0) + 1 FROM ended))", gone);
+            Exec("DELETE FROM ended WHERE at <= (SELECT max(at) FROM ended) - $0", MaxLaunches);
+        }
+        Exec("DELETE FROM launches WHERE request = $0", old);
+        return true;
+    }
+
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));
 
-    // #8665: each registered keeper that named its session, as (keeper identity, session); discovery links the keeper's runtime by it.
-    public IReadOnlyList<(string Keeper, string Session)> NamedKeepers() => [.. Rows("SELECT keeper FROM launches WHERE keeper LIKE '% %'",
-            r => LaunchRow.Read(Guid.Empty, r.GetString(0), default))
-        .Where(row => row is { Registered: true, Keeper: not null, Session: not null }).Select(row => (row.Keeper!, row.Session!))];
+    // #8665: each registered keeper that named its session, as (request, keeper identity, session); discovery links the keeper's runtime by it.
+    public IReadOnlyList<(Guid Request, string Keeper, string Session)> NamedKeepers() => [.. Rows("SELECT keeper, request FROM launches WHERE keeper LIKE '% %'",
+            r => (Row: LaunchRow.Read(Guid.Empty, r.GetString(0), default), Request: r.GetGuid(1)))
+        .Where(x => x.Row is { Registered: true, Keeper: not null, Session: not null }).Select(x => (x.Request, x.Row.Keeper!, x.Row.Session!))];
 
     // Persists `starting(request, nonce)` before any spawn; a known request keeps its row and nonce.
     public string? BeginLaunch(Guid requestId, Guid nonce) => Progress(() =>
     {
         using var t = Begin();
         if (Scalar<long>("SELECT count(*) FROM launches WHERE request = $0", requestId) > 0) { return "known-request"; }
-        if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
-        {
-            if (Finished() is not { } old) { return "backpressure: launches"; }
-            // #8306: a pruned ended row still fences late appends (Admit); the memory is bounded like the rows it outlives.
-            if (Launch(old) is { Ended: true, Session: { } gone })
-            {
-                Exec("INSERT OR IGNORE INTO ended VALUES($0, (SELECT coalesce(max(at), 0) + 1 FROM ended))", gone);
-                Exec("DELETE FROM ended WHERE at <= (SELECT max(at) FROM ended) - $0", MaxLaunches);
-            }
-            Exec("DELETE FROM launches WHERE request = $0", old);
-        }
+        if (!MakeRoom()) { return "backpressure: launches"; }
         // New custody, like an admission: it leaves the completion headroom above the admission threshold to accepted work (§4).
         if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         Exec("INSERT INTO launches VALUES($0, $1, NULL, $2)", requestId, nonce, clock().UtcTicks);
@@ -207,20 +212,23 @@ public sealed partial class InboxStore
 
     // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
     // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
-    // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
-    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends. Each is
+    // held as SuspendIdle holds it, so one whose keeper then finds a turn open (#9148) is given back (Unsuspend).
+    // overTurns (owner, Dec 18: an update goes over a running turn): a turn in flight holds nothing back. Its receipt is left exactly as it
+    // is, for the resumed keeper to reconcile; it is never settled or sent again here.
+    public (string? Busy, IReadOnlyList<KeeperHold> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers, bool overTurns = false) => Progress(() =>
     {
         using var t = Begin();
         var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
-            ? (k.Request, k.Keeper, session) : default).Where(k => k.session is not null).ToList();
-        if (named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
-        foreach (var (request, keeper, session) in named)
+            ? new KeeperHold(k.Request, k.Keeper, session, row.Nonce, Guid.NewGuid()) : null).OfType<KeeperHold>().ToList();
+        if (!overTurns && named.FirstOrDefault(k => InFlight(k.Session)) is { } busy) { return (busy.Session, (IReadOnlyList<KeeperHold>)[]); }
+        foreach (var h in named)
         {
-            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
-                $"{keeper} {session}");
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", h.Request, $"{LaunchRow.SuspendedMark} {h.Session}", h.Held,
+                $"{h.Keeper} {h.Session}");
         }
         Commit();
-        return ((string?)null, (IReadOnlyList<Guid>)[.. named.Select(k => k.Request)]);
+        return ((string?)null, (IReadOnlyList<KeeperHold>)named);
     });
 
     // #8864, a person's update waiting out turns: each given keeper registered to its named session and between turns is suspended now (so
@@ -254,9 +262,10 @@ public sealed partial class InboxStore
     });
 
     bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
-        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND r.reason IS $6)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND r.reason IS $6)" +
+        " AND NOT (r.state = $2 AND r.reconciling = 0 AND r.reason IS $7)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
         session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
-        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled) > 0;
+        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled, Contract.Receipt.IdleSettled) > 0;
 
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
@@ -327,11 +336,7 @@ public sealed partial class InboxStore
                 if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
             }
             // At the cap, like BeginLaunch: the oldest finished row makes room (never from's, whose session is still inbox-owned).
-            if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
-            {
-                if (Finished() is not { } old) { return "backpressure: launches"; }
-                Exec("DELETE FROM launches WHERE request = $0", old);
-            }
+            if (!MakeRoom()) { return "backpressure: launches"; }
             if (from is null && Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
             if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
             // #8257 review: the session's holders read once more after every store wait, last before the handover commits; a refusal leaves
