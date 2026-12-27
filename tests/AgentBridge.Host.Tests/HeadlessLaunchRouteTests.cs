@@ -613,6 +613,39 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(reopening.GivenUp);
     }
 
+    // #10367: recovery reopens a held launch only into a workspace that is still approved and not excluded, as a live reopen would.
+    [Fact]
+    public async Task A_recovery_does_not_reopen_a_launch_whose_workspace_is_not_approved()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, @"C:\elsewhere", "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f) { Rows = [kept] };
+        var records = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(records)!);
+        new LaunchProvenance(records, _ => { }).Preparing(kept.Key, Session, headless: true);
+        var later = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        later.ResumeSuspended(CancellationToken.None);
+        await WaitForLogAsync("not resumed");
+        Assert.Empty(reopening.Resumed);
+        Assert.Empty(reopening.GivenUp);
+    }
+
+    // #10367: a reopen whose request key another launch already recorded refuses, and leaves that launch's record in place.
+    [Fact]
+    public async Task A_reopen_whose_request_key_is_taken_refuses_and_keeps_the_other_record()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f);
+        var records = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(records)!);
+        var request = Guid.NewGuid();
+        new LaunchProvenance(records, _ => { }).Preparing(request, "other-session", role: "x");
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var result = await launcher.LaunchAsync(new() { Request = request.ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(reopening.Resumed);
+        Assert.True(new LaunchProvenance(records, _ => { }).Unfinished(request));
+    }
+
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
     {
@@ -1054,7 +1087,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // #10126: a slow hosted runner sees the keeper's runtime register only after the resume is committed.
         public TimeSpan RegisterAfter = TimeSpan.Zero;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
-        public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)]; }
+        public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, Directory.CreateDirectory(Path.Combine(f.Root, "repos", "app")).FullName, "gpt-6.1-sol", allowAll, 1)]; }
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             var started = at ?? DateTimeOffset.UtcNow;

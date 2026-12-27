@@ -75,12 +75,14 @@ internal sealed class LaunchProvenance
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
     // them is a fleet launch (a session a person ever launched is never taken over). supersedesFleet (an ungranted worker's resume, Dec 15) does the
     // same only when that holds, and otherwise keeps the earlier records and refuses nothing.
-    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null)
+    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null, bool fresh = false)
     {
         lock (gate)
         {
             Check();
             if (origins.GetValueOrDefault(request)?.RecoveryPending == true) { throw new InvalidOperationException("refused: the earlier process tree is unresolved"); }
+            // A fresh key (a reopen's) that is already recorded belongs to another launch; overwriting it would let that launch's cleanup delete ours.
+            if (fresh && origins.ContainsKey(request)) { throw new InvalidOperationException("refused: the request key is already recorded"); }
             if (supersedes)
             {
                 var earlier = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();

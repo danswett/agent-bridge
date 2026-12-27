@@ -2026,10 +2026,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
                         { return "its launch records are unreadable"; }
                     }
+                    // Recovery admits like a launch: the workspace must still be approved and not excluded, checked again just before the resume starts.
+                    string? Admit() => Approved(s.Directory, ct) is not { } w ? "its workspace is not approved" : options.AgentExcludedWorkspace?.Invoke(w.Label) == true || InExcluded(s.Directory) ? "its workspace is excluded" : null;
                     var now = reopened.Contains(s.Key) ? "it was reopened" : Reopened();
-                    if (now is null) { await ResumeOneAsync(headless, s, "after an app update", ct, Reopened, keepHeld: true); }
+                    if (now is null) { await ResumeOneAsync(headless, s, "after an app update", ct, () => Reopened() ?? Admit(), stillFresh: Admit, keepHeld: true); }
                     else if (now != "it was reopened") { log($"launch {Short(s.Key)}: not resumed, {now}; it stays suspended"); }
-                    else if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : HeldBy(s.Session), keepHeld: true) is null)
+                    else if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : Admit() ?? HeldBy(s.Session), stillFresh: Admit, keepHeld: true) is null)
                     { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
@@ -2207,7 +2209,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         var depth = agentPrincipal is not null ? 1 : kept.Depth;
         var (role, sessionRole, displayRole, agentOrigin) = (provenance.RoleKept(id), provenance.SessionRoleKept(id), provenance.DisplayRoleKept(id), provenance.AgentOriginKept(id));
-        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker); }
+        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, fresh: true); }
         catch (InvalidOperationException e) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({e.Message})"); return Refused("the launch record could not be written"); }
         string? adoptHolder = null;
         reopening[key] = 0; // recovery must not resume a reopen its live caller owns
