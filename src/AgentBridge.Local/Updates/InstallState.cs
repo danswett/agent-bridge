@@ -127,4 +127,197 @@ public static partial class InstallStateFile
     // Far above any real record (three references and a few counts), and small enough to read on every look.
     public const int Limit = 64 * 1024;
     internal const int MostFailedProofs = 32;
+
+    // Never throws. Members this release does not know are ignored; a record that cannot be used says why.
+    public static StateResult Read(string root)
+    {
+        try
+        {
+            var bytes = Bytes(Path.Combine(root, FileName), Limit, out var why);
+            if (bytes is null) { return new(why is null ? StateRead.Missing : StateRead.Damaged, null, why); }
+            using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 16 });
+            var json = document.RootElement;
+            if (json.ValueKind != JsonValueKind.Object) { return Damaged("the record is not an object"); }
+            if (!Reference(json, "Current", out var current) || current is null) { return Damaged("the record names no usable current version"); }
+            if (!Reference(json, "Previous", out var previous)) { return Damaged("the record's previous version cannot be used"); }
+            if (!Reference(json, "Pending", out var pending)) { return Damaged("the record's pending version cannot be used"); }
+            if (Number(json, "Generation") is not { } generation || generation <= 0) { return Damaged("the record has no generation"); }
+            return new(StateRead.Ok, new(current, previous, pending, generation, FailedProofs(json)), null);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+            or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
+        { return Damaged($"the record cannot be read ({e.GetType().Name})"); }
+    }
+
+    static StateResult Damaged(string why) => new(StateRead.Damaged, null, why);
+
+    // False only when the member is there and unusable; absent or null is "none".
+    static bool Reference(JsonElement json, string name, out VersionRef? reference)
+    {
+        reference = null;
+        if (!json.TryGetProperty(name, out var member) || member.ValueKind == JsonValueKind.Null) { return true; }
+        if (member.ValueKind != JsonValueKind.Object) { return false; }
+        var read = new VersionRef(Text(member, "Version")!, Text(member, "Folder")!, Text(member, "PackageSha256")!);
+        if (!read.Valid) { return false; }
+        reference = read;
+        return true;
+    }
+
+    static string? Text(JsonElement json, string name) =>
+        json.TryGetProperty(name, out var member) && member.ValueKind == JsonValueKind.String ? member.GetString() : null;
+
+    static long? Number(JsonElement json, string name) =>
+        json.TryGetProperty(name, out var member) && member.ValueKind == JsonValueKind.Number && member.TryGetInt64(out var number) ? number : null;
+
+    // Lost or damaged history counts zero: nothing left behind may hold a release back (#7372 counted it as a failure
+    // of every release).
+    static FailedProof[] FailedProofs(JsonElement json)
+    {
+        if (!json.TryGetProperty("FailedProofs", out var list) || list.ValueKind != JsonValueKind.Array) { return []; }
+        var read = new List<FailedProof>();
+        foreach (var item in list.EnumerateArray().Take(MostFailedProofs))
+        {
+            if (item.ValueKind == JsonValueKind.Object && Text(item, "Version") is { Length: > 0 } version
+                && Number(item, "Count") is > 0 and <= int.MaxValue and var times
+                && item.TryGetProperty("LastAt", out var at) && at.ValueKind == JsonValueKind.String && at.TryGetDateTimeOffset(out var last)
+                && read.All(p => p.Version != version))
+            { read.Add(new(version, (int)times, last)); }
+        }
+        return [.. read];
+    }
+
+    // Tests swap the file between the path's look and the open.
+    internal static readonly AsyncLocal<Action<string>?> BeforeOpen = new();
+
+    // The file's bytes; null with no reason when it is not there, null with a reason when it cannot be used.
+    internal static byte[]? Bytes(string path, int limit, out string? why)
+    {
+        why = null;
+        if (Linked(path)) { why = "a link is in its path"; return null; }
+        BeforeOpen.Value?.Invoke(path);
+        FileStream file;
+        try { file = Open(path); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        using (file)
+        {
+            // What the handle opened, not what the path showed a moment ago: a link swapped in between is refused here.
+            if ((File.GetAttributes(file.SafeFileHandle) & FileAttributes.ReparsePoint) != 0) { why = "a link is in its path"; return null; }
+            if (file.Length is <= 0 || file.Length > limit) { why = $"its size ({file.Length} bytes) is outside 1 to {limit}"; return null; }
+            var bytes = new byte[file.Length];
+            file.ReadExactly(bytes);
+            return bytes;
+        }
+    }
+
+    // On Windows the link itself is opened, never what it points at (FILE_FLAG_OPEN_REPARSE_POINT). Elsewhere a link is
+    // followed and only the look before the open guards it.
+    static FileStream Open(string path)
+    {
+        if (!OperatingSystem.IsWindows()) { return new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        var handle = CreateFile(Path.GetFullPath(path), 0x80000000, FileShare.Read | FileShare.Delete, 0, 3, 0x00200000, 0);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw error switch
+            {
+                2 => new FileNotFoundException(null, path),
+                3 => new DirectoryNotFoundException(),
+                5 => new UnauthorizedAccessException(),
+                _ => new IOException($"the record could not be opened (error {error})"),
+            };
+        }
+        return new(handle, FileAccess.Read);
+    }
+
+    [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string name, uint access, FileShare share, nint security, uint disposition, uint flags, nint template);
+
+    // A link standing where the file should be would have it read from, or written to, somewhere else. Only the path
+    // itself is looked at. SlotLayout and SlotPointer refuse a link anywhere above it as well, and an installation under
+    // a redirected profile folder is then refused for ever (audit row 27); what is above the root is the person's own
+    // arrangement, and a record that could never be read there could never be rebuilt either.
+    static bool Linked(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+    }
+
+    // Writes the next record over the one the caller read: `expected` is that record, or null when the caller found
+    // none it could use. Written is null, with the reason, when the record on disk is no longer that one or the write
+    // failed; nothing is thrown and the old record is whole, so the caller looks again. The generation rises by one; one that cannot is refused.
+    // Members this release does not know are kept. beforeReplace runs with the new bytes durable and the old record
+    // still in place (tests stop there).
+    public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action? beforeReplace = null)
+    {
+        string? staging = null;
+        try
+        {
+            var path = Path.Combine(root, FileName);
+            staging = Path.Combine(root, $".state-{Guid.NewGuid():N}.tmp");
+            if (!next.Current.Valid || next.Previous is { Valid: false } || next.Pending is { Valid: false }) { return (null, "the next record names a version that cannot be used"); }
+            if (Linked(path)) { return (null, "a link is in the record's path"); }
+            using var writer = Lock(root);
+            if (writer is null) { return (null, "another writer holds the record"); }
+            var disk = Read(root);
+            if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
+            // The record on disk sets the generation; only with none to read (adoption) does the caller's carry in.
+            var floor = disk.State?.Generation ?? (next.Generation > 0 ? next.Generation - 1 : 0);
+            if (floor == long.MaxValue) { return (null, "the generation cannot rise further"); }
+            // The counts as Read will take them back, so what is returned is what the next look reads.
+            var proofs = new List<FailedProof>();
+            foreach (var p in next.FailedProofs ?? [])
+            {
+                if (proofs.Count == MostFailedProofs) { break; }
+                if (p is { Version.Length: > 0, Count: > 0 } && proofs.All(q => q.Version != p.Version)) { proofs.Add(p); }
+            }
+            var written = next with { Generation = floor + 1, FailedProofs = [.. proofs] };
+            var json = Kept(path);
+            json["Current"] = Node(written.Current);
+            json["Previous"] = Node(written.Previous);
+            json["Pending"] = Node(written.Pending);
+            json["Generation"] = written.Generation;
+            json["FailedProofs"] = new JsonArray([.. written.FailedProofs.Select(p => (JsonNode)new JsonObject
+                { ["Version"] = p.Version, ["Count"] = p.Count, ["LastAt"] = p.LastAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture) })]);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(json);
+            if (bytes.Length > Limit) { return (null, "the next record is larger than a record may be"); }
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { file.Write(bytes); file.Flush(flushToDisk: true); }
+            beforeReplace?.Invoke();
+            // One rename: a reader sees the old record or the new one, and a power cut leaves one of them whole.
+            File.Move(staging, path, overwrite: true);
+            return (written, null);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException or System.Security.SecurityException)
+        { return (null, $"the record could not be written ({e.GetType().Name})"); }
+        finally
+        {
+            try { if (staging is not null) { File.Delete(staging); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
+    // this look, and the next look tries again.
+    static FileStream? Lock(string root)
+    {
+        for (var tries = 0; ; tries++)
+        {
+            try { return new(Path.Combine(root, ".state.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
+            catch (DirectoryNotFoundException) { return null; }
+            catch (IOException) when (tries < 20) { Thread.Sleep(50); }
+            catch (IOException) { return null; }
+        }
+    }
+
+    // What is on disk now, to carry the members this release does not know into the next record.
+    static JsonObject Kept(string path)
+    {
+        // Read's own depth limit, and the members built here (Count does): a repeated name throws now, not in Write.
+        try { return Bytes(path, Limit, out _) is { } bytes && JsonNode.Parse(bytes, documentOptions: new() { MaxDepth = 16 }) is JsonObject { Count: >= 0 } kept ? kept : []; }
+        catch (Exception e) when (e is JsonException or ArgumentException) { return []; }
+    }
+
+    static JsonNode? Node(VersionRef? reference) => reference is null ? null
+        : new JsonObject { ["Version"] = reference.Version, ["Folder"] = reference.Folder, ["PackageSha256"] = reference.PackageSha256 };
 }
