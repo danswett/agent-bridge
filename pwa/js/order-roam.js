@@ -244,8 +244,11 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
     // A start takes over any stored hold, so an older start that a stop overtook no longer forgets the key.
     // The stop mark is read before this start joins the floor queue and checked under the lock, so a stop
     // in another window that takes the lock while an earlier floor op here delays this start wins, and this
-    // start neither takes over its hold nor recovers the key (#9559 review).
-    const baseline = await marked(floors);
+    // start neither takes over its hold nor recovers the key (#9559 review). That first read asks for the
+    // shared lock now, ahead of this handle's queue, so a stop in another window cannot land while the read
+    // waits to take its snapshot and be adopted by both reads (#9559 review).
+    const baseline = await (globalThis.navigator?.locks
+      ? navigator.locks.request(`order-roam-floors/${account}`, () => marked(floors)) : marked(floors));
     mark = await own(floors, account, token, true, baseline);
     if (mark !== baseline) { return stopped; }
     got = await keyring().pull();
