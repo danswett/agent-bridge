@@ -2184,9 +2184,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its given-up record could not be dropped ({e.GetType().Name}); it is kept"); }
     }
 
-    // Keeper-turn-never-ends, host side (KeeperTurnWatch): one launch suspended for a turn that never ended is resumed as after an update.
-    // Null once the keeper loaded the session; otherwise why not, and the launch was given up, or (retry) kept suspended: HeadlessStart.RetryPrefix.
-    // readOnly (ServeReadOnly) is read on every try, after the account check, just before the keeper is spawned: read-only, it stays suspended.
+    // KeeperTurnWatch: a launch suspended for a turn that never ended, resumed as after an update; null once loaded, else why (retry: RetryPrefix, kept suspended; read-only too).
     public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
         options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
 
@@ -2233,24 +2231,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         var retained = await ResumingHoldAsync(s.Session, ct);
         using var hold = retained.Hold;
-        if (retained.Refused is { } unheld)
+        string Refuse(string refusal) // a retried (stuck-turn) resume stays suspended, never a give-up (Eng R5)
         {
-            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {unheld}"); return HeadlessStart.RetryPrefix + unheld; }
-            headless.GiveUpResume(s.Key, s.Session, unheld); return unheld;
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refusal}"); return HeadlessStart.RetryPrefix + refusal; }
+            headless.GiveUpResume(s.Key, s.Session, refusal); return refusal;
         }
+        if (retained.Refused is { } unheld) { return Refuse(unheld); }
         var (account, login) = checkedAccount ?? await CheckAgentAccount(s.Key, "copilot", ct);
-        if (account.Refusal is { } refused)
-        {
-            // A stuck turn's resume is tried again (an account out of interactions or a token not yet set comes back); never a give-up (Eng R5).
-            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refused}"); return HeadlessStart.RetryPrefix + refused; }
-            headless.GiveUpResume(s.Key, s.Session, refused);
-            return refused;
-        }
-        if (readOnly?.Invoke() is { } serving)
-        {
-            log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})");
-            return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})";
-        }
+        if (account.Refusal is { } refused) { return Refuse(refused); }
+        if (readOnly?.Invoke() is { } serving) { log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})"); return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})"; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";

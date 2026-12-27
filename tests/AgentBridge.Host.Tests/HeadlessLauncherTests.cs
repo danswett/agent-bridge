@@ -874,6 +874,23 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // #10271 review: a new resume clears the previous attempt's abandoned mark, so its commit is not refused as given up.
+    [Fact]
+    public async Task A_new_resume_clears_the_earlier_abandoned_mark()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var spawns = 0;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => ++spawns == 1 ? Keeper : throw new IOException("spawn"), alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+
+        await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.Equal(2, spawns);
+        Assert.Null(headless.CommitClaimed(key, () => null));
+    }
+
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
     // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]

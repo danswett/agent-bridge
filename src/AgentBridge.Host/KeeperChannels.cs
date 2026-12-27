@@ -16,17 +16,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     readonly ConcurrentDictionary<Guid, IProtocolChannel> channels = new();
     // Each connected keeper's last turn report (keeper.turn), with when it came; forgotten with its connection or when its turn ends.
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
-    // The session of each launch with a turn open, resolved once from the store when its keeper first reports it (Fable's read of #8463: the
-    // fleet row reads turns from memory alone, never the store); forgotten with the turn.
+    // Each launch with a turn open -> its session, resolved once from the store (#8463: the fleet row reads memory only).
     readonly ConcurrentDictionary<string, Guid> open = new(StringComparer.Ordinal);
-    // open's reverse (launch -> session), so remembering and forgetting a turn never scan it; and, for a launch whose session the store
-    // could not name yet, when it is asked again (a keeper reports every few seconds; the store is not read on each).
+    // open's reverse, and when an unresolved launch's session is asked again.
     readonly ConcurrentDictionary<Guid, string> named = new();
     readonly ConcurrentDictionary<Guid, DateTimeOffset> retryAt = new();
     // A launch whose session the store is being asked for now: one lookup at a time, and one a Forget meanwhile cancels is never installed.
     readonly Dictionary<Guid, object> asking = [];
-    // Registration, a connection's close, a report's state and Remember/Forget change channels, turns, named, open and asking together
-    // (#8555 review: a reconnect, a turn ending or a second report interleaving left them out of step); the store is read outside it.
+    // Guards channels, turns, named, open and asking together (#8555); the store is read outside it.
     readonly Lock gate = new();
     public static readonly TimeSpan SessionRetry = TimeSpan.FromSeconds(30);
     // N10b (#9758): each connected keeper's last known usage, with when it came; forgotten with its connection or a report without it.
@@ -170,13 +167,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         !turns.IsEmpty && launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
-    // The fleet row's reading (KeeperTurnWatch.Stuck on the publish path): when the session's open turn began, from memory alone: null with
-    // no turn open, a session not yet resolved, or a report older than KeeperTurnReport.Stale.
+    // KeeperTurnWatch.Stuck: when the session's open turn began, from memory; null if none, unresolved or stale.
     public DateTimeOffset? OpenTurnSince(string session, DateTimeOffset now) =>
         open.TryGetValue(session, out var request) && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Turn.Since : null;
 
-    // Once per open turn (a report at least SessionRetry later retries one the store could not name yet); a store fault never refuses the
-    // keeper's report. Claimed under gate, so a launch's store is asked once at a time.
+    // Once per open turn (retried after SessionRetry); a store fault never refuses the report. Claimed under gate.
     object? Claim(Guid request, DateTimeOffset now)
     {
         if (sessionOf is null || named.ContainsKey(request) || asking.ContainsKey(request) || retryAt.TryGetValue(request, out var at) && now < at) { return null; }
