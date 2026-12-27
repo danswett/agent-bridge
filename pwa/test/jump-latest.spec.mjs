@@ -208,6 +208,32 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
         return [r.top >= head.bottom - 0.5, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
       })).toEqual([true, true]);
     });
+    if (name === 'installed, 852 x 393') test('a long draft keeps the pill clear of a header while it slides away', async ({ page }) => {
+      const v = await session(page), input = v.locator('form.reply').getByRole('textbox', { name: 'Reply' });
+      await input.fill(Array(16).fill('draft').join(String.fromCharCode(10)));
+      await settle(v);
+      await pane(v).evaluate((el) => { el.tabIndex = -1; el.focus({ preventScroll: true }); });
+      for (const dy of [-1.5, -1.5, 0.3]) {
+        await pane(v).evaluate((el, part) => { const d = Math.round(el.clientHeight * part); el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: d })); el.scrollTop += d; }, dy);
+        await settle(v);
+      }
+      await page.waitForTimeout(600);
+      await expect(pill(v)).toBeVisible();
+      const head = v.locator('.session-top');
+      await head.evaluate((el) => { el.style.transition = 'none'; el.style.setProperty('--ty', '0px'); });
+      await page.waitForTimeout(300);
+      // The header hiding with motion: until it is gone, the pill must stay below where it is now.
+      await head.evaluate((el) => { el.style.transition = 'transform 400ms linear'; el.style.setProperty('--ty', `-${Math.ceil(el.getBoundingClientRect().height)}px`); });
+      const clear = () => pill(v).evaluate((el) => {
+        const r = el.getBoundingClientRect(), h = el.closest('.session-view').querySelector('.session-top').getBoundingClientRect();
+        return [r.top >= h.bottom - 0.5, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
+      });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      expect(await clear(), 'mid-slide').toEqual([true, true]);
+      await head.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      await page.waitForTimeout(100);
+      expect(await clear(), 'at rest').toEqual([true, true]);
+    });
     for (const reducedMotion of ['no-preference', 'reduce']) test(`a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls to the end and guards an existing question (${reducedMotion})`, async ({ page }) => {
       await page.emulateMedia({ reducedMotion });
       const v = await session(page);
