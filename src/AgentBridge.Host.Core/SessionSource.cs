@@ -210,6 +210,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate) { return [.. Sorted().Select(e => e.ListForm)]; }
     }
 
+    public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()
+    {
+        lock (_gate) { return (_revision, [.. Sorted().Select(e => e.ListForm)]); }
+    }
+
     public SessionList List(string? cursor = null)
     {
         var start = 0;
@@ -1792,8 +1797,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _lastActivity = _time.GetTimestamp();
             _ending.Remove(id);
             _recovery.Remove(id);
-            _restoreMarks.Remove(id);
-            _restoreMarksBefore.Remove(id);
+            // Restore marks outlive the row: the recorder owns them (Unmark, undo, prune), so a dropped
+            // and rediscovered session keeps its held boundary.
             _drivers?.Forget(id);
             entry.Timer?.Dispose();
             entry.Timer = null;

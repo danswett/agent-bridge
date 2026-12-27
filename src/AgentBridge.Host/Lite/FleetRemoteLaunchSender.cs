@@ -217,7 +217,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
     // `stillChief` re-reads this host's Chief role: an attestation (ChiefOverride) is sealed only if the caller is still the Chief after signing.
     // `restrictionsOff` re-reads this host's agents.restrictions, as a local by-record end does (FleetStopCommands): with restrictions on
-    // (or unread, null) only a depth-0, non-adopted launch-scoped caller may send one, checked before signing and again before sending.
+    // (or unread, null) only a depth-0 launch-scoped caller may send one, checked before signing and again before sending; with them off it
+    // still needs read+reply+launch (adopted included), never read or read+reply (#10240).
     public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, Func<bool>? stillChief, CancellationToken ct,
         Func<bool>? restrictionsOff = null)
     {
@@ -238,7 +239,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var account = link.Account;
         var device = Resolve(input.Target);
         if (string.IsNullOrEmpty(account) || device is null) { return Refuse("target-offline"); }
-        if (device == link.Self || input.Grant != Guid.Empty) { return Refuse("policy"); }
+        if (device == link.Self || input.Grant != Guid.Empty || caller.Scope != AgentProtocol.ScopeReadReplyLaunch) { return Refuse("policy"); }
         GrantSubject subject;
         try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }

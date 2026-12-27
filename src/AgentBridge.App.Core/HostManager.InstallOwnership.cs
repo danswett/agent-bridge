@@ -263,7 +263,7 @@ public sealed partial class HostManager
             catch (HostErrorException e)
             {
                 lock (recovery.Left) { recovery.Left.Remove(name); }
-                throw new HostRefusedException(e.Message);
+                throw new HostRefusedException(e.Message, e.InTurn);
             }
             catch (Exception e) when (e is IOException or TimeoutException) { }
             var deadline = Time.GetUtcNow() + StopTimeout;

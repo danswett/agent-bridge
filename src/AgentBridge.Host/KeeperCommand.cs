@@ -88,6 +88,9 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
+                    // #8600: the ACP transport closing with the runtime alive halts the keeper instead of wedging it with a prompt held.
+                    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    acp.Closed += () => closed.TrySetResult();
                     // Headless ask_user Q3: forms are offered unless the person turned agents.headless.forms off (L1; the ack's forms, on when absent),
                     // and each one opened is reported to the host (keeper.question) to be answered through the inbox.
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: host!.Forms)
@@ -123,8 +126,12 @@ public static class KeeperCommand
                         () => adapter.Usage is { Used: { } used, Size: { } size } u ? new KeeperUsage(used, size, u.LastCall, u.Total) : null,
                         // N2b (#8288 row 2): and the session's slash commands, once the runtime lists them.
                         () => KeeperTurnReport.Commands(adapter.Commands),
+                        // N9 (#8288 row 9): and the background work the session still runs.
+                        () => adapter.BackgroundWork,
+                        // N6b (#8288 row 6): and the form it has open, none said as Guid.Empty.
+                        () => adapter.OpenForm ?? Guid.Empty,
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, u, l, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l), ct: c), "reported"),
+                        async (t, u, l, b, q, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l, b, q), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released. #9337: only once
                     // the session is named and its drain owned (the drain's start), since a rearm may send a prompt at once.
@@ -149,7 +156,12 @@ public static class KeeperCommand
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"),
                         // #9148: the Copilot adapter ends between turns on request (ends: if-between in each report above), decided under its prompt gate.
                         c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
-                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c));
+                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c), closed: closed.Task);
+                    if (code == KeeperServe.TransportClosed)
+                    {
+                        error.WriteLine($"{KeeperServe.TransportClosedCode} keeper: the ACP transport closed with the runtime still running; the runtime was ended so the host can resume it");
+                        return code;
+                    }
                     if (code == KeeperServe.NoSession && adapter.ModeRefusal is { } mode)
                     {
                         error.WriteLine($"{KeeperServe.ModeRefusedCode} keeper: launch ended before its first prompt: {Plain(mode)}");
