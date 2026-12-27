@@ -1671,41 +1671,43 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && launch.CanReload, "the other machine's choices");
         Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
-        ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
-        await Wait.UntilAsync(() => launch.Workspace?.Value == "here" && launch.CanReload, "this machine's choices");
+        await SwitchHeldAsync(0, "here", "here,here-2", "this machine's choices");
         Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
-
-        // Every draw during the switch back shows the held choice: no empty or stale frame. The UI draws only
-        // once the setter returns, so the frame after it and every change after that are the draws.
-        var draws = new List<(bool Form, string? Workspace, string Workspaces)>();
-        var drawing = false;
-        void Draw(object? s, System.ComponentModel.PropertyChangedEventArgs e)
-        {
-            if (drawing) draws.Add((launch.ShowForm, launch.Workspace?.Value, string.Join(",", launch.Workspaces.Select(w => w.Value))));
-        }
-        var switched = new TaskCompletionSource();
-        pageUi.Hold();
-        ui.Post(() =>
-        {
-            launch.PropertyChanged += Draw;
-            launch.SelectedMachine = launch.Machines[1];
-            drawing = true;
-            Draw(null, new(null));
-            switched.SetResult();
-        });
-        await switched.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        // The refresh is held, so this frame is the switch's own draw.
-        Assert.Equal((true, "there", "there,there-2"), Assert.Single(draws));
-        pageUi.Release();
-        await Wait.UntilAsync(() => launch.CanReload, "back on the other machine");
-        ui.Post(() => launch.PropertyChanged -= Draw);
-        Assert.All(draws, d => Assert.Equal((true, "there", "there,there-2"), d));
+        await SwitchHeldAsync(1, "there", "there,there-2", "back on the other machine");
         Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
         ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "here" && launch.CanReload, "back on this machine");
         Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
-    }
 
+        // Every draw during a switch back shows the held choice: no empty or stale frame. The UI draws only
+        // once the setter returns, so the frame after it and every change after that are the draws.
+        async Task SwitchHeldAsync(int to, string workspace, string workspaces, string what)
+        {
+            var draws = new List<(bool Form, string? Workspace, string Workspaces)>();
+            var drawing = false;
+            void Draw(object? s, System.ComponentModel.PropertyChangedEventArgs e)
+            {
+                if (drawing) draws.Add((launch.ShowForm, launch.Workspace?.Value, string.Join(",", launch.Workspaces.Select(w => w.Value))));
+            }
+            var switched = new TaskCompletionSource();
+            pageUi.Hold();
+            ui.Post(() =>
+            {
+                launch.PropertyChanged += Draw;
+                launch.SelectedMachine = launch.Machines[to];
+                drawing = true;
+                Draw(null, new(null));
+                switched.SetResult();
+            });
+            await switched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // The refresh is held, so this frame is the switch's own draw.
+            Assert.Equal((true, workspace, workspaces), Assert.Single(draws));
+            pageUi.Release();
+            await Wait.UntilAsync(() => launch.CanReload, what);
+            ui.Post(() => launch.PropertyChanged -= Draw);
+            Assert.All(draws, d => Assert.Equal((true, workspace, workspaces), d));
+        }
+    }
     [Fact]
     public async Task The_machines_are_this_one_first_then_those_that_can_launch_then_the_rest_by_name_each_saying_why()
     {
