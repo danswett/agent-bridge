@@ -771,10 +771,15 @@ async Task<int> ServeAsync(HostHandover handover)
     var receiveHealth = new ReceiveHealthCounters();
     var hostHealth = new HostHealthNotices(() => load.Current, at => updateChecks?.Read(at), receiveHealth);
     if (push is not null) { push.HostStillTrue = hostHealth.StillTrue; }
+    // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
+    // Always on: it keeps agent-launched sessions out of R4 even with sessionWatch.ownerRules off (#10326).
+    var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
+    launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = watchOwners is null ? new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished }
             : new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished, WatchRule.Idle, WatchRule.Missing } },
-        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners, host: hostHealth.Evaluate);
+        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners, host: hostHealth.Evaluate,
+        launched: id => launchOwners.OwnerOf(id) is not null);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
     {
@@ -865,9 +870,6 @@ async Task<int> ServeAsync(HostHandover handover)
     source.PendingClaudeLaunches = launcher.PendingClaudeLaunches;
     // #8665: a headless keeper's `copilot --acp` runtime is its named session's process (a resume takes no lock to find it by).
     source.HeadlessSessions = headless.SessionsOf;
-    // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
-    var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
-    launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
     launcher.SessionOwned += (session, principal) => launchOwners.Record(session, principal, DateTimeOffset.UtcNow);
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
