@@ -388,7 +388,7 @@ function timerPanel(t, hidden = false) {
     return id;
   };
   const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
-    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, sayAlert: () => {}, h, document: doc, AbortController, TextEncoder,
     Date: class extends Date { static now() { return now; } },
     setInterval: (fn, ms) => schedule(fn, ms, true),
     setTimeout: (fn, ms) => schedule(fn, ms, false),
@@ -581,7 +581,7 @@ test("a refused value's picker waits for a newer refresh and is not focused once
   };
   const doc = { hidden: false, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
   const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
-    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder, Date, setInterval, setTimeout, clearInterval, clearTimeout,
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, sayAlert: () => {}, h, document: doc, AbortController, TextEncoder, Date, setInterval, setTimeout, clearInterval, clearTimeout,
   });
   let entry = null;
   let settled = null;
