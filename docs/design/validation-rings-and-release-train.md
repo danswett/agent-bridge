@@ -454,8 +454,9 @@ host:
   needs a new host capability must fall back when the capability is absent.
 - **A pinned released-host test.** `pwa/test/unit/host-session.test.mjs` holds the hello of the last released host
   (v0.1.19349: protocol 1, no `sessions.patch`) and proves the PWA connects and lists sessions with it. When a train
-  ships a new protocol or drops a capability, the train's PR updates the pin. A PWA change that breaks the pin fails
-  the Pages gate before it ships.
+  ships a new protocol or drops a capability, the train's PR updates the pin. The pin runs in the PWA unit tests
+  (`light-pwa`), which is not yet a required job: neither merge nor Pages waits for it today. Adding it to
+  `quality/pages-jobs.json` so a broken pin cannot ship is #10357.
 
 The relay ships behind its own tests, the image scan, the staging RelaySmoke and the production smoke with
 auto-rollback; a relay change that breaks released hosts or PWAs is caught there, not by the native train.
