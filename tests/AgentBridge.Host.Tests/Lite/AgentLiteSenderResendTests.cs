@@ -349,8 +349,37 @@ public partial class AgentLiteSenderTests
         try { await s.SendAsync(Caller, Held(request), default); } catch (IOException) { }
         gate.SetResult();
         await run;
+        Assert.NotEmpty(notices);
         Assert.All(notices, n => Assert.DoesNotContain("send it again", n.Text));
         Assert.All(notices, n => Assert.Contains("outcome is unknown", n.Text));
+    }
+
+    // #10228: an agent attempt that starts after the resend's flight ended but before its notice is built may have delivered, so the
+    // notice is still told as outcome unknown. A later resend of the same id, with no other attempt, gets the plain notice again.
+    [Fact]
+    public async Task An_agent_attempt_after_the_resend_ends_but_before_its_notice_is_told_as_unknown()
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var s = Custodial(rig, custody);
+        var notices = new List<(string Session, string Key, string Text)>();
+        var calls = 0;
+        var resend = new LiteSenderResend(s, () =>
+        {
+            if (++calls == 2)
+            {
+                rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0));
+                s.SendAsync(Caller, Held(request), default).GetAwaiter().GetResult();
+            }
+            return custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList();
+        }, notify: (a, k, t) => { notices.Add((a, k, t)); return true; });
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("refused", LiteReceiver.Target, request.ToString("D"), 0));
+        await resend.RunOnceAsync(default);
+        Assert.Single(notices);
+        Assert.DoesNotContain("send it again", notices[0].Text);
+        Assert.Contains("outcome is unknown", notices[0].Text);
+        Assert.False(s.Overlapped(request));
     }
 
     // #6854: the refusal code comes from the peer, so the log line names it only when it is one of the host's known refusal codes; anything
