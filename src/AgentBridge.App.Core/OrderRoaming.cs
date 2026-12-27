@@ -232,9 +232,14 @@ public sealed class OrderRoaming
 
     public void SignedOut() { End(); where = null; _ = Stop(); last = null; Timers(); Changed?.Invoke(); }
 
+    // The last periodic pull's cycle, so a test can await it settling.
+    internal Task Ticked { get; private set; } = Task.CompletedTask;
+
     public void Tick()
     {
-        if (sync is { } s) { _ = Settle(s.Pull(), run); _ = Serve(run); }
+        // A pending edit's push pulls first, so the periodic pull waits for it: pulling now would
+        // publish the edit before its debounce.
+        if (sync is { } s) { Ticked = pushTimer is null ? Settle(s.Pull(), run) : Task.CompletedTask; _ = Serve(run); }
         else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
     }
 
@@ -413,7 +418,13 @@ public sealed class OrderRoaming
     async Task Stop()
     {
         floors = null;
-        if (last is { } account) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
+        if (last is { } account)
+        {
+            var key = AccountKeyring.StoreKey(account);
+            // A staged candidate's create may still land on the relay; the next start keeps or retries it.
+            if (await kept.GetAsync(key) is { Length: 49 } v && v[48] == 1) { return; }
+            await kept.DeleteAsync(key);
+        }
     }
 
     void Timers()
