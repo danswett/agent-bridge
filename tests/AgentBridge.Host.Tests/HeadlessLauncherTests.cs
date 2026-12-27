@@ -731,7 +731,6 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         var headless = Open();
         headless.ResumeFailed = (s, _) => failed.Add(s);
         var spawns = spawned.Count;
-
         var why = await headless.ResumeAsync(Start(key) with { StillFresh = () => "refused: the source's slot went stale" }, session, CancellationToken.None);
         Assert.Equal("refused: the source's slot went stale", why);
         Assert.Equal(spawns, spawned.Count);
@@ -741,15 +740,13 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
     }
 
-    // #9860 review (P1): a slot proof that goes stale only at the keeper's spawn, the last read, starts no keeper either.
     [Fact]
     public async Task A_resume_whose_slot_proof_goes_stale_at_its_spawn_stays_suspended()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         var headless = Open();
-        var reads = 0;
-        var fresh = 0;
+        int reads = 0, fresh = 0;
         var first = headless.ResumeAsync(Start(key) with { StillFresh = () => { ++fresh; return null; } }, session, CancellationToken.None);
         var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
         Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
@@ -759,9 +756,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         (key, session) = await Suspended(Open());
         headless = Open();
         var spawns = spawned.Count;
-
-        var why = await headless.ResumeAsync(Start(key) with { StillFresh = () => ++reads >= fresh ? "stale at spawn" : null }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
-        Assert.Equal("stale at spawn", why);
+        Assert.Equal("stale at spawn", await headless.ResumeAsync(Start(key) with { StillFresh = () => ++reads >= fresh ? "stale at spawn" : null }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.Equal(spawns, spawned.Count);
         Assert.True(Store()!.Launch(key)!.Suspended);
     }

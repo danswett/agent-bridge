@@ -609,7 +609,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
         // so it is not told Ended, which means a keeper that was started) (#7338 follow-up). #8257 review: a resume's proof was checked inside
         // the adopt's transaction, its commit fence; once committed its keeper is owed, so a refusal here would leave its row unrecoverable.
-        // #9860 review P1: a resume stale at spawn still starts nothing; like a late holder, it stays suspended and nothing is given up.
         if (waiting.Resume is null && start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
         {
             waiting.Refusal = stale;
