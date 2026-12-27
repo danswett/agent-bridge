@@ -1662,7 +1662,9 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task Switching_back_to_a_machine_draws_its_held_choices_without_asking_it_again()
     {
-        var launch = LaunchPage.Open(main, ui);
+        // The page's own posts, held during the switch so its refresh cannot draw the held choice for it.
+        var pageUi = new HoldingDispatcher();
+        var launch = LaunchPage.Open(main, pageUi);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm && launch.Workspace?.Value == "here" && launch.CanReload, "both machines");
         // Counted before the first switch away, so the first switch back cannot hide an extra request.
         var asked = localHost.Sent(LaunchProtocol.Options).Count;
@@ -1682,6 +1684,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             if (drawing) draws.Add((launch.ShowForm, launch.Workspace?.Value, string.Join(",", launch.Workspaces.Select(w => w.Value))));
         }
         var switched = new TaskCompletionSource();
+        pageUi.Hold();
         ui.Post(() =>
         {
             launch.PropertyChanged += Draw;
@@ -1691,6 +1694,9 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             switched.SetResult();
         });
         await switched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        // The refresh is held, so this frame is the switch's own draw.
+        Assert.Equal((true, "there", "there,there-2"), Assert.Single(draws));
+        pageUi.Release();
         await Wait.UntilAsync(() => launch.CanReload, "back on the other machine");
         ui.Post(() => launch.PropertyChanged -= Draw);
         Assert.All(draws, d => Assert.Equal((true, "there", "there,there-2"), d));
