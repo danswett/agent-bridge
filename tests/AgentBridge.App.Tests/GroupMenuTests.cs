@@ -437,6 +437,26 @@ public sealed class GroupMenuTests
         Assert.False(main.Order.IsGroupCollapsed(header.Id));
     }
 
+    // #10337: renaming from a header a held account switch left drawn names a problem and does not throw.
+    [Fact]
+    public async Task Renaming_a_header_an_account_switch_left_drawn_is_refused_not_thrown()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        main.Order.UseAccount("A");
+        var row = Card(main, "b").Row!;
+        row.NewGroup("Work", row.OrderAccount);
+        var id = Assert.Single(main.Groups).Id;
+        var header = Assert.Single(main.Sessions.SelectMany(c => c.GroupHeaders).Concat(main.TrailingGroupHeaders), h => h.Id == id);
+        main.Hold(ListHold.Focus, true);
+        main.Order.UseAccount("B");
+        Assert.False(string.IsNullOrEmpty(header.Actions!.RenameProblem("New")));
+        header.Actions!.Rename("New");
+        main.Hold(ListHold.Focus, false);
+        main.Order.UseAccount("A");
+        Assert.Equal("Work", Assert.Single(main.Order.Groups.Items).Name);
+    }
+
     [Fact]
     public async Task Remove_from_group_is_offered_only_for_a_grouped_row_and_pin_keeps_the_group()
     {

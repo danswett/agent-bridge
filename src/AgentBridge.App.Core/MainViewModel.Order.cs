@@ -37,7 +37,13 @@ public sealed partial class MainViewModel
         return id;
     }
 
-    public void RenameGroup(string id, string name) { Order.Groups.Rename(id, name); Rearrange(chosen: true); }
+    // A header an account switch left drawn names a group the new account's order lacks: nothing to rename.
+    public void RenameGroup(string id, string name)
+    {
+        if (!HasGroup(id)) { return; }
+        Order.Groups.Rename(id, name);
+        Rearrange(chosen: true);
+    }
     public void DeleteGroup(string id) { Order.Groups.Delete(id); Rearrange(chosen: true); }
     public void MoveToGroup(SessionCardViewModel card, string id) { Order.Groups.SetGroup(KeyOf(card), id); Rearrange(chosen: true); }
     public void RemoveFromGroup(SessionCardViewModel card) { Order.Groups.SetGroup(KeyOf(card), null); Rearrange(chosen: true); }
@@ -45,6 +51,7 @@ public sealed partial class MainViewModel
     // Why a group can't take this name, in words for a dialog; null when it can. except: the group being renamed.
     public string? GroupNameProblem(string name, string? except = null)
     {
+        if (except is not null && !HasGroup(except)) { return "This group no longer exists."; }
         try { Order.Groups.ValidateName(name, except); return null; }
         catch (ArgumentException e) { return e.Message; }
     }
