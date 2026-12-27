@@ -215,11 +215,25 @@ internal sealed class SessionTracker
             _epoch = _tail.Epoch;
             // A replay that reset the parser and then failed: its default Idle is no evidence, and a running turn shown idle can be
             // cancelled or ended (StuckTurnCancel, EndWhenIdle, fleet stop). The last build stands until a replay parses through,
-            // except that a running turn the partial parse reached overrides a stale Idle.
+            // except that a running turn the partial parse reached overrides a stale Idle, and running background work it reached is shown.
             if (_tail.Replaying && _built is { } before)
             {
                 FinishMainText();
-                return before.Status == SessionStatus.Idle && _state.Status != SessionStatus.Idle ? before with { Status = _state.Status } : before;
+                var last = before.Status == SessionStatus.Idle && _state.Status != SessionStatus.Idle ? before with { Status = _state.Status } : before;
+                var (agents, shells) = _state.Background.Running(discovered.ProcessStartedAt, _time);
+                var raw = _state.Background.Running(discovered.ProcessStartedAt).Shells;
+                if (agents + raw == 0)
+                {
+                    return last;
+                }
+                var (subagents, more) = _state.Background.Entries(discovered.ProcessStartedAt, Waiting());
+                return last with
+                {
+                    Activity = last.Activity with { Background = Protocol.Background.Of(agents, shells) },
+                    BackgroundUnaged = raw != shells ? Protocol.Background.Of(agents, raw) : null,
+                    Subagents = subagents,
+                    SubagentsMore = more,
+                };
             }
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's

@@ -292,6 +292,34 @@ public class TranscriptFileSizeTests
         Assert.True(tracker.TranscriptRead);
     }
 
+    // #10267 Q33 R5 P1: a failed replay that parsed a Claude background shell after the turn's end must still show it (the idle end and a
+    // fleet stop recheck the snapshot before ending the session).
+    [Fact]
+    public void A_failed_replay_that_parsed_a_Claude_background_shell_shows_it()
+    {
+        using var f = new Fixture();
+        const string id = "6c6c6c6c-6c6c-46c6-86c6-6c6c6c6c6c6c";
+        var t = f.ClaudeTranscript(id);
+        f.ClaudeRegistration(id, 900, t);
+        f.Processes.Run(AgentKind.Claude, 900);
+        Fixture.Append(t, Claude.User("go", 1), Claude.Assistant(2, "end_turn"));
+        var discovered = new DiscoveredSession(id, AgentKind.Claude, t, Path.GetDirectoryName(t), 900);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        File.WriteAllText(t, "");
+        var started = System.Text.Json.Nodes.JsonNode.Parse(Claude.ToolResult("bash1", 7))!.AsObject();
+        started["toolUseResult"] = new System.Text.Json.Nodes.JsonObject { ["backgroundTaskId"] = "bg1" };
+        Fixture.Append(t, Claude.User("again", 5),
+            Claude.Assistant(6, "tool_use", Claude.ToolUse("bash1", "Bash", new System.Text.Json.Nodes.JsonObject { ["command"] = "sleep 99999", ["run_in_background"] = true })),
+            started.ToJsonString(), Claude.Assistant(8, "end_turn"));
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        Assert.Equal(new Background { Shells = 1 }, tracker.Update(discovered).Activity.Background);
+        Assert.False(tracker.TranscriptRead);
+        tracker.Tail.BeforeReplayEnd = null;
+        Assert.Equal(new Background { Shells = 1 }, tracker.Update(discovered).Activity.Background);
+        Assert.True(tracker.TranscriptRead);
+    }
+
     // #8458 Hp5Kx: a malformed line after a dated Idle may have been a turn start, a tool or a question: no consumed length (no recovery
     // reading), even once a later event dates the status (Hsma8 below).
     [Fact]
