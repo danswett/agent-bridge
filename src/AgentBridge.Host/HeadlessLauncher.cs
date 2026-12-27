@@ -496,9 +496,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public const string KeeperEnded = "the headless keeper ended without naming a session";
 
     // #8257 review: a resume's keeper counts as gone only once it is proven exited (a failed open is not proof), since a resume's end is
-    // recorded permanently as resume-failed.
+    // recorded permanently as resume-failed. Proven by exited when wired, else by gone (#10271: a keeper still ending or unreadable is not gone).
     bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper)
-        && (!(waiting.Reopens || waiting.Resume is not null) || exited is null || exited(keeper) == true);
+        && (!(waiting.Reopens || waiting.Resume is not null) || (exited is null ? gone?.Invoke(keeper) == true : exited(keeper) == true));
 
     // A headless resume's keeper gone before naming its session could not load it: its row, at the nonce it was spawned at, is marked
     // resume-failed (FailResume), so it is never loaded again. False for a new launch, or once another state won.
@@ -853,11 +853,20 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
-                // A keeper that could not be ended may still load: a retry would start a second load, so the row is left as it is.
-                if (!Gone(waiting) && waiting.Keeper is { } slow && !End(start.Key, slow, "loaded no session in time") && start.Retry)
+                // A keeper not proven exited may still load (termination is async; unreadable is unknown): a retry would start a second load,
+                // so the row is left as it is.
+                if (!Gone(waiting) && waiting.Keeper is { } slow)
                 {
-                    log($"launch {start.Key.ToString("D")[..8]}: its still loading keeper could not be ended; its row is left as it is");
-                    return why + "; its keeper could not be ended";
+                    End(start.Key, slow, "loaded no session in time");
+                    if (start.Retry)
+                    {
+                        for (var i = 0; i < 5 && !Gone(waiting); i++) { await Task.WhenAny(Task.Delay(KeeperCheck, ct)); }
+                        if (!Gone(waiting))
+                        {
+                            log($"launch {start.Key.ToString("D")[..8]}: its still loading keeper is not proven ended; its row is left as it is");
+                            return why + "; its keeper could not be ended";
+                        }
+                    }
                 }
                 return Failed(why, nonce);
             }

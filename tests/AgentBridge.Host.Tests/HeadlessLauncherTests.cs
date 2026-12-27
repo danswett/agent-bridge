@@ -899,6 +899,31 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(nonce, Store()!.Launch(key)!.Nonce);
     }
 
+    // #10271 review (P1): ending a keeper only starts its termination, and a keeper that cannot be read is not known to be gone, so a
+    // retried resume is held (row as it is, no retry) until the keeper is proven exited; once it is, the resume is retried.
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, true)]
+    public async Task A_retried_resume_is_held_until_its_keeper_is_proven_exited(bool running, bool exits, bool retried)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        Guid? nonce = null;
+        var ended = false;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { nonce = Store()!.Launch(key)!.Nonce; return Keeper; },
+            alive: _ => running && !ended, terminate: _ => ended = true, gone: _ => exits && ended)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(retried, why!.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.Equal(retried, nonce != Store()!.Launch(key)!.Nonce);
+    }
+
     // #10271 review: a new resume clears the previous attempt's abandoned mark, so its commit is not refused as given up.
     [Fact]
     public async Task A_new_resume_clears_the_earlier_abandoned_mark()
