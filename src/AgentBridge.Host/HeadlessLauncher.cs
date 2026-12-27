@@ -447,6 +447,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         else { reply = await headless.LaunchAsync(start.Key, ct); }
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
+        // #9860 review P2: held at spawn, no keeper ran, so the launch is refused with its holder, not left Unconfirmed.
+        if (waiting.Held is { } lateHeld)
+        {
+            try
+            {
+                if (start.Request.Resume is not null && (tookHold || Existing()?.Launch(start.Key) is null)) { ReleaseFirstPrompt?.Invoke(start.Key); }
+            }
+            finally { pending.TryRemove(new(start.Key, waiting)); }
+            return new(LaunchOutcome.Refused, lateHeld);
+        }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             try
@@ -609,13 +619,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
         // so it is not told Ended, which means a keeper that was started) (#7338 follow-up). #8257 review: a resume's proof was checked inside
         // the adopt's transaction, its commit fence; once committed its keeper is owed, so a refusal here would leave its row unrecoverable.
+        // #9860 review P1: a resume stale at spawn still starts nothing; like a late holder, it stays suspended and nothing is given up.
         if (waiting.Resume is null && start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
         {
             waiting.Refusal = stale;
             log($"launch {request.ToString("D")[..8]}: its slot proof is no longer fresh; no headless keeper was started");
             throw new InvalidOperationException("the launch's slot proof is no longer fresh");
         }
-        if (start.Holder?.Invoke() is { } holder && pending.TryRemove(new(request, waiting)))
+        if ((start.Holder?.Invoke() ?? (waiting.Resume is not null ? start.StillFresh?.Invoke() : null)) is { } holder && pending.TryRemove(new(request, waiting)))
         {
             waiting.Held = holder;
             log($"launch {request.ToString("D")[..8]}: its session is held ({holder}); no headless keeper was started and it stays suspended");

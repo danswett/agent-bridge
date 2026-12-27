@@ -741,6 +741,48 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
     }
 
+    // #9860 review (P1): a slot proof that goes stale only at the keeper's spawn, the last read, starts no keeper either.
+    [Fact]
+    public async Task A_resume_whose_slot_proof_goes_stale_at_its_spawn_stays_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var headless = Open();
+        var spawns = spawned.Count;
+        var reads = 0;
+        var fresh = 0;
+        await headless.ResumeAsync(Start(key) with { StillFresh = () => { ++fresh; return null; } }, session, CancellationToken.None);
+        (key, session) = await Suspended(Open());
+        headless = Open();
+        spawns = spawned.Count;
+
+        var why = await headless.ResumeAsync(Start(key) with { StillFresh = () => ++reads >= fresh ? "stale at spawn" : null }, session, CancellationToken.None);
+        Assert.Equal("stale at spawn", why);
+        Assert.Equal(spawns, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+    }
+
+    // #9860 review (P2): a reopen held only at its keeper's spawn is refused with the holder, not left to time out as unconfirmed.
+    [Fact]
+    public async Task A_reopen_held_at_its_spawn_is_refused_with_the_holder()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var headless = Open();
+        var spawns = spawned.Count;
+        var reads = 0;
+        var holds = 0;
+        await headless.LaunchAsync(Reopen(key, session) with { Holder = () => { ++holds; return null; } }, CancellationToken.None);
+        (key, session) = await Suspended(Open());
+        headless = Open();
+        spawns = spawned.Count;
+
+        var result = await headless.LaunchAsync(Reopen(key, session) with { Holder = () => ++reads >= holds ? "held by pid 7301" : null }, CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "held by pid 7301"), (result.Outcome, result.Reason));
+        Assert.Equal(spawns, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {
