@@ -1614,6 +1614,8 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
                 Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
                 Workspaces = [new LaunchWorkspace { Label = label, Path = $"/{label}" }, new LaunchWorkspace { Label = $"{label}-2", Path = $"/{label}-2" }],
                 Defaults = new LaunchDefaults { Agent = "claude", Workspace = label, Permissions = LaunchProtocol.Ask },
+                // launch.options.notice requires a versioned answer (v1-launch.md); these hosts never change, so 1.
+                Version = 1,
             });
             h.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Started) { Session = $"{label}-new" });
         }
@@ -1683,11 +1685,11 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         // once the setter returns, so the frame after it and every change after that are the draws.
         async Task SwitchHeldAsync(int to, string workspace, string workspaces, string what)
         {
-            var draws = new List<(bool Form, string? Workspace, string Workspaces)>();
+            var draws = new List<(bool Form, bool Picker, string? Workspace, string Workspaces)>();
             var drawing = false;
             void Draw(object? s, System.ComponentModel.PropertyChangedEventArgs e)
             {
-                if (drawing) draws.Add((launch.ShowForm, launch.Workspace?.Value, string.Join(",", launch.Workspaces.Select(w => w.Value))));
+                if (drawing) draws.Add((launch.ShowForm, launch.ShowWorkspace, launch.Workspace?.Value, string.Join(",", launch.Workspaces.Select(w => w.Value))));
             }
             var switched = new TaskCompletionSource();
             pageUi.Hold();
@@ -1701,11 +1703,11 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             });
             await switched.Task.WaitAsync(TimeSpan.FromSeconds(10));
             // The refresh is held, so this frame is the switch's own draw.
-            Assert.Equal((true, workspace, workspaces), Assert.Single(draws));
+            Assert.Equal((true, true, workspace, workspaces), Assert.Single(draws));
             pageUi.Release();
             await Wait.UntilAsync(() => launch.CanReload, what);
             ui.Post(() => launch.PropertyChanged -= Draw);
-            Assert.All(draws, d => Assert.Equal((true, workspace, workspaces), d));
+            Assert.All(draws, d => Assert.Equal((true, true, workspace, workspaces), d));
         }
     }
     [Fact]
