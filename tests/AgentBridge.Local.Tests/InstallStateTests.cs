@@ -230,6 +230,11 @@ public sealed class InstallStateTests : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(why));
     }
 
+    [Theory]
+    [InlineData(null), InlineData(""), InlineData("\0")]
+    public void A_root_that_is_no_path_names_no_folder_and_nothing_throws(string? bad) =>
+        Assert.Empty(InstallStateFile.NamedFolders(bad!));
+
     [Fact]
     public void A_link_swapped_in_between_the_look_and_the_open_is_refused()
     {
