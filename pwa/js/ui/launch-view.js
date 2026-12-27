@@ -1525,8 +1525,10 @@ export class LaunchPanel {
     this.root.dataset.launch = this.#localLine ? 'invalid' : !entry ? 'none' : entry.state !== 'done' ? entry.state : entry.outcome;
     // Said once: drawn again unchanged (each listing redraws it), a polite live region would say
     // it again.
-    // A failure stops the person: said assertively, on the page's alert line, and so not here too (9.1 A6).
-    const alert = shown.tone === 'bad';
+    // A failure or refusal stops the person: said assertively, on the page's alert line, and so not
+    // here too (9.1 A6; 6.15 rule 9). A refusal drawn as a warning is still a refusal.
+    const refused = !this.#localLine && entry?.state === 'done' && entry.outcome === 'refused';
+    const alert = !!shown.text && (shown.tone === 'bad' || refused);
     e.status.setAttribute('aria-live', alert ? 'off' : 'polite');
     if (e.status.textContent !== shown.text) { e.status.textContent = shown.text; }
     if (alert) { if (this.#localLine) { this.#sayLocal(shown.text); } else { this.#sayLaunch(entry, shown.text); } }
