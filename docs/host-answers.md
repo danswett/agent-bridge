@@ -769,13 +769,19 @@ on it; if it cannot be read, approvals are refused and nothing is typed.
 ## Claude permission prompts (#1003)
 
 Off by default. With `permissions.claudeApproval` on in [config.json](host-config.md) (Windows,
-not on a read-only host), `agent-bridge-host hooks install claude` registers Claude's `PermissionRequest` hook;
-run setup again after changing the setting, and it removes the hook once the setting is off. The
+not on a read-only host), `agent-bridge-host hooks install claude` (add `--profile <name>` on a host
+running a profile other than `default`) registers Claude's `PermissionRequest` hook;
+run setup again after changing the setting, and it removes the hook once the setting is off. A
+setup migrated from agent-ha-bridge refuses `hooks install`; its hooks come from migration. The
+hook needs the live credential the host issues to a session it launches (`AGENT_BRIDGE_TOKEN`,
+inherited by Claude from that launch): a Claude session started on its own asks nobody, and its
+prompt stays at the machine. The
 hook proves the pipe it reaches is this host, then waits on it (`approval.wait`) for up to 100 s,
-and the prompt is listed as the session's approval and pushed as any question is. The apps and Home
-Assistant offer Approve or Deny only when the message is drawn as written (no misleading reference,
-and a shape they draw as is); otherwise, as with `Bash: echo hi | cat`, it shows as answered at the
-machine. Nothing is typed into Claude: the hook prints the verdict.
+and the prompt is listed as the session's approval and pushed as any question is. The PWA offers
+Approve or Deny on any held prompt. The Windows app and Home Assistant offer them only when the
+message is drawn as written (no misleading reference, and a shape they draw as is); otherwise, as
+with `Bash: echo hi | cat`, it shows there as answered at the machine. Nothing is typed into
+Claude: the hook prints the verdict.
 
 Only an answer from a person's device through the relay settles it. One on this machine's pipe,
 from Home Assistant or from an agent is refused, and the prompt keeps waiting. A prompt whose
