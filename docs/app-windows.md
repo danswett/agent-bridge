@@ -1572,7 +1572,12 @@ connector's Install button on a machine the dashboard drives.
   with `release=train` and `use_ab_ci` (the release pool) for the newest fully green main commit (its R0 and R1 passed; up to 8 hours behind
   the head on main's first-parent line, with no revert after it; named in the `commit` input when it isn't the head) once the newest
   release is 4 hours old, the daily ring isn't red, that commit follows the latest release, no release run is going and no train for it got past
-  the plan guard (one the guard refused may go again after an hour). Otherwise
+  the plan guard (one the guard refused may go again after an hour). A train waiting for its window (any wake, the schedule's
+  or a dispatch's too) sleeps toward it within `--wait-minutes`, then chains the next check by dispatching `publish-pending.yml`
+  unless a schedule or dispatch run of it is queued already (#10362; the schedule gapped over 4 hours on Dec 27). A red, stale
+  or missing daily ring waits likewise: rechecked every 30 minutes, chaining the same way, since a later scheduled CI or Ring
+  isn't a wake (#10375). The job's
+  `publish-pending` concurrency group runs one check at a time; a wake whose job its `if:` skips never enters it. Otherwise
   it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,

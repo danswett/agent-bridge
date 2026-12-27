@@ -37,6 +37,12 @@ public sealed class PublishPendingCommandTests
         Assert.Contains("github.event.workflow_run.event == 'push'", job["if"].ToString(), StringComparison.Ordinal);
         Assert.Contains("(github.event.workflow_run.event == 'workflow_dispatch' && startsWith(github.event.workflow_run.head_branch, 'train/'))", job["if"].ToString(), StringComparison.Ordinal);
         Assert.True(int.Parse(job["timeout-minutes"].ToString(), CultureInfo.InvariantCulture) > 16 + 5);
+        // The job holds the group, not the workflow: a wake whose job is skipped (CI on a pull request's branch) never takes
+        // the one pending slot from the train's chained dispatch (#10362).
+        Assert.False(((YamlMappingNode)yaml.Documents[0].RootNode).Children.ContainsKey("concurrency"));
+        var concurrency = (YamlMappingNode)job["concurrency"];
+        Assert.Equal("publish-pending", concurrency["group"].ToString());
+        Assert.Equal("false", concurrency["cancel-in-progress"].ToString());
         var build = Array.FindIndex(steps, s => s.Children.TryGetValue("run", out var run) &&
             run.ToString() == "dotnet build tools/AgentBridge.Quality -c Release -m:1");
         var setup = Array.FindIndex(steps, s => s.Children.TryGetValue("uses", out var uses) &&
@@ -281,6 +287,8 @@ public sealed class PublishPendingCommandTests
             Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "", Fresh = "-", Pending = "";
         public List<string[]> Calls = [];
         public List<TimeSpan> Sleeps = [];
+        // How far the clock moves on each read, as if the runner were preempted between reads.
+        public TimeSpan Tick;
         public string Check(string train = "true", string? pool = null)
         {
             using var output = new StringWriter(CultureInfo.InvariantCulture);
@@ -292,7 +300,9 @@ public sealed class PublishPendingCommandTests
         {
             var now = Now;
             using var output = new StringWriter(CultureInfo.InvariantCulture);
-            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", "true", .. extra], output, Exec, () => now, d => { Sleeps.Add(d); now += d; }));
+            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", "true", .. extra], output, Exec,
+                () => { var read = now; now += Tick; return read; },
+                d => { if (d < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(d)); Sleeps.Add(d); now += d; }));
             return output.ToString().TrimEnd('\r', '\n');
         }
         public static readonly string[] Chain = ["api", "-X", "POST", "repos/o/r/actions/workflows/publish-pending.yml/dispatches", "-f", "ref=main"];
@@ -317,6 +327,13 @@ public sealed class PublishPendingCommandTests
                 path == "repos/o/r/commits/v0.1.19" ? Tagged : "");
         }
         public void Waits(string expected) { Assert.Equal(expected, Check()); Assert.DoesNotContain(Calls, c => c.Contains("POST")); }
+        // A red, stale or missing daily ring holds the train but rechecks in 30 minutes: an idle main has no other wake (#10375).
+        public void Retries(string expected)
+        {
+            Assert.Equal(expected + Environment.NewLine + "dispatched the next check; the window opens at 2026-12-01 20:30Z", Check());
+            Assert.Single(Calls, c => c.Contains("POST"));
+            Assert.Single(Calls, c => c.SequenceEqual(Chain));
+        }
     }
     // A daily whole ring as the train reads it: a schedule run, or a Ring dispatch, created hours before Now.
     static string Whole(int id, string conclusion, double hours = 2, string title = "CI", string evt = "schedule") =>
@@ -413,13 +430,13 @@ public sealed class PublishPendingCommandTests
         var staleRed = Whole(9, "failure", hours: 30);
         Assert.StartsWith("dispatched the release train", new Train { Daily = staleRed, Rings = Whole(8, "success", 3, "Ring " + Head, "workflow_dispatch") }.Check());
         new Train { Daily = Whole(9, "success", 30), Rings = Whole(8, "failure", 3, "Ring " + Head, "workflow_dispatch") }
-            .Waits("the latest daily whole ring is failure; the train waits for it to pass");
+            .Retries("the latest daily whole ring is failure; the train waits for it to pass");
         // A cancelled Ring is no result (#9451 Hv9jZ): the older red schedule is still the daily ring.
         new Train { Daily = staleRed, Rings = Whole(8, "cancelled", 3, "Ring " + Head, "workflow_dispatch") }
-            .Waits("the latest daily whole ring is failure; the train waits for it to pass");
+            .Retries("the latest daily whole ring is failure; the train waits for it to pass");
         new Train { Daily = Whole(9, "success", 37) }
-            .Waits("the newest daily whole ring is from 2026-11-30 07:00Z, over 36 hours old; dispatch a Ring (release=none) of main");
-        new Train { Daily = "" }.Waits("no completed daily whole ring (schedule or Ring) on main");
+            .Retries("the newest daily whole ring is from 2026-11-30 07:00Z, over 36 hours old; dispatch a Ring (release=none) of main");
+        new Train { Daily = "" }.Retries("no completed daily whole ring (schedule or Ring) on main");
         var f = new Train(); f.Check();
         Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/workflows/ci.yml/" + DailyRing.Dispatch);
     }
@@ -472,10 +489,32 @@ public sealed class PublishPendingCommandTests
         Assert.EndsWith("dispatched the next check; the window opens at 2026-12-01 21:00Z", now.Check());
         Assert.Empty(now.Sleeps);
         Assert.Single(now.Calls, c => c.SequenceEqual(Train.Chain));
-        // A check already queued (a CI wake waiting on the concurrency group) is the next check.
+        // A slow clock read at the budget's edge still sleeps a whole step and chains: each pass reads the clock once.
+        var slow = new Train { Releases = Release("v0.1.19", minutes: 3 * 60), Tick = TimeSpan.FromMinutes(9) };
+        Assert.EndsWith("dispatched the next check; the window opens at 2026-12-01 21:00Z", slow.CheckWaiting("--wait-minutes", "16"));
+        Assert.Equal([TimeSpan.FromMinutes(16)], slow.Sleeps);
+        // A check already queued (a schedule or dispatch run waiting on the job's concurrency group) is the next check.
         var queued = new Train { Releases = Release("v0.1.19", minutes: 3 * 60), Pending = """{"id":1}""" };
         Assert.EndsWith("the next check is queued already (run 1)", queued.Check());
         Assert.DoesNotContain(queued.Calls, c => c.Contains("POST"));
+        // Only a queued schedule or dispatch run counts: a CI or Full wake's job may be skipped (its if:), so it isn't a check.
+        var read = Assert.Single(queued.Calls, c => c[1] == "repos/o/r/actions/workflows/publish-pending.yml/runs?per_page=30");
+        Assert.Equal(".workflow_runs[] | select(.status != \"completed\" and .status != \"in_progress\" and (.event == \"schedule\" or .event == \"workflow_dispatch\")) | {id}", read[^1]);
+    }
+
+    // Once the window is open a red daily ring held the train with no next check, and a later scheduled CI or Ring isn't a wake
+    // (the job's if:), so an idle main stayed held until cron. The ring rechecks every 30 minutes and chains like a window (#10375).
+    [Fact]
+    public void A_red_daily_ring_rechecks_and_chains_the_next_check()
+    {
+        var f = new Train { Daily = Whole(9, "failure") };
+        var output = f.CheckWaiting("--wait-minutes", "16");
+        Assert.Equal([TimeSpan.FromMinutes(16)], f.Sleeps);
+        Assert.Equal(string.Join(Environment.NewLine,
+            "the latest daily whole ring is failure; the train waits for it to pass",
+            "the latest daily whole ring is failure; the train waits for it to pass",
+            "dispatched the next check; the window opens at 2026-12-01 20:46Z"), output);
+        Assert.Single(f.Calls, c => c.SequenceEqual(Train.Chain));
     }
 
     [Fact]
@@ -496,11 +535,11 @@ public sealed class PublishPendingCommandTests
         new Train { R0 = Ring(Head, "failure") + "\n" + Ring(Head) }.Waits($"no commit on main's line from its head {Head} (R0 failure, R1 success) {Waits}");
         new Train { Full = Full(Head, "cancelled") + "\n" + Full(Head, "failure") }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 failure) {Waits}");
         new Train { Full = Full(Sha), Trains = Ref(Head) }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 none) {Waits} for FULL on {Head} (R1 requested)");
-        new Train { Daily = Whole(9, "timed_out") }.Waits("the latest daily whole ring is timed_out; the train waits for it to pass");
+        new Train { Daily = Whole(9, "timed_out") }.Retries("the latest daily whole ring is timed_out; the train waits for it to pass");
         // A daily red on another leg, or red with no failed job to show for it, still holds the train.
         new Train { Daily = Whole(9, "failure"), DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (ubuntu-latest, 2/4)","conclusion":"failure"}""" }
-            .Waits("the latest daily whole ring is failure; the train waits for it to pass");
-        new Train { Daily = Whole(9, "failure") }.Waits("the latest daily whole ring is failure; the train waits for it to pass");
+            .Retries("the latest daily whole ring is failure; the train waits for it to pass");
+        new Train { Daily = Whole(9, "failure") }.Retries("the latest daily whole ring is failure; the train waits for it to pass");
         new Train { Tagged = Head }.Waits($"{Head} is released already as v0.1.19");
         Assert.StartsWith("::warning::nothing re-run this time: main's head is 'main', not a commit", new Train { Main = "main" }.Check());
         Assert.StartsWith("::warning::nothing re-run this time: --release-train takes true or false", new Train().Check("yes"));

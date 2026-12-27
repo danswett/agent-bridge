@@ -14,6 +14,9 @@ static class PublishPendingCommand
     internal static readonly TimeSpan TrainInterval = TimeSpan.FromHours(4);
     // How far behind main's head the train may reach for a green commit (Eng R3, Dec 17).
     static readonly TimeSpan MaxBehind = TimeSpan.FromHours(8);
+    // An open window held only by a red, stale or missing daily ring: the train checks again this soon, chaining as for the window
+    // (#10375), since the ring's fix may be a scheduled CI or Ring run that wakes no check, and an idle main would wait on the schedule.
+    static readonly TimeSpan RingRetry = TimeSpan.FromMinutes(30);
     // A compare's workflow files (#9490), or its whole list when GitHub cut it at 300 and one may hide; ci.yml's plan guard reads the same.
     internal const string WorkflowChanges = """if (.files | length) >= 300 then "over 300 files" else ([.files[].filename | select(startswith(".github/workflows/"))] | join(" ")) end""";
     [QualityCommand("publish-pending", Usage)]
@@ -66,16 +69,19 @@ static class PublishPendingCommand
                 // that waits for its window sleeps toward it within the budget, then chains the next check (#10362): Dec 27, GitHub's
                 // schedule gapped about 4 hours and the train missed its 09:35Z window.
                 var begun = clock();
-                var said = Train(repository, workflow, pool == "release", execute, begun, out var window);
-                while (window is { } wait && clock() - begun < budget)
+                // Each pass reads the clock once: a runner preempted between two reads at the budget's edge would sleep a negative span.
+                var now = begun;
+                var said = Train(repository, workflow, pool == "release", execute, now, out var window);
+                while (window is { } wait && now - begun < budget)
                 {
                     output.WriteLine(said);
-                    var left = budget - (clock() - begun);
+                    var left = budget - (now - begun);
                     sleep(wait < left ? wait : left);
-                    said = Train(repository, workflow, pool == "release", execute, clock(), out window);
+                    now = clock();
+                    said = Train(repository, workflow, pool == "release", execute, now, out window);
                 }
                 output.WriteLine(said);
-                if (window is { } next) output.WriteLine(NextCheck(repository, execute, clock() + next));
+                if (window is { } next) output.WriteLine(NextCheck(repository, execute, now + next));
                 return 0;
             }
             var start = clock();
@@ -177,11 +183,12 @@ static class PublishPendingCommand
     }
 
     // A waiting train's next check is this workflow dispatched again, unless one is queued already: GitHub's schedule may gap for hours.
+    // Only a queued schedule or dispatch run counts: a CI or Full wake's job may be skipped by its if:, so it isn't a check.
     static string NextCheck(string repository, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset opens)
     {
         var path = $"repos/{repository}/actions/workflows/publish-pending.yml";
         var queued = execute(["api", $"{path}/runs?per_page=30", "--jq",
-            ".workflow_runs[] | select(.status != \"completed\" and .status != \"in_progress\") | {id}"]);
+            ".workflow_runs[] | select(.status != \"completed\" and .status != \"in_progress\" and (.event == \"schedule\" or .event == \"workflow_dispatch\")) | {id}"]);
         if (queued.Exit != 0) throw new InvalidOperationException("couldn't read the queued checks");
         var first = queued.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(line => !string.IsNullOrWhiteSpace(line));
         if (first is not null) return $"the next check is queued already (run {Number(JsonSerializer.Deserialize<JsonElement>(first), "id")})";
@@ -339,7 +346,11 @@ static class PublishPendingCommand
         var rings = Read($"{root}/actions/workflows/{workflow}/{DailyRing.Schedule}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the daily ring")
             .Concat(Read($"{root}/actions/workflows/{workflow}/{DailyRing.Dispatch}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the Ring dispatches"));
         var (daily, stale) = DailyRing.Newest(rings, r => Text(r, "created_at"), r => Text(r, "conclusion"), now);
-        if (stale is not null) return stale;
+        if (stale is not null)
+        {
+            opens = RingRetry;
+            return stale;
+        }
         if (Text(daily!.Value, "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
         {
             // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
@@ -349,7 +360,10 @@ static class PublishPendingCommand
                     .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
                 : [];
             if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))
+            {
+                opens = RingRetry;
                 return $"the latest daily whole ring is {ring}; the train waits for it to pass";
+            }
         }
         if (released is not null)
         {
