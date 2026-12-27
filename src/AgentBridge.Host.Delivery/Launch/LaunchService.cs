@@ -2602,7 +2602,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             log($"launch {Short(key)}: reading token '{name}' failed: {e.GetType().Name}");
             return LaunchAccount.Refuse($"could not read token '{name}' from this user's credential store; no Copilot session was started");
         }
-        if (string.IsNullOrWhiteSpace(value)) { return LaunchAccount.Refuse($"token '{name}' is listed but not saved in this user's credential store; no Copilot session was started"); }
+        if (string.IsNullOrWhiteSpace(value)) { return LaunchAccount.Refuse($"token '{name}' is listed but missing or not a valid token in this user's credential store; no Copilot session was started"); }
         try { return await launchAccount.CheckTokenAsync(name, value, listed.ExpectedLogin ?? fallbackLogin, ct); }
         catch (Exception e) when (e is not OperationCanceledException)
         {

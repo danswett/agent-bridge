@@ -461,6 +461,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     [Theory]
+    [InlineData("named")]
     [InlineData("login")]
     [InlineData("unlisted")]
     public async Task A_typed_session_converted_to_headless_resumes_under_copilots_configured_account(string kind)

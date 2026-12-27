@@ -422,11 +422,34 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var unsaved = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new FakeTokenStore([])).LaunchAsync(LaunchOf(), "phone");
         var noStore = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
 
-        Assert.Contains("not saved", unsaved.Reason);
+        Assert.Contains("missing or not a valid token", unsaved.Reason);
         Assert.Contains("credential store", noStore.Reason);
         Assert.Equal(LaunchOutcome.Refused, unsaved.Outcome);
         Assert.Equal(LaunchOutcome.Refused, noStore.Outcome);
         Assert.Empty(starter.Specs);
+    }
+
+    sealed class ThrowingTokenStore : AgentBridge.Host.Core.Usage.ICredentialStore
+    {
+        public string? Read(string target) => throw new InvalidOperationException("store broke near fake-leaked-pat");
+    }
+
+    [Fact]
+    public async Task A_token_store_that_throws_names_the_token_logs_no_value_and_starts_nothing()
+    {
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var worktrees = Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0;
+
+        var result = await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null)), account: account, tokenStore: new ThrowingTokenStore()).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.StartsWith("could not read token 'work'", result.Reason);
+        Assert.DoesNotContain("fake-leaked-pat", result.Reason);
+        Assert.DoesNotContain(logged, l => l.Contains("fake-leaked-pat"));
+        Assert.Contains(logged, l => l.Contains("reading token 'work' failed: InvalidOperationException"));
+        Assert.Empty(account.Named);
+        Assert.Empty(starter.Specs);
+        Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
     }
 
     [Fact]
