@@ -403,6 +403,25 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 3", "a fresh suggestion past the name just taken");
     }
 
+    // #9752: a machine whose fleet names are off shows no box and says why; nothing is suggested or sent. Older hosts say nothing: on.
+    [Fact]
+    public async Task A_machine_with_fleet_names_off_hides_the_box_says_so_and_sends_none()
+    {
+        Assert.True(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("", TestUi.Read(() => launch.FleetNamesOffText));
+        options = options with { FleetNames = false };
+        await launch.RefreshAsync();
+        Assert.False(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("Fleet names are off on Test PC.", TestUi.Read(() => launch.FleetNamesOffText));
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(Assert.Single(Sent()).TryGetProperty("fleetName", out _));
+        options = options with { FleetNames = true };
+        await launch.RefreshAsync();
+        Assert.True(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("", TestUi.Read(() => launch.FleetNamesOffText));
+    }
+
     // A name this page sent is taken until the roster lists it; from then the roster alone says, so once that session ends the name is free.
     [Fact]
     public async Task A_sent_fleet_name_is_free_again_once_the_roster_has_listed_it_and_dropped_it()
@@ -2151,12 +2170,14 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         await Task.Delay(300);
-        var asked = link.Asked;
+        var (asked, fresh) = (link.Asked, link.AskedFresh);
 
         // This machine's own host appears on the relay: no machine is added, but it can be asked now.
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
 
         await Wait.UntilAsync(() => link.Asked > asked, "discovery to ask again");
+        // Only the machines not answered yet: a machine coming online asks no other again (#7697).
+        Assert.Equal(fresh, link.AskedFresh);
     }
 
     [Fact]

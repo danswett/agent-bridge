@@ -107,7 +107,7 @@ public class MergeRuleControlRunnerTests
     [InlineData("pull_request", "owner/repo/.github/workflows/merge-rule.yml@refs/pull/7/merge", "owner/repo", false, "workflow is not main's merge-rule.yml")]
     [InlineData("pull_request", "owner/repo/.github/workflows/ci.yml@refs/pull/7/merge", "owner/repo", false, "workflow is not main's merge-rule.yml")]
     [InlineData("pull_request", Main, "owner/repo", false, "event pull_request is not one")]
-    [InlineData("push", Main, "owner/repo", true, "allowed push")]
+    [InlineData("push", Main, "owner/repo", false, "event push is not one")]
     [InlineData("merge_group", Main, "owner/repo", false, "event merge_group is not one")]
     [InlineData("workflow_dispatch", "owner/repo/.github/workflows/merge-rule.yml@refs/heads/topic", "owner/repo", false, "workflow is not main's merge-rule.yml")]
     [InlineData("schedule", "owner/repo/.github/workflows/ci.yml@refs/heads/main", "owner/repo", false, "workflow is not main's merge-rule.yml")]

@@ -206,6 +206,27 @@ public sealed class MergeStepTests : IDisposable
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
     }
 
+    // A BLOCKED pull request with unresolved review threads says how many: the ruleset requires every thread resolved, and
+    // arm-check (which only refuses a P1 thread) still says yes. Resolved threads are not counted; one thread reads singular.
+    [Theory]
+    [InlineData("true false false", "BLOCKED: 2 unresolved review threads")]
+    [InlineData("false", "BLOCKED: 1 unresolved review thread")]
+    [InlineData("true", "BLOCKED")]
+    public void A_blocked_pull_request_names_its_unresolved_review_threads(string resolved, string why)
+    {
+        var run = Run(pr =>
+        {
+            pr["mergeStateStatus"] = "BLOCKED";
+            var nodes = new JsonArray([.. resolved.Split(' ').Select(r => (JsonNode)new JsonObject { ["isResolved"] = r == "true",
+                ["comments"] = new JsonObject { ["nodes"] = new JsonArray(new JsonObject { ["body"] = "a nit" }) } })]);
+            pr["reviewThreads"] = new JsonObject { ["totalCount"] = nodes.Count, ["nodes"] = nodes };
+        });
+
+        Assert.Equal((0, ""), (run.Exit, run.Calls));
+        Assert.Contains($"#7 waiting at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal(Named + "GitHub's merge state is " + why + "\n", run.Summary);
+    }
+
     const string StackRefused = "GraphQL: Pull request #7 is part of a stack and must be merged with the asynchronous merge REST API";
     static readonly string Pending = "0|{\"status\":\"pending\",\"details\":{\"uuid\":\"u1\",\"expected_head_sha\":\"" + Head + "\",\"merge_method\":\"squash\",\"merge_action\":\"direct_merge\"}}";
 

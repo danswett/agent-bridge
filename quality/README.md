@@ -1136,10 +1136,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      requirement, are resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>`.
    - A pull request can't loosen its own gate (#487, Finding 1): every trigger
      (`pull_request_target`, `status`, completed `workflow_run` of the verdict's inputs, `check_suite`, a
-     30-minute `schedule`, `workflow_dispatch`, a `push` to main) runs main's copy of the workflow, which checks out
+     30-minute `schedule`, `workflow_dispatch`, the `requested` start of CI's push run on main) runs main's copy of the workflow, which checks out
      and builds main and reads the pull request only through the API. Events normally judge their
-     current head; main sweeps (a push to main sweeps at once, rather than waiting ~45 min for
-     main's CI to finish) and recovery judge every open pull request. Writers serialize,
+     current head; main sweeps (main's CI starting sweeps at once, rather than waiting ~45 min for
+     it to finish; this replaced a `push` trigger that never started, #9909) and recovery judge every open pull request. Writers serialize,
      so an older writer cannot overwrite a newer writer's verdict.
      Changing the rule means changing `quality/`, `.github/` or the tool,
      all sensitive, so it takes an independent review and only applies once merged. Reviews reach
@@ -2189,7 +2189,15 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
 
 The native publisher is `dotnet run --project tools/AgentBridge.Quality --
 post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
---receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
+--receipt independent-review=<model>,independent-review-2=<model> --tier FULL|DELTA --clean
+[--from <old-head>] --key-path <pinned-file>`.
+Since #10089, readers never type receipt text: the command writes exactly `<model>: CLEAN FULL <head>`,
+or `<model>: CLEAN DELTA <old-head>..<head>` for a DELTA (which needs `--from`; FULL refuses it).
+There is no free-text `--summary`. Each model must fit its context's arm-check allowlist
+(`independent-review` gpt-, `independent-review-2` claude-sonnet- or claude-opus-), and every
+description is checked against arm-check's own parser before any key or network use; anything
+it would not count as clean is refused. A read with findings is not a receipt: without `--clean`
+the command refuses, and findings go in the PR thread.
 `AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
