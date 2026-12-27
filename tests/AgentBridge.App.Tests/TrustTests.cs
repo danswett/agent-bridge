@@ -663,13 +663,15 @@ public sealed class TrustTests : IAsyncLifetime
         localTrust = [Question() with { Workspace = "here" }];
         link.Set(FleetState.Connected, ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "an answerable question");
+        await Wait.UntilAsync(() => page.CanReload && page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "an answerable question, loaded");
         var asked = localHost.Sent(LaunchProtocol.Options).Count;
 
-        ui.Post(() => { page.Closed(); page.Opened(); });
-        await Task.Delay(300);
+        // Opened() starts its refresh (loading set) before the post returns; wait for that refresh to end before counting.
+        var reopened = new TaskCompletionSource();
+        ui.Post(() => { page.Closed(); page.Opened(); reopened.SetResult(); });
+        await reopened.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-        await Wait.UntilAsync(() => page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "still answerable");
+        await Wait.UntilAsync(() => page.CanReload && page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "still answerable, reloaded");
         Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
     }
 

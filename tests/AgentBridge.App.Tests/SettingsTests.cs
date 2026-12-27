@@ -214,6 +214,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
         host.Capabilities.Add(LaunchProtocol.Notice);
         host.On(LaunchProtocol.Options, _ => VerificationOptions());
         await Connected();
+        await host.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => connection.Can(LaunchProtocol.Notice), "the notices");
         // A connect-time gap or reconnect can overtake the first answer, which then rightly asks again; count from a fresh one.
         for (var tries = 0; tries < 50; tries++)
         {
