@@ -207,6 +207,36 @@ public sealed partial class SettingsTests : IAsyncLifetime
         return settings.CaptureVerificationSelection();
     }
 
+    // B2 (#7697): Load choices shares the host's launch.options cache with the Launch page: asked again only once a notice names a change.
+    [Fact]
+    public async Task Verification_choices_come_from_the_hosts_kept_answer_while_it_announces_its_changes()
+    {
+        host.Capabilities.Add(LaunchProtocol.Notice);
+        host.On(LaunchProtocol.Options, _ => VerificationOptions());
+        await Connected();
+        await host.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => connection.Can(LaunchProtocol.Notice), "the notices");
+        // A connect-time gap or reconnect can overtake the first answer, which then rightly asks again; count from a fresh one.
+        for (var tries = 0; tries < 50; tries++)
+        {
+            await settings.LoadVerificationChoicesAsync();
+            if (connection.LaunchOptionsCache.Fresh(true)) break;
+            await Task.Delay(100);
+        }
+        Assert.True(connection.LaunchOptionsCache.Fresh(true), "a fresh launch.options answer");
+        var asked = OptionsAsked();
+        await settings.LoadVerificationChoicesAsync();
+        Assert.Equal(asked, OptionsAsked());
+        Assert.Single(settings.VerificationAgents);
+
+        await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 2 });
+        await Wait.UntilAsync(() => !connection.LaunchOptionsCache.Fresh(true), "the notice");
+        await settings.LoadVerificationChoicesAsync();
+        Assert.True(OptionsAsked() > asked, "the notice should make Load choices ask again");
+
+        int OptionsAsked() => host.Received.Count(r => r.Op == LaunchProtocol.Options);
+    }
+
     [Fact]
     public async Task A_new_test_requires_explicit_picks_and_a_confirmation_of_the_exact_folder_and_profile()
     {
