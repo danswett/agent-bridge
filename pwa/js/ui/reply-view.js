@@ -55,14 +55,15 @@ export function fitStands(before, after) {
   return before !== null && after.startsWith(before);
 }
 
-// Where the session's header will rest, not where its motion has it now: it slides by --ty, so a fit
-// made while it comes back still leaves the jump pill clear of it.
+// The lower of where the session's header is now and where it will rest: it slides by --ty, so a fit
+// made while it comes back or slides away still leaves the jump pill clear of it.
 function restingBottom(top) {
   if (!top) { return 0; }
   const transform = getComputedStyle(top).transform;
   const now = transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m42 : 0;
   const ty = parseFloat(top.style.getPropertyValue('--ty') || getComputedStyle(top).getPropertyValue('--ty')) || 0;
-  return top.getBoundingClientRect().bottom - now + ty;
+  const bottom = top.getBoundingClientRect().bottom;
+  return Math.max(bottom, bottom - now + ty);
 }
 
 // Urgent is a toggle button beside Attach (#10325): pressed, the reply steers into the running turn;
@@ -185,6 +186,7 @@ export class ReplyBox {
   #fitFrame = 0;
   // Refits when the jump pill, the question notice or the session's top change after the box was fitted.
   #floatWatch = null;
+  #slideWatch = null;
   #floatView = null;
   // Takes the person to the question the reply waits on, and focuses its first choice.
   #onGoToQuestion = null;
@@ -321,6 +323,8 @@ export class ReplyBox {
     if ((view ?? null) === this.#floatView) { return; }
     this.#floatWatch?.disconnect();
     this.#floatWatch = null;
+    this.#slideWatch?.abort();
+    this.#slideWatch = null;
     this.#floatView = view ?? null;
     if (!view) { return; }
     if (typeof globalThis.MutationObserver !== 'function') { return; }
@@ -328,6 +332,9 @@ export class ReplyBox {
       if (changes.some((c) => c.target.matches?.('.jump-latest, .question-waiting, .session-top'))) { this.#refit(); }
     });
     this.#floatWatch.observe(view, { attributes: true, attributeFilter: ['hidden', 'class', 'style'], subtree: true });
+    // Once the header has slid away, the room it leaves is given back to the draft.
+    this.#slideWatch = new AbortController();
+    view.addEventListener('transitionend', (e) => { if (e.target.matches?.('.session-top')) { this.#refit(); } }, { signal: this.#slideWatch.signal });
   }
 
   #refit() {
