@@ -854,6 +854,31 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // #10271 review (P1): a retried resume whose still-loading keeper cannot be ended leaves its row as it is and is not retried, so no
+    // second keeper loads the same session beside the live one.
+    [Fact]
+    public async Task A_retried_resume_whose_keeper_cannot_be_ended_is_left_as_it_is()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<(string, string)>();
+        Guid? nonce = null;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); nonce = Store()!.Launch(key)!.Nonce; return Keeper; },
+            alive: _ => true, terminate: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+        headless.ResumeFailed = (s, why) => failed.Add((s, why));
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(why!.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal), why);
+        Assert.Empty(failed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.NotNull(nonce);
+        Assert.Equal(nonce, Store()!.Launch(key)!.Nonce);
+    }
+
     // #10271 review: a new resume clears the previous attempt's abandoned mark, so its commit is not refused as given up.
     [Fact]
     public async Task A_new_resume_clears_the_earlier_abandoned_mark()
