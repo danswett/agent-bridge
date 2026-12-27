@@ -383,15 +383,20 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             var now = time.GetUtcNow();
             foreach (var sub in store.All)
             {
-                if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, key)) { continue; }
+                if (!MayNotify(sub)) { continue; }
+                // #10081: a watch digest carries only the notices this device's filters want, in its own words; none wanted, nothing sent.
+                var kept = notices is null ? null : Wanted(sub, notices);
+                var digest = kept is null ? null : WatchDigest.Compose(kept, WatchDigest.SessionLabel);
+                if (kept is null && !sub.Wants(NoticeKind.Question, key)) { continue; }
                 outbox.RemoveAll(o => o.Device == sub.Device && o.Session == key);
+                if (kept is not null && digest is null) { continue; }
                 outbox.Add(new Outgoing
                 {
                     Device = sub.Device,
                     Session = key,
                     Kind = NoticeKind.Question,
-                    Plain = WatchMessage(sub, key, title, body, now, notices),
-                    Watch = notices?.ToArray(),
+                    Plain = WatchMessage(sub, key, digest?.Title ?? title, digest?.Body ?? body, now, kept),
+                    Watch = kept,
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
                     Urgency = "high",
                     Topic = PushNotice.Topic(machine.Id, key),
@@ -419,12 +424,21 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         },
     }));
 
+    // #10081: which watch notices a device's filters want. A prompt is a question about its session; an idle, missing or finished
+    // session is that session's finished turn; a host notice (R5) is about the machine, so it keeps the whole-digest question check.
+    static WatchNotice[] Wanted(PushSubscriber sub, IEnumerable<WatchNotice> notices) => [.. notices.Where(n => n.Rule switch
+    {
+        WatchRule.Host => sub.Wants(NoticeKind.Question, WatchKey),
+        WatchRule.Prompt => sub.Wants(NoticeKind.Question, n.Session),
+        _ => sub.Wants(NoticeKind.Finished, n.Session),
+    })];
+
     bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
     {
         if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no session episode.
         // Each notice is kept only while what it says is still true: the same prompt, the same idle episode (R2), still gone (R3), still finished (R4).
         // R5 host notices (#6579) are about the machine, not discovery: each is kept while its host condition still holds.
-        var current = notices.Where(n => n.Rule == WatchRule.Host ? HostStillTrue?.Invoke(n) != false : source.Held is null && (n.Rule, source.Get(n.Session)) switch
+        var current = Wanted(sub, notices).Where(n => n.Rule == WatchRule.Host ? HostStillTrue?.Invoke(n) != false : source.Held is null && (n.Rule, source.Get(n.Session)) switch
         {
             (WatchRule.Missing, var s) => s is null && MissingExplained?.Invoke(n.Session) != true,
             (WatchRule.Idle, var s) => s is { Status: SessionStatus.Idle } && s.StatusSince == n.Since,

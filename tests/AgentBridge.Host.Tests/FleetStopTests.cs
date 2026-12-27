@@ -243,6 +243,27 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal((expected, off ? 1 : 0), (receipt.Reason ?? receipt.Outcome, sent));
     }
 
+    // #10240: ending by record (an empty grant, as MCP sends) needs read+reply+launch, with restrictions off or on, here, forwarded or sent.
+    [Theory]
+    [InlineData(AgentProtocol.ScopeRead, false)]
+    [InlineData(AgentProtocol.ScopeRead, true)]
+    [InlineData(AgentProtocol.ScopeReadReply, false)]
+    [InlineData(AgentProtocol.ScopeReadReply, true)]
+    public async Task A_lower_scope_caller_cannot_end_another_session_by_record(string scope, bool on)
+    {
+        if (on) { File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), File.ReadAllText(Path.Combine(Folder, HostSettings.FileName)).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",")); }
+        var low = credentials.Check(credentials.Mint(Guid.NewGuid().ToString(), "person-launch", 101, started, scope, depth: 0, []), new([new PeerProcess(101, started, "agent.exe")], true)).Accepted!;
+        FleetStopInput? forwarded = null;
+        var handler = Provenance((_, _) => false, remote: (_, input) => { forwarded = input; return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null)); });
+        var here = await handler.HandleAsync(low, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Device), ProtocolJson.Options));
+        var there = await handler.HandleAsync(low, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Peer), ProtocolJson.Options));
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var sent = 0;
+        var direct = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true)).SendEndAsync(low, input, null, default, () => !on);
+        Assert.Equal(("policy", "policy", "policy", 0, 0), (here.Reason, there.Reason, direct.Reason, injector.Calls, sent));
+        Assert.Null(forwarded);
+    }
+
     // Gpt reader on c7aa4de9: a lite kill while the relay opens or the answer is awaited cancels the end, which is then unconfirmed, never ended;
     // gpt self-review: so is one the link completes anyway after the kill.
     [Theory]

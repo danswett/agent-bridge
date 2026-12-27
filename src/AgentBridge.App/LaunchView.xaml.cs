@@ -9,7 +9,16 @@ public sealed partial class LaunchView : UserControl
 {
     LaunchViewModel? viewModel;
 
-    public LaunchView() => InitializeComponent();
+    readonly ShownBindings bindings;
+
+    public LaunchView()
+    {
+        InitializeComponent();
+        bindings = new(() => Bindings.Update(), () => Bindings.StopTracking());
+    }
+
+    // The Launch page chosen in a window on screen (MainWindow.SyncSessionsOnScreen).
+    internal bool Shown { set => bindings.Shown = value; }
 
     public LaunchViewModel ViewModel
     {
@@ -21,7 +30,7 @@ public sealed partial class LaunchView : UserControl
             viewModel.PropertyChanged += OnChanged;
             viewModel.FocusRequested += OnFocusRequested;
             WatchCards();
-            Bindings.Update();
+            bindings.Update();
         }
     }
 

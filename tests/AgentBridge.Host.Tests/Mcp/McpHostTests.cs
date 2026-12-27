@@ -167,8 +167,8 @@ public sealed class McpHostTests : IDisposable
     }
 
     [Theory]
-    [InlineData(AgentProtocol.ScopeRead, "agent:m/s", true, false)]
-    [InlineData(AgentProtocol.ScopeReadReply, "agent:m/s", true, false)]
+    [InlineData(AgentProtocol.ScopeRead, "agent:m/s", true, true)]
+    [InlineData(AgentProtocol.ScopeReadReply, "agent:m/s", true, true)]
     [InlineData(AgentProtocol.ScopeReadReplyLaunch, "agent:m/s", true, true)]
     [InlineData(AgentProtocol.ScopeNone, "agent:m/s", false, false)]
     [InlineData("read+future", "agent:m/s", false, false)]

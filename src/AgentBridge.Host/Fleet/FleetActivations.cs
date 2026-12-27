@@ -99,14 +99,11 @@ public sealed class FleetActivations
         lock (gate) { return entries.TryGetValue(sessionId, out var e) && e.ActivationId == activationId ? e.ErrorGeneration : null; }
     }
 
-    // #9062 B2d: the saved activation of this session for this process (pid, and a start within StartSlack as Get allows); never mints.
+    // #9062 B2d: the saved activation of this session for this process (pid, and start within SessionProcess.StartSlack, #8927); never mints.
     public string? Current(string sessionId, SessionProcess process)
     {
         if (process is not { Id: > 0, StartedAt: not null }) { return null; }
-        lock (gate)
-        {
-            return entries.TryGetValue(sessionId, out var e) && Parses(e.StartedAt, out var stored) && process.Is(e.Pid, stored.UtcTicks) ? e.ActivationId : null;
-        }
+        lock (gate) { return entries.TryGetValue(sessionId, out var e) && Parses(e.StartedAt, out var stored) && process.Is(e.Pid, stored.UtcTicks) ? e.ActivationId : null; }
     }
 
     // Drops the records of sessions the host no longer lists.
