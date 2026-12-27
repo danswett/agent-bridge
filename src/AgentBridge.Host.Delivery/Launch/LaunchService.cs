@@ -2189,7 +2189,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (Unsettled() is { } unsettled) { return Refused(unsettled); }
         if (!kept.AllowAll && !headless.AnswersPermissions) { return Refused(AskCannotAnswer); }
         var account = await CheckAgentAccount(key, "copilot", ct);
-        if (account.Account.Refusal is { } noAccount) { return Refused(noAccount); }
+        if (account.Account.Refusal is { } noAccount) { return AccountRefused(key, noAccount); }
         Func<string?>? proofFresh = null;
         if (proof is not null)
         {
@@ -2544,7 +2544,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // #9088: a Copilot account refusal carries its own code and is logged with its cause, never "policy" with none.
-    // The cause is the account check's fixed text, which never carries the token.
+    // The cause never echoes the token: it names a login or host only when the value has that shape.
     LaunchResult AccountRefused(Guid key, string why)
     {
         log($"launch {Short(key)}: refused reason={CopilotAccountCode} cause={why}");

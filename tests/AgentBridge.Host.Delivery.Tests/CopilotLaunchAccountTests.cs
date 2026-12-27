@@ -233,6 +233,25 @@ public sealed class CopilotLaunchAccountTests
         Assert.StartsWith("could not check the account", b.Refusal);
     }
 
+    // #9088: a token pasted into launch.copilotAccount, or a CLI login or host that is not one, is never echoed in a refusal.
+    [Fact]
+    public async Task A_token_pasted_as_the_pin_login_or_host_is_described_never_echoed()
+    {
+        const string Pasted = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+
+        var refusals = new[]
+        {
+            (await Account(Answers("danswett", "{}")).CheckAsync(Pasted, CancellationToken.None)).Refusal,
+            (await Account(Answers("octo-pat", "{}"), token: null, cli: "octo-pat").CheckAsync(Pasted, CopilotAuth.Cli, CancellationToken.None)).Refusal,
+            (await Account(Answers("octo-pat", "{}"), token: null, cli: Pasted).CheckAsync("octo-pat", CopilotAuth.Cli, CancellationToken.None)).Refusal,
+            (await Account(Answers("octo-pat", "{}"), token: null, cli: "octo-pat", host: Pasted).CheckAsync(null, CopilotAuth.Cli, CancellationToken.None)).Refusal,
+        };
+
+        Assert.All(refusals, r => Assert.DoesNotContain(Pasted, r));
+        Assert.All(refusals, r => Assert.Contains($"{Pasted.Length} characters", r));
+        Assert.Contains("(not a host URL", refusals[3]);
+    }
+
     [Fact]
     public async Task Neither_the_log_nor_a_refusal_ever_contains_the_token()
     {
