@@ -284,8 +284,8 @@ test.describe('on a phone', () => {
     await box(page, IDLE).getByRole('textbox', { name: 'Reply' }).fill('x');
     const sizes = await box(page, IDLE).evaluate((f) => [...f.querySelectorAll('button:not([hidden]), textarea')]
       .map((e) => ({ what: e.className || e.tagName, h: e.getBoundingClientRect().height })));
-    // The box, Send and Attach.
-    expect(sizes.length).toBe(3);
+    // The box, Attach, Urgent (#10325) and Send.
+    expect(sizes.length).toBe(4);
     for (const s of sizes) { expect(s.h, s.what).toBeGreaterThanOrEqual(44); }
   });
 });
@@ -703,7 +703,7 @@ test('a machine that does not take replies shows no reply box', async ({ page })
 // Normal or urgent (#6850): a reply waits for the running turn unless marked urgent, and the
 // choice is off again after every send. A machine that can't queue says so, never silently.
 test.describe('normal or urgent', () => {
-  const urgent = (page) => box(page, IDLE).getByRole('checkbox', { name: 'Urgent' });
+  const urgent = (page) => box(page, IDLE).getByRole('button', { name: 'Urgent' });
   const note = (page) => box(page, IDLE).locator('.reply-urgent-note');
   const queues = (page) => page.evaluate(() => window.agentBridgeDemo.host.capabilities.push('sessions.reply.queue'));
   async function send(page, text) {
@@ -716,12 +716,12 @@ test.describe('normal or urgent', () => {
   test('a reply queues by default; urgent steers, and the choice is off after each send', async ({ page }) => {
     await openDemo(page);
     await queues(page);
-    await expect(urgent(page)).not.toBeChecked();
+    await expect(urgent(page)).toHaveAttribute('aria-pressed', 'false');
     await send(page, 'normal');
     await expect(note(page)).toBeHidden();
-    await urgent(page).check();
+    await urgent(page).click();
     await send(page, 'urgent');
-    await expect(urgent(page)).not.toBeChecked();
+    await expect(urgent(page)).toHaveAttribute('aria-pressed', 'false');
     await expect(note(page)).toHaveText('Sent as urgent');
     await send(page, 'normal again');
     await expect(note(page)).toBeHidden();
@@ -755,7 +755,7 @@ test.describe('normal or urgent', () => {
   test('the note survives the reply box being rebuilt', async ({ page }) => {
     await openDemo(page);
     await queues(page);
-    await urgent(page).check();
+    await urgent(page).click();
     await send(page, 'urgent');
     await expect(note(page)).toHaveText('Sent as urgent');
     const taking = (on) => page.evaluate((v) => {
@@ -773,7 +773,7 @@ test.describe('normal or urgent', () => {
   test('the note is not rewritten when the box is drawn again unchanged', async ({ page }) => {
     await openDemo(page);
     await queues(page);
-    await urgent(page).check();
+    await urgent(page).click();
     await send(page, 'urgent');
     await expect(note(page)).toHaveText('Sent as urgent');
     const changes = await note(page).evaluate((el) => {
@@ -793,7 +793,7 @@ test.describe('normal or urgent', () => {
       await openDemo(page);
       await queues(page);
       await script(page, { outcome: 'delivered', stage: 'queued' });
-      if (marked) { await urgent(page).check(); }
+      if (marked) { await urgent(page).click(); }
       await send(page, 'later');
       await expect(note(page)).toHaveText('Queued for after the current turn');
     });

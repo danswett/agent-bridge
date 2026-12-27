@@ -49,6 +49,12 @@ export function fitStands(before, after) {
   return before !== null && after.startsWith(before);
 }
 
+// Urgent is a toggle button beside Attach (#10325): pressed, the reply steers into the running turn;
+// off, it waits for it (#6850). aria-pressed is its only state.
+export const replyMode = (urgent) => (urgent.getAttribute('aria-pressed') === 'true' ? 'steer' : 'queue');
+export const setUrgent = (urgent, on) => urgent.setAttribute('aria-pressed', on ? 'true' : 'false');
+export const toggleUrgent = (urgent) => setUrgent(urgent, replyMode(urgent) !== 'steer');
+
 // The outcome lines that outlive their cause end when it does (ui.md §7), by what ends them: the
 // pause after busy, the next edit of the box, the next turn of the session. A reply that may have
 // gone in (unconfirmed) is only past once the conversation shows whether it did. Failed, with Try
@@ -197,7 +203,6 @@ export class ReplyBox {
     }
     this.#onReturn();
     doc.defaultView.addEventListener('reply-return-change', this.#onReturn, { signal });
-    this.#place();
     this.#phone?.addEventListener('change', this.#onPhone);
     // The box's width decides where its words wrap, and it has none until it is drawn.
     if (typeof globalThis.ResizeObserver === 'function') {
@@ -240,19 +245,7 @@ export class ReplyBox {
     for (const f of this.#files) { if (f.url) { URL.revokeObjectURL(f.url); } }
   }
 
-  #onPhone = () => { this.#place(); this.#sync(); };
-
-  // A phone draws Attach before the text, so it comes before it in Tab and reading order too
-  // (ui.md §9); from 760 it is with Send again, after the text.
-  #place() {
-    const e = this.els;
-    const phone = !!this.#phone?.matches || installedPhone(e.form.ownerDocument.documentElement);
-    if ((e.attach.parentElement === e.box) === phone) { return; }
-    // Urgent goes with it: drawn over Attach on a phone, so before it in Tab order, and never between the text and Send (#6850).
-    const had = [e.urgent, e.attach].find((el) => el.ownerDocument?.activeElement === el);
-    if (phone) { e.box.prepend(e.urgentLabel, e.attach); } else { e.tools.prepend(e.urgentLabel, e.attach); }
-    had?.focus({ preventScroll: true });
-  }
+  #onPhone = () => { this.#sync(); };
 
   // A phone's box as tall as its words, from one line to six, then it scrolls inside. From 760 the
   // box is as the stylesheet draws it.
@@ -365,14 +358,14 @@ export class ReplyBox {
       e.picker.value = '';
       this.#add(files);
     });
-    // Attach, then Send (ui.md §6.5), with the active shortcut separate from Send's name.
+    // Attach, Urgent, then Send (ui.md §6.5, #10325), with the active shortcut separate from Send's name.
     e.attach = h('button', { type: 'button', class: 'icon-button attach', 'aria-label': 'Attach a file or image', title: 'Attach a file or image', hidden: !this.#attach, onclick: () => e.picker.click() }, icon('paperclip'), h('span', { class: 'attach-label' }, 'Attach'));
     e.send = h('button', { type: 'submit', class: 'button send', 'aria-label': 'Send', title: replyReturnHint() }, designIcon('send', { cls: 'ab-icon-20' }));
     e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again');
     e.cancel = h('button', { type: 'button', class: 'button secondary cancel', hidden: true, onclick: () => this.#cancel() }, 'Cancel');
     // The receipt's words, and apart from them the line a screen reader hears it on (receipt.js).
     // Normal waits for the running turn; Urgent steers into it. Off again after each send (#6850).
-    e.urgent = h('input', { type: 'checkbox', name: 'urgent' });
+    e.urgent = h('button', { type: 'button', class: 'chip reply-urgent', 'aria-pressed': 'false', onclick: () => toggleUrgent(e.urgent) }, icon('urgent'), h('span', {}, 'Urgent'));
     e.urgentNote = h('p', { class: 'note reply-urgent-note', role: 'status', hidden: true });
     e.status = h('p', { class: 'answer-status reply-status' });
     e.live = receiptLive();
@@ -382,7 +375,8 @@ export class ReplyBox {
       e.box = h('div', { class: 'reply-box' },
         h('div', { class: 'text-wrap' }, e.input, e.bytes),
         e.files,
-        e.tools = h('div', { class: 'reply-tools' }, e.urgentLabel = h('label', { class: 'check reply-urgent' }, e.urgent, icon('urgent'), ' Urgent'), e.attach, e.send)),
+        // Under the text on every width, so it has the box's full width: Attach, Urgent, then Send (#10325).
+        e.tools = h('div', { class: 'reply-tools' }, e.attach, e.urgent, e.send)),
       e.hint, e.updating = h('p', { class: 'note reply-updating', hidden: true }), e.error,
       h('div', { class: 'answer-actions' }, e.resend, e.cancel),
       e.picker,
@@ -625,7 +619,7 @@ export class ReplyBox {
       if (hidden) { files.push(hidden); }
     }
     // Checked as it will be sent, mode and all, with a stand-in request the length of a real one.
-    const mode = this.els.urgent.checked ? 'steer' : 'queue';
+    const mode = replyMode(this.els.urgent);
     const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text: body, attachments: files, mode }));
     if (problem) {
       this.#error(`${capitalise(problem)}.`);
@@ -646,7 +640,7 @@ export class ReplyBox {
     finally { this.#claiming = false; this.#sync(); }
     // Refused unsent: its machine takes nothing now.
     if (!entry) { for (const f of files) { f.offered = false; } return; }
-    this.els.urgent.checked = false;
+    setUrgent(this.els.urgent, false);
     this.els.urgentNote.hidden = true;
     this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments };
     this.#show(this.entry);
