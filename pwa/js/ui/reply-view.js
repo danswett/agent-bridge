@@ -55,6 +55,16 @@ export function fitStands(before, after) {
   return before !== null && after.startsWith(before);
 }
 
+// Where the session's header will rest, not where its motion has it now: it slides by --ty, so a fit
+// made while it comes back still leaves the jump pill clear of it.
+function restingBottom(top) {
+  if (!top) { return 0; }
+  const transform = getComputedStyle(top).transform;
+  const now = transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m42 : 0;
+  const ty = parseFloat(top.style.getPropertyValue('--ty') || getComputedStyle(top).getPropertyValue('--ty')) || 0;
+  return top.getBoundingClientRect().bottom - now + ty;
+}
+
 // Urgent is a toggle button beside Attach (#10325): pressed, the reply steers into the running turn;
 // off, it waits for it (#6850). aria-pressed is its only state.
 export const replyMode = (urgent) => (urgent.getAttribute('aria-pressed') === 'true' ? 'steer' : 'queue');
@@ -252,7 +262,7 @@ export class ReplyBox {
     clearTimeout(this.#busyTimer);
     this.#phone?.removeEventListener('change', this.#onPhone);
     this.#resize?.disconnect();
-    this.#floatWatch?.disconnect();
+    this.#watchFloating(null);
     if (this.#fitFrame) { cancelAnimationFrame(this.#fitFrame); }
     for (const f of this.#files) { if (f.url) { URL.revokeObjectURL(f.url); } }
   }
@@ -266,6 +276,7 @@ export class ReplyBox {
     const iphone = installedPhone(t.ownerDocument.documentElement);
     this.#fitted = null;
     if (!this.#phone?.matches && !iphone) {
+      this.#watchFloating(null);
       t.style.removeProperty('height');
       t.style.removeProperty('min-height');
       t.style.removeProperty('overflow-y');
@@ -282,9 +293,9 @@ export class ReplyBox {
     const slot = t.closest('.reply-slot'), conversation = t.closest('.conversation');
     // An installed phone held sideways is short: the box stops where the jump pill above it would meet the session's top.
     const view = t.closest('.session-view');
-    this.#watchFloating(view);
+    this.#watchFloating(iphone ? view : null);
     const floating = [...(view?.querySelectorAll('.jump-latest, .question-waiting') ?? [])].some((el) => !el.hidden && el.getClientRects().length);
-    const cover = view?.querySelector('.session-top')?.getBoundingClientRect().bottom ?? 0;
+    const cover = restingBottom(view?.querySelector('.session-top'));
     const pad = slot ? slot.offsetHeight - t.offsetHeight : 0;
     const room = iphone && slot && conversation
       ? Math.max(44, Math.min(GROW_MAX, conversation.clientHeight - pad))
@@ -304,16 +315,24 @@ export class ReplyBox {
   }
 
   // A draft fitted before the jump pill or the question notice appeared is fitted again when they do.
+  // Only an installed iPhone limits the box by them, so nothing else watches. The header is watched
+  // too: its position (--ty) is written as it hides and comes back.
   #watchFloating(view) {
-    if (!view || view === this.#floatView || typeof globalThis.MutationObserver !== 'function') { return; }
+    if ((view ?? null) === this.#floatView) { return; }
     this.#floatWatch?.disconnect();
-    this.#floatView = view;
+    this.#floatWatch = null;
+    this.#floatView = view ?? null;
+    if (!view) { return; }
+    if (typeof globalThis.MutationObserver !== 'function') { return; }
     this.#floatWatch = new MutationObserver((changes) => {
-      if (!changes.some((c) => c.target.matches?.('.jump-latest, .question-waiting, .session-top'))) { return; }
-      cancelAnimationFrame(this.#fitFrame);
-      this.#fitFrame = requestAnimationFrame(() => this.fit());
+      if (changes.some((c) => c.target.matches?.('.jump-latest, .question-waiting, .session-top'))) { this.#refit(); }
     });
     this.#floatWatch.observe(view, { attributes: true, attributeFilter: ['hidden', 'class', 'style'], subtree: true });
+  }
+
+  #refit() {
+    cancelAnimationFrame(this.#fitFrame);
+    this.#fitFrame = requestAnimationFrame(() => this.fit());
   }
 
   get text() { return this.els.input.value; }

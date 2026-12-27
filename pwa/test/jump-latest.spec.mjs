@@ -170,6 +170,44 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
         return [Math.abs(el.closest('.conversation').querySelector('.reply-slot').getBoundingClientRect().top - r.bottom - 8) < 2, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
       })).toEqual([true, true]);
     });
+    if (name === 'on a phone') test('the header moving does not refit the reply box outside an installed phone', async ({ page }) => {
+      const v = await session(page), input = v.locator('form.reply').getByRole('textbox', { name: 'Reply' });
+      await input.fill(Array(4).fill('draft').join(String.fromCharCode(10)));
+      await settle(v);
+      const writes = await v.evaluate((view) => new Promise((resolve) => {
+        const t = view.querySelector('form.reply textarea'), top = view.querySelector('.session-top');
+        let n = 0;
+        const watch = new MutationObserver((c) => { n += c.length; });
+        watch.observe(t, { attributes: true, attributeFilter: ['style'] });
+        top.style.setProperty('--ty', '-12px');
+        requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => { watch.disconnect(); resolve(n); })));
+      }));
+      expect(writes, 'a header style change leaves the phone box as it was').toBe(0);
+    });
+    if (name === 'installed, 852 x 393') test('a long draft leaves the pill clear of a header that a focused control brings back', async ({ page }) => {
+      const v = await session(page), input = v.locator('form.reply').getByRole('textbox', { name: 'Reply' });
+      await input.fill(Array(16).fill('draft').join(String.fromCharCode(10)));
+      await settle(v);
+      await pane(v).evaluate((el) => { el.tabIndex = -1; el.focus({ preventScroll: true }); });
+      for (const dy of [-1.5, -1.5, 0.3]) {
+        await pane(v).evaluate((el, part) => { const d = Math.round(el.clientHeight * part); el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: d })); el.scrollTop += d; }, dy);
+        await settle(v);
+      }
+      await page.waitForTimeout(600);
+      await expect(pill(v)).toBeVisible();
+      const hidden = () => v.locator('.session-top').evaluate((el) => Math.abs(parseFloat(el.style.getPropertyValue('--ty') || '0')));
+      expect(await hidden(), 'the header is folded away before the focus').toBeGreaterThan(0);
+      // The header coming back with motion, as the collapse draws it on a narrow phone: the fit must follow it to its end.
+      await v.locator('.session-top').evaluate((el) => { el.style.transition = 'transform 400ms linear'; });
+      await v.locator('.session-top button:visible').first().focus();
+      await expect.poll(hidden).toBe(0);
+      await v.locator('.session-top').evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      await settle(v);
+      expect(await pill(v).evaluate((el) => {
+        const r = el.getBoundingClientRect(), head = el.closest('.session-view').querySelector('.session-top').getBoundingClientRect();
+        return [r.top >= head.bottom - 0.5, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
+      })).toEqual([true, true]);
+    });
     for (const reducedMotion of ['no-preference', 'reduce']) test(`a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls to the end and guards an existing question (${reducedMotion})`, async ({ page }) => {
       await page.emulateMedia({ reducedMotion });
       const v = await session(page);
