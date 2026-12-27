@@ -413,4 +413,6 @@ public sealed record AgentToken(string Name, string Agent, string? ExpectedLogin
 
     public static bool IsName(string? name) => name is { Length: >= 1 and <= 64 } && char.IsAsciiLetterOrDigit(name[0])
         && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+
+    public static string LogName(string? name) => name ?? "(no name)";
 }
