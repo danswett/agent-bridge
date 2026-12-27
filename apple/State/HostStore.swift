@@ -34,8 +34,7 @@ struct MutationAttempt {
     var result: JSONValue?
     var error: String?
     var retryDeadline: ContinuousClock.Instant {
-        let limit: Duration = operation.op == "launch.trust.answer" ? .seconds(4 * 60) : operation.data["transfer"] == nil ? .seconds(9 * 60) : .seconds(20 * 60)
-        return firstSentAt.advanced(by: limit)
+        firstSentAt.advanced(by: BridgeMutationRetry.limit(op: operation.op, data: operation.data))
     }
 
     var canRetry: Bool {
@@ -236,7 +235,7 @@ final class HostStore: Identifiable {
               attempt.hostInstance == instance, isLive, readOnlyReason == nil else { return }
         attempts[slot]?.isSending = true
         attempts[slot]?.error = nil
-        await deliver(slot)
+        await deliver(slot, isRetry: true)
     }
 
     func clearAttempt(_ slot: String, matching receipt: MutationAttempt) -> Bool {
@@ -257,12 +256,17 @@ final class HostStore: Identifiable {
         attempts["launch"]?.error = nil
     }
 
-    private func deliver(_ slot: String) async {
+    private func deliver(_ slot: String, isRetry: Bool = false) async {
         guard let attempt = attempts[slot] else { return }
         do {
             let timeout: Duration = attempt.operation.data["transfer"] != nil ? BridgeTransfer.timeout : .seconds(120)
             let result = try await call(attempt.operation.op, data: attempt.operation.data,
                                         timeout: timeout, onlyTo: attempt.hostInstance)
+            guard BridgeMutationRetry.settles(op: attempt.operation.op, data: attempt.operation.data, result: result, isRetry: isRetry) else {
+                attempts[slot]?.error = "The clear's signature lapsed before delivery was confirmed. Check the session before trying again."
+                attempts[slot]?.isSending = false
+                return
+            }
             attempts[slot]?.result = result
             settleReply(attempt, result: result)
             onMutationResult?(attempt.operation, result)
