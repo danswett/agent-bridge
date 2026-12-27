@@ -1105,6 +1105,25 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.DoesNotContain(logged.ToArray(), l => l.Contains("after an app update"));
     }
 
+    // #9858 review (Q33): a reopen interrupted before its keeper registered is recovered at the next start, and the new
+    // process is told as resumed, so the delivery grant (LiteReplyGate) is restored for it.
+    [Fact]
+    public async Task A_reopen_recovered_after_an_interruption_restores_its_delivery_grant()
+    {
+        var key = Guid.NewGuid();
+        var resuming = new Resuming(f, key, true);
+        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        launcher.Provenance.Preparing(key, "", "fleet", headless: true);
+        var resumed = new List<string>();
+        launcher.SessionResumed += (s, _) => { lock (resumed) { resumed.Add(s); } };
+
+        launcher.ResumeSuspended(CancellationToken.None);
+
+        Assert.True(SpinWait.SpinUntil(() => { lock (resumed) { return resumed.Count > 0; } }, TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
+        await Task.Delay(50);
+        lock (resumed) { Assert.Equal(Session, Assert.Single(resumed)); }
+    }
+
     // #9502: the same resume through the host's own composition (LiteComposition.Create's SessionResumed subscription), not a test
     // handler. The old process ends with the update and the keeper's runtime takes its place: delivery to it is allowed by the
     // launch grant itself, with restrictions on and off, and the signed launch record keeps the suspended record's permission mode.

@@ -2090,7 +2090,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is { } headless) { _ = Task.Run(() => ResumeSuspendedAsync(headless, ct)); }
     }
 
-    // After an app update (inbox-contract §7.6): each headless launch the update suspended is resumed, one at a time, its account and agent
+    // After an app update (inbox-contract §7): each headless launch the update suspended is resumed, one at a time, its account and agent
     // credential made again. One that cannot be resumed is given up, and the account's devices told.
     async Task ResumeSuspendedAsync(IHeadlessLauncher headless, CancellationToken ct)
     {
@@ -2199,7 +2199,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         var unfinished = provenance.Unfinished(s.Key);
         var failed = await ResumeAttemptAsync(headless, s, why, ct, held, checkedAccount, stillFresh, keepHeld);
-        if (failed is not null && unfinished) { AbandonGivenUp(headless, s.Key); }
+        // A held result keeps its record: the row stays suspended (#9858 Q29).
+        if (failed is not null && unfinished && !failed.StartsWith(HeldPrefix, StringComparison.Ordinal)) { AbandonGivenUp(headless, s.Key); }
         return failed;
     }
 
@@ -2280,8 +2281,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         if (stale is not null && failed == stale) { log($"launch {Short(s.Key)}: not resumed, {stale}; it stays suspended"); return HeldPrefix + stale; }
         if (failed == IHeadlessLauncher.AlreadyStarting) { log($"launch {Short(s.Key)}: not resumed, {failed}; it stays suspended"); return HeldPrefix + failed; }
-        // An unfinished adoption is followed as a launch (FollowHeadless above), not as a resume.
-        if (failed is null && !adopting) { _ = FollowResumedAsync(headless, s, ct); }
+        // FollowHeadless (Committed) binds an unfinished record; FollowResumedAsync's SessionResumed
+        // restores the new process's delivery grant (LiteReplyGate), so both run (#9858 Q33).
+        if (failed is null) { _ = FollowResumedAsync(headless, s, ct); }
         return failed;
     }
 
@@ -2315,7 +2317,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(s.Key)}: following its resumed session stopped: {e.GetType().Name}"); }
     }
 
-    // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
+    // Convert to headless (inbox-contract §7): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
     // loads it, in the folder and with the model it ran with, and its permissions (Allow all, what this host launched it with; a session
     // started by hand asks, and one that asks is refused where the keepers cannot answer its prompts: #8539, N7c2), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
