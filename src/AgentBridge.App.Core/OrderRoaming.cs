@@ -262,10 +262,20 @@ public sealed class OrderRoaming
         Timers(); Changed?.Invoke();
     }
 
+    // The last periodic pull's cycle, so a test can await it settling.
+    internal Task Ticked { get; private set; } = Task.CompletedTask;
+
     public void Tick()
     {
         // One poll at a time: a pull queued behind the last would loop it and hide that cycle's failure.
-        if (sync is { } s) { if (polling is null or { IsCompleted: true }) { polling = Settle(s.Pull(), run); } _ = Serve(run); }
+        // A pending edit's push pulls first, so the periodic pull waits for it: pulling now would
+        // publish the edit before its debounce.
+        if (sync is { } s)
+        {
+            if (pushTimer is null && (polling is null || polling.IsCompleted)) { polling = Settle(s.Pull(), run); }
+            Ticked = pushTimer is null ? polling ?? Task.CompletedTask : Task.CompletedTask;
+            _ = Serve(run);
+        }
         else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
     }
 
@@ -505,7 +515,13 @@ public sealed class OrderRoaming
         floors = null;
         var proven = backed == last;
         backed = null;
-        if (last is { } account && proven) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
+        if (last is { } account && proven)
+        {
+            var key = AccountKeyring.StoreKey(account);
+            // A staged candidate's create may still land on the relay; the next start keeps or retries it.
+            if (await kept.GetAsync(key) is { Length: 49 } v && v[48] == 1) { return; }
+            await kept.DeleteAsync(key);
+        }
     }
 
     void Timers()
