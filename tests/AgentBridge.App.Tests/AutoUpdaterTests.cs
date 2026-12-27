@@ -1654,15 +1654,16 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(Assert.Single(host.Sent(HostOps.Stop)).TryGetProperty("overTurns", out var o) && o.GetBoolean());
     }
 
-    // #9043, by trigger: a person's press is never refused for a turn (owner, Dec 18), so past the wait it installs over a keeper that stays,
-    // while an unattended one (above) refuses. A wait that ran out in a press that then failed is made again by the next (review of #8396).
+    // #10128 (QL P1): a keeper still running past the wait is one the app cannot prove was suspended (its host crashed, never got the
+    // Stop, or runs another profile), so a person's press refuses too rather than install over a live runtime with no resume record;
+    // and the next press waits for it again.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_persons_update_goes_ahead_over_a_keeper_that_stays_and_waits_again_in_its_next_attempt()
+    public async Task A_persons_update_refuses_over_a_keeper_that_stays_and_waits_again_in_its_next_attempt()
     {
         await StartAsync();
-        var (arrives, looks) = (true, 0);
-        var updating = Manager(packageNow: () => Volatile.Read(ref arrives) && looks > 0 ? [7070] : [], keepers: () =>
+        var looks = 0;
+        var updating = Manager(packageNow: () => [], keepers: () =>
         {
             Interlocked.Increment(ref looks);
             held.Advance(TimeSpan.FromSeconds(31));
@@ -1670,16 +1671,19 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         });
         processes.OnStart = () => host.Start();
         var press = HostStopRequest.PersonTurnWait;
-        await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => { }, turnWait: press, overTurns: true));
-        (arrives, looks) = (false, 0);
         var applied = false;
 
-        await updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: press, overTurns: true).WaitAsync(FakeHost.Patience);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            looks = 0;
+            var busy = await Assert.ThrowsAsync<HostBusyException>(() =>
+                updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: press, overTurns: true)).WaitAsync(FakeHost.Patience);
+            Assert.Contains("keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
+            Assert.True(looks >= 1);
+        }
 
-        Assert.True(applied);
-        Assert.Equal(1, looks);
+        Assert.False(applied);
     }
-
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_update_stops_nothing_when_a_host_of_the_package_cannot_be_reached()

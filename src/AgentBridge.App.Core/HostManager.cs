@@ -942,14 +942,12 @@ public sealed partial class HostManager
     }
 
     // Every host stopped for the update has suspended its headless keepers and asked them to end (inbox-contract §7.6); the install goes
-    // ahead only once they have exited. By trigger (#9043): unattended, one still running past the wait refuses the install, so Update.exe
-    // never ends one mid-turn (the hosts come back, and the sessions resume). A person's press (owner, Dec 18: never refused for a turn)
-    // goes ahead past the wait and the install ends it; the host after the update resumes its session. True when one was waited for (the
-    // files and hosts are then looked at again); once a press's wait has run out it is not made again in that attempt (cleared when it ends).
-    bool keeperWaitOver;
-    async Task<bool> KeepersEndedAsync(bool person, CancellationToken ct)
+    // ahead only once they have exited. One still running past the wait refuses the install whatever the trigger (#10128): the app
+    // cannot tell a suspended keeper from one whose host crashed or never got the Stop, and Update.exe ending that one loses a live
+    // turn with no resume record. A person's press (#9043) only waits for turns longer; it does not install over a keeper. True when one
+    // was waited for (the files and hosts are then looked at again).
+    async Task<bool> KeepersEndedAsync(CancellationToken ct)
     {
-        if (keeperWaitOver) { keeperWaitOver = false; return false; }
         var until = Time.GetUtcNow() + KeeperWait;
         var waited = false;
         while (PackageKeepers() is { Count: > 0 } running)
@@ -957,10 +955,7 @@ public sealed partial class HostManager
             waited = true;
             if (Time.GetUtcNow() >= until)
             {
-                if (!person) { throw new HostBusyException($"a headless session's keeper (pid {running.First()}) did not end for the update within {FormatWait(KeeperWait)}, so nothing was installed; try again"); }
-                Log($"a headless session's keeper (pid {running.First()}) did not end for the update within {FormatWait(KeeperWait)}; a person asked, so the install goes ahead and ends it, and the host after the update resumes its session");
-                keeperWaitOver = true;
-                break;
+                throw new HostBusyException($"a headless session's keeper (pid {running.First()}) did not end for the update within {FormatWait(KeeperWait)}, so nothing was installed; try again");
             }
             await Task.Delay(TimeSpan.FromMilliseconds(250), Time, ct);
         }
@@ -1058,7 +1053,7 @@ public sealed partial class HostManager
                         updateStop = participants = Task.Run(() => StopParticipantsAsync(recovery, abandonUsageProbes, quit.Token));
                     }
                     // Keepers left by the stopped hosts are waited for here, so the files and hosts are looked at again after.
-                    if (!await participants && !await KeepersEndedAsync(recovery.OverTurns, quit.Token)) { break; }
+                    if (!await participants && !await KeepersEndedAsync(quit.Token)) { break; }
                     continue;
                 }
                 if (!await ReconcileInstallHostAsync(recovery, reconcileUntil, quit.Token, abandonUsageProbes))
@@ -1099,7 +1094,7 @@ public sealed partial class HostManager
             }
             throw;
         }
-        finally { lock (updating) { installing = false; keeperWaitOver = false; } }
+        finally { lock (updating) { installing = false; } }
     }
 
     async Task ObserveUpdateRestartAsync(Task restart)
