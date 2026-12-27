@@ -173,6 +173,9 @@ export class ReplyBox {
   #resize = null;
   #width = 0;
   #fitFrame = 0;
+  // Refits when the jump pill, the question notice or the session's top change after the box was fitted.
+  #floatWatch = null;
+  #floatView = null;
   // Takes the person to the question the reply waits on, and focuses its first choice.
   #onGoToQuestion = null;
   // Told whenever the box's words or state are drawn again (a phone's compact copy of them).
@@ -210,6 +213,8 @@ export class ReplyBox {
     this.#onReturn();
     doc.defaultView.addEventListener('reply-return-change', this.#onReturn, { signal });
     this.#phone?.addEventListener('change', this.#onPhone);
+    // Turning a phone changes only its height, which the width watch below does not see.
+    globalThis.matchMedia?.(SHORT)?.addEventListener?.('change', () => this.fit(), { signal });
     // The box's width decides where its words wrap, and it has none until it is drawn.
     if (typeof globalThis.ResizeObserver === 'function') {
       this.#resize = new ResizeObserver(() => {
@@ -247,6 +252,7 @@ export class ReplyBox {
     clearTimeout(this.#busyTimer);
     this.#phone?.removeEventListener('change', this.#onPhone);
     this.#resize?.disconnect();
+    this.#floatWatch?.disconnect();
     if (this.#fitFrame) { cancelAnimationFrame(this.#fitFrame); }
     for (const f of this.#files) { if (f.url) { URL.revokeObjectURL(f.url); } }
   }
@@ -276,6 +282,7 @@ export class ReplyBox {
     const slot = t.closest('.reply-slot'), conversation = t.closest('.conversation');
     // An installed phone held sideways is short: the box stops where the jump pill above it would meet the session's top.
     const view = t.closest('.session-view');
+    this.#watchFloating(view);
     const floating = [...(view?.querySelectorAll('.jump-latest, .question-waiting') ?? [])].some((el) => !el.hidden && el.getClientRects().length);
     const cover = view?.querySelector('.session-top')?.getBoundingClientRect().bottom ?? 0;
     const pad = slot ? slot.offsetHeight - t.offsetHeight : 0;
@@ -284,8 +291,9 @@ export class ReplyBox {
       : GROW_MAX;
     const rest = globalThis.matchMedia?.(SHORT).matches ? 44 : REST;
     // The short-screen stop only limits growth: the box never goes below its rest for it.
-    const max = iphone && slot && floating
-      ? Math.max(Math.min(rest, room), Math.min(room, slot.getBoundingClientRect().bottom - Math.max(0, cover) - PILL_ROOM - pad))
+    // The conversation's bottom, not the slot's: the compact footer moves the slot by --fy.
+    const max = iphone && slot && conversation && floating
+      ? Math.max(Math.min(rest, room), Math.min(room, conversation.getBoundingClientRect().bottom - Math.max(0, cover) - PILL_ROOM - pad))
       : room;
     // Less room than three lines (an installed phone with its keyboard up on a short screen) lowers the least height to it.
     const floor = Math.min(rest, max);
@@ -293,6 +301,19 @@ export class ReplyBox {
     t.style.height = `${Math.max(floor, Math.min(full, max))}px`;
     t.style.overflowY = full > max ? 'auto' : 'hidden';
     t.scrollTop = top;
+  }
+
+  // A draft fitted before the jump pill or the question notice appeared is fitted again when they do.
+  #watchFloating(view) {
+    if (!view || view === this.#floatView || typeof globalThis.MutationObserver !== 'function') { return; }
+    this.#floatWatch?.disconnect();
+    this.#floatView = view;
+    this.#floatWatch = new MutationObserver((changes) => {
+      if (!changes.some((c) => c.target.matches?.('.jump-latest, .question-waiting, .session-top'))) { return; }
+      cancelAnimationFrame(this.#fitFrame);
+      this.#fitFrame = requestAnimationFrame(() => this.fit());
+    });
+    this.#floatWatch.observe(view, { attributes: true, attributeFilter: ['hidden', 'class', 'style'], subtree: true });
   }
 
   get text() { return this.els.input.value; }

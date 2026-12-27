@@ -127,7 +127,7 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       expect(await above()).toEqual([true, true]);
       if (name === 'on a phone') { await tracksFoot(pill(v)); }
       if (name !== 'from 760 px up') { await expect(v).toHaveAttribute('data-foot', 'compact'); }
-      await v.locator('form.reply').getByRole('textbox', { name: 'Reply' }).fill(Array(6).fill('draft').join(String.fromCharCode(10)));
+      await v.locator('form.reply').getByRole('textbox', { name: 'Reply' }).fill(Array(16).fill('draft').join(String.fromCharCode(10)));
       await expect.poll(above).toEqual([true, true]);
       await v.locator('form.reply').getByRole('textbox', { name: 'Reply' }).fill('');
       await settle(v);
@@ -153,6 +153,22 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
         expect(await client(v), 'swapping indicators takes no space beyond the viewport resize').toBe(questionScreen - (resizing ? Math.round(questionScreen * 0.2) : 0));
         expect((await top(v)) - before).toBe(dy);
       }
+    });
+    test('a draft grown at latest leaves the pill uncovered when it later appears', async ({ page }) => {
+      const v = await session(page), input = v.locator('form.reply').getByRole('textbox', { name: 'Reply' });
+      await input.fill(Array(16).fill('draft').join(String.fromCharCode(10)));
+      await settle(v);
+      await expect(pill(v)).toBeHidden();
+      await pane(v).evaluate((el) => { el.tabIndex = -1; el.focus({ preventScroll: true }); });
+      for (const part of [0.5, 1.5]) {
+        await pane(v).evaluate((el, part) => { const dy = -Math.round(el.clientHeight * part); el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: dy })); el.scrollTop += dy; }, part);
+        await settle(v);
+      }
+      await expect(pill(v)).toBeVisible();
+      await expect.poll(() => pill(v).evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return [Math.abs(el.closest('.conversation').querySelector('.reply-slot').getBoundingClientRect().top - r.bottom - 8) < 2, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
+      })).toEqual([true, true]);
     });
     for (const reducedMotion of ['no-preference', 'reduce']) test(`a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls to the end and guards an existing question (${reducedMotion})`, async ({ page }) => {
       await page.emulateMedia({ reducedMotion });
