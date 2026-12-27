@@ -19,7 +19,7 @@ decision is an authenticated device's signed answer.
 - is **one-shot**: the answer is used up, so it cannot settle the next identical prompt; the same prompt registered again while the first is live is refused (null) and
   the first keeps waiting: a wait ends only by an answer, `Withdraw` or the deadline;
 - gives **no verdict after the deadline** (100 s, below the hook's timeout) and a late answer is `Unknown`;
-- refuses a command longer than the 300-character preview as `Truncated` (the person would see a prefix of what they approve);
+- refuses a shown message (`tool: command`, after escaping) longer than the 300-character preview as `Truncated` (the person would see a prefix of what they approve);
 - is **bound to the command shown** (#958): the answer carries the digest (lower-case SHA-256 hex) of the exact text the person was shown, and an answer
   for any other command is refused as `Shown` and does not settle the prompt; a second `Register` for a session and request that is still waiting is
   **refused** (it returns nothing), never a replacement, so the prompt on screen cannot be swapped under the person. The text passed to `Register` and
@@ -77,6 +77,8 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   Built, second half (#9069): set up registers `PermissionRequest` (`claude permission`, timeout 120 s) only with the setting on, on Windows,
   and not read-only, and a set up with it off removes it (set up again after changing it). The decision-file contract and its tests are deleted.
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
+  Built (#9070): no client change was needed, since the PWA draws Approve/Deny for any held approval, and the Windows app and Home Assistant for any approval drawn as written (otherwise it shows there as answered at the machine), and push follows the session's question. Documented in
+  `host-answers.md`, `host-config.md` and `parity.md`.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".
 
