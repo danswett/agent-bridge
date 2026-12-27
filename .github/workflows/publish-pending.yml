@@ -13,6 +13,9 @@ name: Publish pending release
 # head's R0 and R1 passed. Full finishing on main wakes it too, so a head is dispatched when its R1 turns green. When no commit has
 # both (main's pushed FULL runs stand down for a newer head), it creates train/<sha> for the newest FAST-green commit and dispatches
 # FULL there; that run finishing wakes it, and it deletes the ref once FULL failed, the train ran, or the commit is too old (#9170).
+# A train waiting for its window with main quiet sleeps toward it, then dispatches this workflow again unless a check is queued
+# already (#10362): Dec 27 the schedule gapped over 4 hours and the train left 70 minutes late. A sleeping check holds the
+# concurrency group, so a wake by CI or Full may queue for up to 16 minutes.
 on:
   schedule:
     - cron: '*/5 * * * *'
@@ -54,10 +57,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          # Woken by CI: wait for the window. On the schedule or by hand: one check.
-          WAIT_MINUTES: ${{ github.event_name == 'workflow_run' && '16' || '0' }}
+          # Every wake waits up to 16 minutes for the window, the train's chained dispatch too (#10362, or it would re-dispatch
+          # at once), and logs what woke it.
+          WAIT_MINUTES: '16'
+          WAKE: ${{ github.event_name }}
           RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN == 'true' && 'true' || 'false' }}
           # The train's plan, Windows product shards, product-complete and light jobs: the release pool, or hosted runners
           # with AB_CI_TRAIN_POOL=hosted (read on each run; anything else is the release pool).
           TRAIN_POOL: ${{ vars.AB_CI_TRAIN_POOL == 'hosted' && 'hosted' || 'release' }}
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY" --wait-minutes "$WAIT_MINUTES" --release-train "$RELEASE_TRAIN" --train-pool "$TRAIN_POOL"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY" --wait-minutes "$WAIT_MINUTES" --release-train "$RELEASE_TRAIN" --train-pool "$TRAIN_POOL" --wake "$WAKE"

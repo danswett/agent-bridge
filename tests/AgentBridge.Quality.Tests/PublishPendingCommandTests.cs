@@ -17,13 +17,14 @@ public sealed class PublishPendingCommandTests
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         var invoke = steps[^1];
         Assert.Equal("bash", invoke["shell"].ToString());
-        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\" --release-train \"$RELEASE_TRAIN\" --train-pool \"$TRAIN_POOL\"",
+        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\" --release-train \"$RELEASE_TRAIN\" --train-pool \"$TRAIN_POOL\" --wake \"$WAKE\"",
             invoke["run"].ToString());
         var env = (YamlMappingNode)invoke["env"];
         Assert.Equal("${{ github.token }}", env["GH_TOKEN"].ToString());
         Assert.Equal("${{ github.repository }}", env["REPOSITORY"].ToString());
-        // Woken by main's CI it waits for the window; the schedule and a run by hand check once.
-        Assert.Equal("${{ github.event_name == 'workflow_run' && '16' || '0' }}", env["WAIT_MINUTES"].ToString());
+        // Every wake waits up to 16 minutes for the window, the train's chained dispatch too (#10362), and logs what woke it.
+        Assert.Equal("16", env["WAIT_MINUTES"].ToString());
+        Assert.Equal("${{ github.event_name }}", env["WAKE"].ToString());
         Assert.Equal("${{ vars.AB_CI_RELEASE_TRAIN == 'true' && 'true' || 'false' }}", env["RELEASE_TRAIN"].ToString());
         Assert.Equal("${{ vars.AB_CI_TRAIN_POOL == 'hosted' && 'hosted' || 'release' }}", env["TRAIN_POOL"].ToString());
         var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
@@ -277,19 +278,30 @@ public sealed class PublishPendingCommandTests
         // Main's line: Head, then Sha (the latest release, v0.1.19).
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = Ring(Head), Full = PublishPendingCommandTests.Full(Head),
             Daily = Whole(9, "success"), Rings = "", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
-            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "", Fresh = "-";
+            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "", Fresh = "-", Pending = "";
         public List<string[]> Calls = [];
+        public List<TimeSpan> Sleeps = [];
         public string Check(string train = "true", string? pool = null)
         {
             using var output = new StringWriter(CultureInfo.InvariantCulture);
             Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", train, .. pool is null ? Array.Empty<string>() : ["--train-pool", pool]], output, Exec, Now));
             return output.ToString().TrimEnd('\r', '\n');
         }
+        // A run that may wait (--wait-minutes) on a clock its sleeps advance.
+        public string CheckWaiting(params string[] extra)
+        {
+            var now = Now;
+            using var output = new StringWriter(CultureInfo.InvariantCulture);
+            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", "true", .. extra], output, Exec, () => now, d => { Sleeps.Add(d); now += d; }));
+            return output.ToString().TrimEnd('\r', '\n');
+        }
+        public static readonly string[] Chain = ["api", "-X", "POST", "repos/o/r/actions/workflows/publish-pending.yml/dispatches", "-f", "ref=main"];
         (int, string) Exec(IReadOnlyList<string> args)
         {
             Calls.Add(args.ToArray());
             var path = args[1] == "-X" ? args[3] : args[1];
-            return (0, args[^1] == PublishPendingCommand.WorkflowChanges ? (path.StartsWith($"repos/o/r/compare/{Fresh}...", StringComparison.Ordinal) ? "" : Workflows) :
+            return (0, path.Contains("/publish-pending.yml/", StringComparison.Ordinal) ? Pending :
+                args[^1] == PublishPendingCommand.WorkflowChanges ? (path.StartsWith($"repos/o/r/compare/{Fresh}...", StringComparison.Ordinal) ? "" : Workflows) :
                 path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
                 path.Contains("event=workflow_dispatch&status=completed", StringComparison.Ordinal) ? Rings :
                 path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
@@ -431,10 +443,46 @@ public sealed class PublishPendingCommandTests
         Assert.Contains("grep -vxF " + string.Join(" ", Arm64Waiver.Waivable.Select(name => $"-e '{name}'")), ci, StringComparison.Ordinal);
     }
 
+    // Dec 27: GitHub's schedule gapped about 4 hours and the train missed its 09:35Z window. A train that waits sleeps toward the window
+    // within its budget, then chains the next check by dispatching this workflow, so main idle still leaves within 15 minutes (#10362).
+    [Fact]
+    public void Train_sleeps_to_a_window_inside_its_budget_and_then_leaves()
+    {
+        var f = new Train { Releases = Release("v0.1.19", minutes: 3 * 60 + 50) };
+        var output = f.CheckWaiting("--wait-minutes", "16");
+        Assert.Equal([TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(5)], f.Sleeps);
+        Assert.StartsWith("the train waits: v0.1.19 was published 3.8 hours ago; the next may leave from 2026-12-01 20:10Z" + Environment.NewLine + "dispatched the release train for " + Head, output);
+        Assert.DoesNotContain(f.Calls, c => c.SequenceEqual(Train.Chain));
+    }
+
+    [Fact]
+    public void Train_chains_the_next_check_when_its_window_is_past_the_budget()
+    {
+        var f = new Train { Releases = Release("v0.1.19", minutes: 3 * 60) };
+        var output = f.CheckWaiting("--wait-minutes", "16", "--wake", "schedule");
+        Assert.Equal([TimeSpan.FromMinutes(16)], f.Sleeps);
+        Assert.Equal(string.Join(Environment.NewLine,
+            "woken by schedule",
+            "the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z",
+            "the train waits: v0.1.19 was published 3.3 hours ago; the next may leave from 2026-12-01 21:00Z",
+            "dispatched the next check; the window opens at 2026-12-01 21:00Z"), output);
+        Assert.Single(f.Calls, c => c.SequenceEqual(Train.Chain));
+        // No budget: it chains at once.
+        var now = new Train { Releases = Release("v0.1.19", minutes: 3 * 60) };
+        Assert.EndsWith("dispatched the next check; the window opens at 2026-12-01 21:00Z", now.Check());
+        Assert.Empty(now.Sleeps);
+        Assert.Single(now.Calls, c => c.SequenceEqual(Train.Chain));
+        // A check already queued (a CI wake waiting on the concurrency group) is the next check.
+        var queued = new Train { Releases = Release("v0.1.19", minutes: 3 * 60), Pending = """{"id":1}""" };
+        Assert.EndsWith("the next check is queued already (run 1)", queued.Check());
+        Assert.DoesNotContain(queued.Calls, c => c.Contains("POST"));
+    }
+
     [Fact]
     public void Train_waits_without_dispatching_until_main_head_would_pass_the_release_guard()
     {
-        new Train { Releases = Release("v0.1.19", minutes: 3 * 60) }.Waits("the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z");
+        // Main's head is the release already: nothing to wait for, so nothing is chained.
+        new Train { Releases = Release("v0.1.19", minutes: 3 * 60), Tagged = Head }.Waits("the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z");
         new Train { Dispatches = Dispatch("Release critical " + Sha, "in_progress") }.Waits($"release run 7 (Release critical {Sha}) is still going");
         new Train { Dispatches = Dispatch("Release train " + Head) }.Waits($"the train ran for {Head} already (run 7, failure); it waits for a newer green commit");
         new Train { Dispatches = Dispatch("Release train " + Head, hours: 0.5), Plan = "" }.Waits($"the train ran for {Head} less than an hour ago (run 7, failure)");

@@ -7,7 +7,7 @@ namespace AgentBridge.Quality;
 
 static class PublishPendingCommand
 {
-    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false] [--train-pool release|hosted]\n";
+    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false] [--train-pool release|hosted] [--wake EVENT]\n";
     // The longest a run woken by CI may stay to see the 15-minute window open (the spacing itself, plus a minute).
     const int MaxWaitMinutes = 16;
     // The release train's cadence (validation-rings design §3.10): the release dispatch of main's newest green commit once the newest release is this old.
@@ -35,7 +35,7 @@ static class PublishPendingCommand
         {
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 0; i < args.Count; i++)
-                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes" or "--release-train" or "--train-pool") ||
+                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes" or "--release-train" or "--train-pool" or "--wake") ||
                     i + 1 == args.Count || !options.TryAdd(args[i], args[++i]))
                     throw new ArgumentException(Usage.Trim());
             if (!options.TryGetValue("--repository", out var repository) || string.IsNullOrWhiteSpace(repository))
@@ -55,10 +55,27 @@ static class PublishPendingCommand
             // the default) or hosted runners. Dec 23: a Windows shard took 6.4 minutes hosted, and the pool's two runners take nine in turn.
             var pool = options.GetValueOrDefault("--train-pool", "release");
             if (pool is not ("release" or "hosted")) throw new ArgumentException("--train-pool takes release or hosted");
+            if (options.TryGetValue("--wake", out var wake))
+            {
+                if (!Regex.IsMatch(wake, @"\A[a-z_]{1,40}\z")) throw new ArgumentException("--wake takes the event's name");
+                output.WriteLine($"woken by {wake}");
+            }
             if (train == "true")
             {
-                // On the train a push publishes nothing, so there is no deferred publish to re-run: only the train to dispatch.
-                output.WriteLine(Train(repository, workflow, pool == "release", execute, clock()));
+                // On the train a push publishes nothing, so there is no deferred publish to re-run: only the train to dispatch. A train
+                // that waits for its window sleeps toward it within the budget, then chains the next check (#10362): Dec 27, GitHub's
+                // schedule gapped about 4 hours and the train missed its 09:35Z window.
+                var begun = clock();
+                var said = Train(repository, workflow, pool == "release", execute, begun, out var window);
+                while (window is { } wait && clock() - begun < budget)
+                {
+                    output.WriteLine(said);
+                    var left = budget - (clock() - begun);
+                    sleep(wait < left ? wait : left);
+                    said = Train(repository, workflow, pool == "release", execute, clock(), out window);
+                }
+                output.WriteLine(said);
+                if (window is { } next) output.WriteLine(NextCheck(repository, execute, clock() + next));
                 return 0;
             }
             var start = clock();
@@ -159,6 +176,20 @@ static class PublishPendingCommand
         return $"re-ran run {number}'s publish job for v{version}";
     }
 
+    // A waiting train's next check is this workflow dispatched again, unless one is queued already: GitHub's schedule may gap for hours.
+    static string NextCheck(string repository, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset opens)
+    {
+        var path = $"repos/{repository}/actions/workflows/publish-pending.yml";
+        var queued = execute(["api", $"{path}/runs?per_page=30", "--jq",
+            ".workflow_runs[] | select(.status != \"completed\" and .status != \"in_progress\") | {id}"]);
+        if (queued.Exit != 0) throw new InvalidOperationException("couldn't read the queued checks");
+        var first = queued.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(line => !string.IsNullOrWhiteSpace(line));
+        if (first is not null) return $"the next check is queued already (run {Number(JsonSerializer.Deserialize<JsonElement>(first), "id")})";
+        if (execute(["api", "-X", "POST", $"{path}/dispatches", "-f", "ref=main"]).Exit != 0)
+            throw new InvalidOperationException("couldn't dispatch the next check");
+        return $"dispatched the next check; the window opens at {opens.ToUniversalTime():yyyy-MM-dd HH:mm}Z";
+    }
+
     // With AB_CI_RELEASE_TRAIN on, the release dispatch (release=train; use_ab_ci, the release pool, unless --train-pool hosted) of the newest commit on main's
     // first-parent line whose R0 (the workflow's push run) and R1 (Full <sha>) passed, once the newest release is TrainInterval old
     // (validation-rings design §3.10, Fable plan 6.1; Eng R3's Dec 17 conditions). Main's head itself was green 12% of the time, so a
@@ -168,8 +199,10 @@ static class PublishPendingCommand
     // rings, its place on main and the release again, and publish checks it is still on main's first-parent line with no revert after
     // it, so this only spares a refused run. One train per commit: one whose plan passed the guard and then failed waits for a newer
     // green commit, or Quality; one the guard refused may go again, at most once an hour.
-    static string Train(string repository, string workflow, bool releasePool, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+    static string Train(string repository, string workflow, bool releasePool, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now,
+        out TimeSpan? opens)
     {
+        opens = null;
         string Call(string[] args, string failure)
         {
             var result = execute(args);
@@ -193,19 +226,28 @@ static class PublishPendingCommand
             if (at > now) throw new InvalidOperationException($"{tag}'s publication time {at:o} is in the future");
             if (newest is null || at > newest.Value.At) newest = (tag, at);
         }
+        (string Head, string? Latest, string? Released) Tip()
+        {
+            var tip = Call(["api", $"{root}/commits/main", "--jq", ".sha"], "couldn't read main's head").Trim();
+            if (!Regex.IsMatch(tip, @"\A[0-9a-f]{40}\z")) throw new InvalidOperationException($"main's head is '{tip}', not a commit");
+            var tag = releases.Select(r => Text(r, "tag_name")).Where(t => Regex.IsMatch(t, @"\Av\d+\.\d+\.\d+\z"))
+                .OrderByDescending(t => Version.Parse(t[1..])).FirstOrDefault();
+            return (tip, tag, tag is null ? null : Call(["api", $"{root}/commits/{tag}", "--jq", ".sha"], $"couldn't read {tag}'s commit").Trim());
+        }
         if (newest is { } last && now - last.At < TrainInterval)
+        {
+            // Only a head the latest release isn't yet is worth waking for when the window opens (5 seconds after, so it has).
+            var (tipHead, _, tipReleased) = Tip();
+            if (tipReleased != tipHead) opens = last.At + TrainInterval - now + TimeSpan.FromSeconds(5);
             return $"the train waits: {last.Tag} was published {(now - last.At).TotalHours:N1} hours ago; the next may leave from {(last.At + TrainInterval).ToUniversalTime():yyyy-MM-dd HH:mm}Z";
+        }
         var since = (now - TimeSpan.FromHours(24)).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
         var dispatched = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=workflow_dispatch&created=%3E%3D{since}&per_page=100",
             ".workflow_runs[] | {id, display_title, status, conclusion, created_at}", "the release runs", true);
         foreach (var run in dispatched)
             if (Text(run, "display_title").StartsWith("Release ", StringComparison.Ordinal) && !Equal(Text(run, "status"), "completed"))
                 return $"release run {Number(run, "id")} ({Text(run, "display_title")}) is still going";
-        var head = Call(["api", $"{root}/commits/main", "--jq", ".sha"], "couldn't read main's head").Trim();
-        if (!Regex.IsMatch(head, @"\A[0-9a-f]{40}\z")) throw new InvalidOperationException($"main's head is '{head}', not a commit");
-        var latest = releases.Select(r => Text(r, "tag_name")).Where(tag => Regex.IsMatch(tag, @"\Av\d+\.\d+\.\d+\z"))
-            .OrderByDescending(tag => Version.Parse(tag[1..])).FirstOrDefault();
-        var released = latest is null ? null : Call(["api", $"{root}/commits/{latest}", "--jq", ".sha"], $"couldn't read {latest}'s commit").Trim();
+        var (head, latest, released) = Tip();
         if (released == head) return $"{head} is released already as {latest}";
         // One page each: 100 commits and 100 push runs cover 8 hours of main many times over.
         var commits = Read($"{root}/commits?sha={head}&per_page=100",
