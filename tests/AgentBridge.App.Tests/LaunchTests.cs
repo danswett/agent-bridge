@@ -849,6 +849,8 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "refused", "refused");
         Assert.Equal((expected, Tone.Warn, current), (launch.StatusText, launch.StatusTone, launch.ShowOpen));
+        // #10338 review: a refusal is said assertively (ui.md 9.1), though its tone stays a warning.
+        Assert.True(launch.StatusUrgent);
     }
 
     // #8484 review: the refusal means the Resume list was stale, so the choices reload and the session drops off it.
