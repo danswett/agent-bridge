@@ -27,7 +27,8 @@ public sealed class OrderRoamingTests
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
         public int Calls, OrderPuts, FailOrderPuts, GetsStarted, GetsDone, OrderGets;
         public Func<RecordResult>? Answer;
-        public TaskCompletionSource? Hold;
+        public TaskCompletionSource? Hold, PutHold;
+        public int ManifestPutsStarted;
         public async Task<RecordResult> GetAsync(string kind, string id)
         {
             Interlocked.Increment(ref GetsStarted);
@@ -40,9 +41,14 @@ public sealed class OrderRoamingTests
             }
             finally { Interlocked.Increment(ref GetsDone); pulse.Fire(); }
         }
-        public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
+        public async Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
         {
-            var r = Put(kind, id, expected, body);
+            if (kind == AccountKeyring.ManifestKind)
+            {
+                Interlocked.Increment(ref ManifestPutsStarted);
+                if (PutHold is { } hold) { pulse.Fire(); await hold.Task; }
+            }
+            var r = await Put(kind, id, expected, body);
             pulse.Fire();
             return r;
         }
@@ -205,6 +211,25 @@ public sealed class OrderRoamingTests
         var (calls, puts) = (records.Calls, records.OrderPuts);
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_first_create_whose_put_lands_after_off_or_sign_out_is_kept(bool signOut)
+    {
+        var a = new Device(time, pulse);
+        var h = records.PutHold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => records.ManifestPutsStarted > 0);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
+        records.PutHold = null;
+        h.SetResult();
+        await Until(() => records.Rows.ContainsKey($"{AccountKeyring.ManifestKind}/{AccountKeyring.ManifestId}"));
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
     }
 
     [Fact]

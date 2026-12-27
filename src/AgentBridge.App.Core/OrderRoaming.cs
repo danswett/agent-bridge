@@ -376,7 +376,13 @@ public sealed class OrderRoaming
     async Task Stop()
     {
         floors = null;
-        if (last is { } account) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
+        if (last is { } account)
+        {
+            var key = AccountKeyring.StoreKey(account);
+            // A staged candidate's create may still land on the relay; the next start keeps or retries it.
+            if (await kept.GetAsync(key) is { Length: 49 } v && v[48] == 1) { return; }
+            await kept.DeleteAsync(key);
+        }
     }
 
     void Timers()
