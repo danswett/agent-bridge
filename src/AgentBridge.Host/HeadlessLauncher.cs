@@ -615,7 +615,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             log($"launch {request.ToString("D")[..8]}: its slot proof is no longer fresh; no headless keeper was started");
             throw new InvalidOperationException("the launch's slot proof is no longer fresh");
         }
-        if (start.Holder?.Invoke() is { } holder && pending.TryRemove(new(request, waiting)))
+        if ((start.Holder?.Invoke() ?? (waiting.Resume is not null ? start.StillFresh?.Invoke() : null)) is { } holder && pending.TryRemove(new(request, waiting)))
         {
             waiting.Held = holder;
             log($"launch {request.ToString("D")[..8]}: its session is held ({holder}); no headless keeper was started and it stays suspended");
