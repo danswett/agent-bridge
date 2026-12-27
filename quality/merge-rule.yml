@@ -17,6 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 10393, head: 885f7f33b4d3ba40b8d7164078f83dd9335bea79, reason: "Eng R8 Dec 27, split part 1b of #8469 (S56 standing split rule): 423 WHOLE sensitive, over 400 soft and under 520 hard; CLEAN FULL x2 at this head (claude-opus-5.5, gpt-6.1-sol); exact head or its byte-identical retarget onto main only, void on growth" }
     - { pr: 8458, head: ccf72a4ad736890dc6a824e4b00e2cc972416139, reason: "Eng R7b Dec 25 08:45 PT, under Chief S56 standing 1123 split grant (16:40; 21:10 FINAL): part 1, 848 WHOLE sensitive (Host.Delivery Launch) after main merge (own 827 unchanged) plus a 27-line Resuspend fix for main #8257 Loading state; DELTA 24e6b567..ccf72a4a two-family reads, exact head only, void on growth" }
     - { pr: 9893, head: 923867c7bd7514e39ac3aba79449dd1dc43aa19f, reason: "Chief S56 Dec 24 21:10 FINAL, under the standing 1123 split grant (16:40): part 2 of #8458, 1031 WHOLE sensitive own layer over #8458, no further split, two-family reads, exact head only, void on growth" }
     - { pr: 9890, head: 2825782d01879004bdd0b9155e6436c53389769b, reason: "Eng R7b Dec 24, split part 2 of #8824 (S56 standing split rule): 472 WHOLE sensitive, over 400 soft and under 520 hard; CLEAN FULL x2 at this head (Sonnet, gpt-6.1-sol); exact head only, void on growth" }
