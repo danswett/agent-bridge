@@ -1607,6 +1607,8 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         foreach (var (h, label) in new[] { (localHost, "here"), (remoteHost, "there") })
         {
             h.Capabilities.Add(LaunchProtocol.Capability);
+            // Both announce their changes (B2), so a held answer stays fresh across a switch.
+            h.Capabilities.Add(LaunchProtocol.Notice);
             h.On(LaunchProtocol.Options, _ => new LaunchOptions
             {
                 Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
@@ -1616,7 +1618,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             h.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Started) { Session = $"{label}-new" });
         }
         remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("remote-id", "Build server", "linux", "0.1.0"),
-            [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, TransferProtocol.Capability]));
+            [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.Notice, TransferProtocol.Capability]));
         localHost.Start();
         remoteHost.Start();
         link.Endpoints["remote-id"] = remoteHost.Endpoint;
@@ -1654,6 +1656,29 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("there", Assert.Single(remoteHost.Sent(LaunchProtocol.Launch)).GetProperty("workspace").GetString());
         Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+    }
+
+    // #7710 (L6) done-when 4: switching back to a machine draws its held choices at once and, while they are fresh, does not ask it again.
+    [Fact]
+    public async Task Switching_back_to_a_machine_draws_its_held_choices_without_asking_it_again()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && launch.CanReload, "the other machine's choices");
+        Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
+        ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "here" && launch.CanReload, "this machine's choices");
+        var asked = localHost.Sent(LaunchProtocol.Options).Count;
+
+        string? drawn = null;
+        ui.Post(() => { launch.SelectedMachine = launch.Machines[1]; drawn = launch.Workspace?.Value; });
+        await Wait.UntilAsync(() => drawn is not null && launch.CanReload, "back on the other machine");
+        Assert.Equal("there", drawn);
+        Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
+        ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "here" && launch.CanReload, "back on this machine");
+        Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
     }
 
     [Fact]
