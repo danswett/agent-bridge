@@ -2214,8 +2214,8 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal((false, true), (Store()!.Launch(old)!.ResumeFailed, Store()!.Launch(old)!.Registered));
     }
 
-    // #8257 review: after a restart, a loading row whose keeper may still run is looked at on every sweep pass (not once), and is marked
-    // resume-failed once its keeper is proven exited.
+    // #8257 review: after a restart, a loading row whose keeper may still run is watched on KeeperCheck after the sweep pass (not looked at
+    // once), and is marked resume-failed once its keeper is proven exited.
     [Fact]
     public async Task A_loading_row_a_restart_left_is_watched_by_the_sweep_until_its_keeper_exits()
     {
@@ -2231,19 +2231,19 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         var passes = 0;
         var gate = new SemaphoreSlim(0);
         var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, exited: _ => gone)
-        { SweepDelay = async () => { Interlocked.Increment(ref passes); await gate.WaitAsync(); } };
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, exited: _ => gone, gone: _ => gone == true)
+        { SweepDelay = async () => { Interlocked.Increment(ref passes); await gate.WaitAsync(); }, KeeperCheck = TimeSpan.FromMilliseconds(20) };
         restarted.Recover();
         gate.Release();
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 2, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 1, TimeSpan.FromSeconds(5)));
+        Thread.Sleep(200);
         Assert.True(Store()!.Launch(key)!.Loading);
         gone = null; // unreadable: still not proof
-        gate.Release();
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 3, TimeSpan.FromSeconds(5)));
+        Thread.Sleep(200);
         Assert.True(Store()!.Launch(key)!.Loading);
         gone = true;
-        gate.Release();
         Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(key) is { ResumeFailed: true }, TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, Volatile.Read(ref passes));
     }
     // Crash safety (m827 condition 3): a host that stops after the adopt committed but before the new keeper registered finds the new row
     // suspended with its spawn settings, kept before the commit, and resumes it as an update's; the session is never left unowned.
