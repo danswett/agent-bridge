@@ -24,6 +24,27 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
+    // #9043 review: an update can leave a suspended keeper alive (outside the installation, its image unreadable) while the new host resumes
+    // its session. Two loaders, one session: the resume claims the session's drain lock before it loads, so one wins; the other waits its
+    // bound for the first to go, and past it refuses, never loading alongside it.
+    [Fact]
+    public async Task A_resume_claims_its_session_before_loading_and_waits_out_a_keeper_still_holding_it()
+    {
+        var locks = Path.Combine(root, "locks");
+        var old = Drain(Store())!;
+        Assert.Null(await KeeperDrain.ClaimAsync(locks, "acct", "ls", TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20)));
+        var waiting = KeeperDrain.ClaimAsync(locks, "acct", "ls", TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(20));
+        await Task.Delay(100);
+        Assert.False(waiting.IsCompleted);
+        old.Dispose();
+        var claim = await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(claim);
+        using var store = Store();
+        Assert.Null(Drain(store));
+        using var resumed = KeeperDrain.TryOpen(locks, Store(), "acct", "ls", runtime, () => now, claim);
+        Assert.NotNull(resumed);
+        Assert.Null(Drain(store));
+    }
     Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary, MessageClass cls = MessageClass.Normal)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
@@ -209,11 +230,18 @@ public sealed class KeeperDrainTests : IDisposable
 
         var (idle, suspended) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, "keeper-x")]); // b: not that keeper's row
         Assert.Null(idle);
-        Assert.Equal(a.Request, Assert.Single(suspended));
+        Assert.Equal(a.Request, Assert.Single(suspended).Request);
         Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
         var o = store.Outcome(waiting)!.Value;
         Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
+
+        // Owner, Dec 18: an update goes over a running turn. Asked to, the store suspends a session in a turn too, and leaves the turn's
+        // receipt exactly as its keeper left it: a claim, for the resumed keeper to reconcile, never settled or sent again by the suspension.
+        var over = store.SuspendAll([(b.Request, b.Keeper)], overTurns: true);
+        Assert.Equal((null, b.Request), (over.Busy, Assert.Single(over.Suspended).Request));
+        Assert.True(store.Launch(b.Request)!.Suspended);
+        Assert.Equal((S.Queued, true, InboxHost.Dispatching), (store.Outcome(turn)!.Value.Receipt.State, store.Outcome(turn)!.Value.Receipt.Reconciling, store.Outcome(turn)!.Value.Receipt.Reason));
     }
 
     // #8864: a person's update waiting out a turn suspends each keeper already between turns (holding its claims, so no new turn starts
@@ -328,6 +356,29 @@ public sealed class KeeperDrainTests : IDisposable
         await drain.DrainAsync(); // mail admitted mid-pass goes on the next one
         Assert.Equal<(int, int, Guid?)>((0, 0, null), (drain.Backlog.Count, drain.Backlog.Urgent, drain.Backlog.Oldest));
         Assert.Equal(S.ProviderAdmitted, host.Outcome(b)!.Value.Receipt.State);
+    }
+
+    // #8692: the turn report's urgent has the same source as its held. Urgent mail behind the held admission is in the inbox backlog, not the
+    // runtime's FIFO, so the adapter counts it in neither; the report must not read "N held (0 urgent)" while it waits.
+    [Fact]
+    public async Task The_turn_report_counts_urgent_mail_in_the_backlog_that_the_runtime_does_not_hold()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Admit(host, E(cls: MessageClass.Urgent));
+        Admit(host, E());
+        Assert.Equal((3, 1), (drain.Backlog.Count, drain.Backlog.Urgent));
+        var runtimeOnly = new KeeperTurn("t1", now, Held: 1, Urgent: 0);
+        var reported = KeeperTurnReport.Merge(runtimeOnly, () => drain.Backlog)!;
+        Assert.Equal((3, 1, a), (reported.Held, reported.Urgent, reported.Oldest!.Value.Op));
+        Assert.Same(runtimeOnly, KeeperTurnReport.Merge(runtimeOnly, () => null)); // backlog unread: the runtime's own counts stand
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
@@ -680,6 +731,7 @@ public sealed class KeeperDrainTests : IDisposable
         using var drain = Drain(Store(), runtime: live)!;
         await drain.StartAsync(); // an empty store: start reconciles nothing
         using var replies = Store();
+        Assert.Null(replies.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox));
         var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
         var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
         Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);
@@ -699,6 +751,34 @@ public sealed class KeeperDrainTests : IDisposable
         await drain.DrainAsync();
         Assert.Equal(S.Processed, replies.Outcome(id)!.Value.Receipt.State);
         Assert.Null(replies.Load(id)); // terminal: the body is released
+        Assert.Equal(1, live.Sends);
+    }
+
+    // #8442: a turn its own idle settled without the prompt response stays runtime-ingested (never claimed processed) but is final: the
+    // durable receipt says idle-settled, its body is released and it no longer counts as live.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_idle_settled_turn_is_final_and_releases_its_body(bool ingestedFirst)
+    {
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.StartAsync();
+        using var replies = Store();
+        Assert.Null(replies.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox));
+        var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
+        var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);
+        var id = Guid.Parse(request.Request);
+        await drain.DrainAsync();
+        if (ingestedFirst)
+        {
+            live.Progress[id] = S.RuntimeIngested;
+            await drain.DrainAsync();
+            Assert.Equal(new Receipt(S.RuntimeIngested), replies.Outcome(id)!.Value.Receipt);
+        }
+        (live.Progress[id], live.Reasons[id]) = (S.RuntimeIngested, Receipt.IdleSettled);
+        await drain.DrainAsync();
+        Assert.Equal(new Receipt(S.RuntimeIngested, false, Receipt.IdleSettled), replies.Outcome(id)!.Value.Receipt);
+        Assert.True(replies.Outcome(id)!.Value.Receipt.IsTerminal);
+        Assert.Null(replies.Load(id));
         Assert.Equal(1, live.Sends);
     }
 
@@ -857,6 +937,7 @@ public sealed class KeeperDrainTests : IDisposable
     sealed class LiveRuntime : IInboxAdapter
     {
         public readonly Dictionary<Guid, S> Progress = [];
+        public readonly Dictionary<Guid, string> Reasons = [];
         readonly HashSet<Guid> took = [];
         public string Turn = "turn-1";
         public int Sends;
@@ -870,7 +951,7 @@ public sealed class KeeperDrainTests : IDisposable
             return Sends > 1 && Hold is { } hold ? hold.Task : Task.FromResult(new AdapterResult(Outcome.Admitted, Turn, State: S.ProviderAdmitted));
         }
         public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(!took.Contains(id) && !Progress.ContainsKey(id)
-            ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
+            ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, Reasons.GetValueOrDefault(id), State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();

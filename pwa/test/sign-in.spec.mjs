@@ -825,8 +825,9 @@ test('signed in before the host says pending, a status line that refuses focus i
   await expect(sheet(page)).toBeHidden();
   const first = await banner(page).locator('.sign-in-line').elementHandle();
   await setAttention(page, { recovery: 'pending' });
+  // The text is the same before and after, so wait on the redraw itself: the demo delivers each upsert on a later task.
+  await expect.poll(() => first.evaluate((el) => el.isConnected)).toBe(false);
   await expect(banner(page).locator('.sign-in-line')).toHaveText('Signed in \u00b7 waiting for 4 sessions to confirm');
-  expect(await first.evaluate((el) => el.isConnected)).toBe(false);
   expect(await page.evaluate(() => window.__frames.length)).toBeGreaterThan(0);
   await page.evaluate(() => window.__flush());
   await expect(banner(page).locator('.sign-in-line')).toBeFocused();

@@ -62,6 +62,9 @@ public sealed class StuckTurnCancelServiceTests
         rig.After(TimeSpan.Zero);
         rig.Row = Make(SessionStatus.Idle, background: new() { Agents = 1 });
         for (var i = 0; i < 30; i++) { rig.After(TimeSpan.FromMinutes(1)); }
+        // A shell aged out of Activity.Background (past 4 h) may still run: still not quiet.
+        rig.Row = Make(SessionStatus.Idle) with { BackgroundUnaged = new() { Shells = 1 } };
+        for (var i = 0; i < 11; i++) { rig.After(TimeSpan.FromMinutes(1)); }
         rig.Row = Make(SessionStatus.Working) with { StatusSince = Start };
         rig.After(TimeSpan.FromMinutes(1));
         rig.Row = Make(SessionStatus.Idle, question: new() { Id = "q", Kind = QuestionKind.Approval, Message = "?", AskedAt = Start });
@@ -113,5 +116,22 @@ public sealed class StuckTurnCancelServiceTests
         Assert.Equal(2, rig.Cancels.Count);
         rig.After(TimeSpan.FromSeconds(1));
         Assert.Equal("t2", rig.Cancels[^1].Turn);
+    }
+
+    // #7705 (B9): a pass says when it next has a cancel to make, so the loop wakes for it rather than every Poll.
+    [Fact]
+    public void A_pass_returns_its_nearest_cancel_deadline()
+    {
+        var rig = new Rig();
+        Assert.Equal(StuckTurnCancelService.Hold, rig.Service.Pass());
+        rig.Time.Advance(TimeSpan.FromMinutes(4));
+        Assert.Equal(TimeSpan.FromMinutes(6), rig.Service.Pass());
+        rig.Answer = AnswerOutcome.Busy;
+        rig.Time.Advance(TimeSpan.FromMinutes(6));
+        Assert.Equal(TimeSpan.Zero, rig.Service.Pass());
+        rig.Answer = AnswerOutcome.Queued;
+        Assert.Null(rig.Service.Pass());
+        rig.Turn = null;
+        Assert.Null(rig.Service.Pass());
     }
 }
