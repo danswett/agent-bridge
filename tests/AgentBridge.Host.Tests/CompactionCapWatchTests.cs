@@ -239,6 +239,22 @@ public sealed class CompactionCapWatchTests : IDisposable
         Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
     }
 
+    // #10484: the watch runs from early in startup, before its routes are wired; a sweep then must not make a final unrouted call.
+    [Fact]
+    public async Task A_sweep_before_the_host_finishes_wiring_its_routes_alerts_nobody_and_keeps_the_cap_reached()
+    {
+        var watch = Mailing();
+        watch.Ready = false;
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Empty(sent);
+        Assert.Equal("reached", watch.Get("a")?.Action);
+        watch.Remote = (role, capped, text) => { sent.Add((role, text)); return Task.FromResult<(bool?, string)>((true, "")); };
+        watch.Ready = true;
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Equal(["c", "engineering-lead"], sent.Select(m => m.To));
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
+    }
+
     [Fact]
     public async Task With_no_alert_roles_set_the_alert_is_unrouted_and_says_why()
     {

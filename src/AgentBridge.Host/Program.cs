@@ -655,6 +655,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var compactionCap = new CompactionCapWatch(Path.Combine(identity.Folder, CompactionCapWatch.FileName), hostMeter.Time.For("CompactionCapWatch"), Log)
     {
         Changed = source.CompactionCapChangedAsync,
+        // #10484: neither tells nor alerts until Send and Remote are both wired, below.
+        Ready = false,
     };
     source.CompactionCap = compactionCap.Get;
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
@@ -1623,6 +1625,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 ? (true, "") : (false, $"{sent.Kind.ToString().ToLowerInvariant()}{(sent.Code is { } code ? $": {code}" : "")}");
         };
     }
+    compactionCap.Ready = true;
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, fleetList, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
