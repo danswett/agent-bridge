@@ -1157,7 +1157,19 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public Action<IReadOnlyList<KeeperProcess>>? LinkLost { get; set; }
 
     // While a person's update waits out turns (#8864): how many headless sessions are still in one, and until when it waits.
-    public (int Busy, DateTimeOffset Until)? TurnWaiting { get; private set; }
+    public (int Busy, DateTimeOffset Until)? TurnWaiting
+    {
+        get => turnWaiting;
+        private set
+        {
+            if (turnWaiting == value) { return; }
+            turnWaiting = value;
+            TurnWaitingChanged?.Invoke();
+        }
+    }
+    (int Busy, DateTimeOffset Until)? turnWaiting;
+    // host.status carries TurnWaiting (#10449), so the app's Updating screen says what it waits for.
+    public event Action? TurnWaitingChanged;
 
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
     // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.

@@ -381,7 +381,7 @@ public partial class App : Application
             return;
         }
 
-        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
+        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, () => { AppLog.Write("quit: chosen from the tray"); Quit(); },
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
@@ -487,6 +487,7 @@ public partial class App : Application
             });
             if (startup is not null) { _ = Task.Run(() => { olderBootstrap = startup.Older(installedHostw); ui.Post(appUpdate.Changed); }); }
             autoUpdater.StateChanged += () => ui.Post(appUpdate.Changed);
+            autoUpdater.TurnWaitChanged += () => ui.Post(appUpdate.Changed);
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
             // How the update went (#1167): where the window was open for it, it opens again and says
@@ -734,6 +735,8 @@ public partial class App : Application
     {
         if (quitting) { return; }
         quitting = true;
+        // #10449: a quit that cuts an install short says so, beside the trigger's own line (the tray's, an update's, a hand-over's).
+        if (autoUpdater?.State.Installing is { } since) { AppLog.Write($"quit with an update install under way since {since.ToLocalTime():HH:mm:ss}"); }
         timer?.Stop();
         dueResume?.Dispose();
         autoUpdater?.StopClock();

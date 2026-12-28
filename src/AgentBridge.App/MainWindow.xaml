@@ -670,7 +670,7 @@
                     TextAlignment="Center"
                     TextWrapping="Wrap"
                     AutomationProperties.AutomationId="UpdatingBody"
-                    Text="{x:Bind core:AppUpdateViewModel.UpdatingBody}" />
+                    Text="{x:Bind ViewModel.AppUpdate.UpdatingBody, Mode=OneWay}" />
             </StackPanel>
         </Grid>
     </Grid>
