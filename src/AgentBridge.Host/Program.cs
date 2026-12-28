@@ -1602,9 +1602,28 @@ async Task<int> ServeAsync(HostHandover handover)
             notify: resendNotices is null ? null : (s, k, t) => resendNotices.Notify(s, k, t).Outcome != SystemNoticeOutcome.Unavailable)
             .RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token);
     }
-    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
+    var fleetList = new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
         SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit),
-        Assign = new AgentBridge.Host.Fleet.FleetAssign(agentCredentials, fleetActivations, fleetAssignments, replyMarkers.Incarnation, agentAudit, source.ProcessOf) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
+        Assign = new AgentBridge.Host.Fleet.FleetAssign(agentCredentials, fleetActivations, fleetAssignments, replyMarkers.Incarnation, agentAudit, source.ProcessOf) };
+    // #10434 (S2b): a lead role held on no session here is alerted through its relay seat, routed as fleet.find { role } and sent as the
+    // host's own read+reply principal host:compaction-cap (it can launch nothing; a session name can never contain ':'). The receiver sees
+    // agent:<machine>/host:compaction-cap, never the owner, so no keeper is woken. The watch retries on its own clock, so no send limits.
+    if (agentCredentials is not null)
+    {
+        compactionCap.Remote = async (role, capped, text) =>
+        {
+            (string Machine, string Session, AgentBridge.Host.Lite.RoleSeatPut Seat)? found;
+            try { found = await fleetList.RouteRoleAsync(role, stop.Token); }
+            catch (InvalidOperationException e) { return (false, e.Message); }
+            if (found is not { } route) { return (null, $"role {role} has no live holder"); }
+            if (route.Session == capped) { return (null, "its holder is the capped session"); }
+            var caller = agentCredentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
+            var sent = await liteSender.SendAsync(caller, new(route.Machine, route.Session, text, Request: Guid.NewGuid().ToString("D")) { Seat = route.Seat }, stop.Token);
+            return sent.Kind is AgentBridge.Host.Lite.LiteKind.Delivered or AgentBridge.Host.Lite.LiteKind.Queued or AgentBridge.Host.Lite.LiteKind.Pending
+                ? (true, "") : (false, $"{sent.Kind.ToString().ToLowerInvariant()}{(sent.Code is { } code ? $": {code}" : "")}");
+        };
+    }
+    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, fleetList, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))

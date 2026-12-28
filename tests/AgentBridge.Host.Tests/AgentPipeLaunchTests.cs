@@ -100,6 +100,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, launcher.Launches);
     }
 
+    // #10434: each host caller is its own principal. One cached credential for every name made the second caller the review-sweeper.
+    [Fact]
+    public async Task Each_host_caller_name_is_its_own_live_principal_and_only_the_sweeper_may_launch()
+    {
+        var pipe = Open();
+        var sweeper = pipe.Credentials.HostCaller(ReviewClaimHostActions.Principal);
+        var cap = pipe.Credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
+        Assert.Same(cap, pipe.Credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply));
+        Assert.Equal("agent:machine/host:compaction-cap", pipe.Credentials.PrincipalOf(cap));
+        Assert.Equal("agent:machine/review-sweeper", pipe.Credentials.PrincipalOf(sweeper));
+        Assert.True(pipe.Credentials.IsLive(cap));
+        Assert.True(pipe.Credentials.IsLive(sweeper));
+        Assert.False(pipe.Credentials.IsLive(cap with { }));
+
+        Assert.Contains("needs read+reply+launch scope", (await Assert.ThrowsAsync<InvalidOperationException>(() => pipe.Launch.LaunchAsync(cap, Body()))).Message);
+        Assert.Equal(0, launcher.Launches);
+    }
+
     // #5650: the host's idle end finds the launch's provenance from the stored record id alone, as the launcher derived it.
     [Fact]
     public void A_stored_pipe_record_id_maps_to_the_launcher_id_and_no_other_record_does()

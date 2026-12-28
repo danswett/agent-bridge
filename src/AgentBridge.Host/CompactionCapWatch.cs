@@ -24,7 +24,8 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
 
     // S2a: what the host then does, each step recorded after it is done (reached -> told -> alerted | alert-unrouted), so a restart
     // repeats at most the last step: a duplicate beats a loss. Only an agent-driven session is told; a person's is never typed into.
-    // The alert goes to the sessions on this host that hold the roles agents.compactionCapAlert lists; alerting seats on other hosts is S2b (#10434).
+    // The alert goes to the sessions on this host that hold the roles agents.compactionCapAlert lists, and a role held on no session
+    // here goes through Remote to its seat on another host (S2b, #10434).
     public const string Told = "told", Alerted = "alerted", AlertUnrouted = "alert-unrouted";
     internal static readonly TimeSpan RetryEvery = TimeSpan.FromMinutes(5);
     // Host mail (sender agent-bridge-host, never the owner) to a local session; true once it is taken. Null until the host can mail: nothing moves.
@@ -32,8 +33,15 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
     public Func<IReadOnlyList<string>>? AlertRoles { get; set; }
     // The live local sessions holding a role; none when no session here does.
     public Func<string, IReadOnlyList<string>>? Seats { get; set; }
+    // S2b (#10434): a role no live session here holds is alerted through its relay seat, wherever its holder runs: (role, capped
+    // session, text) -> Taken true when that host took it, false when it did not (tried again), null when the role has no holder to
+    // send to (unrouted); Why says what happened.
+    public Func<string, string, string, Task<(bool? Taken, string Why)>>? Remote { get; set; }
     readonly Dictionary<string, DateTimeOffset> retryAt = [];
     readonly HashSet<string> failSaid = [];
+    // Who already took an alert still being retried (capped id, lead or role), so a retry goes only to the rest; memory only: a restart
+    // may repeat it once.
+    readonly HashSet<(string Capped, string To)> took = [];
 
     // Read on each commit of each session: from memory, the file read once.
     public CompactionCap? Get(string id)
@@ -128,10 +136,35 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
             null => "it is not driven by an agent, so it was flagged and not told.",
         };
         var all = true;
-        foreach (var lead in leads) { all &= await MailAsync(send, id, lead, text); }
-        if (!all || !await MarkAsync(id, leads.Count > 0 ? Alerted : AlertUnrouted, told)) { return false; }
+        foreach (var lead in leads.Where(lead => !took.Contains((id, lead))))
+        {
+            if (await MailAsync(send, id, lead, text)) { took.Add((id, lead)); } else { all = false; }
+        }
+        List<string> said = [.. unrouted.Select(role => $"compaction cap: no local seat for role {role}; it was not alerted about {id}")];
+        var routed = leads.Count > 0;
+        if (Remote is { } remote)
+        {
+            said.Clear();
+            foreach (var role in unrouted)
+            {
+                if (took.Contains((id, "role:" + role))) { routed = true; continue; }
+                (bool? Taken, string Why) answer;
+                try { answer = await remote(role, id, text).ConfigureAwait(false); }
+                catch (Exception e) { answer = (false, e.GetType().Name); }
+                if (answer.Taken is null) { said.Add($"compaction cap: no seat holder for role {role} here or on another host ({answer.Why}); it was not alerted about {id}"); continue; }
+                routed = true;
+                if (answer.Taken == true) { took.Add((id, "role:" + role)); }
+                else
+                {
+                    all = false;
+                    if (failSaid.Add(id)) { log?.Invoke($"compaction cap: alert to role {role} about {id} was not taken ({answer.Why}); tried again every {RetryEvery.TotalMinutes:0} min"); }
+                }
+            }
+        }
+        if (!all || !await MarkAsync(id, routed ? Alerted : AlertUnrouted, told)) { return false; }
+        took.RemoveWhere(t => t.Capped == id);
         if (listed.Count == 0) { log?.Invoke($"compaction cap: agents.compactionCapAlert is unset; nobody was alerted about {id}"); }
-        foreach (var role in unrouted) { log?.Invoke($"compaction cap: no local seat for role {role}; it was not alerted about {id}"); }
+        said.ForEach(line => log?.Invoke(line));
         return true;
     }
     async Task<bool> MailAsync(Func<string, string, Task<bool>> send, string capped, string to, string text)

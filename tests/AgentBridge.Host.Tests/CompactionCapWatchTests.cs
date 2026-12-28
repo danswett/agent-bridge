@@ -190,6 +190,55 @@ public sealed class CompactionCapWatchTests : IDisposable
         Assert.Contains(lines, l => l.Contains("no local seat for role engineering-lead", StringComparison.Ordinal));
     }
 
+    // S2b (#10434): a role with no holder here is alerted through its seat, wherever its holder runs.
+    readonly List<(string Role, string Capped)> remote = [];
+    Func<string, (bool? Taken, string Why)> answers = _ => (true, "");
+    CompactionCapWatch Relaying()
+    {
+        var watch = Mailing();
+        watch.Remote = (role, capped, text) => { remote.Add((role, capped)); sent.Add((role, text)); return Task.FromResult(answers(role)); };
+        return watch;
+    }
+
+    [Fact]
+    public async Task A_role_with_no_local_seat_is_alerted_through_its_seat_on_another_host()
+    {
+        var watch = Relaying();
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Equal([("engineering-lead", "a")], remote);
+        Assert.Equal(["c", "engineering-lead"], sent.Select(m => m.To));
+        Assert.Contains("reached 15 compactions", sent[1].Text, StringComparison.Ordinal);
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
+        Assert.DoesNotContain(lines, l => l.Contains("engineering-lead", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_role_held_nowhere_is_unrouted_and_says_why()
+    {
+        seats.Clear();
+        answers = role => (null, $"fleet.find role {role} has no holder");
+        var watch = Relaying();
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Equal(CompactionCapWatch.AlertUnrouted, watch.Get("a")?.Action);
+        Assert.Contains(lines, l => l.Contains("no seat holder for role chief here or on another host (fleet.find role chief has no holder)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_alert_another_host_did_not_take_is_tried_again_until_it_lands()
+    {
+        answers = _ => (false, "that machine is offline");
+        var watch = Relaying();
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Equal("reached", watch.Get("a")?.Action);
+        Assert.Contains(lines, l => l.Contains("that machine is offline", StringComparison.Ordinal));
+        answers = _ => (true, "");
+        time.Advance(CompactionCapWatch.RetryEvery);
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Equal(2, remote.Count);
+        Assert.Equal(["c", "engineering-lead", "engineering-lead"], sent.Select(m => m.To));
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
+    }
+
     [Fact]
     public async Task With_no_alert_roles_set_the_alert_is_unrouted_and_says_why()
     {
