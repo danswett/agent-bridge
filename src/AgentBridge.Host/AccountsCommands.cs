@@ -102,7 +102,7 @@ public static class AccountsCommands
         if (Reserved(name)) { error.WriteLine($"'{name}' is a word `accounts use` takes as itself; choose another token name."); return 2; }
         if (!TokenAgents.Contains(agent))
         {
-            error.WriteLine($"Only copilot and agency take a token in this release; {agent} uses its own sign-in.");
+            error.WriteLine($"Only copilot and agency take a token in this release; {(Launchers.Find(agent) is null ? "that is not an agent" : $"{agent} uses its own sign-in")}.");
             return 2;
         }
         if (vault is null) { error.WriteLine("Named tokens need Windows' Credential Manager, which this machine does not have; nothing changed."); return 1; }
@@ -226,7 +226,7 @@ public static class AccountsCommands
 
     static int Remove(string path, ICredentialVault? vault, string name, string? profileRoot, TextWriter output, TextWriter error)
     {
-        if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name."); return 2; }
+        if (!AgentToken.IsName(name)) { error.WriteLine("That is not a token name (it is not repeated, in case it is a token)."); return 2; }
         // AgentBridge/agent-token/<name> is this Windows user's, shared by every profile: each profile's config is locked, in one order
         // so two removes never wait on each other, and the value is deleted only when no other profile lists or uses the name.
         var self = Path.GetFullPath(Path.GetDirectoryName(path)!);
@@ -288,7 +288,7 @@ public static class AccountsCommands
 
     static int Use(string path, ICredentialVault? vault, string agent, string choice, TextWriter output, TextWriter error)
     {
-        if (Launchers.Find(agent) is null) { error.WriteLine($"'{agent}' is not an agent: agency, copilot, claude or codex."); return 2; }
+        if (Launchers.Find(agent) is null) { error.WriteLine("That is not an agent (it is not repeated, in case it is a token): agency, copilot, claude or codex."); return 2; }
         JsonObject? account = choice switch
         {
             "default" => null,
