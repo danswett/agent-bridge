@@ -173,6 +173,9 @@ public sealed class InboxRepliesTests : IDisposable
     [InlineData("admitted:runtime-gone", AnswerOutcome.Stale, Receipt.RuntimeGone)]
     [InlineData("ingested:turn-settled", AnswerOutcome.Stale, Receipt.TurnSettled)]
     [InlineData("ingested:runtime-gone", AnswerOutcome.Stale, Receipt.RuntimeGone)]
+    // #10374 (Eng R8): a steer is delivered once its turn ran on to its own end; one whose turn did not is stale, so it is sent again.
+    [InlineData("admitted:steer-settled", AnswerOutcome.Delivered, null)]
+    [InlineData("admitted:steer-unconfirmed", AnswerOutcome.Stale, Receipt.SteerUnconfirmed)]
     public async Task A_retry_reports_the_receipt_the_keeper_recorded(string recorded, AnswerOutcome outcome, string? reason)
     {
         var replies = Replies();

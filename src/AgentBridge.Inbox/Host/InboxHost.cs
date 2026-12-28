@@ -235,8 +235,8 @@ public sealed class InboxHost : IDisposable
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
-        var next = q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: SteerSettled }
-                && (r.State is ProviderAdmitted && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(ProviderAdmitted, false, SteerSettled)
+        var next = q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: SteerSettled or Receipt.SteerUnconfirmed }
+                && (r.State is ProviderAdmitted && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(ProviderAdmitted, false, q.Reason)
             : q is { Outcome: Outcome.Evidence, State: RuntimeIngested, Reason: Receipt.IdleSettled or Receipt.TurnSettled }
                 && (r.State is ProviderAdmitted or RuntimeIngested && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(RuntimeIngested, false, q.Reason)
             // #10374: a turn that failed before its input was ingested.

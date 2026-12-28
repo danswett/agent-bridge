@@ -1022,21 +1022,49 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
     }
     // Q2 #8088 P1: a steered message is settled when its turn ends: still provider-admitted (never claimed ingested), and reported settled.
-    [Fact]
-    public async Task A_steered_message_is_reported_settled_once_its_turn_ends()
+    // #10374 (Eng R8): steer-settled (delivered) only when that turn ran on to its own end; one cancelled, failed or already over when the
+    // steer was taken is steer-unconfirmed, so its sender sends it again.
+    [Theory]
+    [InlineData("end_turn", Receipt.SteerSettled)]
+    [InlineData("cancelled", Receipt.SteerUnconfirmed)]
+    [InlineData("error", Receipt.SteerUnconfirmed)]
+    [InlineData("over", Receipt.SteerUnconfirmed)]
+    public async Task A_steered_message_is_settled_by_how_its_turn_ended(string end, string reason)
     {
         await Ready(meta: Steering);
         await adapter.SendAsync(Env("first"), default);
         var first = await Prompted("first");
         var urgent = Urgent("now", OriginKind.Person);
         var sent = adapter.SendAsync(urgent, default);
+        var steer = await agent.Next();
+        if (end == "over") { agent.Reply(first, """{"stopReason":"end_turn"}"""); await Events(3); }
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        await sent.WaitAsync(HangGuard);
+        if (end != "over") { Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason); }
+        if (end == "error") { Fail(first); } else if (end != "over") { agent.Reply(first, $$"""{"stopReason":"{{end}}"}"""); }
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, reason), await Settled(urgent.Fields.OperationId));
+    }
+    // #10374 (Eng R8): steered into a runtime turn, it is steer-settled when that turn idles and steer-unconfirmed when its idle says aborted.
+    [Theory]
+    [InlineData("{}", Receipt.SteerSettled)]
+    [InlineData("""{"aborted":true}""", Receipt.SteerUnconfirmed)]
+    public async Task A_message_steered_into_a_runtime_turn_is_settled_by_how_its_idle_ended(string idle, string reason)
+    {
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Assert.Equal<string>(["negotiated", "turn-start"], await Events(2));
+        var urgent = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(urgent, default);
         agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
         await sent.WaitAsync(HangGuard);
-        Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason);
-        agent.Reply(first, """{"stopReason":"end_turn"}""");
-        await Events(4);
-        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, AgentBridge.Inbox.Host.InboxHost.SteerSettled),
-            await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
+        Runtime("assistant.idle", idle);
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, reason), await Settled(urgent.Fields.OperationId));
+    }
+    async Task<(Outcome, S?, string?)> Settled(Guid op)
+    {
+        AdapterResult q = default!;
+        Assert.True(SpinWait.SpinUntil(() => (q = adapter.QueryOutcomeAsync(op, default).Result).Reason is not null, HangGuard));
+        return (q.Outcome, q.State, q.Reason);
     }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]

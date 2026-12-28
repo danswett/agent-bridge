@@ -301,7 +301,7 @@ public sealed partial class InboxStore : IDisposable
     // A receipt still live (not final), as Receipt.IsTerminal: a settled steer stays provider-admitted, a settled turn (idle, turn or
     // runtime-gone) runtime-ingested, and a turn or runtime that ended before ingestion provider-admitted, but all are final.
     static string LiveRow(string r = "r.") => $"({r}state IN ({Live}) AND NOT ({r}state = {(int)ProviderAdmitted} AND {r}reconciling = 0" +
-        $" AND IFNULL({r}reason, '') IN ('{Receipt.SteerSettled}', '{Receipt.TurnSettled}', '{Receipt.RuntimeGone}'))" +
+        $" AND IFNULL({r}reason, '') IN ('{Receipt.SteerSettled}', '{Receipt.SteerUnconfirmed}', '{Receipt.TurnSettled}', '{Receipt.RuntimeGone}'))" +
         $" AND NOT ({r}state = {(int)RuntimeIngested} AND {r}reconciling = 0 AND IFNULL({r}reason, '') IN ('{Receipt.IdleSettled}', '{Receipt.TurnSettled}', '{Receipt.RuntimeGone}')))";
 
     // §3 compare-and-set: the expected revision and the move's legality are checked against the persisted receipt inside the transaction,
