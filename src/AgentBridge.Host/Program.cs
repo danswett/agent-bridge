@@ -436,12 +436,15 @@ switch (command)
         {
             // Named launch tokens and each agent's account source (docs/design/agent-accounts.md): changes at the machine only.
             if (AccountsCommands.WithoutProfile(arguments) is not { } rest) { Console.Error.WriteLine("--profile needs a profile name; nothing changed."); return 2; }
-            if (AccountsCommands.Writes(rest) && Refused("change the host's launch tokens")) { return 4; }
+            if (AccountsCommands.Writes(rest) && Refused("change the host's launch accounts or tokens")) { return 4; }
             using var accountsHttp = new UsageHttp(TimeSpan.FromSeconds(15));
             var accountCheck = new CopilotLaunchAccount(accountsHttp);
-            return await AccountsCommands.RunAsync(rest, LoadIdentity().Folder, OperatingSystem.IsWindows() ? new WindowsCredentialVault() : null,
+            var accountsFolder = LoadIdentity().Folder;
+            return await AccountsCommands.RunAsync(rest, accountsFolder, OperatingSystem.IsWindows() ? new WindowsCredentialVault() : null,
                 () => SecretInput.Read(Console.Error),
-                (name, token, login) => accountCheck.CheckTokenAsync(name, token, login, CancellationToken.None), Console.Out, Console.Error, profileName);
+                () => OperatingSystem.IsWindows() ? Environment.GetEnvironmentVariable(AccountsCommands.LegacyVariable, EnvironmentVariableTarget.User) : null,
+                (name, token, login) => accountCheck.CheckTokenAsync(name, token, login, CancellationToken.None), Console.Out, Console.Error,
+                profileRoot: Path.GetDirectoryName(Path.GetFullPath(accountsFolder)), profile: profileName);
         }
     case "shadow":
         return await AgentBridge.Host.Shadow.ShadowCommand.RunAsync(arguments, options, HostVersion(), IsDevBuild(), Console.Out, Console.Error);
