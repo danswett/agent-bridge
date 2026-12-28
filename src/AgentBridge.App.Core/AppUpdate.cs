@@ -199,9 +199,19 @@ public sealed class AppUpdateViewModel : Observable
     {
         var reason = Reason(why);
         var said = $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
-            + (reason == why ? "" : $" Details: {why}");
+            + (Details(why, reason) is { } more ? $" Details: {more}" : "");
         // Another process in the package stops only the legacy install, which replaces current; a slot install does not.
         return why.Contains(InPackage, StringComparison.Ordinal) ? $"{said.TrimEnd('.')}. {SlotInstallsHint}" : said;
+    }
+
+    // What the summary hasn't said: nothing if it quotes the whole refusal, else the lines after the first it quotes (Reason's fallback).
+    static string? Details(string why, string reason)
+    {
+        if (reason == why || reason.Contains(why, StringComparison.Ordinal)) { return null; }
+        var first = why.Split('\n')[0].Trim().TrimEnd('.');
+        if (first.Length == 0 || !reason.Contains(first, StringComparison.Ordinal)) { return why; }
+        var rest = why.IndexOf('\n') is var n and >= 0 ? why[(n + 1)..].Trim() : "";
+        return rest.Length == 0 ? null : rest;
     }
 
     const string InPackage = "runs from this installation";
@@ -226,7 +236,8 @@ public sealed class AppUpdateViewModel : Observable
         _ when why.Contains(UpdateBlockedException.Prefix, StringComparison.Ordinal) => "another program is holding a file in the installation",
         _ when why.Contains(InstallationFiles.Unknown, StringComparison.Ordinal) => "Windows file holders could not be checked; no file holder was confirmed",
         _ when why.StartsWith("installing ", StringComparison.Ordinal) && why.Contains(" failed: ", StringComparison.Ordinal) => "the installer reported an error",
-        _ => "of an unexpected error",
+        // #8408: a reason no rule knows is quoted, as every device words it, never "an unexpected error".
+        _ => UpdateStatus.Reason(why),
     };
 
     // The bar's words changed (ready, restarting, failed): MainWindow raises the bar's polite live
