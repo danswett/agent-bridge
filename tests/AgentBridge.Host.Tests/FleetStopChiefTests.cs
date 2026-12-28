@@ -114,6 +114,17 @@ public sealed partial class FleetStopTests
         Assert.Equal((id, "attempted"), (Assert.Single(ChiefRows()).Target, ChiefRows()[0].Outcome));
     }
 
+    // A batch end by record is refused before reserving for a caller below read+reply+launch (#10240, #10262), but not for the Chief.
+    [Theory]
+    [InlineData("chief", 1)]
+    [InlineData(null, 0)]
+    public async Task The_chief_ends_by_record_in_a_batch_too(string? chiefRole, int calls)
+    {
+        ChiefRole(chiefRole);
+        var receipt = await ChiefHandler().HandleBatchAsync(ChiefCaller(), new(Guid.NewGuid(), Guid.Empty, [id]));
+        Assert.Equal((chiefRole is null ? "caller" : null, calls), (receipt.Reason, injector.Calls));
+    }
+
     // The sending host admits a caller below read+reply+launch only while it is still the Chief, checked before signing and after.
     [Theory]
     [InlineData(true, true, "ended", 1)]
