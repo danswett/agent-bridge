@@ -128,6 +128,21 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Empty(vault.Saved);
     }
 
+    // #7202 Q38 P1: a token pasted where the name goes is refused without repeating it.
+    [Theory]
+    [InlineData("ghp_SYNTHETIC_REVIEW_INPUT_NOT_A_REAL_CREDENTIAL")]
+    [InlineData("a123456789012345678901234567890123")]
+    public async Task A_token_shaped_name_is_refused_without_being_repeated(string name)
+    {
+        Assert.Equal(2, await Run("set", name, "--agent", "copilot"));
+
+        Assert.Contains("not a token name", error.ToString());
+        Assert.DoesNotContain(name, output.ToString() + error.ToString());
+        Assert.Empty(checks);
+        Assert.Empty(vault.Saved);
+        Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
+    }
+
     [Theory]
     [InlineData("""{"launch":{"resumeCount":-1}}""")]
     [InlineData("""{"launch":{"tokens":[{"name":42,"agent":"copilot"}]}}""")]
