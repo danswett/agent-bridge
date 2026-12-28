@@ -95,8 +95,9 @@ public static class Transfers
     // unless its kept link is coming up when that ask fails, read then and not before, as it may drop meanwhile: that one is pending, not failed (Copilot review, #8837).
     // progress hears what has answered so far, each time one more machine with sessions answers before the last: a fresh cache at once,
     // so one slow machine never holds back what is already known (Copilot review, #8837).
+    // force (Reload) reads every machine again, fresh or not (Copilot review, #9498).
     public static async Task<TransferSources> FromCachesAsync(Fleet fleet, IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time,
-        Action<IReadOnlyList<TransferSource>>? progress = null)
+        Action<IReadOnlyList<TransferSource>>? progress = null, bool force = false)
     {
         var (missing, pending) = (new List<(string, string)>(), new List<(string, string)>());
         var asks = machines.Select(async p =>
@@ -114,7 +115,7 @@ public static class Transfers
                 }
             }
             var cache = h.LaunchOptionsCache;
-            var options = cache.Fresh(h.Can(LaunchProtocol.Notice)) ? cache.Options : null;
+            var options = !force && cache.Fresh(h.Can(LaunchProtocol.Notice)) ? cache.Options : null;
             if (options is null)
             {
                 using var cts = new CancellationTokenSource(); // a read past the deadline is cancelled, not left running (Copilot review, #8837)
