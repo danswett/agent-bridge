@@ -258,7 +258,9 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - the silent-revert guard (#4465), a warning-only step of that job;
 - once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
   (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
-  and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
+  and GitHub's compare of main...head), which fails that step with merge-rule's own text and fails
+  quality-gate's `Within the size cap` step; the plan itself goes on, so an over-cap head still gets its product
+  selection and its product tests (#10412), and merge-rule, which judges the size cap itself, still blocks it. And
   `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too).
   A stack layer, a pull request into another pull request's branch, is sized on that branch...head, its own change:
   sized on main...head the whole stack under it counted, the plan failed and none of a layer's shards ran (Dec 18:
