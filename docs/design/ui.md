@@ -2127,12 +2127,14 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Placeholder:** "Message the main agent". Replies only ever go to the main agent.
 - **A collaborator's session has none** (#519): the reply box is absent, and the read-only line
   stands in its place (§6.7).
-- **Controls:** Attach, then Send (Bridge, icon only, with a tooltip naming the shortcut:
-  Ctrl+Enter, or ⌘↩ on Apple).
+- **Controls:** one toolbar row under the text: Attach, Urgent, then Send at the far end (Bridge,
+  icon only, with a tooltip naming the shortcut: Ctrl+Enter, or ⌘↩ on Apple). The text has the
+  box's full width on every size (#10325).
 - **Normal or urgent** (#6850): a reply is normal by default and waits for the session's turn
-  (`mode: "queue"`); Urgent, with a bolt, before Attach sends it now (`mode: "steer"`, what every
-  reply did before). On a phone the bolt is hidden and the word alone stands, so the text keeps
-  its width and an empty box doesn't wrap its placeholder and scroll. A normal reply a machine
+  (`mode: "queue"`); Urgent sends it now (`mode: "steer"`, what every reply did before). Urgent is
+  a chip with a bolt and the word, a toggle button with `aria-pressed`: outlined while off, filled
+  in the danger colour while on, reached by Tab and pressed with Space or Enter (#10325, which
+  replaced #9990's checkbox). Sending resets it to off. A normal reply a machine
   delivered as urgent anyway (an older host, which names no mode) says "Sent as urgent: this
   machine can't queue it". A queued reply keeps its mode once it settles, as the demo's do.
 - **Send answer shares Send's edge and receipt** (#773): a question card's Send answer, and an
@@ -2144,14 +2146,20 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Phone: three lines when expanded (the owner, 2026-11-23 about 23:30 PT, relayed by the
   Chief; was one line at rest, #935, 2026-11-05).** The owner: "It's supposed to collapse when
   scrolling to make more space, but the expanded version isn't tall enough. I think it should be
-  [three] lined to fill the space." Below 760 the expanded box is three lines of text, 100 tall
-  (the text 92), with Attach before the text and Send after it, both at its foot, as the native
-  composers do. The stylesheet holds the three lines from the first paint, so no frame is
+  [three] lined to fill the space." Below 760 the expanded box is three lines of text at the
+  box's full width (the text 92), over the toolbar row of Attach, Urgent and Send: 144 tall (100
+  before #10325 put the controls under the text so Urgent could be a chip, not a checkbox). The stylesheet holds the three lines from the first paint, so no frame is
   shorter and nothing changes height after layout to move the conversation: the box's height is
   never a scroll, so a wheel or a trackpad moves the conversation exactly as far as it says
   (#4243). It grows a line at a time from the fourth to six lines of text (164), then scrolls
   inside. Only a phone with less room than three lines (a short screen with the keyboard up)
-  lowers it, to what is there. The collapse is unchanged: reading away from the end still folds
+  lowers it, to what is there. A short screen (500 tall or less, a phone in landscape) rests at
+  one line, and while the jump pill or a question's chip floats above the box, the box grows
+  only as far as leaves that control clear and tappable below the header (#10328's FULL red at
+  852x393). The fit measures the header at the lower of where it is and where it will rest, so a header a
+  focused control brings back, or one sliding away, never covers the floating control, and the box
+  is fitted again once the header has slid away; only an installed
+  iPhone refits as the header or the floating controls move (#10358). The collapse is unchanged: reading away from the end still folds
   the area to its 48 bar, and that is the intended look, not a missing control.
 - **While a question waits** (§5.3), one line above the box in `needs` text: "Answer its
   question first. Go to the question". The link is a scroll the app makes to the question

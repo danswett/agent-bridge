@@ -262,14 +262,26 @@ public sealed partial class InboxStore
     });
 
     bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
-        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND r.reason IS $6)" +
-        " AND NOT (r.state = $2 AND r.reconciling = 0 AND r.reason IS $7)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($6, $8, $9, $10))" +
+        " AND NOT (r.state = $2 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($7, $8, $9))) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
         session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
-        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled, Contract.Receipt.IdleSettled) > 0;
+        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled, Contract.Receipt.IdleSettled,
+        Contract.Receipt.TurnSettled, Contract.Receipt.RuntimeGone, Contract.Receipt.SteerUnconfirmed) > 0;
 
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
         " WHERE o.id = $0", operationId, LaunchRow.SuspendedMark, LaunchRow.FailedMark) > 0;
+
+    // #10374: mail a session has not been given yet, or a turn of it still running. A keeper an update gave back is held again only once
+    // this is false, so the update's next try cannot deafen it again before its mail is read.
+    public bool Undrained(string session)
+    {
+        lock (gate)
+        {
+            return InFlight(session) || Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND r.state = $1",
+                session, (int)Contract.ReceiptState.Queued) > 0;
+        }
+    }
 
     public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
         r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));

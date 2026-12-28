@@ -22,6 +22,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, (IReadOnlyList<string> Commands, DateTimeOffset At)> commands = new();
     // N9 (#8288 row 9): and its last background work count (0 is none), forgotten likewise.
     readonly ConcurrentDictionary<Guid, (int Count, DateTimeOffset At)> backgrounds = new();
+    // N6b (#8288 row 6): and the form its session has open (Guid.Empty: none), forgotten likewise.
+    readonly ConcurrentDictionary<Guid, (Guid Question, DateTimeOffset At)> openQuestions = new();
     public Action<string> Log { get; init; } = _ => { };
     // Test seam: runs after a report's registration check, before its writes, so a test can land a close in between.
     internal Action? ReportChecked { get; init; }
@@ -58,7 +60,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
+                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); openQuestions.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
                 ending.TryRemove(new(request, channel));
                 between.TryRemove(new(request, channel));
             }
@@ -119,6 +121,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             if (data.TryGetProperty("backgroundWork", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt32(out var count)
                 && count is >= 0 and <= KeeperTurnReport.MaxBackgroundWork) { backgrounds[request] = (count, now); }
             else { backgrounds.TryRemove(request, out _); }
+            // N6b: the open form likewise: null is none; absent, or anything but a nonzero UUID, is unknown.
+            if (data.TryGetProperty("openQuestion", out var oq) && (oq.ValueKind == JsonValueKind.Null ? Guid.Empty
+                : oq.ValueKind == JsonValueKind.String && Guid.TryParseExact(oq.GetString(), "D", out var asked) && asked != Guid.Empty ? asked : (Guid?)null) is { } open)
+            { openQuestions[request] = (open, now); }
+            else { openQuestions.TryRemove(request, out _); }
             turns.TryGetValue(request, out var was);
             if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
             {
@@ -197,6 +204,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // N9: a session's background work count from its keeper's fresh report; null when unknown, with no keeper connected or once stale.
     public int? BackgroundOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && backgrounds.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Count : null;
+
+    // N6b: the form a session has open from its keeper's fresh report (Guid.Empty: none); null when unknown, with no keeper connected or once stale.
+    public Guid? OpenQuestionOf(string session, DateTimeOffset now) =>
+        launchOf(session) is { } request && openQuestions.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Question : null;
 
     public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;

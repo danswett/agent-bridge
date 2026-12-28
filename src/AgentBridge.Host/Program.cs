@@ -154,6 +154,7 @@ if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await 
 if (command == "fleet" && args.ElementAtOrDefault(1) == "headless")
 { return await HeadlessCommands.RunAsync(arguments, Identity.DefaultRoot, () => Refused("convert a session to headless"), Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "flags") { return await FleetFlagsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "fleet" && args.ElementAtOrDefault(1) == "assign") { return await FleetAssignCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet") { return await FleetLaunchCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "meter") { return await HostMeterCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "launches")
@@ -716,6 +717,7 @@ async Task<int> ServeAsync(HostHandover handover)
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
         ? DateTimeOffset.UtcNow - at : null;
+    inboxDelivery.PersonWrote = headless.Wake;
     // FABLE step 9: a headless turn left open with mail held and nothing running is cancelled after 10 minutes (on unless stated false).
     var stuckTime = hostMeter.Time.For("StuckTurnCancelService");
     _ = new StuckTurnCancelService(source.Snapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
@@ -770,10 +772,15 @@ async Task<int> ServeAsync(HostHandover handover)
     var receiveHealth = new ReceiveHealthCounters();
     var hostHealth = new HostHealthNotices(() => load.Current, at => updateChecks?.Read(at), receiveHealth);
     if (push is not null) { push.HostStillTrue = hostHealth.StillTrue; }
+    // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
+    // Always on: it keeps agent-launched sessions out of R4 even with sessionWatch.ownerRules off (#10326).
+    var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
+    launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = watchOwners is null ? new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished }
             : new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished, WatchRule.Idle, WatchRule.Missing } },
-        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners, host: hostHealth.Evaluate);
+        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners, host: hostHealth.Evaluate,
+        launched: id => launchOwners.OwnerOf(id) is not null);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
     {
@@ -864,9 +871,6 @@ async Task<int> ServeAsync(HostHandover handover)
     source.PendingClaudeLaunches = launcher.PendingClaudeLaunches;
     // #8665: a headless keeper's `copilot --acp` runtime is its named session's process (a resume takes no lock to find it by).
     source.HeadlessSessions = headless.SessionsOf;
-    // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
-    var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
-    launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
     launcher.SessionOwned += (session, principal) => launchOwners.Record(session, principal, DateTimeOffset.UtcNow);
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
@@ -1082,8 +1086,11 @@ async Task<int> ServeAsync(HostHandover handover)
     // #9062 B2c: launched records whose assignment binds to the started process's activation; the agent pipe's store once open.
     var fleetLaunches = homeAssistant?.LaunchRequests;
     var fleetAssignments = new AgentBridge.Host.Fleet.FleetAssignments(identity.Folder, hostMeter.Time.For("FleetAssignments"), Log);
+    var fleetActivations = new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log);
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf, doorbell: (id, _) => { try { return laneComposition?.DoorbellOff(id); } catch (Exception) { return null; } },
+        // #4972 R4a: read fresh for each publish; only a person sets it (config set), so turning it off withdraws the next record.
+        launchOrigin: launcher.LaunchOf, shareMetadata: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.RosterShareMetadata: true },
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1103,7 +1110,7 @@ async Task<int> ServeAsync(HostHandover handover)
         screen: (id, process) => laneComposition?.Screens.Proof(id, process),
         // #6398: the activation and durable-error stores; used only with a relay advertising rosterDurableErrorV1, and they
         // write nothing until then.
-        activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log),
+        activations: fleetActivations,
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log),
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
         cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
@@ -1567,7 +1574,8 @@ async Task<int> ServeAsync(HostHandover handover)
             .RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token);
     }
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
-        SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
+        SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit),
+        Assign = new AgentBridge.Host.Fleet.FleetAssign(agentCredentials, fleetActivations, fleetAssignments, replyMarkers.Incarnation, agentAudit, source.ProcessOf) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
@@ -1792,6 +1800,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsActivityTimes: relay.Capabilities.Contains(RosterActivityTimes.RelayCapability),
                 // #8544: same reader floor; a doorbell row also carries agentKind, which only the dark shard reader checks.
                 relaySupportsDoorbell: relay.Capabilities.Contains(RosterDoorbell.RelayCapability),
+                // #4972 R4a: the envelope and its launch group, both on this connection.
+                relaySupportsMetadataLaunch: AgentBridge.Host.Fleet.FleetPublisher.LaunchGroupOffered(relay.Capabilities),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
@@ -1938,6 +1948,8 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         InboxReadAtLaunch = fleet => serveFolder is not null && MailboxRouting.CoversCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox, fleet),
         // The inbox read that prompt asks for must reach this host, not the default profile's (#5942).
         HostProfile = profileName,
+        // Named launch tokens (launch.tokens) are read from Windows' Credential Manager; off Windows a token source refuses.
+        TokenStore = OperatingSystem.IsWindows() ? new AgentBridge.Host.Core.Usage.WindowsCredentialStore() : null,
         HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,
         HomeAssistantBaseUrl = settings.HomeAssistant.BaseUrl,
         // A session waiting to be restored keeps its worktree as a live one does (#780).

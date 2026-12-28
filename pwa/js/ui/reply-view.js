@@ -39,6 +39,12 @@ const THUMBNAIL_MAX = 16 * 1024 * 1024;
 // after layout to move the conversation; only a phone with less room than that lowers it.
 const REST = 92;
 const GROW_MAX = 164;
+// The conversation kept above the box on a short screen: the jump pill with its gap, so the pill
+// never covers the session's top.
+const PILL_ROOM = 60;
+// A screen this short (a phone held sideways) rests at one line, as app.css does, so the pane keeps
+// room above the box for the jump pill and the conversation.
+const SHORT = '(max-height: 500px)';
 
 // After busy, Send comes back after this long, as for an answer.
 export const REPLY_BUSY_PAUSE_MS = 2000;
@@ -48,6 +54,23 @@ export const REPLY_BUSY_PAUSE_MS = 2000;
 export function fitStands(before, after) {
   return before !== null && after.startsWith(before);
 }
+
+// The lower of where the session's header is now and where it will rest: it slides by --ty, so a fit
+// made while it comes back or slides away still leaves the jump pill clear of it.
+function restingBottom(top) {
+  if (!top) { return 0; }
+  const transform = getComputedStyle(top).transform;
+  const now = transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m42 : 0;
+  const ty = parseFloat(top.style.getPropertyValue('--ty') || getComputedStyle(top).getPropertyValue('--ty')) || 0;
+  const bottom = top.getBoundingClientRect().bottom;
+  return Math.max(bottom, bottom - now + ty);
+}
+
+// Urgent is a toggle button beside Attach (#10325): pressed, the reply steers into the running turn;
+// off, it waits for it (#6850). aria-pressed is its only state.
+export const replyMode = (urgent) => (urgent.getAttribute('aria-pressed') === 'true' ? 'steer' : 'queue');
+export const setUrgent = (urgent, on) => urgent.setAttribute('aria-pressed', on ? 'true' : 'false');
+export const toggleUrgent = (urgent) => setUrgent(urgent, replyMode(urgent) !== 'steer');
 
 // The outcome lines that outlive their cause end when it does (ui.md §7), by what ends them: the
 // pause after busy, the next edit of the box, the next turn of the session. A reply that may have
@@ -161,6 +184,10 @@ export class ReplyBox {
   #resize = null;
   #width = 0;
   #fitFrame = 0;
+  // Refits when the jump pill, the question notice or the session's top change after the box was fitted.
+  #floatWatch = null;
+  #slideWatch = null;
+  #floatView = null;
   // Takes the person to the question the reply waits on, and focuses its first choice.
   #onGoToQuestion = null;
   // Told whenever the box's words or state are drawn again (a phone's compact copy of them).
@@ -197,8 +224,9 @@ export class ReplyBox {
     }
     this.#onReturn();
     doc.defaultView.addEventListener('reply-return-change', this.#onReturn, { signal });
-    this.#place();
     this.#phone?.addEventListener('change', this.#onPhone);
+    // Turning a phone changes only its height, which the width watch below does not see.
+    globalThis.matchMedia?.(SHORT)?.addEventListener?.('change', () => this.fit(), { signal });
     // The box's width decides where its words wrap, and it has none until it is drawn.
     if (typeof globalThis.ResizeObserver === 'function') {
       this.#resize = new ResizeObserver(() => {
@@ -236,23 +264,12 @@ export class ReplyBox {
     clearTimeout(this.#busyTimer);
     this.#phone?.removeEventListener('change', this.#onPhone);
     this.#resize?.disconnect();
+    this.#watchFloating(null);
     if (this.#fitFrame) { cancelAnimationFrame(this.#fitFrame); }
     for (const f of this.#files) { if (f.url) { URL.revokeObjectURL(f.url); } }
   }
 
-  #onPhone = () => { this.#place(); this.#sync(); };
-
-  // A phone draws Attach before the text, so it comes before it in Tab and reading order too
-  // (ui.md §9); from 760 it is with Send again, after the text.
-  #place() {
-    const e = this.els;
-    const phone = !!this.#phone?.matches || installedPhone(e.form.ownerDocument.documentElement);
-    if ((e.attach.parentElement === e.box) === phone) { return; }
-    // Urgent goes with it: drawn over Attach on a phone, so before it in Tab order, and never between the text and Send (#6850).
-    const had = [e.urgent, e.attach].find((el) => el.ownerDocument?.activeElement === el);
-    if (phone) { e.box.prepend(e.urgentLabel, e.attach); } else { e.tools.prepend(e.urgentLabel, e.attach); }
-    had?.focus({ preventScroll: true });
-  }
+  #onPhone = () => { this.#sync(); };
 
   // A phone's box as tall as its words, from one line to six, then it scrolls inside. From 760 the
   // box is as the stylesheet draws it.
@@ -261,6 +278,7 @@ export class ReplyBox {
     const iphone = installedPhone(t.ownerDocument.documentElement);
     this.#fitted = null;
     if (!this.#phone?.matches && !iphone) {
+      this.#watchFloating(null);
       t.style.removeProperty('height');
       t.style.removeProperty('min-height');
       t.style.removeProperty('overflow-y');
@@ -275,15 +293,53 @@ export class ReplyBox {
     t.style.height = '0px';
     const full = t.scrollHeight;
     const slot = t.closest('.reply-slot'), conversation = t.closest('.conversation');
-    const max = iphone && slot && conversation
-      ? Math.max(44, Math.min(GROW_MAX, conversation.clientHeight - (slot.offsetHeight - t.offsetHeight)))
+    // An installed phone held sideways is short: the box stops where the jump pill above it would meet the session's top.
+    const view = t.closest('.session-view');
+    this.#watchFloating(iphone ? view : null);
+    const floating = [...(view?.querySelectorAll('.jump-latest, .question-waiting') ?? [])].some((el) => !el.hidden && el.getClientRects().length);
+    const cover = restingBottom(view?.querySelector('.session-top'));
+    const pad = slot ? slot.offsetHeight - t.offsetHeight : 0;
+    const room = iphone && slot && conversation
+      ? Math.max(44, Math.min(GROW_MAX, conversation.clientHeight - pad))
       : GROW_MAX;
+    const rest = globalThis.matchMedia?.(SHORT).matches ? 44 : REST;
+    // The short-screen stop only limits growth: the box never goes below its rest for it.
+    // The conversation's bottom, not the slot's: the compact footer moves the slot by --fy.
+    const max = iphone && slot && conversation && floating
+      ? Math.max(Math.min(rest, room), Math.min(room, conversation.getBoundingClientRect().bottom - Math.max(0, cover) - PILL_ROOM - pad))
+      : room;
     // Less room than three lines (an installed phone with its keyboard up on a short screen) lowers the least height to it.
-    const floor = Math.min(REST, max);
-    if (floor < REST) { t.style.minHeight = `${floor}px`; } else { t.style.removeProperty('min-height'); }
+    const floor = Math.min(rest, max);
+    if (floor < rest) { t.style.minHeight = `${floor}px`; } else { t.style.removeProperty('min-height'); }
     t.style.height = `${Math.max(floor, Math.min(full, max))}px`;
     t.style.overflowY = full > max ? 'auto' : 'hidden';
     t.scrollTop = top;
+  }
+
+  // A draft fitted before the jump pill or the question notice appeared is fitted again when they do.
+  // Only an installed iPhone limits the box by them, so nothing else watches. The header is watched
+  // too: its position (--ty) is written as it hides and comes back.
+  #watchFloating(view) {
+    if ((view ?? null) === this.#floatView) { return; }
+    this.#floatWatch?.disconnect();
+    this.#floatWatch = null;
+    this.#slideWatch?.abort();
+    this.#slideWatch = null;
+    this.#floatView = view ?? null;
+    if (!view) { return; }
+    if (typeof globalThis.MutationObserver !== 'function') { return; }
+    this.#floatWatch = new MutationObserver((changes) => {
+      if (changes.some((c) => c.target.matches?.('.jump-latest, .question-waiting, .session-top'))) { this.#refit(); }
+    });
+    this.#floatWatch.observe(view, { attributes: true, attributeFilter: ['hidden', 'class', 'style'], subtree: true });
+    // Once the header has slid away, the room it leaves is given back to the draft.
+    this.#slideWatch = new AbortController();
+    view.addEventListener('transitionend', (e) => { if (e.target.matches?.('.session-top')) { this.#refit(); } }, { signal: this.#slideWatch.signal });
+  }
+
+  #refit() {
+    cancelAnimationFrame(this.#fitFrame);
+    this.#fitFrame = requestAnimationFrame(() => this.fit());
   }
 
   get text() { return this.els.input.value; }
@@ -365,14 +421,14 @@ export class ReplyBox {
       e.picker.value = '';
       this.#add(files);
     });
-    // Attach, then Send (ui.md §6.5), with the active shortcut separate from Send's name.
+    // Attach, Urgent, then Send (ui.md §6.5, #10325), with the active shortcut separate from Send's name.
     e.attach = h('button', { type: 'button', class: 'icon-button attach', 'aria-label': 'Attach a file or image', title: 'Attach a file or image', hidden: !this.#attach, onclick: () => e.picker.click() }, icon('paperclip'), h('span', { class: 'attach-label' }, 'Attach'));
     e.send = h('button', { type: 'submit', class: 'button send', 'aria-label': 'Send', title: replyReturnHint() }, designIcon('send', { cls: 'ab-icon-20' }));
     e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again');
     e.cancel = h('button', { type: 'button', class: 'button secondary cancel', hidden: true, onclick: () => this.#cancel() }, 'Cancel');
     // The receipt's words, and apart from them the line a screen reader hears it on (receipt.js).
     // Normal waits for the running turn; Urgent steers into it. Off again after each send (#6850).
-    e.urgent = h('input', { type: 'checkbox', name: 'urgent' });
+    e.urgent = h('button', { type: 'button', class: 'chip reply-urgent', 'aria-pressed': 'false', onclick: () => toggleUrgent(e.urgent) }, icon('urgent'), h('span', {}, 'Urgent'));
     e.urgentNote = h('p', { class: 'note reply-urgent-note', role: 'status', hidden: true });
     e.status = h('p', { class: 'answer-status reply-status' });
     e.live = receiptLive();
@@ -382,7 +438,8 @@ export class ReplyBox {
       e.box = h('div', { class: 'reply-box' },
         h('div', { class: 'text-wrap' }, e.input, e.bytes),
         e.files,
-        e.tools = h('div', { class: 'reply-tools' }, e.urgentLabel = h('label', { class: 'check reply-urgent' }, e.urgent, icon('urgent'), ' Urgent'), e.attach, e.send)),
+        // Under the text on every width, so it has the box's full width: Attach, Urgent, then Send (#10325).
+        e.tools = h('div', { class: 'reply-tools' }, e.attach, e.urgent, e.send)),
       e.hint, e.updating = h('p', { class: 'note reply-updating', hidden: true }), e.error,
       h('div', { class: 'answer-actions' }, e.resend, e.cancel),
       e.picker,
@@ -625,7 +682,7 @@ export class ReplyBox {
       if (hidden) { files.push(hidden); }
     }
     // Checked as it will be sent, mode and all, with a stand-in request the length of a real one.
-    const mode = this.els.urgent.checked ? 'steer' : 'queue';
+    const mode = replyMode(this.els.urgent);
     const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text: body, attachments: files, mode }));
     if (problem) {
       this.#error(`${capitalise(problem)}.`);
@@ -646,7 +703,7 @@ export class ReplyBox {
     finally { this.#claiming = false; this.#sync(); }
     // Refused unsent: its machine takes nothing now.
     if (!entry) { for (const f of files) { f.offered = false; } return; }
-    this.els.urgent.checked = false;
+    setUrgent(this.els.urgent, false);
     this.els.urgentNote.hidden = true;
     this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments };
     this.#show(this.entry);
