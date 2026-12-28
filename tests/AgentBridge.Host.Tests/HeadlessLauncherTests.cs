@@ -1938,8 +1938,10 @@ public sealed partial class HeadlessLauncherTests : IDisposable
 
     // #8257 review: a host that stops after the resumed keeper registered but before it confirmed its load never answers the replay
     // started: it is unconfirmed while that keeper may still run, and resume-failed (the row marked) once the keeper is gone.
-    [Fact]
-    public async Task A_replayed_resume_whose_load_a_restart_left_unconfirmed_is_failed_once_its_keeper_is_gone()
+    // #9860 review (PRRT_kwDOVZt1Uc7JQnKS, PRRT_kwDOVZt1Uc7JQnKa): gone proves the end when exited is not wired, and the failure is raised
+    // (ResumeFailed) and its spawn settings removed, as GiveUpResume does.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_replayed_resume_whose_load_a_restart_left_unconfirmed_is_failed_once_its_keeper_is_gone(bool goneOnly)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (_, session) = await Ended();
@@ -1948,17 +1950,23 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Null(Store()!.Register(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper.Identity));
         store!.Dispose();
         store = null; // the host stops; its keeper registered but never named the session
+        HeadlessLauncher Ending(bool over) => goneOnly ? Open(gone: _ => over) : Open(exited: _ => over);
 
         Assert.Equal((true, false), (Store()!.Launch(key)!.Loading, Store()!.Launch(key)!.Registered));
         var before = spawned.Count;
-        var waiting = await Open(exited: _ => false).LaunchAsync(Reopen(key, session), CancellationToken.None);
+        var waiting = await Ending(false).LaunchAsync(Reopen(key, session), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Unconfirmed, null), (waiting.Outcome, waiting.Session));
         Assert.True(Store()!.Launch(key)!.Loading);
-        var failed = await Open(exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None);
+        var ended = Ending(true);
+        var raised = new List<string>();
+        ended.ResumeFailed = (s, _) => raised.Add(s);
+        var failed = await ended.LaunchAsync(Reopen(key, session), CancellationToken.None);
         Assert.Equal(LaunchOutcome.Failed, failed.Outcome);
         Assert.StartsWith(LaunchRow.ResumeFailedCode + ":", failed.Reason);
         Assert.Equal((true, false, key), (Store()!.Launch(key)!.ResumeFailed, Store()!.Launch(key)!.Loading, Store()!.LaunchOf(session)));
         Assert.Equal(before, spawned.Count);
+        Assert.Equal(session, Assert.Single(raised));
+        Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
     // #8257 review: a replay of a resume whose row already exists never rewrites the spawn settings it was adopted with; a replay naming
