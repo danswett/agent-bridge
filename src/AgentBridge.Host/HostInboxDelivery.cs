@@ -56,10 +56,19 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
     // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
     internal Func<string, TimeSpan?>? TurnAge { get; set; }
+    // #10374 (A): told of each person's message the store took, so a session an update holds is given back to read it; agent mail waits.
+    internal Action<string>? PersonWrote { get; set; }
 
     public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
     {
         var result = await AppendAsync(account(), request, peer, ct, first: false);
+        // Only a sender marked the owner's (Eng R8): agent mail can come without a Sender (LiteDeliver's typed path when the session turns
+        // inbox-owned under it, ReplyService routing it to the inbox), and must not wake. Unmarked person paths wait for MaxHeld.
+        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued)
+        {
+            try { PersonWrote?.Invoke(request.Id); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"inbox: a held session could not be woken for a person's message ({e.GetType().Name})"); }
+        }
         // Only mail still queued waits for the turn: an admitted one (an injected steer), one being cancelled, or one the dispatcher holds
         // for good (revision-limit, no-effect retries spent: it does not run when the turn ends) is not held behind it.
         return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
@@ -291,6 +300,15 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive: no account, too many
     // held, or no room in the store for the new session's first append (#8568).
     public bool Hold(Guid launch, string prompt, string peer) => Hold(launch, prompt, peer, null, out _);
+
+    // #9860 review: HeadlessLauncher.FirstPromptHeld and ReleaseFirstPrompt. A refused or failed launch lets go of its hold (and gives back
+    // its attachments' claim) at once, not after HeldFor; a hold its session already committed is kept for its append.
+    public bool IsHeld(Guid launch) => held.ContainsKey(launch);
+
+    public void Release(Guid launch)
+    {
+        if (held.TryGetValue(launch, out var old) && old.Committed is null && held.TryRemove(new(launch, old))) { old.Files?.Store.Release(old.Files.Claim); }
+    }
 
     // #8288 row 11: a launch with attachments holds them with its first prompt, claimed now from the launching device's uploads (as a typed
     // launch claims them) and staged privately, so they are the launch's from here and its append names them (InboxPrompt). Null when held;

@@ -94,6 +94,32 @@ public sealed class AnswerFilesTests : IDisposable
     }
 
     [Fact]
+    public async Task A_resend_under_the_same_request_with_other_words_is_refused_and_nothing_is_typed()
+    {
+        var request = Answer("Use this", Upload());
+
+        await Send(request, Asked());
+        var again = await Send(request with { Text = "Other words" }, Asked());
+
+        Assert.Equal(AnswerOutcome.Refused, again.Outcome);
+        Assert.Single(sent);
+    }
+
+    [Fact]
+    public async Task A_resend_under_the_same_request_with_other_field_values_is_refused_and_nothing_is_typed()
+    {
+        static Dictionary<string, JsonElement> Why(string v) => new() { ["why"] = JsonSerializer.SerializeToElement(v) };
+        var request = Answer(null, Upload()) with { Fields = Why("a") };
+        var asked = Asked(QuestionKind.Form, Text("why"));
+
+        await Send(request, asked);
+        var again = await Send(request with { Fields = Why("b") }, asked);
+
+        Assert.Equal(AnswerOutcome.Refused, again.Outcome);
+        Assert.Single(sent);
+    }
+
+    [Fact]
     public async Task Another_peers_file_or_one_already_sent_is_refused_and_nothing_is_typed()
     {
         var foreign = await Send(Answer("x", Upload(peer: "laptop")), Asked());

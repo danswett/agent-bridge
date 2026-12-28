@@ -172,6 +172,21 @@ pulls newer revisions; only `releaseBatch()` calls the store's visual batch call
 Call `pull()` on reconnect or after the write-budget window to drain coalesced edits.
 Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
 local edits. This adds no adapter, title schema, trust decision or sync activation.
+The Windows port is `src/AgentBridge.App.Core/OrderSync.cs`; the `SessionOrder` sync store it reconciles follows separately.
+
+W4 wires it on Windows as `pwa/js/order-roam-wire.js` does on the PWA. `OrderRoaming` in
+`src/AgentBridge.App.Core/OrderRoaming.cs` follows the app's relay link and Settings' "Sync session
+order across my devices" switch, which is off by default. While the switch is on and the app is
+connected, it pulls the keyring and shows Waiting until a holder wraps the key to this device. It
+then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after the last own edit.
+Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
+or signing out forgets the epoch key and the floors, but only once this device's own wrap of that
+key is confirmed on the relay: until then the kept key may be the account's only copy, so it stays
+until a later start confirms the wrap. Known gaps:
+- The app does not start it yet. Activation lands with account scoping (W7), so one account's order is never resealed under another's key.
+- The relay has no record-change push yet, so `OnChanged` is not wired.
+- The key and floors are kept in memory only.
+- A TPM-held device key shows as unavailable, because the W2 keyring needs the private half.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on

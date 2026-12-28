@@ -197,6 +197,22 @@ test('a draft is never hidden: the copy follows its first line', () => {
   p.foot.disable();
 });
 
+test('a scroll event from the box growing, the scroll position unchanged, is not 32 up: it stays whole', () => {
+  // Restored near the end, whole; the box grows 34 and the browser fires a scroll that moved nothing.
+  const p = page({ top: MAX - 48 });
+  p.foot.whole();
+  p.foot.render(false);
+  assert.equal(p.fy(), 0);
+  p.scroller.scrollHeight += 34;
+  p.foot.scroll();
+  p.foot.render(false);
+  assert.equal(p.fy(), 0);
+  // A person's 32 up after it still sends it away.
+  p.scroll(p.scroller.scrollTop - 400);
+  assert.equal(p.fy(), ROOM);
+  p.foot.disable();
+});
+
 test('a scroll the app makes keeps it as it was, unless it lands at the end', () => {
   const p = page();
   p.scroll(MAX - 400);
