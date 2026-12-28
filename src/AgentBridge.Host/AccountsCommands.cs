@@ -98,7 +98,7 @@ public static class AccountsCommands
 
     static int? Ready(string name, string agent, ICredentialVault? vault, TextWriter error)
     {
-        if (!AgentToken.IsName(name)) { error.WriteLine("That is not a token name (it is not repeated, in case it is a token): 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit."); return 2; }
+        if (!AgentToken.IsName(name)) { error.WriteLine($"{Shown(name)} is not a token name: 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit."); return 2; }
         if (Reserved(name)) { error.WriteLine($"'{name}' is a word `accounts use` takes as itself; choose another token name."); return 2; }
         if (!TokenAgents.Contains(agent))
         {
@@ -367,6 +367,9 @@ public static class AccountsCommands
     {
         public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
     }
+
+    // How a refusal names what was typed: as written only if AgentToken.IsLogin accepts it (#9624's one secret-shape rule).
+    static string Shown(string typed) => AgentToken.IsLogin(typed) ? $"'{typed}'" : "That name (it looks like a token, so it is not repeated)";
 
     static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);
 

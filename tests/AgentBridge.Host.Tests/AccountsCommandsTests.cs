@@ -157,7 +157,7 @@ public sealed class AccountsCommandsTests : IDisposable
     {
         Assert.Equal(2, await Run("set", name, "--agent", "copilot"));
 
-        Assert.Contains("not a token name", error.ToString());
+        Assert.Contains("looks like a token, so it is not repeated) is not a token name", error.ToString());
         Assert.DoesNotContain(name, output.ToString() + error.ToString());
         Assert.Empty(checks);
         Assert.Empty(vault.Saved);

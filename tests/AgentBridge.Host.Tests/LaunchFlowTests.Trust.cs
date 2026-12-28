@@ -200,7 +200,7 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         };
 
         // Exercise the nested boundary directly; the outer role allowlist must not mask it.
-        var result = await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(request, ProtocolJson.Options));
+        var result = await AnswerTrustAsync(answers, client.Id, request);
 
         if (role == TrustedPeerStore.Person && !revoked && !otherSigner)
         {
@@ -219,6 +219,26 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             Assert.Empty(screens.Plans);
             Assert.Empty(screens.Typed);
         }
+    }
+
+    [Fact]
+    public async Task A_trust_answer_whose_session_never_appears_fails_and_names_what_the_host_logged_instead_of_hanging()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        starter.Registers = false;
+        screens.Rows = CodexAsks(Path.GetDirectoryName(app)!);
+        var answers = ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        var q = (await LaunchTrustAsync(ch, new { agent = "codex", workspace = "App", prompt = "go" })).GetProperty("trust");
+        // The question goes, but no session ever registers: with time frozen, the confirmation looks for it for ever.
+        screens.OnTyped = _ => screens.Rows = ["› go"];
+
+        var miss = await Assert.ThrowsAnyAsync<Xunit.Sdk.XunitException>(() =>
+            AnswerTrustAsync(answers, client.Id, Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key), TimeSpan.FromMilliseconds(500)));
+
+        Assert.Contains("did not return within 0.5 s", miss.Message);
+        // A line logged before the answer was given: the answer's own lines are logged from the thread pool, and may come after the bound.
+        Assert.Contains("is asking whether to trust the folder", miss.Message);
     }
 
     [Fact]
