@@ -30,7 +30,11 @@ public static class OrderMerge
         var counter = Field(node, "counter");
         if (tag is null || tag.Length % 2 != 0 || !tag.All(char.IsAsciiHexDigit) || !SafeInteger(counter)) return null;
         var result = new JsonObject { ["counter"] = Number(counter!), ["deviceTag"] = tag.ToLowerInvariant() };
-        if (IsTrue(Field(node, "tombstone"))) result["tombstone"] = true;
+        if (IsTrue(Field(node, "tombstone")))
+        {
+            result["tombstone"] = true;
+            if (node is JsonObject o && o.ContainsKey("day")) result["day"] = o["day"]?.DeepClone();
+        }
         else result["value"] = Field(node, "value")?.DeepClone();
         return result;
     }
@@ -50,7 +54,14 @@ public static class OrderMerge
         var x = CleanRegister(a);
         var y = CleanRegister(b);
         if (x is null || y is null) return x ?? y;
-        return CompareRegisters(x, y) >= 0 ? x : y;
+        var compared = CompareRegisters(x, y);
+        if (compared == 0 && IsTrue(x["tombstone"]))
+        {
+            if (x.ContainsKey("day") && y.ContainsKey("day") && JsonText(x["day"]) != JsonText(y["day"]))
+                throw new InvalidOperationException("Conflicting tombstone metadata");
+            return x.ContainsKey("day") ? x : y;
+        }
+        return compared >= 0 ? x : y;
     }
 
     static JsonObject MergeMaps(JsonNode? a, JsonNode? b)
