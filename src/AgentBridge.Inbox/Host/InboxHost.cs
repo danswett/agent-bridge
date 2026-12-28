@@ -237,8 +237,14 @@ public sealed class InboxHost : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: SteerSettled }
                 && (r.State is ProviderAdmitted && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(ProviderAdmitted, false, SteerSettled)
-            : q is { Outcome: Outcome.Evidence, State: RuntimeIngested, Reason: Receipt.IdleSettled }
-                && (r.State is ProviderAdmitted or RuntimeIngested && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(RuntimeIngested, false, Receipt.IdleSettled)
+            : q is { Outcome: Outcome.Evidence, State: RuntimeIngested, Reason: Receipt.IdleSettled or Receipt.TurnSettled }
+                && (r.State is ProviderAdmitted or RuntimeIngested && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(RuntimeIngested, false, q.Reason)
+            // #10374: a turn that failed before its input was ingested.
+            : q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: Receipt.TurnSettled }
+                && (r.State is ProviderAdmitted && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(ProviderAdmitted, false, Receipt.TurnSettled)
+            // #10374: the runtime that admitted it ended (KeeperJournal: a later runtime that never admitted it), and its turn with it.
+            : q is { Outcome: Outcome.Evidence, Reason: Receipt.RuntimeGone } && r is { State: ProviderAdmitted or RuntimeIngested, Reconciling: false }
+                ? new Receipt(r.State, false, Receipt.RuntimeGone)
             : q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State is Queued or CancelRequested ? q.Reason == Resent ? Again(id, r) : new Receipt(r.State)
             : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r is { Reconciling: true } && r.Reason != Unconfirmed ? r with { Reason = Unconfirmed } : null;

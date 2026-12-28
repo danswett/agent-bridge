@@ -1091,7 +1091,8 @@ public sealed class CopilotAcpAdapterTests
     public async Task Cancel_sends_session_cancel_and_a_cancelled_stop_stays_cancel_unknown_and_replays()
     {
         await Ready();
-        var turn = (await adapter.SendAsync(Env("long"), default)).NativeId!;
+        var env = Env("long");
+        var turn = (await adapter.SendAsync(env, default)).NativeId!;
         var prompt = await Prompted("long");
         agent.Update("tool_call");
         Assert.Equal((Outcome.Stale, Outcome.Unsupported), ((await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-9", 0, CancelScope.Session, default)).Outcome,
@@ -1105,6 +1106,9 @@ public sealed class CopilotAcpAdapterTests
         Assert.Same(c, await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default));
         Assert.True(await agent.Silent());
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:cancelled"], await Events(4));
+        // #10374: the cancelled turn is over, so its runtime-ingested receipt is final (turn-settled), never a turn that stays open.
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested, Receipt.TurnSettled),
+            await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     (WeakReference, Guid, Task<AdapterResult>) Start(Envelope env) =>
@@ -2514,7 +2518,8 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("next");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", .. content ? ["ingested"] : Array.Empty<string>(), "turn-end:error", "turn-start"], await Events(content ? 5 : 4));
-        Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+        Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted, Receipt.TurnSettled),
+            await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
         Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-error"), await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-1", 0, CancelScope.Session, default) is var c ? (c.Outcome, c.Reason) : default);
     }
     [Fact]

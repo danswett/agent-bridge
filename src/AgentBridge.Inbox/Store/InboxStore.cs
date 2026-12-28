@@ -298,10 +298,11 @@ public sealed partial class InboxStore : IDisposable
     }
 
     static readonly string Live = string.Join(", ", Enum.GetValues<ReceiptState>().Where(s => !new Receipt(s).IsTerminal).Select(s => (int)s));
-    // A receipt still live (not final), as Receipt.IsTerminal: a settled steer stays provider-admitted, and an idle-settled turn
-    // runtime-ingested, but both are final.
-    static string LiveRow(string r = "r.") => $"({r}state IN ({Live}) AND NOT ({r}state = {(int)ProviderAdmitted} AND {r}reconciling = 0 AND {r}reason IS '{Receipt.SteerSettled}')" +
-        $" AND NOT ({r}state = {(int)RuntimeIngested} AND {r}reconciling = 0 AND {r}reason IS '{Receipt.IdleSettled}'))";
+    // A receipt still live (not final), as Receipt.IsTerminal: a settled steer stays provider-admitted, a settled turn (idle, turn or
+    // runtime-gone) runtime-ingested, and a turn or runtime that ended before ingestion provider-admitted, but all are final.
+    static string LiveRow(string r = "r.") => $"({r}state IN ({Live}) AND NOT ({r}state = {(int)ProviderAdmitted} AND {r}reconciling = 0" +
+        $" AND IFNULL({r}reason, '') IN ('{Receipt.SteerSettled}', '{Receipt.TurnSettled}', '{Receipt.RuntimeGone}'))" +
+        $" AND NOT ({r}state = {(int)RuntimeIngested} AND {r}reconciling = 0 AND IFNULL({r}reason, '') IN ('{Receipt.IdleSettled}', '{Receipt.TurnSettled}', '{Receipt.RuntimeGone}')))";
 
     // §3 compare-and-set: the expected revision and the move's legality are checked against the persisted receipt inside the transaction,
     // so a stale writer can neither overwrite a newer (e.g. reconciling) receipt nor delete its body. Only a keeper's proof that every
