@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using AgentBridge.App;
 using AgentBridge.App.Core;
@@ -33,6 +34,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // probe's, #238) advances this clock itself.
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
+    // The connection's own log, said when a wait for it runs out (#8319).
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> linkLog = new();
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
     // The app's folder when it is a slot of an installation built under `app`.
     string? appFolder;
@@ -99,6 +102,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         public DateTimeOffset? DiscoveredAt { get; set; }
         public string? CheckSource { get; set; }
         public int? GitHubRemaining { get; set; }
+        public string? SkippedPrerelease { get; set; }
         public DateTimeOffset? GitHubQuotaAt { get; set; }
         public string? PendingNotes => Found is null ? null : $"What {Found} changes";
         public int Probes;
@@ -266,34 +270,39 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Restart));
     }
 
-    // Owner, Dec 14 15:09: busy hosts still apply. A turn running, a question or an approval waiting never holds the heal
-    // (sessions re-attach after the restart), as they never hold an install between turns.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_busy_host_is_healed_over_a_running_turn_a_question_and_an_approval()
+    public async Task It_waits_for_a_quiet_moment_a_turn_running_or_a_question_waiting_is_not_one()
     {
-        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working), Make.Session("s2", SessionStatus.Waiting),
-            Make.Session("s3") with { Status = SessionStatus.Idle, Question = Make.Approval() });
+        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working), Make.Session("s2", SessionStatus.Waiting));
 
+        await QuietTicksAsync(4);
+        Assert.Empty(host.Sent(HostOps.Restart));
+
+        await GoIdleAsync("s1");
+        await GoIdleAsync("s2");
         await QuietTicksAsync();
 
         Assert.Single(host.Sent(HostOps.Restart));
     }
 
-    // Only a snapshot not read in full holds it: whether a question waits cannot be told.
+    // A question or an approval waiting is not a quiet moment whatever its session's status says: the host carries it,
+    // and a restart would take it from the devices it is waiting on (the owner's "quiet", not only "no turn running").
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_host_whose_sessions_cannot_be_read_in_full_is_not_healed_yet()
+    public async Task A_question_or_an_approval_waiting_is_not_a_quiet_moment_even_with_no_turn_running()
     {
-        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working));
-        var unreadable = JsonSerializer.SerializeToNode(Make.Session("s1", SessionStatus.Working), ProtocolJson.Options)!.AsObject();
-        unreadable["status"] = 3;
-        await host.SendAsync(Events.SessionUpsert, unreadable);
-        await Wait.UntilAsync(() => connection.Sessions.Unsure, "the session read past its status");
+        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1") with { Status = SessionStatus.Idle, Question = Make.Approval() });
 
         await QuietTicksAsync(4);
-
         Assert.Empty(host.Sent(HostOps.Restart));
+
+        await GoIdleAsync("s1");
+        // The session was idle already: wait for its question to be gone from what the app reads.
+        await Wait.UntilAsync(() => connection.Sessions.Get("s1")?.Question is null, "the question answered");
+        await QuietTicksAsync();
+
+        Assert.Single(host.Sent(HostOps.Restart));
     }
 
     [Theory]
@@ -816,7 +825,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         connection = linkConnect is { } connect
             ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
-            : host.Connect(new LockedDispatcher(), start: false);
+            : host.Connect(new LockedDispatcher(), start: false, log: l => linkLog.Enqueue($"{DateTime.UtcNow:HH:mm:ss.fff} {l}"));
         connection.Start();
         manager = new HostManager(new InstallLayout(appFolder ?? app, host.Folder, "test"), tasks, processes,
             ct => managerConnect?.Invoke(ct) ?? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
@@ -2986,7 +2995,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     {
         connection = new(_ => throw new InvalidOperationException("no host connection expected"), new LockedDispatcher());
         manager = new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
-            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")));
+            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")))
+        { StartTimeout = TimeSpan.FromMilliseconds(200), Poll = TimeSpan.FromMilliseconds(10) };
         auto = new(shared ?? new ObservedUpdater(updater, time), connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
     }
 
@@ -3338,6 +3348,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(state.CheckSource);
         Assert.Null(state.GitHubRemaining);
         Assert.Null(state.GitHubQuotaAt);
+    }
+
+    [Fact]
+    public void A_skipped_pre_release_is_kept_to_a_version_s_length()
+    {
+        Assert.Equal("0.6.0", UpdateProtocol.Fit(new UpdateState { Skipped = "0.6.0" }).Skipped);
+        Assert.True(UpdateProtocol.Fit(new UpdateState { Skipped = new string('9', 500) }).Skipped!.Length <= 64);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_check_that_skipped_a_newer_pre_release_reports_it_with_nothing_available()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0";
+        await StartAsync();
+
+        await AskedAsync(UpdateAskKind.Check);
+        await TwoIdleTicksAsync();
+
+        Assert.Equal(((string?)null, "0.3.0"), (auto.State.Available, auto.State.Skipped));
     }
 
     [Fact]
@@ -4018,6 +4050,29 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(AutoUpdater.HostStartsAtMost, processes.Started.Count);
         Assert.Empty(tasks.Ran);
         Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("it stays down", StringComparison.Ordinal));
+    }
+
+    // #8992 (one VM, Dec 19): the host gone with no stop marker and every start failing must not hold updates silently.
+    // Within a bound the release installs without it ("a host not running holds nothing to lose"), or Needs you is told.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_down_for_good_still_lets_the_update_install_or_says_Needs_you_within_an_hour()
+    {
+        InstallBetweenTurns();
+        // The settle timer's ticks are recorded, not run: every tick here is DownTickAsync's, its host start run out on held.
+        updaterUi = new Recording([]);
+        await StartAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+
+        for (var i = 0; i < 60 && !updater.Applied && auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) != true; i++)
+        {
+            await DownTickAsync();
+            time.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        Assert.True(updater.Applied || auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) == true,
+            $"neither installed nor Needs you after an hour; waiting: {auto.State.Waiting ?? "(none)"}");
     }
 
     // node-b's case (#800): the host alive, the app's link to it stuck in an attempt that never ends.
@@ -5923,6 +5978,65 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.True(updater.Applied);
         Assert.Equal(3, host.Sent(HostOps.Stop).Count);
         Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
+    }
+
+    // #9044: a refusal naming the sessions in a turn says which, by title (an id the list lacks, by its start), and so
+    // does Needs you once the hold outlasts its bound. A refusal naming none keeps the count alone (unknown, not idle).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_held_for_sessions_in_a_turn_names_them_while_waiting_and_in_Needs_you()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", title: "Fix the build"), Make.Session("s2", title: null) with { DisplayTitle = "Ship it" });
+        host.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(3, HostStopRequest.PersonTurnWait), ["s1", "s2", "0123456789abcdef"]));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held for turns");
+        const string named = "Update waiting: \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn";
+        Assert.StartsWith(named, auto.State.Waiting);
+        Assert.Contains("(3 headless sessions still in a turn after 10 min; none was interrupted", auto.State.Waiting);
+
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.EndsWith("; \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn", auto.State.Waiting);
+    }
+
+    // #9044 (review on #9702): three 60-character CJK titles are 540 bytes, past Waiting's 512. The names are fitted to what
+    // the message leaves, so every session is still named and the explanation, and Needs you's names, are never cut.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Long_titles_of_sessions_in_a_turn_are_shortened_so_the_whole_held_message_fits()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        string Title(char c) => new(c, 60);
+        await StartAsync(null, Make.Session("s1", title: Title('\u6F22')), Make.Session("s2", title: Title('\u5B57')), Make.Session("s3", title: Title('\u8A9E')));
+        host.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(3, HostStopRequest.PersonTurnWait), ["s1", "s2", "s3"]));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held for turns");
+        Assert.Matches("^Update waiting: \u201c\u6F22+\u2026?\u6F22*\u201d, \u201c\u5B57+\u2026?\u5B57*\u201d and \u201c\u8A9E+\u2026?\u8A9E*\u201d are in a turn; ", auto.State.Waiting);
+        Assert.Contains("; retrying at ", auto.State.Waiting);
+        Assert.True(Encoding.UTF8.GetByteCount(auto.State.Waiting!) <= UpdateProtocol.Reason);
+
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.Matches("; \u201c\u6F22+\u2026?\u6F22*\u201d, \u201c\u5B57+\u2026?\u5B57*\u201d and \u201c\u8A9E+\u2026?\u8A9E*\u201d are in a turn$", auto.State.Waiting);
     }
 
     // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the

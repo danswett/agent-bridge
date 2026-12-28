@@ -9,6 +9,8 @@ public sealed partial class FleetPublisher
 {
     static readonly JsonElement NoErrorKnown = JsonSerializer.SerializeToElement<object?>(null);
     bool durableErrorsFailedReported;
+    // #9663 review: activations this run minted whose launch bind is not settled yet (its launch still launching), by session.
+    readonly Dictionary<string, string> pendingBinds = new(StringComparer.Ordinal);
 
     // Decision 3 (#6398; roster-contract.md "Closed state, error recovery"): each published execution's activation and its
     // host-local durable error, committed before publication. Only an error or sign-in attention that began at or after this
@@ -30,6 +32,7 @@ public sealed partial class FleetPublisher
         var coherent = source.CaptureStopSafety()?.Sessions.GroupBy(e => e.Session.Id, StringComparer.Ordinal)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single(), StringComparer.Ordinal);
         var failed = false;
+        var rows = new HashSet<string>(StringComparer.Ordinal);
         // The store's generation is saved before any activation is minted under it (#6398); without it no row binds.
         try { errors.EnsureGeneration(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -40,10 +43,28 @@ public sealed partial class FleetPublisher
         }
         foreach (var (s, process) in sessions)
         {
+            // A listed session whose process this poll cannot see keeps its pending bind; only a session gone from the rows drops it.
+            rows.Add(s.Id);
             if (process is not { Id: > 0 }) { continue; }
             string activation;
-            try { activation = activations.Get(s.Id, process, errors.Generation); }
+            bool minted;
+            try { activation = activations.Get(s.Id, process, errors.Generation, out minted); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; continue; }
+            // #9062 B2c: binding a launch's assignment never changes the row; a store that fails leaves it unknown. Only a freshly
+            // saved activation binds: the saved activation is the fence, so a lost assignment file never replays an old launch. One
+            // minted while its launch was still launching stays pending, and only that activation is asked again, until settled.
+            try
+            {
+                if (minted || pendingBinds.GetValueOrDefault(s.Id) == activation)
+                {
+                    if (activated?.Invoke(s.Id, process, activation) == false) { pendingBinds[s.Id] = activation; } else { pendingBinds.Remove(s.Id); }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                pendingBinds.Remove(s.Id);
+                log?.Invoke("fleet assignments: bind failed, assignment unknown");
+            }
             if (process.StartedAt is not { } started) { result[s.Id] = (activation, "unknown", null); continue; }
             try
             {
@@ -67,6 +88,7 @@ public sealed partial class FleetPublisher
                 result[s.Id] = (activation, "unknown", null);
             }
         }
+        foreach (var id in pendingBinds.Keys.Where(id => !rows.Contains(id)).ToList()) { pendingBinds.Remove(id); }
         if (failed && !durableErrorsFailedReported) { log?.Invoke("fleet durable errors: store unavailable, support unknown"); }
         durableErrorsFailedReported = failed;
         return result;

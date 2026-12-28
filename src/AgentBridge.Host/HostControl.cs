@@ -34,6 +34,8 @@ public sealed class HostControlOptions
     // for the app's Settings. Null where nothing says.
     public Func<string?, SignInDevices>? SignInDevices { get; init; }
     public Func<Uri?> Relay { get; init; } = () => null;
+    // The relay a sign-in naming this one goes to: a release host's is always the one relay.
+    public Func<Uri, Uri> RelayFor { get; init; } = relay => relay;
     public Func<string?> AgentHaBridge { get; init; } = () => null;
     // What Home Assistant's refusals of this machine say now (HaAuthGuard.Problem), or null.
     public Func<string?> HomeAssistant { get; init; } = () => null;
@@ -47,8 +49,8 @@ public sealed class HostControlOptions
     public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
-    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it.
-    public Func<TimeSpan?, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
+    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it; past it a person's press (OverTurns) goes on (#9043), an unattended one is refused.
+    public Func<TimeSpan?, bool, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
     public Action? RestartAsked { get; init; }
@@ -223,7 +225,8 @@ public sealed class HostControl
 
     HostStatus StatusLocked(bool fresh = false)
     {
-        var now = Configured();
+        var (loaded, _) = HostSettings.Load(options.Folder);
+        var now = Settings(loaded, HostConfigFile.ReadName(options.Folder), options.Folder);
         return new HostStatus
         {
             Version = options.Version,
@@ -250,6 +253,8 @@ public sealed class HostControl
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
             InboxStore = options.InboxStore(),
+            AgentsConfig = loaded.AgentsProblems.Count == 0 ? null
+                : $"agents config has a problem: {string.Join("; ", loaded.AgentsProblems)}; run agent-bridge-host config show",
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
@@ -368,6 +373,7 @@ public sealed class HostControl
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
                 var turnWait = HostStopRequest.TurnWaitFor(Read<HostStopRequest>(data)?.TurnWait);
+                var overTurns = Read<HostStopRequest>(data)?.OverTurns == true;
                 IDisposable? prepared;
                 if (replacement && options.PrepareUpdateStop is { } updateStop)
                 {
@@ -375,13 +381,12 @@ public sealed class HostControl
                     // goes meanwhile, nothing will install or restore, so the fence is given back and the host stays up.
                     using var gone = new CancellationTokenSource();
                     _ = channel.Closed.ContinueWith(_ => { try { gone.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
-                    try { prepared = await updateStop(turnWait, gone.Token); }
+                    try { prepared = await updateStop(turnWait, overTurns, gone.Token); }
                     catch (OperationCanceledException) when (gone.IsCancellationRequested)
                     {
                         log("not stopping for the update: the app that asked went before deliveries here finished");
                         throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                     }
-                    catch (TurnsBusyException e) { throw new InvalidOperationException(e.Message); }
                     if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
                     if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
                     {
@@ -400,11 +405,15 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
-                return new ChannelReply(new { stopping = true }, _ =>
+                return new ChannelReply(new { stopping = true }, async _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
                     if (replacement) { options.PrepareReplacement?.Invoke(); }
-                    options.Stop(); return Task.CompletedTask;
+                    else if (options.Lifecycle is { } lifecycle && !await lifecycle.AnnounceStopAsync())
+                    {
+                        log("stopping without the relay hearing it: the stop announce was not accepted");
+                    }
+                    options.Stop();
                 }, RunsIfUnsent: true);
             case HostOps.Restart:
                 log("restarting: asked by the app");
@@ -576,7 +585,7 @@ public sealed class HostControl
     async Task<SignInStatus> SignInAsync(SignInRequest request)
     {
         if (options.LocalOnly) { throw new InvalidOperationException("this host was started with --local-only and does not use the relay"); }
-        var relayUri = request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL");
+        var relayUri = options.RelayFor(request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL"));
         CancellationTokenSource stop;
         int attempt;
         lock (gate)

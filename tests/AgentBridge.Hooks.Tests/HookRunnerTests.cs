@@ -40,8 +40,11 @@ public sealed class HookRunnerTests : IDisposable
         File.SetLastWriteTimeUtc(path, _now.UtcDateTime - age);
     }
 
-    HookEnvironment Env(DateTimeOffset? at = null, TimeSpan? drain = null, TimeSpan? inputWait = null, TimeSpan? letThrough = null) => new()
+    HookEnvironment Env(DateTimeOffset? at = null, TimeSpan? drain = null, TimeSpan? inputWait = null, TimeSpan? letThrough = null,
+        Func<string?>? token = null, Func<string, string, string, string, Action<string>, string?>? askHost = null) => new()
     {
+        Token = token ?? (() => null),
+        AskHost = askHost ?? ((_, _, _, _, _) => throw new InvalidOperationException("no host in these tests")),
         FallbackDrain = drain ?? TimeSpan.FromSeconds(2),
         InputWait = inputWait ?? TimeSpan.FromSeconds(5),
         LetThroughInputWait = letThrough ?? TimeSpan.FromMilliseconds(500),
@@ -437,6 +440,160 @@ public sealed class HookRunnerTests : IDisposable
             Directory.GetFiles(SpoolContract.FailureDirectory(Runtime)).Order(StringComparer.Ordinal));
     }
 
+    // #5847: a note past its age gives its slot to a new failure, and a failure that could leave none is still logged.
+    [Fact]
+    public void An_expired_note_frees_its_slot_and_a_dropped_note_is_logged()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        var env = new HookEnvironment
+        {
+            ExecutableDirectory = Bin,
+            Now = () => _now,
+            Version = "9.9.9",
+            Ancestors = () => throw new InvalidOperationException("boom"),
+        };
+        Heartbeat(TimeSpan.Zero);
+        for (var i = 0; i < SpoolContract.MaxFailures + 1; i++) { Invoke("{}", env, "claude", "stop"); }
+        Assert.Equal(["failed|failure note dropped"],
+            Log().Where(l => l.GetProperty("path").GetString() == "failed").Select(l => $"{l.GetProperty("path").GetString()}|{(l.TryGetProperty("reason", out var r) ? r.GetString() : "")}"));
+
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 7));
+        Assert.Equal(SpoolContract.MaxFailures, Directory.GetFiles(folder).Length);
+        Assert.Equal(_now.UtcDateTime, File.GetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1)));
+        Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 8));
+    }
+
+    // An expired note a failing run removes never reaches the host, so that run logs its drop.
+    [Fact]
+    public void An_expired_note_a_failing_run_removes_is_logged_by_that_run()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        for (var i = 0; i < SpoolContract.MaxFailures; i++) { Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, i)); }
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        var env = new HookEnvironment
+        {
+            ExecutableDirectory = Bin,
+            Now = () => _now,
+            Version = "9.9.9",
+            Ancestors = () => throw new InvalidOperationException("boom"),
+        };
+        Heartbeat(TimeSpan.Zero);
+        Invoke("{}", env, "claude", "stop");
+        Assert.Equal(["failed|expired failure note dropped"],
+            Log().Where(l => l.GetProperty("path").GetString() == "failed").Select(l => $"{l.GetProperty("path").GetString()}|{(l.TryGetProperty("reason", out var r) ? r.GetString() : "")}"));
+        Assert.Equal(_now.UtcDateTime, File.GetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1)));
+    }
+
+    [Fact]
+    public void An_expired_note_that_cannot_be_deleted_does_not_stop_a_free_slot()
+    {
+        // Only Windows refuses to delete a file held open without delete sharing.
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 1));
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 0), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        using (new FileStream(SpoolContract.FailureSlot(folder, 0), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 2));
+        }
+        Assert.True(File.Exists(SpoolContract.FailureSlot(folder, 1)));
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
+    // #8183: between finding a note expired and moving it, the host took it and another hook left a fresh note in its
+    // slot. The fresh note is kept, not pruned in its place, and nothing is counted as expired.
+    [Fact]
+    public void A_fresh_note_that_took_an_expired_one_s_slot_is_not_pruned_in_its_place()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        for (var i = 0; i < SpoolContract.MaxFailures; i++) { Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, i)); }
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        SpoolContract.BeforePrune = path =>
+        {
+            File.Delete(path);
+            File.WriteAllText(path, """{"v":1,"type":"System.TimeoutException"}""");
+            File.SetLastWriteTimeUtc(path, _now.UtcDateTime);
+        };
+        try
+        {
+            Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 9, out var expired));
+            Assert.Equal(0, expired);
+        }
+        finally { SpoolContract.BeforePrune = null; }
+
+        var notes = Directory.GetFiles(folder);
+        Assert.Equal(SpoolContract.MaxFailures, notes.Length);
+        Assert.Contains(notes, n => File.ReadAllText(n).Contains("System.TimeoutException", StringComparison.Ordinal));
+    }
+
+    // Review on #8183: the fresh note moved out by mistake found its slot filled again by another hook before it went back,
+    // and every other slot taken. It is handed to the host under a claim name rather than deleted.
+    [Fact]
+    public void A_fresh_note_moved_out_by_mistake_is_kept_for_the_host_when_every_slot_is_taken_again()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        for (var i = 0; i < SpoolContract.MaxFailures; i++) { Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, i)); }
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        SpoolContract.BeforePrune = path =>
+        {
+            File.Delete(path);
+            File.WriteAllText(path, """{"v":1,"type":"System.TimeoutException"}""");
+            File.SetLastWriteTimeUtc(path, _now.UtcDateTime);
+        };
+        SpoolContract.AfterPruneMove = path => File.WriteAllText(path, """{"v":1,"type":"System.InvalidOperationException"}""");
+        try { Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 9, out _)); }
+        finally { (SpoolContract.BeforePrune, SpoolContract.AfterPruneMove) = (null, null); }
+
+        var kept = Enumerable.Range(0, SpoolContract.MaxFailures).Select(slot => SpoolContract.FailureClaim(folder, slot)).Where(File.Exists).ToArray();
+        Assert.Single(kept);
+        Assert.Contains("System.TimeoutException", File.ReadAllText(kept[0]), StringComparison.Ordinal);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
+    // Review on #8183: a note the host has claimed still holds its slot until journaled, so a hook neither refills that
+    // slot nor counts the folder as having room, and at most MaxFailures notes ever wait.
+    [Fact]
+    public void A_slot_the_host_has_claimed_is_not_refilled_before_it_is_journaled()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(SpoolContract.FailureClaim(folder, 0), """{"v":1,"type":"System.TimeoutException"}""");
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 1));
+        Assert.False(File.Exists(SpoolContract.FailureSlot(folder, 0)));
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 2));
+        Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 3));
+        Assert.Equal(SpoolContract.MaxFailures, Directory.GetFiles(folder).Length);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
+    // #8183: a linked failure folder is one the host never reads, so the hook neither prunes nor writes through it.
+    [Fact]
+    [Trait("Category", "Process")]
+    public void A_linked_failure_folder_is_left_alone()
+    {
+        var outside = Path.Combine(_root, "outside");
+        Directory.CreateDirectory(outside);
+        var stale = SpoolContract.FailureSlot(outside, 0);
+        File.WriteAllText(stale, "{}");
+        File.SetLastWriteTimeUtc(stale, (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Directory.CreateDirectory(Runtime);
+        if (OperatingSystem.IsWindows())
+        {
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", folder, outside]) { RedirectStandardOutput = true, UseShellExecute = false })!;
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+        }
+        else { Directory.CreateSymbolicLink(folder, outside); }
+
+        Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 1, out var expired));
+        Assert.Equal(0, expired);
+        Assert.True(File.Exists(stale));
+        Assert.Equal([stale], Directory.GetFiles(outside));
+        Directory.Delete(folder);
+    }
+
     [Theory]
     [InlineData("""{"v":1,"version":"1.2.3","type":"System.Exception","message":"x"}""")]
     [InlineData("""{"v":2,"version":"1.2.3","type":"System.Exception"}""")]
@@ -613,6 +770,56 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Equal("{}\n", Encoding.UTF8.GetString(output.ToArray()));
         Assert.Empty(SpoolFiles());
         Assert.Equal("event too large", Log().Last().GetProperty("reason").GetString());
+    }
+
+    // #1003 C2: Claude's PermissionRequest asks the host the pointer names, with the session's credential, and prints only its verdict.
+    (string Pipe, string Host, string Token, string Event)? _asked;
+
+    string Permission(string? token, bool withHost = true, string verdict = "allow", params string[] extra)
+    {
+        var host = Path.Combine(_root, "app", "agent-bridge-host.exe");
+        File.WriteAllText(Path.Combine(Bin, HookRunner.PointerFile), withHost
+            ? JsonSerializer.Serialize(new { version = 1, runtimeRoot = Runtime, pipe = "AgentBridge.Host.0123", host })
+            : Encoding.UTF8.GetString(HookRunner.Pointer(Runtime)));
+        var env = Env(token: () => token, askHost: (pipe, h, t, ev, log) => { _asked = (pipe, h, t, ev); return verdict; });
+        return Invoke("{\"tool_name\":\"Bash\"}", env, ["claude", HookRunner.ClaudePermissionHook, .. extra]);
+    }
+
+    [Fact]
+    public void Claude_permission_prints_the_hosts_verdict_and_spools_nothing()
+    {
+        Assert.Contains("\"behavior\":\"allow\"", Permission("tok"), StringComparison.Ordinal);
+        Assert.Equal(("AgentBridge.Host.0123", Path.Combine(_root, "app", "agent-bridge-host.exe"), "tok", "{\"tool_name\":\"Bash\"}"), _asked);
+        Assert.Empty(SpoolFiles());
+        Assert.Equal("allow", Log().Last().GetProperty("path").GetString());
+        Assert.DoesNotContain("tok", File.ReadAllText(SpoolContract.LogPath(Runtime)), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null, true, "credential")]
+    [InlineData("  ", true, "credential")]
+    [InlineData("tok", false, "pointer")]
+    public void Claude_permission_without_a_credential_or_a_named_host_asks_nobody_and_prints_nothing(string? token, bool withHost, string why)
+    {
+        Assert.Equal("", Permission(token, withHost));
+        Assert.Null(_asked);
+        Assert.Equal(why, Log().Last().GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public void Claude_permission_on_the_fallback_path_asks_nobody()
+    {
+        Assert.Equal("", Permission("tok", extra: "--fallback"));
+        Assert.Null(_asked);
+    }
+
+    [Theory]
+    [InlineData("relative\\\\agent-bridge-host.exe")]
+    [InlineData("C:\\\\x\\\\other.exe")]
+    public void The_pointers_host_must_be_a_full_path_to_the_host(string host)
+    {
+        File.WriteAllText(Path.Combine(Bin, HookRunner.PointerFile), $"{{\"version\":1,\"pipe\":\"p\",\"host\":\"{host}\"}}");
+        Assert.Null(HookRunner.HostPipe(Bin));
     }
 }
 

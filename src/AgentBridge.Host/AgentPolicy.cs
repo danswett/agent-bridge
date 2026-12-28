@@ -37,10 +37,22 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.forms (L1, Eng R5 Dec 18): the person's switch for the forms a headless session's agent may open. On unless
+    // stated false; set at the machine only (config set), never by manage.agents.set; read at each keeper registration.
+    public bool HeadlessForms { get; init; } = true;
+    // agents.roster.shareMetadata (#4972 R4a-0; docs/protocol/fleet-registry-extension.md, consent): the person's consent to publish
+    // session metadata groups. Off unless stated true, whatever agents.restrictions says; read fresh for each publish.
+    public bool RosterShareMetadata { get; init; }
     // agents.headless.cancelStuckTurns (FABLE-TURNS-REVIEW step 9; owner decision 3, Dec 16: on by default): the host cancels a headless
     // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
     public bool? CancelStuckTurns { get; init; }
     public bool StuckTurnCancelOn => CancelStuckTurns != false;
+    // agents.reviewClaims (#6894): how old a dead reader's review claim is before it is released (ReviewClaimSweeper), and the
+    // verdict folder it reads, never writes, to prove no verdict was posted; unset, nothing is released.
+    public int ReviewClaimMinutes { get; init; } = ReviewClaimSweeper.DefaultMinutes;
+    public string? ReviewVerdictFolder { get; init; }
+    // agents.reviewClaims.relaunchWorkspace (#6894 P2b): the workspace a released claim's reader is relaunched in; unset, none is.
+    public string? ReviewRelaunchWorkspace { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -61,7 +73,7 @@ public sealed record AgentPolicy
     public string? ChiefRole { get; init; }
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
     // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
-    // The own-account boundary and the kill switches never depend on it. A bad value is "on".
+    // The own-account boundary and the kill switches never depend on it. A bad value is the Phase-1 default "off", and is said (#6840).
     public bool Restrictions { get; init; }
 
     // "prefix" or "none"; the design forces the prefix for cross-account, so prefix is the default.
@@ -84,7 +96,7 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Switch(p.Value, "agents.enabled", problems) }; break;
-                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "on", problems) == "on" }; break;
+                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "off", problems) == "on" }; break;
                 case "fleetRoleLaunch":
                     policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
                     break;
@@ -109,9 +121,22 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else if (h.Name == "forms") { policy = policy with { HeadlessForms = Bool(h.Value, "agents.headless.forms", problems) }; }
                         else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
+                    break;
+                case "roster":
+                    if (!Object(p.Value, "agents.roster", problems, out var roster)) { return Denied(problems); }
+                    // Consent holds only when the whole section is well formed: any problem in it shares nothing.
+                    var rosterProblems = problems.Count;
+                    var shareMetadata = false;
+                    foreach (var r in roster.EnumerateObject())
+                    {
+                        if (r.Name == "shareMetadata") { shareMetadata = Bool(r.Value, "agents.roster.shareMetadata", problems); }
+                        else { Unknown($"agents.roster.{r.Name}", problems); }
+                    }
+                    policy = policy with { RosterShareMetadata = shareMetadata && problems.Count == rosterProblems };
                     break;
                 case "endWhenIdle":
                     if (!Object(p.Value, "agents.endWhenIdle", problems, out var endWhenIdle)) { return Denied(problems); }
@@ -199,6 +224,20 @@ public sealed record AgentPolicy
                         var roles = Strings(r.Value, "agents.resume.roles", problems);
                         if (roles is not null && roles.All(role => System.Text.RegularExpressions.Regex.IsMatch(role, "^[A-Za-z0-9-]{1,64}$"))) { policy = policy with { ResumeRoles = roles }; }
                         else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
+                    }
+                    break;
+                case "reviewClaims":
+                    if (!Object(p.Value, "agents.reviewClaims", problems, out var reviewClaims)) { return Denied(problems); }
+                    foreach (var r in reviewClaims.EnumerateObject())
+                    {
+                        if (r.Name == "timeoutMinutes") { policy = policy with { ReviewClaimMinutes = Int(r.Value, "agents.reviewClaims.timeoutMinutes", 5, 1440, ReviewClaimSweeper.DefaultMinutes, problems) }; }
+                        else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
+                        { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
+                        else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }
+                        else if (r.Name == "relaunchWorkspace" && r.Value.ValueKind == JsonValueKind.String && r.Value.GetString() is { Length: > 0 } relaunchIn)
+                        { policy = policy with { ReviewRelaunchWorkspace = relaunchIn }; }
+                        else if (r.Name == "relaunchWorkspace") { problems.Add("agents.reviewClaims.relaunchWorkspace is not a workspace name; no reader is relaunched"); }
+                        else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
                     }
                     break;
                 case "chiefRole":
