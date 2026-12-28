@@ -98,11 +98,11 @@ public static class AccountsCommands
 
     static int? Ready(string name, string agent, ICredentialVault? vault, TextWriter error)
     {
-        if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name: 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit."); return 2; }
+        if (!AgentToken.IsName(name)) { error.WriteLine($"{Shown(name)} is not a token name: 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit."); return 2; }
         if (Reserved(name)) { error.WriteLine($"'{name}' is a word `accounts use` takes as itself; choose another token name."); return 2; }
         if (!TokenAgents.Contains(agent))
         {
-            error.WriteLine($"Only copilot and agency take a token in this release; {agent} uses its own sign-in.");
+            error.WriteLine(Launchers.Find(agent) is null ? $"{Shown(agent)} is not an agent: agency, copilot, claude or codex." : $"Only copilot and agency take a token in this release; {agent} uses its own sign-in.");
             return 2;
         }
         if (vault is null) { error.WriteLine("Named tokens need Windows' Credential Manager, which this machine does not have; nothing changed."); return 1; }
@@ -226,7 +226,7 @@ public static class AccountsCommands
 
     static int Remove(string path, ICredentialVault? vault, string name, string? profileRoot, TextWriter output, TextWriter error)
     {
-        if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name."); return 2; }
+        if (!AgentToken.IsName(name)) { error.WriteLine($"{Shown(name)} is not a token name."); return 2; }
         // AgentBridge/agent-token/<name> is this Windows user's, shared by every profile: each profile's config is locked, in one order
         // so two removes never wait on each other, and the value is deleted only when no other profile lists or uses the name.
         var self = Path.GetFullPath(Path.GetDirectoryName(path)!);
@@ -326,7 +326,7 @@ public static class AccountsCommands
 
     static int Use(string path, ICredentialVault? vault, string agent, string choice, TextWriter output, TextWriter error)
     {
-        if (Launchers.Find(agent) is null) { error.WriteLine($"'{agent}' is not an agent: agency, copilot, claude or codex."); return 2; }
+        if (Launchers.Find(agent) is null) { error.WriteLine($"{Shown(agent)} is not an agent: agency, copilot, claude or codex."); return 2; }
         JsonObject? account = choice switch
         {
             "default" => null,
@@ -405,6 +405,9 @@ public static class AccountsCommands
     {
         public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
     }
+
+    // How a refusal names what was typed: as written only if AgentToken.IsLogin accepts it (#9624's one secret-shape rule).
+    static string Shown(string typed) => AgentToken.IsLogin(typed) ? $"'{typed}'" : "That name (it looks like a token, so it is not repeated)";
 
     static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);
 

@@ -150,6 +150,51 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Empty(vault.Saved);
     }
 
+    // #7202 Q38 P1: a token pasted where the name goes is refused without repeating it.
+    [Theory]
+    [InlineData("ghp_SYNTHETIC_REVIEW_INPUT_NOT_A_REAL_CREDENTIAL")]
+    [InlineData("a123456789012345678901234567890123")]
+    public async Task A_token_shaped_name_is_refused_without_being_repeated(string name)
+    {
+        Assert.Equal(2, await Run("set", name, "--agent", "copilot"));
+
+        Assert.Contains("looks like a token, so it is not repeated) is not a token name", error.ToString());
+        Assert.DoesNotContain(name, output.ToString() + error.ToString());
+        Assert.Empty(checks);
+        Assert.Empty(vault.Saved);
+        Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
+    }
+
+    // The same for every other place a pasted token could land: remove's and use's name, import-env's name, and the agent.
+    [Theory]
+    [InlineData("ghp_SYNTHETIC_REVIEW_INPUT_NOT_A_REAL_CREDENTIAL")]
+    [InlineData("a123456789012345678901234567890123")]
+    public async Task A_token_pasted_into_any_accounts_argument_is_refused_without_being_repeated(string pasted)
+    {
+        Assert.Equal(2, await Run("remove", pasted));
+        Assert.Equal(2, await Run("use", "copilot", pasted));
+        Assert.Equal(2, await Run("import-env", pasted));
+        Assert.Equal(2, await Run("use", pasted, "login"));
+        Assert.Equal(2, await Run("set", "work", "--agent", pasted));
+
+        Assert.DoesNotContain(pasted, output.ToString() + error.ToString());
+        Assert.Empty(checks);
+        Assert.Empty(vault.Saved);
+        Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
+    }
+
+    // #7203 Q38: only what could be a token is withheld; an ordinary mistake is still named.
+    [Fact]
+    public async Task An_ordinary_unknown_agent_is_named_in_its_refusal()
+    {
+        Assert.Equal(2, await Run("use", "not-an-agent", "login"));
+        Assert.Equal(2, await Run("set", "work", "--agent", "not-an-agent"));
+
+        Assert.Equal(2, error.ToString().Split("'not-an-agent' is not an agent").Length - 1);
+        Assert.Empty(checks);
+        Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
+    }
+
     [Theory]
     [InlineData("""{"launch":{"resumeCount":-1}}""")]
     [InlineData("""{"launch":{"tokens":[{"name":42,"agent":"copilot"}]}}""")]

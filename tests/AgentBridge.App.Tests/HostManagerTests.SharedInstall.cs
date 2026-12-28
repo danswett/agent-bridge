@@ -112,12 +112,15 @@ public sealed partial class HostManagerTests
         TwoProfileHosts(other, new HostAccount("octo", "1"));
         var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
 
-        await m.StopAndApplyAsync(() => { }, () => { }, waitForFiles: false, turnWait: person ? HostStopRequest.PersonTurnWait : null);
+        await m.StopAndApplyAsync(() => { }, () => { }, waitForFiles: false, turnWait: person ? HostStopRequest.PersonTurnWait : null, overTurns: person);
 
         static string? Wait(System.Text.Json.JsonElement data) =>
             data.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
         Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(host.Sent(HostOps.Stop))));
         Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(other.Sent(HostOps.Stop))));
+        static bool Over(System.Text.Json.JsonElement data) => data.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True;
+        Assert.Equal(person, Over(Assert.Single(host.Sent(HostOps.Stop))));
+        Assert.Equal(person, Over(Assert.Single(other.Sent(HostOps.Stop))));
     }
 
     [Fact]
@@ -136,7 +139,7 @@ public sealed partial class HostManagerTests
             return ch;
         });
         var applied = 0;
-        var update = m.StopAndApplyAsync(() => { }, () => applied++, waitForFiles: false, turnWait: HostStopRequest.PersonTurnWait);
+        var update = m.StopAndApplyAsync(() => { }, () => applied++, waitForFiles: false, turnWait: HostStopRequest.PersonTurnWait, overTurns: true);
 
         var call = await calls.Out.Task.WaitAsync(TimeSpan.FromSeconds(30));
         calls.Advance(HostStopRequest.ReplacementCall + TimeSpan.FromSeconds(1));
