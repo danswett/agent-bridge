@@ -299,7 +299,9 @@ public sealed record LaunchConfig
             if (tokens.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))) { throw new FormatException($"launch.tokens names '{name}' twice"); }
             var agent = Get(e, "agent") is { } g ? Text(g, $"{at}.agent") : null;
             if (agent is null || !LaunchProtocol.Agents.Contains(agent)) { throw new FormatException($"{at}.agent is not one of {string.Join(", ", LaunchProtocol.Agents)}"); }
-            tokens.Add(new(name!, agent, Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null)
+            var expected = Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null;
+            if (expected is not null && !AgentToken.IsLogin(expected)) { throw new FormatException($"{at}.expectedLogin is not a GitHub login (1-39 of A-Za-z0-9 -, never a token value)"); }
+            tokens.Add(new(name!, agent, expected)
             { Note = Get(e, "note") is { } note ? Text(note, $"{at}.note") : null });
         }
         return tokens;
@@ -417,6 +419,12 @@ public sealed record AgentToken(string Name, string Agent, string? ExpectedLogin
 
     // The one way to log a name: a name as written, anything else withheld and never echoed.
     public static string LogName(string? name) => name is null ? "(no name)" : IsName(name) ? name : "(withheld: not a token name)";
+
+    // A GitHub login (1-39 of A-Za-z0-9 and -) that is not token-shaped, so a pasted token is never kept or repeated as one (Q35 P1).
+    public static bool IsLogin(string? login) => login is { Length: <= 39 } && IsName(login) && login.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');
+
+    // The one way to show a configured login: as written when it is one, otherwise withheld.
+    public static string LogLogin(string? login) => IsLogin(login) ? login! : "(withheld: not a login)";
 
     static readonly string[] SecretPrefixes = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-"];
 
