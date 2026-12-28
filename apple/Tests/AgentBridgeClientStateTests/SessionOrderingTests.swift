@@ -77,3 +77,20 @@ import Testing
     store.setRoleHolders([:])
     #expect(!store.order.setHolders([:]))
 }
+
+/// A Mac reaches itself both locally and through the relay. The relay's snapshot can lag, and only the
+/// preferred connection's list may forget rows, or a late one erases live pins and places.
+@MainActor @Test func aSecondConnectionToTheSameMachineForgetsNothing() throws {
+    let store = BridgeStore()
+    let local = HostStore(id: "local:p", name: "This Mac", isLocal: true) { throw CancellationError() }
+    let relay = HostStore(id: "mac", name: "Mac", isLocal: false) { throw CancellationError() }
+    let peers = [local, relay]
+    let key = SessionOrder.key(machine: "mac", session: "a")
+    let a = try #require(BridgeSession(json: .object(["id": .string("a")])))
+    store.registerSessions([a], host: local, among: peers, machineOf: { _ in "mac" })
+    store.order.setPinned(key, true)
+    store.registerSessions([], host: relay, among: peers, machineOf: { _ in "mac" })
+    #expect(store.order.isPinned(key))
+    store.registerSessions([], host: local, among: peers, machineOf: { _ in "mac" })
+    #expect(!store.order.isPinned(key))
+}
