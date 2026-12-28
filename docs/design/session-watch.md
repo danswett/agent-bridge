@@ -73,7 +73,7 @@ re-arm R3: the watch must see the session live with an owner again. Any live obs
 | R1 | At a prompt | `Status == Waiting` (a `Question` is pending) for N min | person; owner agent if any | 5 min |
 | R2 | Idle with work | `Status == Idle` for N min, session has an owner record, and it has NOT delivered (see below) | owner | 20 min |
 | R3 | Missing | an owner record exists, the session is absent from the snapshot, `Held` is false, and no end source explains it (below) | owner | next pass |
-| R4 | Finished and idle | the session has DELIVERED (see below) and has been idle past the limit | person and owner (offer only) | 30 min |
+| R4 | Finished and idle | the session has DELIVERED (see below), has no owner and was not launched by an agent (#10326: a fleet session between tasks is not finished; fleet membership comes from the always-on launch owner log, so this holds with `sessionWatch.ownerRules` off) and has been idle past the limit | person and owner (offer only) | 30 min |
 | R5 | Host health | CPU over a limit, an update pending, or online-but-not-receiving | person | CPU 85% for 5 min; update pending 60 min |
 
 `Attention` (for example a sign-in need) is not R1: it does not set `Waiting`, and it already has its own notice.
@@ -131,6 +131,7 @@ An observed failure invalidates its idle episode even after attention clears, in
 A finished or mixed digest opens its first still-current finished session through the existing session link, clearing search and Needs you
 filters that hide it, with the existing Details > End session control and confirmation unchanged. Its link replaces subscription routing,
 including Needs-you and sign-in flags. Prompt-only digests still open Needs you.
+A passive digest (#10326: every notice finished or idle with work, and no host notice) is titled "N sessions finished/idle" without "(end them?)", and goes silent, class done, kind inished, urgency normal, on first send and on every rebuild. A digest with any prompt, missing or host notice keeps the Needs-you title, sound and high urgency.
 A digest carries no session, so the app's stale-question cleanup on a roster update leaves it shown: it is no one session's question.
 The separate "Session watch stopped" notice is not tied to a prompt.
 

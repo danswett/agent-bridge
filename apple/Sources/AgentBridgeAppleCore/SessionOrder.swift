@@ -102,6 +102,9 @@ public final class SessionOrder {
         var groupDeviceTag: String?
         /// This device's collapsed groups (session-order-roaming.md §3): never in groupRecords.
         var collapsedGroups: [String] = []
+        /// Row registers from the order record (session-order-roaming.md §4), kept as a rows-only record
+        /// until rows are projected here, so a write of ours never drops them.
+        var orderRows: String?
         /// What adoption took from a session's own row, by that row's key: given back if the row is
         /// its own again (#8188). at: when it was taken, so the oldest go first past maxKeys.
         var adopted: [String: Adopted] = [:]
@@ -187,6 +190,7 @@ public final class SessionOrder {
         let tag = record["groupDeviceTag"] as? String ?? ""
         state.groupDeviceTag = tag.count == 32 && tag.allSatisfy { "0123456789abcdef".contains($0) } ? tag : nil
         state.collapsedGroups = strings("collapsedGroups").filter(live.contains)
+        state.orderRows = record["orderRows"] as? String
         for (key, value) in record["adopted"] as? [String: Any] ?? [:] {
             guard let value = value as? [String: Any], let role = value["role"] as? String else { continue }
             let ms = value["at"] as? Double ?? 0
@@ -558,6 +562,7 @@ public final class SessionOrder {
         } else {
             put(&state.order)
         }
+        project(key)
         save()
     }
 
@@ -576,6 +581,7 @@ public final class SessionOrder {
         } else {
             state.order.insert(key, at: 0)
         }
+        project(key)
         save()
     }
 
@@ -684,6 +690,7 @@ public extension SessionOrder {
         if !state.pinned.contains(key) {
             state.order.removeAll { $0 == key }
             state.order.insert(key, at: 0)
+            project(key)
         }
         save()
     }
@@ -744,18 +751,64 @@ public extension SessionOrder {
 
     /// A register written by this device, with a counter above every one it has seen.
     private func write(member: Bool, _ key: String, _ value: String?, tombstone: Bool = false) {
-        let counters = (groupRegisters.registers + memberRegisters.registers).map(\.counter)
-        if state.groupDeviceTag == nil {
-            state.groupDeviceTag = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        }
-        let day = tombstone ? Int64((now().timeIntervalSince1970 / Self.day).rounded(.down)) : nil
-        let register = GroupRegister(value: value, counter: (counters.max() ?? 0) + 1,
-                                     deviceTag: state.groupDeviceTag ?? "", tombstone: tombstone, day: day)
+        let counter = nextCounter(rowRegisters)
+        let day = tombstone ? today : nil
+        let register = GroupRegister(value: value, counter: counter, deviceTag: state.groupDeviceTag ?? "",
+                                     tombstone: tombstone, day: day)
         if member {
             memberRegisters[key] = register
         } else {
             groupRegisters[key] = register
         }
+    }
+
+    /// The counter of this device's next write, above every register it holds; makes its device tag at the first.
+    private func nextCounter(_ rows: [String: GroupRegister]) -> Int64 {
+        let counters = (groupRegisters.registers + memberRegisters.registers + rows.values).map(\.counter)
+        if state.groupDeviceTag == nil {
+            state.groupDeviceTag = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        }
+        return (counters.max() ?? 0) + 1
+    }
+
+    /// A person's move or pin is a row register, so it can roam (§5), as #project in pwa/js/session-order.js. The
+    /// moved row, and any row in its list without one yet, get fractional keys between their neighbours; a list whose
+    /// keys disagree with its order, or have no room left, is re-keyed whole.
+    private func project(_ key: String) {
+        let pinned = state.pinned.contains(key)
+        let list = (pinned ? state.pinned : state.order).filter { !$0.hasPrefix("\n") }
+        guard list.contains(key) else { return }
+        var rows = rowRegisters
+        let keys = list.map { (row: String) -> String? in
+            guard row != key, let r = rows[row], !r.tombstone, r.pinned == pinned else { return nil }
+            return r.value ?? ""
+        }
+        var (fresh, lo) = ([(String, String)](), "")
+        for (i, known) in keys.enumerated() {
+            if let known {
+                guard OrderRecord.ordinal(lo, known) else {
+                    fresh = []
+                    break
+                }
+                lo = known
+                continue
+            }
+            let next = keys.dropFirst(i + 1).compactMap(\.self).first
+            guard let f = OrderRows.keyBetween(lo, next) else {
+                fresh = []
+                break
+            }
+            fresh.append((list[i], f))
+            lo = f
+        }
+        if fresh.isEmpty { fresh = Array(zip(list, OrderRows.spread(list.count))) }
+        var counter = nextCounter(rows)
+        for (row, f) in fresh {
+            rows[row] = GroupRegister(value: f, counter: counter, deviceTag: state.groupDeviceTag ?? "",
+                                      pinned: pinned)
+            counter += 1
+        }
+        storeRows(rows)
     }
 
     /// Keeps exact listing times in memory and forgets a membership 30 days after its row was
@@ -781,5 +834,47 @@ public extension SessionOrder {
             }
         }
         return changed || (listingDirty && now().timeIntervalSince(listingSavedAt) >= Self.day)
+    }
+}
+
+// MARK: The order record, as SyncStore in SessionOrder.cs
+
+extension SessionOrder {
+    private var today: Int64 { Int64((now().timeIntervalSince1970 / Self.day).rounded(.down)) }
+
+    private var rowRegisters: [String: GroupRegister] {
+        state.orderRows.flatMap { try? OrderRecord.parse($0, limits: false) }?.rows ?? [:]
+    }
+
+    private func storeRows(_ rows: [String: GroupRegister]) {
+        state.orderRows = rows.isEmpty ? nil : OrderRecord.encode(OrderState(rows: rows), nowDay: today)
+    }
+
+    private var orderState: OrderState {
+        let all = { (map: RegisterMap) -> [String: GroupRegister] in
+            Dictionary(uniqueKeysWithValues: map.keys.compactMap { key in map[key].map { (key, $0) } })
+        }
+        return OrderState(rows: rowRegisters, membership: all(memberRegisters), groups: all(groupRegisters))
+    }
+
+    /// The record to write, never which groups are collapsed; as syncStore.read in pwa/js/session-order.js, rows of no
+    /// machine are left out, and the rest fitted as fitOrder fits it.
+    func orderRecordText() throws -> String {
+        var local = orderState
+        (local.rows, local.membership) = (local.rows.filter { !$0.key.hasPrefix("\n") },
+                                          local.membership.filter { !$0.key.hasPrefix("\n") })
+        return try OrderRows.fit(local, nowDay: today).text
+    }
+
+    /// Merges a record from the hub into this device's registers, draws its rows into the lists and saves them.
+    func applyOrderRecord(_ text: String) throws {
+        let merged = try OrderRecord.merge(orderState, OrderRecord.parse(text))
+        for key in merged.groups.keys.sorted(by: OrderRecord.ordinal) { groupRegisters[key] = merged.groups[key] }
+        for key in merged.membership.keys.sorted(by: OrderRecord.ordinal) {
+            memberRegisters[key] = merged.membership[key]
+        }
+        storeRows(merged.rows)
+        (state.pinned, state.order) = OrderRows.arrangeRows(merged.rows, pinned: state.pinned, order: state.order)
+        save()
     }
 }

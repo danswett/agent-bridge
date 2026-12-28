@@ -100,7 +100,10 @@ A client keeps the last answer per host and draws from it at once ([#7697](https
 again only when that may be out of date: a notice naming another version (at once while it shows the choices, otherwise when it next
 does), its link to the host having dropped since, or a reason of its own to look again (a launch's outcome, a trust answer, a busy
 machine's wait). It never asks on a timer or because other machines came and went. A host without the capability is asked each time the
-Launch page opens, as before, with the last answer drawn meanwhile.
+Launch page opens, as before, with the last answer drawn meanwhile. The sessions other machines can hand on are read from the
+answer kept for each one's own link in the same way; only a machine with no usable link of its own is asked over a short channel,
+closed at the deadline ([v1-transfer.md](v1-transfer.md), #7708): on
+the page, this machine's own are labelled by workspace and another's by machine.
 
 ## `session.launch`
 
