@@ -2591,10 +2591,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // A named token must be listed for copilot or agency; reading it from the credential store lands next (#7720), so it refuses until then.
+    // The name is repeated only through AgentToken.LogName, so a pasted token is withheld, never logged (Q35 P1).
     Task<LaunchAccount> CheckNamedToken(string agent, string name) =>
-        Task.FromResult(Config.Tokens.FirstOrDefault(t => t.Name == name) is not { Agent: "copilot" or "agency" }
-            ? LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{name}', which is not a token listed for copilot or agency in launch.tokens; no Copilot session was started")
-            : LaunchAccount.Refuse($"token '{name}' cannot be read by this host yet; no Copilot session was started"));
+        Task.FromResult(!AgentToken.IsName(name) || Config.Tokens.FirstOrDefault(t => t.Name == name) is not { Agent: "copilot" or "agency" }
+            ? LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{AgentToken.LogName(name)}', which is not a token listed for copilot or agency in launch.tokens; no Copilot session was started")
+            : LaunchAccount.Refuse($"token '{AgentToken.LogName(name)}' cannot be read by this host yet; no Copilot session was started"));
 
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {

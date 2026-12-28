@@ -46,7 +46,7 @@ public static class FleetLaunchCommands
     // machine and GitHub's answer. Kept only when short, on one line and with nothing shaped like a token; otherwise there is none.
     internal static string? Detail(string? code, string? text) =>
         code == LaunchService.CopilotAccountCode && text is { Length: > 0 and <= 300 } && !text.Any(char.IsControl) && !TokenShaped.IsMatch(text) ? text : null;
-    static readonly System.Text.RegularExpressions.Regex TokenShaped = new(@"gh[pousr]_|github_pat_|[A-Za-z0-9_-]{30,}");
+    static readonly System.Text.RegularExpressions.Regex TokenShaped = new(@"gh[pousr]_|github_pat_|sk-|[A-Za-z0-9_-]{30,}");
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
