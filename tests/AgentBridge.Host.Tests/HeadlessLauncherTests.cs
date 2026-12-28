@@ -2289,21 +2289,36 @@ public sealed partial class HeadlessLauncherTests : IDisposable
 
         bool? gone = false;
         var passes = 0;
+        var swept = 0;
         var gate = new SemaphoreSlim(0);
+        // #9861 review: each state counts only once the sweep pass's wait has completed (never the first RecoverLoading at Recover), and each
+        // wait is on an explicit signal from the probe or the failure, not a poll.
+        var (live, unreadable, failed) = (Signal(), Signal(), Signal());
         var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, exited: _ => gone, gone: _ => gone == true)
-        { SweepDelay = async () => { Interlocked.Increment(ref passes); await gate.WaitAsync(); }, KeeperCheck = TimeSpan.FromMilliseconds(20) };
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, exited: _ => gone, gone: _ =>
+            {
+                var now = gone;
+                if (Volatile.Read(ref swept) == 1) { (now switch { false => live, null => unreadable, _ => null })?.TrySetResult(); }
+                return now == true;
+            })
+        {
+            SweepDelay = async () => { Interlocked.Increment(ref passes); await gate.WaitAsync(); Volatile.Write(ref swept, 1); },
+            KeeperCheck = TimeSpan.FromMilliseconds(20),
+            ResumeFailed = (_, _) => failed.TrySetResult(),
+        };
         restarted.Recover();
         gate.Release();
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 1, TimeSpan.FromSeconds(5)));
-        Thread.Sleep(200);
+        await live.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(Store()!.Launch(key)!.Loading);
         gone = null; // unreadable: still not proof
-        Thread.Sleep(200);
+        await unreadable.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(Store()!.Launch(key)!.Loading);
         gone = true;
-        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(key) is { ResumeFailed: true }, TimeSpan.FromSeconds(5)));
+        await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Store()!.Launch(key)!.ResumeFailed);
         Assert.Equal(1, Volatile.Read(ref passes));
+
+        static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
     // Crash safety (m827 condition 3): a host that stops after the adopt committed but before the new keeper registered finds the new row
     // suspended with its spawn settings, kept before the commit, and resumes it as an update's; the session is never left unowned.
