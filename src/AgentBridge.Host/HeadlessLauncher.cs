@@ -365,6 +365,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (!string.Equals(Path.TrimEndingDirectorySeparator(kept.Directory), Path.TrimEndingDirectorySeparator(start.Directory), StringComparison.OrdinalIgnoreCase)
                 || kept.Depth != start.Depth)
             { return new(LaunchOutcome.Refused, "its kept folder or depth differs from the checked one, so it was not resumed"); }
+            // #9860 review: LaunchService checked the replay's own permissions; the kept ones decide, so a resume kept to ask needs a host that answers.
+            if (!kept.AllowAll && !AnswersPermissions)
+            { return new(LaunchOutcome.Refused, "a headless session cannot answer permission prompts yet; its kept permissions ask, so it was not resumed"); }
             start = start with { Directory = kept.Directory, Model = kept.Model, AllowAll = kept.AllowAll, Depth = kept.Depth };
         }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = start.Request.Resume, Reopens = start.Request.Resume is not null };
