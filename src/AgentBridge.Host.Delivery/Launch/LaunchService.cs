@@ -2034,9 +2034,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     string? Admit() => Approved(s.Directory, ct) is not { } w ? "its workspace is not approved" : options.AgentExcludedWorkspace?.Invoke(w.Label) == true || InExcluded(s.Directory) ? "its workspace is excluded" : null;
                     var now = reopened.Contains(s.Key) ? "it was reopened" : Reopened();
                     if (now is null) { await ResumeOneAsync(headless, s, "after an app update", ct, () => Reopened() ?? Admit(), stillFresh: Admit, keepHeld: true); }
-                    else if (now != "it was reopened") { log($"launch {Short(s.Key)}: not resumed, {now}; it stays suspended"); }
-                    else if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : Admit() ?? HeldBy(s.Session), stillFresh: Admit, keepHeld: true) is null)
-                    { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
+                    // #10367: a reopen left unfinished (refused, or cut off by the restart) is not resumed here: its caller's dispatch and slot proof
+                    // cannot be got again, so it stays suspended until a live caller reopens it.
+                    else { log($"launch {Short(s.Key)}: not resumed, {(now == "it was reopened" ? "its reopen's caller cannot be checked again" : now)}; it stays suspended"); }
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
