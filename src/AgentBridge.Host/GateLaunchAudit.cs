@@ -66,7 +66,8 @@ internal static class GateLaunchAudit
             { return Refused("the request conflicts with its durable launch binding"); }
             var terminal = matching.FirstOrDefault(r => r.Gate?.Phase == "terminal" && r.Outcome == "started");
             // #8257 review: reconciled as the original audited call (worker mode, live checks), so an ungranted worker is not refused.
-            Task<LaunchResult>? Reconcile() => terminal is null ? launcher.ReconcileHeadlessAsync(request, peer, worker: phase1,
+            // #10373 review: never in recovery (recoverOnly), which only reads a start back: reconciling can spawn a suspended resume's keeper.
+            Task<LaunchResult>? Reconcile() => terminal is null && !recoverOnly ? launcher.ReconcileHeadlessAsync(request, peer, worker: phase1,
                 dispatch: ingress.Grant is not null ? () => refusal?.Invoke() : dispatch) : null;
             Task<LaunchResult>? reconciling;
             if (launcher.ReplayAuditedAsync(request, peer) is { } remembered)
