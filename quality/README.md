@@ -1032,9 +1032,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only** (a run still going counts only when green, above). While that run is re-run,
-     whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
-     until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
+     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **A run
+     still going or cancelled holds too, by what it has already failed (#10436).** It is never evidence (a run still going counts only
+     when green, above), so older evidence decides past it; but when that reads green, each run newer than the evidence that is still
+     going or was cancelled is read, and a required job (`plan` included) whose last real result, in any attempt, failed or was cancelled
+     holds main red and names the job and run. Infra-only failures and waived arm64 jobs hold nothing, as above. So a failed-jobs re-run
+     keeps the hold until the job passes: the re-run is queued or in progress, and the failure it re-runs is still the job's last real
+     result. (Before #10436 the hold was on a finished run only, so re-running a red run, or a run still going with a failed shard, let
+     older green evidence decide and #8248 merged onto a red main.) A finished run's hold ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
      included) succeed, or when a newer run with product evidence is judged instead. Passing a run over never makes it green: an older
      run with product evidence still has to be. A newer passed-over run that
