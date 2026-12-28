@@ -1022,21 +1022,49 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
     }
     // Q2 #8088 P1: a steered message is settled when its turn ends: still provider-admitted (never claimed ingested), and reported settled.
-    [Fact]
-    public async Task A_steered_message_is_reported_settled_once_its_turn_ends()
+    // #10374 (Eng R8): steer-settled (delivered) only when that turn ran on to its own end; one cancelled, failed or already over when the
+    // steer was taken is steer-unconfirmed, so its sender sends it again.
+    [Theory]
+    [InlineData("end_turn", Receipt.SteerSettled)]
+    [InlineData("cancelled", Receipt.SteerUnconfirmed)]
+    [InlineData("error", Receipt.SteerUnconfirmed)]
+    [InlineData("over", Receipt.SteerUnconfirmed)]
+    public async Task A_steered_message_is_settled_by_how_its_turn_ended(string end, string reason)
     {
         await Ready(meta: Steering);
         await adapter.SendAsync(Env("first"), default);
         var first = await Prompted("first");
         var urgent = Urgent("now", OriginKind.Person);
         var sent = adapter.SendAsync(urgent, default);
+        var steer = await agent.Next();
+        if (end == "over") { agent.Reply(first, """{"stopReason":"end_turn"}"""); await Events(3); }
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        await sent.WaitAsync(HangGuard);
+        if (end != "over") { Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason); }
+        if (end == "error") { Fail(first); } else if (end != "over") { agent.Reply(first, $$"""{"stopReason":"{{end}}"}"""); }
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, reason), await Settled(urgent.Fields.OperationId));
+    }
+    // #10374 (Eng R8): steered into a runtime turn, it is steer-settled when that turn idles and steer-unconfirmed when its idle says aborted.
+    [Theory]
+    [InlineData("{}", Receipt.SteerSettled)]
+    [InlineData("""{"aborted":true}""", Receipt.SteerUnconfirmed)]
+    public async Task A_message_steered_into_a_runtime_turn_is_settled_by_how_its_idle_ended(string idle, string reason)
+    {
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Assert.Equal<string>(["negotiated", "turn-start"], await Events(2));
+        var urgent = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(urgent, default);
         agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
         await sent.WaitAsync(HangGuard);
-        Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason);
-        agent.Reply(first, """{"stopReason":"end_turn"}""");
-        await Events(4);
-        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, AgentBridge.Inbox.Host.InboxHost.SteerSettled),
-            await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
+        Runtime("assistant.idle", idle);
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, reason), await Settled(urgent.Fields.OperationId));
+    }
+    async Task<(Outcome, S?, string?)> Settled(Guid op)
+    {
+        AdapterResult q = default!;
+        Assert.True(SpinWait.SpinUntil(() => (q = adapter.QueryOutcomeAsync(op, default).Result).Reason is not null, HangGuard));
+        return (q.Outcome, q.State, q.Reason);
     }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]
@@ -1091,7 +1119,8 @@ public sealed class CopilotAcpAdapterTests
     public async Task Cancel_sends_session_cancel_and_a_cancelled_stop_stays_cancel_unknown_and_replays()
     {
         await Ready();
-        var turn = (await adapter.SendAsync(Env("long"), default)).NativeId!;
+        var env = Env("long");
+        var turn = (await adapter.SendAsync(env, default)).NativeId!;
         var prompt = await Prompted("long");
         agent.Update("tool_call");
         Assert.Equal((Outcome.Stale, Outcome.Unsupported), ((await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-9", 0, CancelScope.Session, default)).Outcome,
@@ -1105,6 +1134,9 @@ public sealed class CopilotAcpAdapterTests
         Assert.Same(c, await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default));
         Assert.True(await agent.Silent());
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:cancelled"], await Events(4));
+        // #10374: the cancelled turn is over, so its runtime-ingested receipt is final (turn-settled), never a turn that stays open.
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested, Receipt.TurnSettled),
+            await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     (WeakReference, Guid, Task<AdapterResult>) Start(Envelope env) =>
@@ -1421,6 +1453,7 @@ public sealed class CopilotAcpAdapterTests
         await negotiate;
         await adapter.SendAsync(Env("ask me"), default);
         await Prompted("ask me");
+        Assert.Null(adapter.OpenForm);
         AskForm();
         if (!forms)
         {
@@ -1431,6 +1464,8 @@ public sealed class CopilotAcpAdapterTests
         }
         var q = await Asked();
         Assert.Equal(CopilotAcpAdapter.FormQuestionId("sess_1", "toolu_9"), q);
+        // N6b (#8288 row 6): the form open is the session's open question (keeper.turn openQuestion) until it is answered.
+        Assert.Equal(q, adapter.OpenForm);
         var shown = adapter.Question(q)!;
         Assert.Equal(("Tea or coffee?", "form", 0), (shown.Title, shown.Kind, shown.Options.Count));
         Assert.Equal<string>(["drink"], shown.Fields!);
@@ -1447,6 +1482,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((9, "accept", "tea"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("action").GetString(),
             response.GetProperty("result").GetProperty("content").GetProperty("drink").GetString()));
         Assert.Null(adapter.Question(q));
+        Assert.Null(adapter.OpenForm);
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_9","status":"completed"}}}""");
         var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(x => x.Kind == "question-resolved").AsTask().WaitAsync(HangGuard);
         Assert.Equal((q, answer.Fields.OperationId), (resolved.QuestionId!.Value, resolved.OperationId!.Value));
@@ -2510,7 +2546,8 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("next");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", .. content ? ["ingested"] : Array.Empty<string>(), "turn-end:error", "turn-start"], await Events(content ? 5 : 4));
-        Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+        Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted, Receipt.TurnSettled),
+            await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
         Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-error"), await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-1", 0, CancelScope.Session, default) is var c ? (c.Outcome, c.Reason) : default);
     }
     [Fact]

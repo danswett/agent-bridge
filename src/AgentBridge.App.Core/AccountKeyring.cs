@@ -196,6 +196,9 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     // The epoch whose own wrap this instance has seen in place; a later pull repairs a missing one (§4).
     string? selfWrapped;
 
+    // Until this device's own wrap is confirmed, its kept key may be the account's only copy.
+    public string? SelfWrapped => selfWrapped;
+
     Task Keep(string epoch, byte[] epochKey, bool staged = false) =>
         store.PutAsync(StoreKey(account), [.. Convert.FromHexString(epoch), .. epochKey, .. (staged ? new byte[] { 1 } : [])]);
 
