@@ -2317,6 +2317,17 @@ public abstract partial class LaunchFlowFixture
             Assert.Fail($"the host never logged \"{fragment}\"; it logged: {string.Join(" | ", logged)}");
         }
     }
+
+    // A folder-trust answer given straight to FolderTrustAnswers, bounded as one through the relay is. Time stands still here, so a
+    // confirmation that never sees its session waits for ever: that hung the test host until the 5-minute watchdog killed it, with
+    // no word of what the launch had done (#9331, #10426).
+    private protected async Task<TrustAnswerResult> AnswerTrustAsync(FolderTrustAnswers answers, string peer, object request, TimeSpan? backstop = null)
+    {
+        var bound = backstop ?? LogBackstop;
+        try { return await answers.AnswerAsync(peer, JsonSerializer.SerializeToElement(request, ProtocolJson.Options)).WaitAsync(bound); }
+        catch (TimeoutException) { throw new Xunit.Sdk.XunitException($"the folder-trust answer did not return within {bound.TotalSeconds:0.#} s; the host logged: {string.Join(" | ", logged)}"); }
+    }
+
     private protected static async Task WaitAsync(Func<Task<bool>> done)
     {
         var until = DateTime.UtcNow + Patience;
