@@ -98,7 +98,7 @@ public static class AccountsCommands
 
     static int? Ready(string name, string agent, ICredentialVault? vault, TextWriter error)
     {
-        if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name: 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit."); return 2; }
+        if (!AgentToken.IsName(name)) { error.WriteLine("That is not a token name (it is not repeated, in case it is a token): 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit."); return 2; }
         if (Reserved(name)) { error.WriteLine($"'{name}' is a word `accounts use` takes as itself; choose another token name."); return 2; }
         if (!TokenAgents.Contains(agent))
         {
