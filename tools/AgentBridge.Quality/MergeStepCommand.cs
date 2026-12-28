@@ -34,7 +34,7 @@ static class MergeStepCommand
     internal const string Open = """
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
-            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt } labels(first: 20) { nodes { name } }
+            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt } labels(first: 100) { nodes { name } }
             commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state description } } } } } } } } }
         """;
     internal const string OpenJq = OpenSelect + " | .number";
@@ -424,10 +424,12 @@ static class MergeStepCommand
             }
             if (rc != 0 || head.Length == 0)
             {
-                if (rc == 1 && !StaleOnly(said).Success && Regex.IsMatch(oid, @"\A[0-9a-f]{40}\z"))
+                // #10451 (a): every refusal is named in the summary, a stale-only one too, refreshed or not (Copilot on #10492:
+                // one not refreshed was in the log only). Only a stale-only one is not told on the pull request: Refresh says it.
+                if (rc == 1 && Regex.IsMatch(oid, @"\A[0-9a-f]{40}\z"))
                 {
                     Summary($"- #{pr} was not merged at {oid}: {Refused(said)}\n");
-                    Tell(pr, oid, said);
+                    if (!StaleOnly(said).Success) Tell(pr, oid, said);
                 }
                 return true;
             }
