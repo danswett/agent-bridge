@@ -215,25 +215,12 @@ internal sealed class SessionTracker
             _epoch = _tail.Epoch;
             // A replay that reset the parser and then failed: its default Idle is no evidence, and a running turn shown idle can be
             // cancelled or ended (StuckTurnCancel, EndWhenIdle, fleet stop). The last build stands until a replay parses through,
-            // except that a running turn the partial parse reached overrides a stale Idle, and running background work it reached is shown.
+            // except that a busier status the partial parse or the hooks show (a running turn, a question) overrides it, and running
+            // background work it reached is shown. Kept as the last build, so a later replay failing before that evidence keeps it.
             if (_tail.Replaying && _built is { } before)
             {
                 FinishMainText();
-                var last = before.Status == SessionStatus.Idle && _state.Status != SessionStatus.Idle ? before with { Status = _state.Status } : before;
-                var (agents, shells) = _state.Background.Running(discovered.ProcessStartedAt, _time);
-                var raw = _state.Background.Running(discovered.ProcessStartedAt).Shells;
-                if (agents + raw == 0)
-                {
-                    return last;
-                }
-                var (subagents, more) = _state.Background.Entries(discovered.ProcessStartedAt, Waiting());
-                return last with
-                {
-                    Activity = last.Activity with { Background = Protocol.Background.Of(agents, shells) },
-                    BackgroundUnaged = raw != shells ? Protocol.Background.Of(agents, raw) : null,
-                    Subagents = subagents,
-                    SubagentsMore = more,
-                };
+                return _built = Settle(Unfinished(before));
             }
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
@@ -390,6 +377,26 @@ internal sealed class SessionTracker
             return QuestionMapper.FromClaudeAskUserQuestion(ask.ToolUseId, input.RootElement, ask.Created ?? fallback) with { AnswerAtMachine = true, AnswerAtMachineReason = "hook" };
         }
         catch (JsonException) { return null; }
+    }
+
+    // A failed replay's partial parse laid over the last build: Build reads the effective status, the question and the hooks, but its
+    // record of the status shown stays the last build's, as the partial parse is no evidence of an Idle.
+    Session Unfinished(Session before)
+    {
+        var kept = (_lastStatus, _lastSince, _undated, _stall, TurnStatus);
+        var partial = Build();
+        (_lastStatus, _lastSince, _undated, _stall, TurnStatus) = kept;
+        static int Busy(SessionStatus s) => s switch { SessionStatus.Waiting => 2, SessionStatus.Working => 1, _ => 0 };
+        var last = Busy(partial.Status) > 0 && Busy(partial.Status) >= Busy(before.Status)
+            ? before with { Status = partial.Status, StatusSince = partial.StatusSince, Question = partial.Question, WaitingOn = partial.WaitingOn }
+            : before;
+        return partial.Activity.Background is null && partial.BackgroundUnaged is null ? last : last with
+        {
+            Activity = last.Activity with { Background = partial.Activity.Background },
+            BackgroundUnaged = partial.BackgroundUnaged,
+            Subagents = partial.Subagents,
+            SubagentsMore = partial.SubagentsMore,
+        };
     }
 
     Session Build()

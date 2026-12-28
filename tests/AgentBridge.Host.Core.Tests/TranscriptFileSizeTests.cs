@@ -292,6 +292,54 @@ public class TranscriptFileSizeTests
         Assert.True(tracker.TranscriptRead);
     }
 
+    // #10267 P1 at 5305538e: a failed replay that parsed a question after the turn's end (raw Idle, effective Waiting) must show it, and a
+    // later replay that fails before reaching it must not drop it again: only a replay that parses through replaces it.
+    [Fact]
+    public void A_failed_replay_that_parsed_a_question_keeps_it_until_a_replay_parses_through()
+    {
+        using var f = new Fixture();
+        const string id = "6d6d6d6d-6d6d-46d6-86d6-6d6d6d6d6d6d";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 7), Copilot.TurnStart(8), Copilot.TurnEnd(9), Copilot.Permission("r1", "c1", Copilot.Prompts["commands"], 10));
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        var failed = tracker.Update(discovered);
+        Assert.Equal(SessionStatus.Waiting, failed.Status);
+        Assert.NotNull(failed.Question);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 7), Copilot.TurnStart(8), Copilot.TurnEnd(9));
+        var again = tracker.Update(discovered);
+        Assert.Equal(SessionStatus.Waiting, again.Status);
+        Assert.NotNull(again.Question);
+        tracker.Tail.BeforeReplayEnd = null;
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.True(tracker.TranscriptRead);
+    }
+
+    // #10267 P1 at 5305538e, the hook path: a Claude working hook newer than the transcript, seen while a replay keeps failing, is shown.
+    [Fact]
+    public void A_working_hook_during_a_failed_replay_is_shown()
+    {
+        using var f = new Fixture();
+        const string id = "6e6e6e6e-6e6e-46e6-86e6-6e6e6e6e6e6e";
+        var t = f.ClaudeTranscript(id);
+        f.Processes.Run(AgentKind.Claude, 900);
+        Fixture.Append(t, Claude.User("go", 1), Claude.Assistant(2, "end_turn"));
+        var discovered = new DiscoveredSession(id, AgentKind.Claude, t, Path.GetDirectoryName(t), 900);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        File.WriteAllText(t, "");
+        Fixture.Append(t, Claude.User("again", 5), Claude.Assistant(6, "end_turn"));
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        var hooked = discovered with { Registration = new(id, 900, t, null, null, "working", Fixture.T0.AddMinutes(5), null, null, false, t + ".json", null) };
+        Assert.Equal(SessionStatus.Working, tracker.Update(hooked).Status);
+        Assert.False(tracker.TranscriptRead);
+    }
+
     // #10267 Q33 R5 P1: a failed replay that parsed a Claude background shell after the turn's end must still show it (the idle end and a
     // fleet stop recheck the snapshot before ending the session).
     [Fact]
