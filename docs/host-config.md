@@ -1035,8 +1035,9 @@ agent-bridge-host config set launch.agents.copilot.account '{"source":"token","n
 Named tokens (`launch.tokens`; [design/agent-accounts.md](design/agent-accounts.md)). `accounts set` asks for the
 token masked, or takes it piped in (`Get-Clipboard | agent-bridge-host accounts set work --agent copilot`); it is never
 an argument and never printed. Before saving, it makes the launch's own identity check, so a token for another login
-than `--expected-login` (or an expired one) is not saved, and a config.json that would be refused leaves any saved value
-as it was. The value goes to this user's Windows Credential Manager as `AgentBridge/agent-token/<name>`, kept on this
+than `--expected-login` (else `launch.copilotAccount`, as a launch would want; or an expired one) is not saved, and a
+config.json that would be refused leaves any saved value as it was. A saved value it cannot read is not replaced, and two
+`accounts set`s for one name, from any profile, take turns. The value goes to this user's Windows Credential Manager as `AgentBridge/agent-token/<name>`, kept on this
 machine only; config.json gets the name, agent, expected login and note. Only `copilot` and `agency` take a token in
 this release, and `login` and `default` are not token names. A name differing only in case from a listed one is
 refused, as Credential Manager would treat it as the same credential. `launch.agents.<id>.account` then picks the

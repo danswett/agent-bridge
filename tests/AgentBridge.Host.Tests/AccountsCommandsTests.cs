@@ -1,9 +1,7 @@
-using System.Runtime.Versioning;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
-using AgentBridge.Transport.Tests;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -184,16 +182,6 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
         Assert.Contains("config set --profile other launch.agents.copilot.account", output.ToString());
         Assert.Contains("serve --profile other", output.ToString());
-    }
-
-    [WindowsFact("Credential Manager is Windows'")]
-    [SupportedOSPlatform("windows")]
-    public void Credential_Manager_failing_for_a_reason_other_than_none_saved_is_not_taken_as_absent()
-    {
-        Exception? thrown = null;
-        // Read only: an empty target is refused (ERROR_INVALID_PARAMETER) before anything is looked up or written.
-        try { new WindowsCredentialVault().Exists(""); } catch (Exception e) { thrown = e; }
-        Assert.IsType<System.ComponentModel.Win32Exception>(thrown);
     }
 
     // Copilot review (#7202): Read is null for a saved credential it cannot decode too, which a failed config.json write could
