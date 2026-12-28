@@ -1406,7 +1406,9 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .response .reply-break { padding-bottom: var(--ab-space-2); margin-bottom: var(--ab-space-3); border-bottom: 1px solid var(--ab-stroke2); }
 .msg-time { position: relative; margin: 0; padding: 0; border: 0; background: none; font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; text-align: start; }
 /* A 44px target that does not grow the row. */
-.msg-time::after { content: ""; position: absolute; inset: calc((var(--type-meta-line) - 44px) / 2) 0; }
+.msg-time::after { content: ""; position: absolute; inset-block: calc((var(--type-meta-line) - 44px) / 2); inset-inline-start: auto; inset-inline-end: 0; width: 100%; min-width: 44px; }
+/* A short time grows its target away from the row edge it is pinned to (#10241). */
+.prompt-age .msg-time::after, .speaker-age .msg-time::after, .history-origin-label .msg-time::after { inset-inline-start: 0; inset-inline-end: auto; }
 .history-origin-label .msg-time { margin-inline-start: var(--ab-space-2); }
 .history-tool .msg-time, .history-meta .msg-time { margin-inline-start: auto; flex: none; }
 .history-meta .msg-time { margin-inline-start: var(--ab-space-2); }
@@ -2165,6 +2167,7 @@ summary {
     height: var(--tap); min-height: 92px; max-height: 164px; padding: 10px 0; line-height: 24px;
     border-radius: 0; overflow-y: hidden;
   }
+  @media (max-height: 500px) { .reply .reply-input { min-height: var(--tap); } }
   .reply-box .reply-urgent { min-height: var(--tap); }
   .reply .button.send {
     width: var(--tap); min-height: var(--tap); height: var(--tap);
@@ -2289,6 +2292,8 @@ summary {
   :root[data-platform="ios"][data-standalone="true"] .reply-box { padding: 2px var(--ab-space-1) 3px; }
   :root[data-platform="ios"][data-standalone="true"] .reply-tools { padding: 0; }
   :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: 92px; }
+  /* Held sideways the screen is short: the box rests at one line so the jump pill keeps its room (#10328). */
+  @media (max-height: 500px) { :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: var(--tap); } }
   :root[data-platform="ios"][data-standalone="true"] .reply-box .reply-urgent { min-height: var(--tap); }
   :root[data-platform="ios"][data-standalone="true"] .reply-bar { display: flex; position: absolute; inset: auto 0 0; min-height: max(3rem, 48px); align-items: center; padding: var(--ab-space-1) var(--ab-space-4); pointer-events: none; z-index: 3; isolation: isolate; }
   :root[data-platform="ios"][data-standalone="true"] .reply-slot:empty + .reply-bar { display: none; }

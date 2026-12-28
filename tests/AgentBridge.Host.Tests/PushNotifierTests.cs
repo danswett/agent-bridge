@@ -1148,9 +1148,14 @@ public sealed class PushNotifierTests : IDisposable
         await QueueFinishedWatch(sessions);
         await notifier.PumpAsync();
 
-        var notice = Assert.Single(Received()).Notification;
-        Assert.Equal("150 sessions need you", notice.GetProperty("title").GetString());
-        Assert.Equal("150 finished and idle (end them?): " +
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: an all-finished digest is news, not a call: silent, done, normal urgency.
+        Assert.Equal("150 sessions finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("finished", Kind(notice));
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
+        Assert.Equal("150 finished and idle: " +
             string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.GetProperty("body").GetString());
         Assert.Equal($"https://danswett.github.io/agent-bridge/app/?{kept}host={Machine}&session={sessions[0].Id}", notice.GetProperty("navigate").GetString());
         Assert.DoesNotContain("private", notice.GetRawText());
@@ -1249,9 +1254,13 @@ public sealed class PushNotifierTests : IDisposable
         sender.Connected = true;
         await notifier.PumpAsync();
 
-        var notice = Assert.Single(Received()).Notification;
-        Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
-        Assert.Equal("1 finished and idle (end them?): aaaaaaaa", notice.GetProperty("body").GetString());
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: with the prompt gone the refreshed digest is passive and goes quiet.
+        Assert.Equal("1 session finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("1 finished and idle: aaaaaaaa", notice.GetProperty("body").GetString());
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
         Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, finished.Id, null), notice.GetProperty("navigate").GetString());
     }
 
