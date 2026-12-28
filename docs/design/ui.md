@@ -2153,7 +2153,13 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   never a scroll, so a wheel or a trackpad moves the conversation exactly as far as it says
   (#4243). It grows a line at a time from the fourth to six lines of text (164), then scrolls
   inside. Only a phone with less room than three lines (a short screen with the keyboard up)
-  lowers it, to what is there. The collapse is unchanged: reading away from the end still folds
+  lowers it, to what is there. A short screen (500 tall or less, a phone in landscape) rests at
+  one line, and while the jump pill or a question's chip floats above the box, the box grows
+  only as far as leaves that control clear and tappable below the header (#10328's FULL red at
+  852x393). The fit measures the header at the lower of where it is and where it will rest, so a header a
+  focused control brings back, or one sliding away, never covers the floating control, and the box
+  is fitted again once the header has slid away; only an installed
+  iPhone refits as the header or the floating controls move (#10358). The collapse is unchanged: reading away from the end still folds
   the area to its 48 bar, and that is the intended look, not a missing control.
 - **While a question waits** (§5.3), one line above the box in `needs` text: "Answer its
   question first. Go to the question". The link is a scroll the app makes to the question

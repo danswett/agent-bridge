@@ -398,7 +398,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     Plain = WatchMessage(sub, key, digest?.Title ?? title, digest?.Body ?? body, now, kept),
                     Watch = kept,
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
-                    Urgency = "high",
+                    // #10326: a digest of only finished or idle sessions is news, not a call to act.
+                    Urgency = kept is not null && WatchDigest.IsPassive(kept) ? "normal" : "high",
                     Topic = PushNotice.Topic(machine.Id, key),
                     Created = now,
                     NotBefore = now,
@@ -420,9 +421,14 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(open.Session)}"
                 : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, key),
-            Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
+            Silent = Passive(notices) ? true : null,
+            Data = Passive(notices)
+                ? new PushNoticeData { Kind = NoticeKind.Finished, Machine = machine.Id, Session = "", Class = NotificationClass.Done, At = at }
+                : new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
         },
     }));
+
+    static bool Passive(IReadOnlyList<WatchNotice>? notices) => notices is not null && WatchDigest.IsPassive(notices);
 
     // #10081: which watch notices a device's filters want. A prompt is a question about its session; an idle, missing or finished
     // session is that session's finished turn; a host notice (R5) is about the machine, so it keeps the whole-digest question check.
@@ -450,6 +456,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
         outgoing.Plain = WatchMessage(sub, WatchKey, digest.Title, digest.Body, outgoing.Created, current);
+        outgoing.Urgency = WatchDigest.IsPassive(current) ? "normal" : "high";
         return true;
     }
 
