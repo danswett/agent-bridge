@@ -182,6 +182,18 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
     }
 
+    // #7203 Q38: only what could be a token is withheld; an ordinary mistake is still named.
+    [Fact]
+    public async Task An_ordinary_unknown_agent_is_named_in_its_refusal()
+    {
+        Assert.Equal(2, await Run("use", "not-an-agent", "login"));
+        Assert.Equal(2, await Run("set", "work", "--agent", "not-an-agent"));
+
+        Assert.Equal(2, error.ToString().Split("'not-an-agent' is not an agent").Length - 1);
+        Assert.Empty(checks);
+        Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
+    }
+
     [Theory]
     [InlineData("""{"launch":{"resumeCount":-1}}""")]
     [InlineData("""{"launch":{"tokens":[{"name":42,"agent":"copilot"}]}}""")]
