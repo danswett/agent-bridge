@@ -294,7 +294,8 @@ public actor AccountKeyring {
         let key = Data(bytes.dropFirst(16).prefix(32))
         if bytes.count == 48 || staged, RelayWire.hex(Data(bytes.prefix(16))) == manifest.epoch,
            let commitment = try? AccountKey.keyCommitment(epochKey: key, context: keyContext(manifest.epoch)),
-           let expected = BridgeBase64URL.decode(manifest.commitment), AccountKey.sameCommitment(commitment, expected) {
+           let expected = BridgeBase64URL.decode(manifest.commitment), AccountKey.sameCommitment(commitment, expected)
+        {
             // A staged candidate the manifest commits to is the account's key now.
             if staged { try await store.put(Data(bytes.prefix(48)), name: name) }
             return key

@@ -193,9 +193,9 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     let records = MemoryRecords(yields: true), device = NoiseKeyPair(), store = MemoryAccountKeyStore()
     async let a = keyring(records, device, store).pull()
     async let b = keyring(records, device, store).pull()
-    guard case .ready(let first, _) = try await a, case .ready(let second, _) = try await b else { Issue.record("a concurrent first pull was not ready"); return }
+    guard case let .ready(first, _) = try await a, case let .ready(second, _) = try await b else { Issue.record("a concurrent first pull was not ready"); return }
     #expect(first == second)
     #expect(await store.values[AccountKeyP1.storeName(P1.account)]?.count == 48)
-    guard case .ready(let third, _) = try await keyring(records, device, store).pull() else { Issue.record("the kept key was lost"); return }
+    guard case let .ready(third, _) = try await keyring(records, device, store).pull() else { Issue.record("the kept key was lost"); return }
     #expect(third == first)
 }
