@@ -502,11 +502,11 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Reopening(HeadlessSuspended kept, Fixture f) : IHeadlessLauncher
     {
         public bool Composed => true; public bool AnswersPermissions { get; init; }
-        public string? Refusal, ReopenAnswer, ResumeAnswer; public Action? AtReopen, AtResume; public bool ResumeThrows, Stale;
+        public string? Refusal, ReopenAnswer, ResumeAnswer; public Action? AtReopen, AtResume; public bool ResumeThrows, Stale; public HeadlessSuspended? Source;
         public readonly List<string> Asked = [], GivenUp = []; public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
-        public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) { Asked.Add(session); return Refusal is null ? (kept, null) : (null, Refusal); }
+        public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) { Asked.Add(session); return Refusal is null ? (Source ?? kept, null) : (null, Refusal); }
         public string? Reopen(Guid key, HeadlessSuspended k, Func<string?>? holder = null) { Reopened.Add((key, k)); AtReopen?.Invoke(); return holder?.Invoke() ?? ReopenAnswer; }
         public void GiveUpResume(Guid key, string session, string reason) => GivenUp.Add(reason);
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
@@ -617,6 +617,17 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.True(SpinWait.SpinUntil(() => reopening.Resumed.Count > 1 || logged.ToArray().Any(l => l.Contains("stays suspended")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
         Assert.Single(reopening.Resumed);
         Assert.Empty(reopening.GivenUp);
+
+        // #10372 review (PRRT_kwDOVZt1Uc7Jvzvx): a live retry takes the stranded launch over, and its abandoned record reaches no later adopt.
+        var first = reopening.Reopened[0].Key;
+        reopening.Source = kept with { Key = first };
+        var retried = await Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")))
+            .LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.Equal(LaunchOutcome.Started, retried.Outcome);
+        Assert.Equal(first, reopening.Reopened[1].Kept.Key);
+        var records = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
+        Assert.False(records.Unfinished(first));
+        Assert.True(records.BoundTo(reopening.Reopened[1].Key, Session));
     }
 
     // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes
@@ -657,13 +668,11 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     public async Task A_recovery_does_not_reopen_a_launch_whose_workspace_is_not_approved()
     {
         var kept = new HeadlessSuspended(Guid.NewGuid(), Session, @"C:\elsewhere", "gpt-6.1-sol", true, 2, "xhigh");
+        // #10372 review (PRRT_kwDOVZt1Uc7JvzwY): an update's suspension, not an unfinished reopen, so the refusal is the workspace check's.
         var reopening = new Reopening(kept, f) { Rows = [kept] };
-        var records = Path.Combine(f.Root, "profile", "launch-provenance.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(records)!);
-        new LaunchProvenance(records, _ => { }).Preparing(kept.Key, Session, headless: true);
         var later = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
         later.ResumeSuspended(CancellationToken.None);
-        await WaitForLogAsync("not resumed");
+        await WaitForLogAsync("its workspace is not approved");
         Assert.Empty(reopening.Resumed);
         Assert.Empty(reopening.GivenUp);
     }
