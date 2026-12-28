@@ -135,6 +135,40 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
         Assert.Contains("exit 1", gate, StringComparison.Ordinal);
     }
 
+    // #10412 condition: quality-gate stays required, so an over-cap head stays red until main carries its exception row,
+    // and then the rerun's static rules pass (outcome success) and the size cap step turns green.
+    [Fact]
+    public void An_exception_row_on_main_turns_quality_gates_size_cap_step_green_and_without_one_it_stays_red()
+    {
+        var github = new FakeGitHub { Compare = Files(("docs/notes.md", 1000, null)) };
+        Assert.Equal(1, Run(github).Code);
+        github.MainConfig = WithException(42, Head);
+        Assert.Equal(0, Run(github).Code);
+
+        var workflow = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml")).ReplaceLineEndings("\n");
+        var gate = workflow[workflow.IndexOf("      - name: Within the size cap\n", StringComparison.Ordinal)..];
+        gate = gate[..gate.IndexOf("\n      - name:", 1, StringComparison.Ordinal)];
+        var script = string.Join("\n", gate[(gate.IndexOf("        run: |\n", StringComparison.Ordinal) + "        run: |\n".Length)..]
+            .Split('\n').TakeWhile(line => line.StartsWith("          ", StringComparison.Ordinal)).Select(line => line[10..]));
+        Assert.Equal(1, Gate("quality-gate", "failure"));
+        Assert.Equal(0, Gate("quality-gate", "success"));
+        Assert.Equal(0, Gate("quality-gate", "skipped"));
+        Assert.Equal(0, Gate("app-gate", "failure"));
+
+        int Gate(string job, string outcome)
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script])
+                { RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment["GITHUB_JOB"] = job;
+            start.Environment["STATIC_RULES"] = outcome;
+            using var process = System.Diagnostics.Process.Start(start)!;
+            process.StandardOutput.ReadToEnd();
+            process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+    }
+
     [Theory]
     [InlineData("docs/notes.md", 10, 0, "OK: ")]
     [InlineData("docs/notes.md", 850, 0, "::notice title=merge rule (static)::size WHOLE=850 class=non-sensitive soft=800 hard=920 head=" + Head + ": over soft by 50")]
