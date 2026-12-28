@@ -525,7 +525,11 @@ public sealed record Session
 public sealed record MailboxStuck(string Reason, int Held, DateTimeOffset Since);
 
 // session.compactionCap (v1-sessions.md): the compactions counted, the cap, the host's action ("reached" so far) and when it first saw the cap.
-public sealed record CompactionCap(int Count, int Cap, string Action, DateTimeOffset At);
+public sealed record CompactionCap(int Count, int Cap, string Action, DateTimeOffset At)
+{
+    // For an agent-driven session: false while the host's tell to hand over has not been taken (the lead is alerted anyway), true once it is.
+    public bool? Told { get; init; }
+}
 
 public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
     long OldestAgeSeconds, bool DraftBlocked)

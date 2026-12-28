@@ -10,12 +10,26 @@ public sealed class CompactionCapWatchTests : IDisposable
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 27, 12, 0, 0, TimeSpan.Zero));
     readonly List<string> changed = [];
     readonly List<string> lines = [];
+    readonly List<(string To, string Text)> sent = [];
+    Func<string, bool> takes = _ => true;
+    IReadOnlyList<string> roles = ["chief", "engineering-lead"];
+    readonly Dictionary<string, string[]> seats = new() { ["chief"] = ["c"] };
 
     public void Dispose() => Directory.Delete(folder, true);
 
     string Ledger => Path.Combine(folder, CompactionCapWatch.FileName);
 
     CompactionCapWatch Watch() => new(Ledger, time, lines.Add) { Changed = id => { changed.Add(id); return Task.CompletedTask; } };
+
+    // S2a: host mail to a local session (true when taken) and the configured lead roles, each seated by a live local session or not.
+    CompactionCapWatch Mailing()
+    {
+        var watch = Watch();
+        watch.Send = (to, text) => { sent.Add((to, text)); return Task.FromResult(takes(to)); };
+        watch.AlertRoles = () => roles;
+        watch.Seats = role => seats.GetValueOrDefault(role) ?? [];
+        return watch;
+    }
 
     Session At(string id, int? compactions, SessionStatus status = SessionStatus.Working, DriverKind? driver = DriverKind.Person) => new()
     {
@@ -109,5 +123,147 @@ public sealed class CompactionCapWatchTests : IDisposable
         var watch = Watch();
         await watch.SweepAsync([At("a", 15, driver: driver)]);
         Assert.Equal("reached", watch.Get("a")?.Action);
+    }
+
+    [Fact]
+    public async Task An_agent_driven_session_at_the_cap_is_told_to_hand_over_then_its_seated_lead_is_alerted()
+    {
+        var watch = Mailing();
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent), At("c", 2)]);
+        Assert.Equal(["a", "c"], sent.Select(m => m.To));
+        Assert.Contains("handover", sent[0].Text, StringComparison.Ordinal);
+        Assert.Contains("session a ", sent[1].Text, StringComparison.Ordinal);
+        Assert.Contains("told", sent[1].Text, StringComparison.Ordinal);
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
+        Assert.Equal(CompactionCapWatch.Alerted, Watch().Get("a")?.Action);
+        Assert.Contains(lines, l => l.Contains("no local seat for role engineering-lead", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(DriverKind.Person)]
+    [InlineData(null)]
+    public async Task A_session_not_driven_by_an_agent_is_never_told_but_its_lead_is_alerted(DriverKind? driver)
+    {
+        var watch = Mailing();
+        await watch.SweepAsync([At("a", 15, driver: driver)]);
+        Assert.Equal(["c"], sent.Select(m => m.To));
+        Assert.Contains("not told", sent[0].Text, StringComparison.Ordinal);
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
+    }
+
+    [Fact]
+    public async Task A_tell_not_taken_is_not_marked_and_is_tried_again_after_five_minutes()
+    {
+        var watch = Mailing();
+        takes = _ => false;
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        Assert.Equal("reached", watch.Get("a")?.Action);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        Assert.Equal(["a", "c"], sent.Select(m => m.To));
+        takes = _ => true;
+        time.Advance(TimeSpan.FromMinutes(4));
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        Assert.Equal(["a", "c", "a", "c"], sent.Select(m => m.To));
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
+    }
+
+    [Fact]
+    public async Task A_restarted_host_neither_tells_nor_alerts_again()
+    {
+        await Mailing().SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        sent.Clear();
+        time.Advance(TimeSpan.FromMinutes(10));
+        await Mailing().SweepAsync([At("a", 16, driver: DriverKind.Agent)]);
+        Assert.Empty(sent);
+    }
+
+    [Fact]
+    public async Task With_no_local_seat_for_any_listed_role_the_alert_is_unrouted_and_says_why()
+    {
+        seats.Clear();
+        var watch = Mailing();
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Empty(sent);
+        Assert.Equal(CompactionCapWatch.AlertUnrouted, watch.Get("a")?.Action);
+        Assert.Contains(lines, l => l.Contains("no local seat for role chief", StringComparison.Ordinal));
+        Assert.Contains(lines, l => l.Contains("no local seat for role engineering-lead", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task With_no_alert_roles_set_the_alert_is_unrouted_and_says_why()
+    {
+        roles = [];
+        var watch = Mailing();
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Empty(sent);
+        Assert.Equal(CompactionCapWatch.AlertUnrouted, watch.Get("a")?.Action);
+        Assert.Contains(lines, l => l.Contains("agents.compactionCapAlert", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_capped_lead_is_told_but_never_alerted_about_itself()
+    {
+        var watch = Mailing();
+        await watch.SweepAsync([At("c", 15, driver: DriverKind.Agent)]);
+        Assert.Equal(["c"], sent.Select(m => m.To));
+        Assert.Equal(CompactionCapWatch.AlertUnrouted, watch.Get("c")?.Action);
+    }
+
+    [Fact]
+    public async Task A_session_ending_or_gone_before_its_retry_is_not_told()
+    {
+        var watch = Mailing();
+        takes = _ => false;
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        takes = _ => true;
+        time.Advance(TimeSpan.FromMinutes(5));
+        await watch.SweepAsync([At("a", 15, SessionStatus.Ending, DriverKind.Agent)]);
+        time.Advance(TimeSpan.FromMinutes(5));
+        await watch.SweepAsync([]);
+        Assert.Equal(["a", "c"], sent.Select(m => m.To));
+        Assert.Equal("reached", watch.Get("a")?.Action);
+    }
+
+    [Fact]
+    public async Task A_capped_lead_does_not_hide_another_session_holding_its_role()
+    {
+        seats["chief"] = ["c", "c2"];
+        var watch = Mailing();
+        await watch.SweepAsync([At("c", 15)]);
+        Assert.Equal(["c2"], sent.Select(m => m.To));
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("c")?.Action);
+    }
+
+    [Fact]
+    public async Task A_tell_not_taken_still_alerts_the_lead_at_once_and_is_tried_until_it_lands()
+    {
+        var watch = Mailing();
+        takes = to => to != "a";
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        Assert.Equal(["a", "c"], sent.Select(m => m.To));
+        Assert.Contains("could not be told", sent[1].Text, StringComparison.Ordinal);
+        Assert.Equal((CompactionCapWatch.Alerted, (bool?)false), (watch.Get("a")?.Action, watch.Get("a")?.Told));
+        takes = _ => true;
+        time.Advance(TimeSpan.FromMinutes(5));
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        time.Advance(TimeSpan.FromMinutes(5));
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        Assert.Equal(["a", "c", "a"], sent.Select(m => m.To));
+        Assert.Equal((CompactionCapWatch.Alerted, (bool?)true), (Watch().Get("a")?.Action, Watch().Get("a")?.Told));
+    }
+
+    [Fact]
+    public async Task A_landed_tell_is_kept_when_a_person_takes_the_session_over_before_the_alert_lands()
+    {
+        var watch = Mailing();
+        takes = to => to != "c";
+        await watch.SweepAsync([At("a", 15, driver: DriverKind.Agent)]);
+        takes = _ => true;
+        time.Advance(TimeSpan.FromMinutes(5));
+        await watch.SweepAsync([At("a", 15, driver: null)]);
+        Assert.Equal(["a", "c", "c"], sent.Select(m => m.To));
+        Assert.Contains("was told", sent[2].Text, StringComparison.Ordinal);
+        Assert.Equal((CompactionCapWatch.Alerted, (bool?)true), (watch.Get("a")?.Action, watch.Get("a")?.Told));
     }
 }

@@ -22,13 +22,26 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
 
     public Func<string, Task>? Changed { get; set; }
 
+    // S2a: what the host then does, each step recorded after it is done (reached -> told -> alerted | alert-unrouted), so a restart
+    // repeats at most the last step: a duplicate beats a loss. Only an agent-driven session is told; a person's is never typed into.
+    // The alert goes to the sessions on this host that hold the roles agents.compactionCapAlert lists; alerting seats on other hosts is S2b (#10434).
+    public const string Told = "told", Alerted = "alerted", AlertUnrouted = "alert-unrouted";
+    internal static readonly TimeSpan RetryEvery = TimeSpan.FromMinutes(5);
+    // Host mail (sender agent-bridge-host, never the owner) to a local session; true once it is taken. Null until the host can mail: nothing moves.
+    public Func<string, string, Task<bool>>? Send { get; set; }
+    public Func<IReadOnlyList<string>>? AlertRoles { get; set; }
+    // The live local sessions holding a role; none when no session here does.
+    public Func<string, IReadOnlyList<string>>? Seats { get; set; }
+    readonly Dictionary<string, DateTimeOffset> retryAt = [];
+    readonly HashSet<string> failSaid = [];
+
     // Read on each commit of each session: from memory, the file read once.
     public CompactionCap? Get(string id)
     {
         lock (gate)
         {
             if (!tried) { Load(); }
-            return seen?.GetValueOrDefault(id) is { } s ? new(s.Count, Cap, s.Action, s.At) : null;
+            return seen?.GetValueOrDefault(id) is { } s ? new(s.Count, Cap, s.Action, s.At) { Told = s.Told } : null;
         }
     }
 
@@ -55,9 +68,8 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
             var live = sessions.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
             var pruned = next.Keys.Where(id => !live.Contains(id) && (next[id].LastSeen ?? next[id].At) < now - Kept).ToList();
             pruned.ForEach(id => next.Remove(id));
-            if (moved.Count == 0 && pruned.Count == 0 && !touched) { return; }
-            if (!Save(next)) { return; }
-            seen = next;
+            if ((moved.Count > 0 || pruned.Count > 0 || touched) && Save(next)) { seen = next; }
+            else { moved.Clear(); }
         }
         foreach (var (id, count) in moved)
         {
@@ -65,6 +77,86 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
             try { if (Changed is { } changed) { await changed(id).ConfigureAwait(false); } }
             catch (Exception e) { log?.Invoke($"compaction cap: showing {id} failed: {e.GetType().Name}"); }
         }
+        await StepAsync(sessions).ConfigureAwait(false);
+    }
+
+    // Only a session listed now and not ending is told or alerted about; one that ended first is left as it was. A cap never stalls
+    // silently (Eng R8): a tell not taken still alerts the lead, saying so, and is tried again until it lands (Told false, then true).
+    async Task StepAsync(IReadOnlyList<Session> sessions)
+    {
+        if (Send is not { } send) { return; }
+        var now = time.GetUtcNow();
+        List<(Session Session, Seen Entry)> due;
+        lock (gate)
+        {
+            if (seen is null) { return; }
+            due = [.. sessions.Where(s => s.Status != SessionStatus.Ending && (!retryAt.TryGetValue(s.Id, out var at) || now >= at))
+                .Select(s => (s, seen.GetValueOrDefault(s.Id)!)).Where(d => d.Item2 is { Action: Reached or Told } or { Told: false })];
+        }
+        foreach (var (session, entry) in due)
+        {
+            var id = session.Id;
+            // What the ledger holds wins over the driver now (a person's reply resets it); a tell is only tried while an agent drives.
+            bool? told = entry.Told ?? (entry.Action == Told ? true : session.Driver == DriverKind.Agent ? false : null);
+            var retry = false;
+            if (told == false && session.Driver == DriverKind.Agent)
+            {
+                told = await MailAsync(send, id, id, $"agent-bridge-host: this session has reached {entry.Count} compactions (the cap is {Cap}). Write your handover now, send it to your lead, and stop: past the cap your memory of the task is mostly summaries of summaries.");
+                retry = told == false;
+                if (told == true && !await MarkAsync(id, entry.Action == Reached ? Told : entry.Action, true)) { retry = true; }
+            }
+            if (entry.Action is Reached or Told && !await AlertAsync(send, id, entry.Count, told)) { retry = true; }
+            if (retry) { retryAt[id] = now + RetryEvery; } else { retryAt.Remove(id); }
+        }
+    }
+
+    async Task<bool> AlertAsync(Func<string, string, Task<bool>> send, string id, int count, bool? told)
+    {
+        var listed = AlertRoles?.Invoke() ?? [];
+        List<string> unrouted = [];
+        List<string> leads = [];
+        foreach (var role in listed)
+        {
+            var held = (Seats?.Invoke(role) ?? []).Where(lead => lead != id).ToList();
+            if (held.Count == 0) { unrouted.Add(role); }
+            leads.AddRange(held.Where(lead => !leads.Contains(lead)));
+        }
+        var text = $"agent-bridge-host: session {id} reached {count} compactions (the cap is {Cap}); " + told switch
+        {
+            true => "it was told to write its handover and stop. Relaunch it from that handover.",
+            false => "it could not be told to hand over yet; the host is still trying.",
+            null => "it is not driven by an agent, so it was flagged and not told.",
+        };
+        var all = true;
+        foreach (var lead in leads) { all &= await MailAsync(send, id, lead, text); }
+        if (!all || !await MarkAsync(id, leads.Count > 0 ? Alerted : AlertUnrouted, told)) { return false; }
+        if (listed.Count == 0) { log?.Invoke($"compaction cap: agents.compactionCapAlert is unset; nobody was alerted about {id}"); }
+        foreach (var role in unrouted) { log?.Invoke($"compaction cap: no local seat for role {role}; it was not alerted about {id}"); }
+        return true;
+    }
+    async Task<bool> MailAsync(Func<string, string, Task<bool>> send, string capped, string to, string text)
+    {
+        bool taken;
+        try { taken = await send(to, text).ConfigureAwait(false); }
+        catch (Exception e) { log?.Invoke($"compaction cap: mail to {to} failed: {e.GetType().Name}"); taken = false; }
+        // Said once per capped session, not at each retry.
+        if (!taken && failSaid.Add(capped)) { log?.Invoke($"compaction cap: mail to {to} about {capped} was not taken; tried again every {RetryEvery.TotalMinutes:0} min"); }
+        return taken;
+    }
+
+    async Task<bool> MarkAsync(string id, string action, bool? told)
+    {
+        lock (gate)
+        {
+            if (seen?.GetValueOrDefault(id) is not { } was) { return false; }
+            var next = new Dictionary<string, Seen>(seen, StringComparer.Ordinal) { [id] = was with { Action = action, Told = told } };
+            if (!Save(next)) { return false; }
+            seen = next;
+        }
+        log?.Invoke($"compaction cap: session {id} {action}{(told == false ? " (not yet told)" : "")}");
+        try { if (Changed is { } changed) { await changed(id).ConfigureAwait(false); } }
+        catch (Exception e) { log?.Invoke($"compaction cap: showing {id} failed: {e.GetType().Name}"); }
+        return true;
     }
 
     public async Task RunAsync(Func<IReadOnlyList<Session>> sessions, CancellationToken ct)
@@ -117,6 +209,7 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
     sealed record Seen(int Count, string Action, DateTimeOffset At)
     {
         public DateTimeOffset? LastSeen { get; init; }
+        public bool? Told { get; init; }
     }
     sealed record Document(int Version, Dictionary<string, Seen>? Sessions);
 }
