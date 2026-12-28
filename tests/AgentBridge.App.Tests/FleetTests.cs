@@ -434,6 +434,34 @@ public sealed class FleetTests : IAsyncLifetime
         });
     }
 
+    // #2857: the list is the hosts' roster alone, never Home Assistant's entities. A session that
+    // ends on another machine leaves at once, and a machine gone silent keeps its rows, offline.
+    [Fact]
+    public async Task Without_Home_Assistant_a_session_ended_on_another_machine_leaves_at_once_and_a_silent_machines_rows_stay_offline()
+    {
+        Assert.DoesNotContain(typeof(MainViewModel).Assembly.GetReferencedAssemblies(), a => a.Name == "AgentBridge.HomeAssistant");
+        remoteHost.Sessions.Add(Make.Session("ending", updated: Make.T0.AddMinutes(2)));
+        await BothMachinesAsync();
+        await Wait.UntilAsync(() => Card("ending") is not null, "the other machine's second session");
+
+        await remoteHost.SendAsync(Events.SessionRemove, new SessionRemoved("ending"));
+        await Wait.UntilAsync(() => Card("ending") is null, "the ended session's row gone");
+        var there = Card("there")!;
+        Assert.False(TestUi.Read(() => there.Away));
+
+        Leave();
+        clock.Advance(TimeSpan.FromSeconds(20));
+        await Wait.UntilAsync(() => there.Away, "the silent machine's rows marked offline");
+        var here = Card("here")!;
+        TestUi.Read(() =>
+        {
+            Assert.Equal(["there", "here"], main.Sessions.Select(c => c.Id));
+            Assert.Equal("Offline · Build server", there.RowFacts);
+            Assert.False(here.Away);
+            return true;
+        });
+    }
+
     [Theory]
     [InlineData(false, "ungrouped")]
     [InlineData(false, "grouped")]
