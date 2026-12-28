@@ -82,10 +82,12 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<(Session Session
         return due;
     }
 
-    // Nothing running: the agent is idle at its prompt with no background agent or shell and no question waiting on the person. A shell
+    // Nothing running: the agent is idle at its prompt with no background agent or shell, no task agent working (Copilot can end the main
+    // turn while a sync one still runs; running ones are listed first) and no question waiting on the person. A shell
     // aged out of Activity.Background (past Limits.BackgroundShellStale) may still run, so the unaged view counts (as DeafSessionWatch).
     // An agent error's attention does not hold it (the turn ended on the error and nothing is left to finish it).
     static bool Quiet(Session s) => s.Status == SessionStatus.Idle && (s.BackgroundUnaged ?? s.Activity.Background) is null && s.Question is null
+        && s.Subagents?.Any(a => a.Status == SubagentStatus.Working) != true
         && (s.Attention is null || s.Attention.Kind == AttentionKind.Error);
 
     internal static Guid Key(string session, string turn, Guid epoch)

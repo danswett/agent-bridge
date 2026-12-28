@@ -157,6 +157,54 @@ public class TranscriptFileSizeTests
         Assert.False(read);
     }
 
+    // #10267 Q35: a trailing line not yet finished (a turn starting) is not consumed, so the old Idle is no evidence: unread until the pass
+    // consumes the transcript to its end, then read as it is.
+    [Fact]
+    public async Task A_trailing_unfinished_line_makes_the_read_snapshot_unread()
+    {
+        using var f = new Fixture();
+        const string id = "6e6e6e6e-6e6e-46e6-86e6-6e6e6e6e6e6e";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+        Assert.True(Assert.Single(source.ReadSnapshot()).Read);
+        var start = Copilot.TurnStart(4);
+        File.AppendAllText(path, start[..^1]);
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        var (session, read) = Assert.Single(source.ReadSnapshot());
+        Assert.Equal(SessionStatus.Idle, session.Status);
+        Assert.False(read);
+        File.AppendAllText(path, start[^1..] + "\n");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        (session, read) = Assert.Single(source.ReadSnapshot());
+        Assert.Equal((SessionStatus.Working, true), (session.Status, read));
+    }
+
+    // #10267 Q35: a snapshot taken while a pass is in flight (stop-safety generation unset) is no evidence either, even with the file
+    // unchanged: the pass may be committing a turn that started.
+    [Fact]
+    public async Task A_read_snapshot_taken_mid_pass_is_unread()
+    {
+        using var f = new Fixture();
+        const string id = "6f6f6f6f-6f6f-46f6-86f6-6f6f6f6f6f6f";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+        Assert.True(Assert.Single(source.ReadSnapshot()).Read);
+        bool? midPass = null;
+        f.Processes.Queried = _ => midPass ??= Assert.Single(source.ReadSnapshot()).Read;
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        Assert.False(midPass);
+        Assert.True(Assert.Single(source.ReadSnapshot()).Read);
+    }
+
     // #8458 HsmcQ: the reading's session is the committed, unbudgeted one the stop checks read (GetForStop), never the listed form, whose
     // budget can drop every sub-agent (escaped text) while a running task agent counts in no background.
     [Fact]

@@ -212,11 +212,37 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate) { return [.. Sorted().Select(e => e.ListForm)]; }
     }
 
-    // Each session with whether its transcript has been read cleanly, under one lock so the pair is consistent: the whole transcript, read
-    // in the same committed pass, with no line the parser could not use (TranscriptConsumed is null for those).
+    // Each session (committed and unbudgeted, so no budget drops a working sub-agent) with whether its transcript has been read cleanly:
+    // the whole transcript, read in the same committed pass of a settled
+    // stop-safety generation, with no line the parser could not use (TranscriptConsumed is null for those), and still ending where that pass
+    // stopped (a trailing unfinished line, such as a turn starting, is unread). The file is checked outside the lock.
     public IReadOnlyList<(Session Session, bool Read)> ReadSnapshot()
     {
-        lock (_gate) { return [.. Sorted().Select(e => (e.ListForm, e.TranscriptRead && e.TranscriptComplete && e.TranscriptConsumed is not null))]; }
+        List<(Session Session, long? Consumed, string? Path, byte[]? Anchor)> taken;
+        lock (_gate)
+        {
+            var settled = _stopSafetyReady && _stopSafetyGeneration % 2 == 0;
+            taken = [.. Sorted().Select(e => (e.Full, settled && e.TranscriptRead && e.TranscriptComplete ? e.TranscriptConsumed : null,
+                e.Tracker.Discovered.TranscriptPath, e.TranscriptAnchor))];
+        }
+        return [.. taken.Select(t => (t.Session, t.Consumed is { } c && EndsAt(t.Path, c, t.Anchor)))];
+    }
+
+    static bool EndsAt(string? path, long consumed, byte[]? anchor)
+    {
+        if (path is null) { return false; }
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (file.Length != consumed) { return false; }
+            if (anchor is not { Length: > 0 }) { return true; }
+            if (consumed < anchor.Length) { return false; }
+            file.Position = consumed - anchor.Length;
+            var tail = new byte[anchor.Length];
+            file.ReadExactly(tail);
+            return tail.AsSpan().SequenceEqual(anchor);
+        }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
     }
 
     public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()

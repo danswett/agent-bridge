@@ -81,6 +81,9 @@ public sealed class StuckTurnCancelServiceTests
         // A shell aged out of Activity.Background (past 4 h) may still run: still not quiet.
         rig.Row = Make(SessionStatus.Idle) with { BackgroundUnaged = new() { Shells = 1 } };
         for (var i = 0; i < 11; i++) { rig.After(TimeSpan.FromMinutes(1)); }
+        // #10267 Q35: Copilot can end the main turn while a sync task agent still runs (no background count): still not quiet.
+        rig.Row = Make(SessionStatus.Idle) with { Subagents = [new() { Id = "a1", Kind = SubagentKind.Task, Status = SubagentStatus.Working }] };
+        for (var i = 0; i < 11; i++) { rig.After(TimeSpan.FromMinutes(1)); }
         rig.Row = Make(SessionStatus.Working) with { StatusSince = Start };
         rig.After(TimeSpan.FromMinutes(1));
         rig.Row = Make(SessionStatus.Idle, question: new() { Id = "q", Kind = QuestionKind.Approval, Message = "?", AskedAt = Start });
