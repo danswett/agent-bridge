@@ -142,7 +142,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
-    (HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
+    (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
     {
         if (Existing() is not { } current) { return null; }
         lock (gate)
@@ -158,7 +158,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
                 _ = SweepAsync(launch, current);
             }
-            return (held.Launch, held.Registration);
+            return held;
         }
     }
 
@@ -328,7 +328,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public async Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
-        if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
+        if (Compose() is not var (home, headless, _)) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
         // #8257 review: a request id whose row names another session (reused after a restart) never answers or acts for that row.
         if (start.Request.Resume is { } asked && store()?.Launch(start.Key) is { Session: { } held } && !string.Equals(held, asked, StringComparison.OrdinalIgnoreCase))
         { return new(LaunchOutcome.Refused, ResumeRefusal("stale-source")!); }
@@ -396,11 +396,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // #8257 review: one guard from the claim to the adopt, so a store or holder failure anywhere before the keeper starts leaves no claim
             // behind, and an adoption that did not commit leaves no prompt or settings.
             // HwXmu: the claim is let go last, so a retry arriving during the cleanup is refused rather than losing its prompt or settings to it.
+            // #9860 review (P1): only the store this attempt adopts into proves the adoption did not commit; once another account's is current
+            // (a sign-in meanwhile disposes it) or it cannot be read, nothing is proven and the settings the suspended row needs are kept.
+            bool Unadopted()
+            {
+                try { return ReferenceEquals(Existing(), home) && home.Launch(start.Key) is null; }
+                catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+            }
             void Unclaim()
             {
                 try
                 {
-                    var fresh = Existing()?.Launch(start.Key) is null;
+                    var fresh = Unadopted();
                     if (fresh || tookHold) { ReleaseFirstPrompt?.Invoke(start.Key); }
                     if (fresh)
                     {
@@ -439,7 +446,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 throw;
             }
             waiting.ResumeNonce = nonce;
-            if (nonce is null && Existing()?.Launch(start.Key) is null)
+            if (nonce is null && Unadopted())
             {
                 try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
