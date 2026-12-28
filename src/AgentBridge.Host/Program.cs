@@ -651,6 +651,12 @@ async Task<int> ServeAsync(HostHandover handover)
     var keeperAttentions = new KeeperAttentions { Changed = id => _ = source.KeeperAttentionChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted) };
     // Shown only while the session is inbox-owned: not once released, nor under another account's store.
     source.KeeperAttention = id => keeperAttentions.Get(id) is { } raised && Owned(id) ? raised : null;
+    // #10391: a session past the compaction cap is flagged (session.compactionCap), shown at once and kept across restarts.
+    var compactionCap = new CompactionCapWatch(Path.Combine(identity.Folder, CompactionCapWatch.FileName), hostMeter.Time.For("CompactionCapWatch"), Log)
+    {
+        Changed = source.CompactionCapChangedAsync,
+    };
+    source.CompactionCap = compactionCap.Get;
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
@@ -679,6 +685,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // (#780): what an interrupted run left is never shown again as asked after a host restart.
     RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
     await source.StartAsync(stop.Token);
+    _ = compactionCap.RunAsync(source.Snapshot, stop.Token);
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
     using var relayBlobs = new RelayBlobs();
     // Set once the hook intake starts; until then, and until it has settled the markers, a Codex

@@ -184,7 +184,7 @@ const READS = {
   Activity: { read: readActivity },
   Subagent: { read: readSubagent },
   // attention (#800) is read from the PWA's own slice of it on; until then the status beside it is shown.
-  Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation'] },
+  Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation', 'compactionCap'] },
   QueueDeferral: { read: (j) => readSession({ id: SESSION_ID, queueDeferral: j }).queueDeferral },
   MailboxStuck: { read: (j) => readSession({ id: SESSION_ID, mailboxStuck: j }).mailboxStuck },
   DiscoveryHeld: { read: readDiscoveryHeld },
@@ -521,6 +521,7 @@ const NOT_REPLAYED = {
   AgentFailure: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
   AutoRecovery: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
   TranscriptObservation: 'metadata for coordinator census, not displayed by the PWA (#2739)',
+  CompactionCap: 'the host\'s compaction-cap flag (#10391 S1); the PWA does not show it yet, so Session leaves it unread',
   // The PWA shows what a reboot took once Design's spec lands (#780, client slice); until then
   // it ignores machine.restore and reads a restored push as a question (title and body only).
   RestoreNotice: 'the PWA does not read machine.restore yet (#780)',
