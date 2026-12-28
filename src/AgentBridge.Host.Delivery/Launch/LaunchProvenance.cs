@@ -27,7 +27,10 @@ internal sealed class LaunchProvenance
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
     sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false, string? Replaces = null,
     // A headless worker's resume (Preparing's supersedesFleet + resumes): the session's earlier fleet records go when this one binds, after a restart too.
-    bool Supersedes = false);
+    bool Supersedes = false,
+    // Whether an agent or a fleet worker asked for this launch, kept apart from AgentOrigin (the session's lineage, which a person's reopen
+    // of an agent's session keeps). Null on records written before it: AgentOrigin stands in (#9858 review).
+    bool? AgentCaller = null);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -77,7 +80,7 @@ internal sealed class LaunchProvenance
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
     // them is a fleet launch (a session a person ever launched is never taken over). supersedesFleet (an ungranted worker's resume, Dec 15) does the
     // same only when that holds, and otherwise keeps the earlier records and refuses nothing.
-    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null, string? resumes = null)
+    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null, string? resumes = null, bool? agentCaller = null)
     {
         lock (gate)
         {
@@ -96,7 +99,7 @@ internal sealed class LaunchProvenance
                 && fleetEarlier.All(o => o.Grant == "fleet" && o.Process is not null && !o.RecoveryPending))
             { superseding.Add(request); }
             origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces,
-                Supersedes: resumes is not null && superseding.Contains(request));
+                Supersedes: resumes is not null && superseding.Contains(request), AgentCaller: agentCaller);
             Save();
             prepared[request] = time.GetTimestamp();
         }
@@ -156,11 +159,11 @@ internal sealed class LaunchProvenance
         }
     }
 
-    // An unfinished launch record an agent or a fleet worker prepared (null when there is none unfinished): its resume after a restart is
-    // held to the agents' workspace exclusions again (#8257 review).
+    // An unfinished launch record an agent or a fleet worker asked for (null when there is none unfinished): its resume after a restart is
+    // held to the agents' workspace exclusions and launch switch again (#8257 review), judged by its caller, not the session's lineage.
     public bool? UnfinishedAgentOrigin(Guid request)
     {
-        lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null ? origin.AgentOrigin : null; }
+        lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null ? origin.AgentCaller ?? origin.AgentOrigin : null; }
     }
 
     // Every headless launch record not yet bound to a process (LaunchService.RecoverHeadless, at host start).

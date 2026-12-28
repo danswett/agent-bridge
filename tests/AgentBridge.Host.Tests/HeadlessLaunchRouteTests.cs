@@ -730,7 +730,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
         var r2 = await RecoverAsync(kept, await UnfinishedPersonReopenAsync(kept, agentLineage: false), headlessOn: null, agentLaunchOn: true);
         Assert.Empty(r2.Resumed);
-        Assert.Equal([LaunchService.HeadlessUnavailableReason], r2.GivenUp);
+        Assert.Equal(["headless-unavailable"], r2.GivenUp);
     }
 
     // #9858 review (PRRT_kwDOVZt1Uc7JQiZz): recovery judges an unfinished reopen by who asked for it, not by the session's lineage: a person's
@@ -1279,7 +1279,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         var key = Guid.NewGuid();
         var resuming = new Resuming(f, key, true, dir: app); // a recovered reopen re-checks the launch gates, workspace included (#9858 JNzpN)
-        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        var launcher = Launcher(Config(), headless: resuming, headlessOn: () => true, agentLaunchOn: true, follow: TimeSpan.FromMilliseconds(300));
         resuming.OnSuspended = () => launcher.Provenance.Preparing(key, "", "fleet", headless: true);
         launcher.ResumeSuspended(CancellationToken.None);
         Assert.True(SpinWait.SpinUntil(() => logged.ToArray().Any(l => l.Contains("reopened after its keeper ended") || l.Contains("not resumed")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
@@ -1293,7 +1293,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         var key = Guid.NewGuid();
         var resuming = new Resuming(f, key, true, dir: app); // a recovered reopen re-checks the launch gates, workspace included (#9858 JNzpN)
-        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        var launcher = Launcher(Config(), headless: resuming, headlessOn: () => true, agentLaunchOn: true, follow: TimeSpan.FromMilliseconds(300));
         launcher.Provenance.Preparing(key, "", "fleet", headless: true);
         var resumed = new List<string>();
         launcher.SessionResumed += (s, _) => { lock (resumed) { resumed.Add(s); } };
