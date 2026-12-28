@@ -751,8 +751,10 @@ final class BridgeStore {
     func registerSessions(_ sessions: [BridgeSession], host: HostStore, among peers: [HostStore]? = nil,
                           machineOf: @MainActor (HostStore) -> String = BridgeStore.machineID(of:))
     {
+        // A Mac reaches itself locally and through the relay. Only the connection the list shows may
+        // forget rows: a lagging snapshot from the other one used to erase live pins and places.
+        guard Self.canonical(peers ?? hosts, machineOf: machineOf).contains(where: { $0 === host }) else { return }
         let machineID = machineOf(host)
-        _ = peers ?? hosts
         // The host's whole synchronized list: rows it no longer has are forgotten, as in the PWA.
         order.synced(machine: machineID, liveIDs: Set(sessions.map(\.id)))
         orderRevision += 1
