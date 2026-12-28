@@ -426,6 +426,9 @@ public sealed class AccountsCommandsTests : IDisposable
     // Q2: shapes serve rejects (it turns launching off) are unknown even when the names they carry are another token's.
     [InlineData("""{"launch":{"tokens":[{"name":"spare","agent":42}]}}""")]
     [InlineData("""{"launch":{"agents":{"agency":{"account":{"source":"token"}}}}}""")]
+    // A file serve refuses whole (a newer schema, a version it cannot read) is unknown even when its launch section is empty.
+    [InlineData("""{"version":2,"launch":{}}""")]
+    [InlineData("""{"version":"one","launch":{}}""")]
     public async Task Remove_keeps_the_value_while_a_sibling_profile_use_cannot_be_known(string? json)
     {
         Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
