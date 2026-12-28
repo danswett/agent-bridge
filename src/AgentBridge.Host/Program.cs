@@ -705,7 +705,7 @@ async Task<int> ServeAsync(HostHandover handover)
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
-        gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
+        exited: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper), gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
@@ -714,6 +714,8 @@ async Task<int> ServeAsync(HostHandover handover)
         { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.HoldAttachedFirstPrompt = (launch, prompt, peer, refs) => inboxDelivery.Hold(launch, prompt, peer, refs);
+    headless.FirstPromptHeld = inboxDelivery.IsHeld;
+    headless.ReleaseFirstPrompt = inboxDelivery.Release;
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
         ? DateTimeOffset.UtcNow - at : null;
