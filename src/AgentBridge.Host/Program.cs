@@ -636,7 +636,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var sessionTitles = new AgentBridge.Host.Fleet.SessionTitles(identity.Folder);
     await using var source = new SessionSource(options, processes, drivers: drivers, answerAttempted: attempts.IsClaimed, hostId: machine.Id);
     source.DisplayTitle = sessionTitles.Get;
-    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
+    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder, hostMeter.Time.For("FleetNames"), Log);
     attempts.Changed += source.AnswerAttemptsChanged;
     // A prompt held or let go is listed again at once, as an answer attempt is.
     if (claudeApprovals is not null) { claudeApprovals.Changed = _ => source.AnswerAttemptsChanged(); }
@@ -1118,6 +1118,8 @@ async Task<int> ServeAsync(HostHandover handover)
         launchOrigin: launcher.LaunchOf, shareMetadata: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.RosterShareMetadata: true },
         // #4972 R4b: the row activation's held assignment, under the same consent.
         assignmentOf: fleetAssignments.Read,
+        // #4971 R3b-2: the name the row carries, with who set it, under the same consent.
+        nameOf: fleetNames.Source,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1832,6 +1834,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 // #4972 R4a: the envelope and its launch group, both on this connection.
                 relaySupportsMetadataLaunch: AgentBridge.Host.Fleet.FleetPublisher.LaunchGroupOffered(relay.Capabilities),
                 relaySupportsMetadataAssignment: AgentBridge.Host.Fleet.FleetPublisher.AssignmentGroupOffered(relay.Capabilities),
+                relaySupportsMetadataName: AgentBridge.Host.Fleet.FleetPublisher.NameGroupOffered(relay.Capabilities),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),

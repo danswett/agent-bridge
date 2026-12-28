@@ -22,7 +22,6 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<string, AssignmentRecord?>? assignmentOf = null, Func<string, NameSource?>? nameOf = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
-    readonly Func<string, NameSource?>? nameSource = nameOf;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
     readonly SemaphoreSlim publishing = new(1, 1);
     long sequence;
@@ -45,7 +44,14 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     // The assignment group (#4972 R4b), held for the same reason until #8996.
     public static bool AssignmentGroupOffered(IReadOnlySet<string> relayCapabilities) => false;
 
+    // The name group (#4971 R3b-2), held for the same reason until #8996.
     public static bool NameGroupOffered(IReadOnlySet<string> relayCapabilities) => false;
+
+    // The row's name group: a recorded name only when it is the name the row carries, not a title fallback; a clear only on a
+    // row with no name. A revision past 2^53-1 cannot be published.
+    static (string Source, long Revision, bool Cleared)? NameGroup(NameSource? recorded, string? published) =>
+        recorded is not { Revision: <= 9007199254740991 } r || (r.Name.Length == 0 ? published is not null : published != r.Name) ? null
+        : (r.By, r.Revision, r.Name.Length == 0);
 
     // Who wrote the row's held assignment, as the observation's source; a release or no record publishes no group. A store from
     // before the launch marker kept the activation, read as the session's own. A revision past 2^53-1 cannot be published.
@@ -116,10 +122,11 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var intents = relaySupportsStopIntent ? stopIntents?.Invoke() : null;
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // #4972 R4a: the person's consent is read on every publish, so turning it off withdraws the group from the next record.
-            var consented = share && (relaySupportsMetadataLaunch || relaySupportsMetadataAssignment) && shareMetadata?.Invoke() == true;
+            var consented = share && (relaySupportsMetadataLaunch || relaySupportsMetadataAssignment || relaySupportsMetadataName) && shareMetadata?.Invoke() == true;
             var launchShared = consented && relaySupportsMetadataLaunch && launchOrigin is not null;
             // R4b: only a row's own activation holds an assignment, so the group needs durable errors' activation id.
             var assignmentShared = consented && relaySupportsMetadataAssignment && assignmentOf is not null;
+            var nameShared = consented && relaySupportsMetadataName && nameOf is not null;
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
@@ -175,7 +182,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         metadata = RosterRoleMetadata.Session(
                             launchShared && launchOrigin!(s.Id, fields.Process) is { } origin ? (origin.Request, origin.LauncherKind) : null,
                             assignmentShared && durableRow is { Activation: var held } ? AssignmentSource(assignmentOf!(held)) : null,
-                            observedAt ?? "2000-01-01T00:00:00Z"),
+                            observedAt ?? "2000-01-01T00:00:00Z",
+                            nameShared ? NameGroup(nameOf!(s.Id), fields.Name) : null),
                     }, ProtocolJson.Options), omitted);
                     return relaySupportsFieldObservedAtV2 && stamp is not null
                         ? Stamped(row, stamp, intents?.At.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture)) : row;
