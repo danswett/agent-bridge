@@ -71,4 +71,25 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal((Works, Broken), (record.Current, record.Pending));
         Assert.DoesNotContain(machine.Effects, e => e.StartsWith("start") || e.StartsWith("end"));
     }
+
+    // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
+    [Fact]
+    public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()
+    {
+        Verified(ReconcileTests.Old);
+        Verified(Works);
+        for (var i = 0; i < 255; i++) { Directory.CreateDirectory(Path.Combine(root, "slots", $"0.0.{i:D3}")); }
+        var before = InstallStateFile.Write(root, null, new(Works, ReconcileTests.Old, null, 0, [])).Written!;
+        var machine = new FakeHostProcesses(before);
+        machine.Run("default", Works);
+
+        var step = machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+            machine.Time, _ => { }).LookAsync());
+
+        Assert.IsType<Step.Nothing>(step);
+        var after = InstallStateFile.Read(root).State!;
+        Assert.Equal((Works, ReconcileTests.Old, before.Generation), (after.Current, after.Previous, after.Generation));
+        Assert.DoesNotContain(machine.Effects, e => e.StartsWith("start") || e.StartsWith("end"));
+    }
 }

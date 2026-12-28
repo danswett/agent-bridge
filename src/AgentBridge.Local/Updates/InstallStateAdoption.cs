@@ -62,12 +62,16 @@ public static partial class InstallStateFile
     }
 
     // Oldest first. A folder counts when SlotPointer.Remember left its verification beside it: that is written only
-    // after every file was checked against the package. Whether it still verifies is for whoever starts it.
+    // after every file was checked against the package. Whether it still verifies is for whoever starts it. More
+    // folders than are read is an IOException, not the first ones: orphans listed first could hide current's, and a
+    // caller would decide (and write) a return from a partial list (Q36 on #10399).
     internal static List<VersionRef> VerifiedFolders(string root)
     {
         var slots = Path.Combine(root, "slots");
         if (Linked(slots) || !Directory.Exists(slots)) { return []; }
-        return [.. Directory.EnumerateDirectories(slots).Take(MostFolders).Where(d => !Linked(d))
+        var listed = Directory.EnumerateDirectories(slots).Take(MostFolders + 1).ToList();
+        if (listed.Count > MostFolders) { throw new IOException($"more than {MostFolders} folders in slots"); }
+        return [.. listed.Where(d => !Linked(d))
             .Select(d => VersionRef.FromFolderName(Path.GetFileName(d)))
             .OfType<VersionRef>()
             .Where(f => Path.Combine(slots, Path.GetFileName(f.Folder) + ".verified.json") is var kept && !Linked(kept) && new FileInfo(kept) is { Exists: true, Length: > 0 and <= 1 << 20 })
