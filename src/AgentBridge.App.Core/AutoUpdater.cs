@@ -657,7 +657,9 @@ public sealed class AutoUpdater
             && deliveryHeldFor == Held && now - deliveryHeldSince >= DeliveryHoldAtMost)
         {
             var held = $"{DeliveryHold}{deliveryHoldDetail} on all {deliveryHeldCount} tries since {deliveryHeldSince.ToLocalTime():t}";
-            return InTurnNames(Bytes(NeedsYouPrefix(now)) + Bytes(held) + Bytes("; ")) is { } names ? $"{held}; {names}" : held;
+            // #9044: the way past it, a person's press (#9043), is said in full; the names shorten around it, never it.
+            return InTurnNames(Bytes(NeedsYouPrefix(now)) + Bytes(held) + Bytes("; ") + Bytes("; " + PausesAndInstalls)) is { } names
+                ? $"{held}; {names}; {PausesAndInstalls}" : held;
         }
         if (updater.InstalledVersion is null || Held is null || foundAt is null || now - WaitFrom(now) < WaitAtMost) { return null; }
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
@@ -676,6 +678,7 @@ public sealed class AutoUpdater
     }
 
     public const string WaitsForRestart = "it is downloaded and waits for Restart to update on this machine";
+    public const string PausesAndInstalls = "Restart to update on this machine pauses them and installs";
     public const string DownloadFailing = "its download keeps failing, and is tried again in the background";
 
     // "Needs you: the update to X has waited since T because Y", or null (NeedsYouWhy). A reminder
