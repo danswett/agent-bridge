@@ -1479,6 +1479,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> verifying = new(), reopening = new();
+    // Tests: runs once a live reopen has let go of its key, before it follows its session (the window a keeper's late Committed lands in).
+    internal Action<Guid>? AfterReopenReleased { get; set; }
 
     public Func<LaunchRequest, string, Func<Task<LaunchResult>>, Task<LaunchResult>>? NamedLaunch { get; set; }
     // #9752: whether NamedLaunch takes a fleet name now, read fresh for each launch.options. Null: not said, as an older host.
@@ -2411,7 +2413,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var launched = new LaunchedWith { Agent = "copilot", Resume = id, Cwd = kept.Directory, Model = kept.Model, Permissions = kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask };
         string? failed = null;
         try { failed = await ResumeOneAsync(headless, kept with { Key = key, Depth = depth }, "reopened after its keeper ended", ct, Held, account, () => Unsettled() ?? proofFresh?.Invoke(), keepHeld: true); }
-        finally { reopening.TryRemove(key, out _); if (failed is not null && !failed.StartsWith(HeldPrefix, StringComparison.Ordinal) && provenance.AbandonUnbound(key)) { RequestFailed?.Invoke(key); } }
+        finally { reopening.TryRemove(key, out _); AfterReopenReleased?.Invoke(key); if (failed is not null && !failed.StartsWith(HeldPrefix, StringComparison.Ordinal) && provenance.AbandonUnbound(key)) { RequestFailed?.Invoke(key); } }
         if (failed is not null) { return failed.StartsWith(HeldPrefix, StringComparison.Ordinal) ? Refused(failed) : new(LaunchOutcome.Failed, failed); }
         var registering = FollowHeadless(key, id, peer, launched, auditRegistered);
         var waited = await Task.WhenAny(registering, Task.Delay(options.RegistrationWait, options.Time, CancellationToken.None));
