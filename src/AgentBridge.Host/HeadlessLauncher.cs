@@ -676,7 +676,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             try // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
             {
                 if (Existing() is { } s && !(at is { } nonceAt && s.Resuspend(start.Key, nonceAt, Guid.NewGuid()))
-                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, Guid.NewGuid()); }
+                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, row.Nonce, Guid.NewGuid()); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})"); }
             log($"launch {start.Key.ToString("D")[..8]}: not resumed yet, {why}");
@@ -879,7 +879,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     // Q2: the candidate was taken before the claim; a keeper a person's end (claimed and released first) already asked to end, or
                     // that closed since, is exiting, never resumed. A reconnect since on the current release needs no refresh.
-                    if (!Channels.Live(request) || !Channels.Releases(current).Older.Contains(request)) { continue; }
+                    if (!Channels.Live(request) || !Channels.Releases(current).Older.Contains(request) || Channels.Unreported(request)) { continue; }
                     if (Channels.TurnOf(session, now) is null)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
