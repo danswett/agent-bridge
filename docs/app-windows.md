@@ -1148,7 +1148,10 @@ controls consume that same contract; this extraction does not disable or remove 
     "Updating to version *v*" (a heading, which takes keyboard focus so a screen reader reads it,
     and a polite live region should focus not be had) and "*Product*
     closes for a moment and opens again by itself. Your agents keep running.", with no buttons,
-    on the page's layer (the window colour in high contrast). The rail and the pages under it are
+    on the page's layer (the window colour in high contrast). While the host's stop waits for
+    headless sessions to finish a turn (host.status `updateTurnWait`, #10449), the line starts
+    "Waiting up to *h:mm* for *N* sessions to finish a turn.", so a wait of minutes does not
+    read as a hang. The rail and the pages under it are
     collapsed meanwhile, out of reach of the pointer, Tab and a screen reader, and search is
     disabled; should the install not go ahead, they come back and focus returns where it was.
     It adds no wait. A window hidden in the tray stays hidden, so an update from another

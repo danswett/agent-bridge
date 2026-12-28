@@ -921,12 +921,17 @@ public sealed partial class HeadlessLauncherTests : IDisposable
             return await hold;
         }
         // #10374: within MaxHeld across both tries (AutoTurnWait), so the carried hold is the retry's to adopt.
+        // #10449: host.status is pushed on each change of the wait, once as it starts and once as it ends, not on each check.
+        var shown = new List<(int, DateTimeOffset)?>();
+        headless.TurnWaitingChanged += () => shown.Add(headless.TurnWaiting);
         var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(3));
         await Until(() => headless.TurnWaiting is not null);
         Assert.Equal((1, now.AddMinutes(3)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
+        var bound = now.AddMinutes(3);
         now = now.AddMinutes(3);
         var past = await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);
+        Assert.Equal([(1, bound), null], shown);
         Assert.Equal(1, past.Busy);
         // #9044: the session still in its turn is named, not only counted.
         Assert.Equal([busy.Session], past.InTurn);
