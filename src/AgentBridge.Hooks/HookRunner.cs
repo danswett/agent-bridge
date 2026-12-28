@@ -30,6 +30,7 @@ public static class HookRunner
     public static int Run(IReadOnlyList<string> args, Stream stdin, Stream stdout, HookEnvironment env)
     {
         string? reply = null;
+        (string Agent, string Hook)? running = null;
         var replied = false;
         void Reply()
         {
@@ -56,6 +57,8 @@ public static class HookRunner
             var forced = rest.Remove("--fallback");
             if (rest.Count < 2) { return 0; }
             var (agent, hook) = (rest[0], rest[1]);
+            // Known before anything below can throw, so a failure note this run could not leave is still logged against it.
+            running = (agent, hook);
             reply = SpoolContract.Reply(agent, hook);
             if (reply is null) { return 0; }
             // Copilot's ask_user needs nothing from its event to be let through (invariant 3), and
@@ -153,7 +156,14 @@ public static class HookRunner
             {
                 if (RuntimeRoot(env.ExecutableDirectory).Root is { } root)
                 {
-                    SpoolContract.RecordFailure(root, env.Version, failure.GetType().FullName, env.Now(), env.ProcessId);
+                    var kept = SpoolContract.RecordFailure(root, env.Version, failure.GetType().FullName, env.Now(), env.ProcessId, out var expired);
+                    if (running is { } run)
+                    {
+                        // A note past its age that this run removed never reaches the host, so its drop is counted here.
+                        for (var i = 0; i < expired; i++) { SpoolContract.Record(root, run.Agent, run.Hook, "failed", "expired failure note dropped", env.Now(), env.ElapsedMs()); }
+                        // A note that could not be left (every slot waiting, or the write failed twice) is counted in the log.
+                        if (!kept) { SpoolContract.Record(root, run.Agent, run.Hook, "failed", "failure note dropped", env.Now(), env.ElapsedMs()); }
+                    }
                 }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { }

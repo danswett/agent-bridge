@@ -90,13 +90,14 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         System.Runtime.CompilerServices.StrongBox<string?> cause)
     {
         // A refusal before anything is sent is the source host's own refused use: it is audited here with the same row and the same hourly limiter every other
-        // refused launch uses (LocalApi.AuditRefusal, the function the receiver audit of #4170 also writes through). If the row cannot be written, that is the refusal.
+        // refused launch uses (LocalApi.AuditRefusal, the function the receiver audit of #4170 also writes through). Owner (Dec 14): a row that cannot be written is
+        // logged and the refusal keeps its own reason; nothing was sent either way.
         (FleetLaunchReceipt, Pin?) Refuse(string reason)
         {
             if (audit is not null)
             {
                 try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-                catch (InvalidOperationException) { return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "audit-unavailable"), null); }
+                catch (InvalidOperationException) { Log?.Invoke($"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
             }
             return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason), null);
         }
@@ -319,7 +320,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             session = id.ToString("D");
         }
         if (r.Registered && (r.Result.Outcome != LaunchOutcome.Started || session is null || r.Permissions is null)) { return null; }
-        var caps = r.Caps is { } c && c.Hourly is > 0 and <= 1000 && c.Daily is > 0 and <= 5000 && c.Live is > 0 and <= 100 ? c : null;
+        var caps = r.Caps;
+        // Sanitizing invalid caps or an unknown reason must never manufacture legacy registration proof.
+        if (caps is { } c && (c.Hourly is <= 0 or > 1000 || c.Daily is <= 0 or > 5000 || c.Live is <= 0 or > 100)) { return null; }
+        // Only a granted receipt needs the legacy marker; a grantless Started receipt never carries caps or a reason.
+        if (r.Registered && input.Grant != Guid.Empty && caps is null && r.Reason != "policy") { return null; }
         var usage = r.Usage is { } u && u.Hourly >= 0 && u.Daily >= 0 && u.Live >= 0 ? u : null;
         // A reason outside the fixed codes is never shown: an unknown one becomes the generic code, "unconfirmed" for an
         // unconfirmed result and "policy" for any other.

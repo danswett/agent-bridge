@@ -27,37 +27,47 @@ public static class AccountsCommands
 
     // vault: null off Windows. readSecret: the masked prompt or a piped line. userToken: the user-level COPILOT_GITHUB_TOKEN.
     // check: GitHub's answer for a token (name, value, expectedLogin), the launch's own identity check, before it is saved.
+    // saveConfig: writes config.json (ConfigCommands.Save); tests hand in one that fails, the same on every platform (Copilot review, #7202).
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string folder, ICredentialVault? vault, Func<string?> readSecret,
-        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string? profileRoot = null, string profile = "default",
+        Func<string, JsonObject, TextWriter, bool>? saveConfig = null)
     {
         var path = Path.Combine(folder, HostSettings.FileName);
+        saveConfig ??= (path, root, error) => ConfigCommands.Save(path, root, error);
         try
         {
             switch (args.ElementAtOrDefault(1))
             {
                 case "list" when args.Count == 2:
                     return List(folder, vault, userToken, output);
-                case "set" when args.Count >= 3:
+                case "set" when args.Count >= 3 && Options(args) is { } options:
                     {
-                        if (Option(args, "--agent") is not { } agent) { return Usage(error); }
+                        if (options.GetValueOrDefault("--agent") is not { } agent) { return Usage(error); }
                         if (Ready(args[2], agent, vault, error) is { } refused) { return refused; }
                         error.Write($"Token for '{args[2]}' (masked; or pipe it in): ");
                         var value = readSecret()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine("Nothing was entered; nothing changed."); return 1; }
-                        return await Save(path, vault!, args[2], agent, Option(args, "--expected-login"), Option(args, "--note"), value, use: false, check, output, error);
+                        return await Save(path, vault!, args[2], agent, options.GetValueOrDefault("--expected-login"), options.GetValueOrDefault("--note"), value, use: false, check, output, error, saveConfig, profile: profile);
                     }
                 case "import-env" when args.Count >= 3:
                     {
                         if (Ready(args[2], "copilot", vault, error) is { } refused) { return refused; }
                         var value = userToken()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine($"{LegacyVariable} is not set in your user environment; nothing to import."); return 1; }
-                        var (settings, _) = HostSettings.Load(folder);
-                        var code = await Save(path, vault!, args[2], "copilot", settings.Launch.CopilotAccount, "imported from " + LegacyVariable, value, args.Contains("--use"), check, output, error);
+                        // A config serve would not read as written gives launch defaults, so no copilotAccount pin to check the token against.
+                        var (settings, problem) = HostSettings.Load(folder);
+                        if (problem is not null || settings.LaunchProblems.Count > 0)
+                        {
+                            foreach (var p in settings.LaunchProblems.Prepend(problem).OfType<string>()) { error.WriteLine(p); }
+                            error.WriteLine("Fix config.json first; nothing was imported.");
+                            return 1;
+                        }
+                        var code = await Save(path, vault!, args[2], "copilot", settings.Launch.CopilotAccount, "imported from " + LegacyVariable, value, args.Contains("--use"), check, output, error, saveConfig, pinned: true, profile: profile);
                         if (code == 0) { output.WriteLine($"{LegacyVariable} in your user environment is unchanged; remove it yourself once launches use the saved token."); }
                         return code;
                     }
                 case "remove" when args.Count == 3:
-                    return Remove(path, vault, args[2], output, error);
+                    return Remove(path, vault, args[2], profileRoot, output, error);
                 case "use" when args.Count == 4:
                     return Use(path, vault, args[2], args[3], output, error);
                 default:
@@ -78,10 +88,12 @@ public static class AccountsCommands
         return 2;
     }
 
-    static string? Option(IReadOnlyList<string> args, string name)
+    // After the name, only known options, each once and with a value; anything else is usage, before a token is read.
+    static Dictionary<string, string>? Options(IReadOnlyList<string> args)
     {
-        for (var i = 0; i < args.Count - 1; i++) { if (args[i] == name) { return args[i + 1]; } }
-        return null;
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 3; i < args.Count; i += 2) { if (args[i] is not ("--agent" or "--expected-login" or "--note") || i + 1 >= args.Count || !options.TryAdd(args[i], args[i + 1])) { return null; } }
+        return options;
     }
 
     static int? Ready(string name, string agent, ICredentialVault? vault, TextWriter error)
@@ -115,7 +127,8 @@ public static class AccountsCommands
             {
                 { Login: true } => "its own stored login",
                 { Token: { } name } => $"token '{name}'",
-                _ => agent == "copilot" ? $"{LegacyVariable} from your user environment (default)" : "its own sign-in (default)",
+                // Agency runs the Copilot CLI, so its default is Copilot's (LaunchService.CheckAgentAccount).
+                _ => agent is "copilot" or "agency" ? $"{LegacyVariable} from your user environment (default)" : "its own sign-in (default)",
             };
             output.WriteLine($"{agent}: {source}");
         }
@@ -135,7 +148,8 @@ public static class AccountsCommands
     }
 
     static async Task<int> Save(string path, ICredentialVault vault, string name, string agent, string? expectedLogin, string? note, string value, bool use,
-        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, Func<string, JsonObject, TextWriter, bool> saveConfig,
+        bool pinned = false, string profile = "default")
     {
         if (!CopilotCredentials.LooksLikeToken(value)) { error.WriteLine($"That is not a token ({value.Length} characters, or a space or control character in it); nothing changed."); return 1; }
         // The same identity check a launch makes, so a token for the wrong account is never saved.
@@ -145,7 +159,14 @@ public static class AccountsCommands
         using (HostConfigFile.Lock(Path.GetDirectoryName(path)!))
         {
             var root = ConfigCommands.Read(path);
+            // A pinned login is launch.copilotAccount as it was before GitHub answered; another writer may have changed it since.
+            if (pinned && (Check(root, path, error) is not { } now || now.CopilotAccount != expectedLogin))
+            {
+                error.WriteLine("launch.copilotAccount changed while the token was being checked; run this again. Nothing changed.");
+                return 1;
+            }
             var launch = ConfigCommands.Object(root, "launch");
+            if (launch["tokens"] is not (null or JsonArray)) { error.WriteLine($"Not written: launch.tokens in {path} is not a list; nothing changed."); return 1; }
             var tokens = launch["tokens"] as JsonArray ?? new JsonArray();
             launch["tokens"] = tokens;
             for (var i = tokens.Count - 1; i >= 0; i--)
@@ -163,30 +184,52 @@ public static class AccountsCommands
             // The whole new config is checked first, so a change that would be refused never replaces a saved value.
             if (ConfigCommands.Check(path, root, error) is null) { return 1; }
 
-            try { vault.Write(AgentTokenTarget(name), value); }
+            var target = AgentTokenTarget(name);
+            string? previous;
+            try
+            {
+                previous = vault.Read(target);
+                // A saved value that does not read as a token could not be put back if config.json then fails, so it is never replaced.
+                if (previous is null && vault.Exists(target))
+                {
+                    error.WriteLine($"{target} already holds a value that is not a token; remove it first (cmdkey /delete:{target}). Nothing changed.");
+                    return 1;
+                }
+                vault.Write(target, value);
+            }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException or ArgumentException)
             {
                 error.WriteLine($"Could not save token '{name}' in Credential Manager ({e.Message}); nothing changed.");
                 return 1;
             }
-            if (!ConfigCommands.Save(path, root, error))
-            {
-                error.WriteLine($"Token '{name}' was saved in Credential Manager but not listed in config.json; run this again once config.json is fixed.");
-                return 1;
-            }
+            var saved = false;
+            var putBack = true;
+            try { saved = saveConfig(path, root, error); }
+            finally { if (!saved) { putBack = PutBack(vault, target, previous, error); } }
+            if (!saved) { error.WriteLine($"Token '{name}' was not saved: config.json could not be written{(putBack ? "; nothing changed" : "")}."); return 1; }
         }
+        var also = profile == "default" ? "" : $" --profile {profile}";
         output.WriteLine($"Saved token '{name}' for {agent}{(expectedLogin is { Length: > 0 } ? $", as {expectedLogin}" : "")}, in this user's Credential Manager on this machine." +
-            (use ? $" {agent} launches now use it." : $" To launch {agent} with it: agent-bridge-host accounts use {agent} {name}") + " Restart agent-bridge-host serve to apply it.");
+            (use ? $" {agent} launches now use it." : $" To launch {agent} with it: agent-bridge-host accounts use {agent} {name}{also}") + $" Restart agent-bridge-host serve{also} to apply it.");
         return 0;
     }
 
-    static int Remove(string path, ICredentialVault? vault, string name, TextWriter output, TextWriter error)
+    // Credential Manager ignores case, so `Work` is the same credential as `work`: names are matched as it would.
+    static bool Same(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    static int Remove(string path, ICredentialVault? vault, string name, string? profileRoot, TextWriter output, TextWriter error)
     {
         if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name."); return 2; }
-        // Credential Manager ignores case, so `Work` is the same credential as `work`: names are matched as it would.
-        static bool Same(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
-        using (HostConfigFile.Lock(Path.GetDirectoryName(path)!))
+        // AgentBridge/agent-token/<name> is this Windows user's, shared by every profile: each profile's config is locked, in one order
+        // so two removes never wait on each other, and the value is deleted only when no other profile lists or uses the name.
+        var self = Path.GetFullPath(Path.GetDirectoryName(path)!);
+        var others = profileRoot is null || !Directory.Exists(profileRoot) ? [] : Directory.EnumerateDirectories(profileRoot)
+            .Where(d => AgentBridge.Transport.ProfileFolders.IsValidProfile(Path.GetFileName(d)) && File.Exists(Path.Combine(d, HostSettings.FileName))
+                && !string.Equals(Path.GetFullPath(d), self, StringComparison.OrdinalIgnoreCase)).ToList();
+        var held = new List<FileStream>();
+        try
         {
+            foreach (var f in others.Append(self).Order(StringComparer.OrdinalIgnoreCase)) { held.Add(HostConfigFile.Lock(f)); }
             var root = ConfigCommands.Read(path);
             var launch = root["launch"] as JsonObject;
             var users = (launch?["agents"] as JsonObject)?.Where(a => Same(Text((a.Value as JsonObject)?["account"], "name"), name)).Select(a => a.Key).ToList() ?? [];
@@ -204,6 +247,12 @@ public static class AccountsCommands
                 }
             }
             if (listed > 0 && !ConfigCommands.Save(path, root, error)) { return 1; }
+            if (others.Where(f => Names(f, name)).Select(Path.GetFileName).ToList() is { Count: > 0 } keptFor)
+            {
+                if (listed == 0) { error.WriteLine($"No token is named '{name}' in this profile."); return 1; }
+                output.WriteLine($"Removed token '{name}' from this profile; its value stays in Credential Manager for profile {string.Join(", ", keptFor)}. Restart agent-bridge-host serve to apply it.");
+                return 0;
+            }
             bool deleted;
             try { deleted = vault?.Delete(AgentTokenTarget(name)) ?? false; }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException)
@@ -213,8 +262,21 @@ public static class AccountsCommands
             }
             if (listed == 0 && !deleted) { error.WriteLine($"No token is named '{name}'."); return 1; }
         }
+        finally { held.ForEach(h => h.Dispose()); }
         output.WriteLine($"Removed token '{name}'. Restart agent-bridge-host serve to apply it.");
         return 0;
+    }
+
+    // Whether a profile's config lists or uses this name; one that cannot be read is taken to, so its token is kept.
+    static bool Names(string folder, string name)
+    {
+        try
+        {
+            var launch = ConfigCommands.Read(Path.Combine(folder, HostSettings.FileName))["launch"] as JsonObject;
+            return (launch?["tokens"] as JsonArray)?.Any(t => Same(Text(t, "name"), name)) == true
+                || (launch?["agents"] as JsonObject)?.Any(a => Same(Text((a.Value as JsonObject)?["account"], "name"), name)) == true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return true; }
     }
 
     static int Use(string path, ICredentialVault? vault, string agent, string choice, TextWriter output, TextWriter error)
@@ -256,6 +318,18 @@ public static class AccountsCommands
         var agents = ConfigCommands.Object(launch, "agents");
         if (account is null) { (agents[agent] as JsonObject)?.Remove("account"); return; }
         ConfigCommands.Object(agents, agent)["account"] = account;
+    }
+
+    // A failed putback is reported here, not thrown, so a config.json exception still reaches the caller as the cause.
+    static bool PutBack(ICredentialVault vault, string target, string? previous, TextWriter error)
+    {
+        try { if (previous is null) { vault.Delete(target); } else { vault.Write(target, previous); } return true; }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException or ArgumentException)
+        {
+            error.WriteLine($"{target} could not be put back in Credential Manager ({e.Message}): it holds the new value, " +
+                (previous is null ? "which config.json does not list; remove it there." : "not the earlier one; run accounts set again."));
+            return false;
+        }
     }
 
     static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);

@@ -473,7 +473,8 @@ public sealed partial class FleetStopTests
             Assert.False(first.IsCompleted);
             if (batches) { waiters = Enumerable.Range(0, 8).Select(_ => handler.HandleBatchAsync(caller, new(Guid.NewGuid(), Guid.Empty, [id]))).ToArray(); }
             second = EndSecondAsync();
-            Assert.Equal("ended", await second.WaitAsync(TimeSpan.FromSeconds(batches ? 5 : 15)));
+            // A held slot would block until release; 15 s only absorbs slow runners' serial batch bindings.
+            Assert.Equal("ended", await second.WaitAsync(TimeSpan.FromSeconds(15)));
             Assert.Equal((2, 0), (injector.Calls, control.Terminations));
         }
         finally

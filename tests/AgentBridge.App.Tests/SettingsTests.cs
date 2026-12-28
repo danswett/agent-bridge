@@ -33,6 +33,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
         public string? Found = "0.2.0";
         public string? Ready { get; set; }
         public string? InstalledVersion => "0.1.0";
+        public string? SkippedPrerelease { get; set; }
+        public string Source { get; set; } = "";
         public Task<string?> CheckAsync() => CheckFails is { } e ? Task.FromException<string?>(e) : Task.FromResult(Found);
         // The percentages a download reports, as Velopack's do; by default only its end.
         public int[] Steps = [100];
@@ -2969,6 +2971,41 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(settings.SlotInstalls);
         Assert.Contains("not an installation", settings.Error, StringComparison.Ordinal);
     }
+
+    // #8860: with slots off the hosts run from current\, where an older host admits only current\AgentBridge.exe. An app
+    // still in a slot restarts onto it; one that cannot says to quit and start it from the Start menu.
+    [Fact]
+    public void Slots_off_moves_an_app_in_a_slot_onto_current_or_says_how()
+    {
+        var moved = new List<string>();
+        Assert.Null(SettingsViewModel.AfterSlotsOff([], null, e => { moved.Add(e); return null; }));
+        Assert.Empty(moved);
+
+        Assert.Null(SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", e => { moved.Add(e); return null; }));
+        Assert.Equal([@"C:\i\current\AgentBridge.exe"], moved);
+
+        var refused = SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", _ => "access denied");
+        Assert.Contains("access denied", refused, StringComparison.Ordinal);
+        Assert.Contains("quit Slipgates and start it from the Start menu", refused, StringComparison.Ordinal);
+        Assert.Contains("Start menu", SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", null), StringComparison.Ordinal);
+
+        var both = SettingsViewModel.AfterSlotsOff(["profile work: no answer"], @"C:\i\current\AgentBridge.exe", _ => "access denied");
+        Assert.Contains("profile work: no answer", both, StringComparison.Ordinal);
+        Assert.Contains("Start menu", both, StringComparison.Ordinal);
+
+        // #8945 (e): this profile's own host still runs from its slot, so the app is not moved: it stays open and says so.
+        moved.Clear();
+        var stayed = SettingsViewModel.AfterSlotsOff(["default: no answer"], @"C:\i\current\AgentBridge.exe", e => { moved.Add(e); return null; }, ownStayed: true);
+        Assert.Empty(moved);
+        Assert.Contains("its host was not restarted", stayed, StringComparison.Ordinal);
+    }
+    // #8886: the app moved onto current\ comes back as it ran, so one started in the background is not brought forward.
+    [Fact]
+    public void Slots_off_restarts_the_app_with_its_profile_and_keeps_it_in_the_background()
+    {
+        Assert.Equal(["--profile", "work", "--background"], SettingsViewModel.SlotsOffRestartArguments("work", background: true));
+        Assert.Equal(["--profile", "default"], SettingsViewModel.SlotsOffRestartArguments("default", background: false));
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {
@@ -3089,6 +3126,76 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal(AppUpdateViewModel.DidNotInstall(why, again: true), settings.UpdateStatus);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    public async Task A_check_that_skipped_a_newer_pre_release_does_not_say_up_to_date()
+    {
+        await Connected();
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0";
+        await settings.CheckForUpdatesAsync();
+        Assert.Equal("Running 0.1.0; 0.3.0 is a pre-release, which this machine does not take while Include pre-releases is off.", settings.UpdateStatus);
+    }
+
+    // Copilot on 7d7c2e26: the no-update line a check here wrote follows a background check since, both ways, rather than
+    // comparing its text with one computed from the newer check's answer.
+    [Theory]
+    [InlineData(null, "0.3.0", null, "skipped 0.3.0")]
+    [InlineData("0.3.0", "0.4.0", null, "skipped 0.4.0")]
+    [InlineData("0.3.0", null, null, "Up to date (0.1.0).")]
+    [InlineData("0.3.0", null, "0.2.0", "Version 0.2.0 has been found since; check for updates again.")]
+    public async Task A_no_update_line_from_a_check_here_follows_what_a_background_check_finds_since(string? before, string? after, string? found, string expected)
+    {
+        await Connected();
+        var observed = new ObservedUpdater(updater);
+        var page = new SettingsViewModel(connection, manager, observed, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        (updater.Found, updater.SkippedPrerelease) = (null, before);
+        await page.CheckForUpdatesAsync();
+
+        (updater.Found, updater.SkippedPrerelease) = (found, after);
+        await observed.CheckAsync();
+        page.UpdatesChanged();
+
+        Assert.Equal(expected.StartsWith("skipped ") ? AppUpdateViewModel.SkippedLine("0.1.0", expected[8..]) : expected, page.UpdateStatus);
+    }
+
+    // Only while the line still says what the check here did: a later check here that failed keeps its own line.
+    [Fact]
+    public async Task A_failed_check_here_keeps_its_line_over_a_background_check_since()
+    {
+        await Connected();
+        var observed = new ObservedUpdater(updater);
+        var page = new SettingsViewModel(connection, manager, observed, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        updater.Found = null;
+        await page.CheckForUpdatesAsync();
+        updater.CheckFails = new AgentBridge.Host.Core.Updates.ReleaseDiscoveryException("GitHub could not be reached.", DateTimeOffset.UtcNow, limited: false);
+        await page.CheckForUpdatesAsync();
+
+        (updater.CheckFails, updater.SkippedPrerelease) = (null, "0.3.0");
+        await observed.CheckAsync();
+        page.UpdatesChanged();
+
+        Assert.StartsWith("GitHub could not be reached.", page.UpdateStatus);
+    }
+
+    // Copilot on 7d7c2e26: a check that fails after the release list was read keeps the last finished check's skipped
+    // pre-release, as it keeps Found; either change of source drops it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_check_keeps_the_skipped_pre_release_the_last_finished_one_found_until_the_source_changes(bool feed)
+    {
+        var observed = new ObservedUpdater(updater);
+        (updater.Found, updater.SkippedPrerelease) = (null, "0.3.0");
+        await observed.CheckAsync();
+        (updater.SkippedPrerelease, updater.CheckFails) = ("0.4.0", new IOException("the feed could not be read"));
+        await Assert.ThrowsAsync<IOException>(() => observed.CheckAsync());
+        Assert.Equal("0.3.0", observed.SkippedPrerelease);
+
+        if (feed) { updater.Source = "elsewhere"; _ = observed.Source; } else { observed.SourceChanged(); }
+
+        Assert.Null(observed.SkippedPrerelease);
     }
 
     [Fact]

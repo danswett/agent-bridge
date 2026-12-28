@@ -262,6 +262,35 @@ export function encodePng({ width, height, pixels: rgba }, { level = 9, opaque =
   return Buffer.concat([SIGNATURE, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(Buffer.concat(rows), { level })), chunk('IEND', Buffer.alloc(0))]);
 }
 
+// One row back from its filter into out at at; prev is where the row above starts, or -1 for the
+// first. A loop for each filter, as a splash screen has millions of bytes to undo.
+function unfilterRow(type, src, out, at, prev, stride, bpp) {
+  switch (type) {
+    case 0: src.copy(out, at, 0, stride); return;
+    case 1:
+      for (let i = 0; i < stride; i++) { out[at + i] = (src[i] + (i >= bpp ? out[at + i - bpp] : 0)) & 0xff; }
+      return;
+    case 2:
+      if (prev < 0) { src.copy(out, at, 0, stride); return; }
+      for (let i = 0; i < stride; i++) { out[at + i] = (src[i] + out[prev + i]) & 0xff; }
+      return;
+    case 3:
+      for (let i = 0; i < stride; i++) {
+        const a = i >= bpp ? out[at + i - bpp] : 0;
+        const b = prev < 0 ? 0 : out[prev + i];
+        out[at + i] = (src[i] + ((a + b) >> 1)) & 0xff;
+      }
+      return;
+    default:
+      for (let i = 0; i < stride; i++) {
+        const a = i >= bpp ? out[at + i - bpp] : 0;
+        const b = prev < 0 ? 0 : out[prev + i];
+        const c = prev >= 0 && i >= bpp ? out[prev + i - bpp] : 0;
+        out[at + i] = (src[i] + paeth(a, b, c)) & 0xff;
+      }
+  }
+}
+
 // Only what encodePng writes, RGBA or RGB at 8 bits, not interlaced and with no tRNS; anything else, or a chunk cut
 // short or failing its CRC, is null, which the staleness check reports as stale. A corrupt file
 // must never pass for current because the pixels it happens to inflate to match.
@@ -302,14 +331,7 @@ export function decodePng(buf) {
   for (let y = 0; y < height; y++) {
     const type = raw[y * (stride + 1)];
     if (type > 4) { return null; }
-    const src = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-    for (let i = 0; i < stride; i++) {
-      const a = i >= channels ? packed[y * stride + i - channels] : 0;
-      const b = y ? packed[(y - 1) * stride + i] : 0;
-      const c = y && i >= channels ? packed[(y - 1) * stride + i - channels] : 0;
-      const pred = predict(type, a, b, c);
-      packed[y * stride + i] = (src[i] + pred) & 0xff;
-    }
+    unfilterRow(type, raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)), packed, y * stride, y ? (y - 1) * stride : -1, stride, channels);
   }
   if (channels === 4) { return { width, height, pixels: packed, opaque: false }; }
   const pixels = Buffer.alloc(width * height * 4);

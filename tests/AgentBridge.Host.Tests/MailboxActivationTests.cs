@@ -34,9 +34,11 @@ public sealed partial class MailboxActivationTests : IDisposable
         public bool Transcript = true, Whole = true; // read, and not skimmed
         public SessionStopSafetySnapshot? CaptureStopSafety() => new(1, null, [.. Snapshot().Select(s => new SessionStopSafety(s, Process, Transcript, Whole))]);
         public long Revision => 0; public event EventHandler<SessionChange>? Changed; public void Change() => Changed?.Invoke(this, new(SessionChangeKind.Upserted, S, null, 1));
-        public SessionProcess? ProcessOf(string id) => id == S ? Process : null; public Session? Get(string id) => Snapshot().FirstOrDefault(s => s.Id == id);
+        public readonly Dictionary<string, SessionProcess> Others = []; // further live sessions (#7699)
+        public SessionProcess? ProcessOf(string id) => id == S ? Process : Others.GetValueOrDefault(id); public Session? Get(string id) => Snapshot().FirstOrDefault(s => s.Id == id);
         public Session? GetForDelivery(string id) => Get(id) is { } live ? live with { Status = DeliveryStatus ?? live.Status, Question = DeliveryQuestion } : null;
-        public IReadOnlyList<Session> Snapshot() => [new() { Id = S, Agent = AgentKind.Copilot, Status = Status, StatusSince = Started, UpdatedAt = Started, Activity = Activity, ProcessId = Process?.Id }];
+        public IReadOnlyList<Session> Snapshot() => [new() { Id = S, Agent = AgentKind.Copilot, Status = Status, StatusSince = Started, UpdatedAt = Started, Activity = Activity, ProcessId = Process?.Id },
+            .. Others.Select(o => new Session { Id = o.Key, Agent = AgentKind.Copilot, Status = Status, StatusSince = Started, UpdatedAt = Started, Activity = Activity, ProcessId = o.Value.Id })];
         public SessionList List(string? cursor = null) => throw new NotSupportedException(); public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask; public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -177,7 +179,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         var composer = Composer();
         var mine = (42, Started.UtcTicks);
         console.Rows = Box(Ring);
-        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(2).UtcTicks))); // another incarnation's ring
         Assert.False(composer.ReenterOwn(S, Ring, () => true, (43, Started.UtcTicks)));
         console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
         console.Rows = Box("a person's words"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
@@ -225,7 +227,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         console.Rows = Box(Ring + " and more"); Assert.False(composer.ClearOwn(S, Ring, () => true));
         console.Rows = Box(Ring, 60); Assert.False(composer.ClearOwn(S, Ring, () => true)); // two rows: Ctrl+U takes only one
         console.Rows = Box(start);
-        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(2).UtcTicks))); // another incarnation's ring
         Assert.False(composer.ClearOwn(S, Ring, () => false, mine));
         source.DeliveryStatus = SessionStatus.Working; Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); source.DeliveryStatus = null;
         Assert.Empty(console.Sent);
@@ -378,6 +380,21 @@ public sealed partial class MailboxActivationTests : IDisposable
         finally { Directory.Delete(dir, true); }
     }
 
+    // #8927 review: a restarted host re-estimates the same live process's start within SessionProcess.StartSlack; the kept proof
+    // proves that live incarnation, so pre-restart mail is announced without a fresh read. Outside the slack it proves nothing.
+    [Theory, InlineData(400, true), InlineData(2000, false)]
+    public void A_kept_read_proof_proves_the_same_process_seen_again_at_a_restarts_re_estimated_start(int skewMs, bool proven)
+    {
+        var dir = Directory.CreateTempSubdirectory("ab-readers-").FullName;
+        try
+        {
+            new InboxReaderAdverts(source, dir).Read(new DoorbellTarget(S, 42, Started.UtcTicks));
+            source.Process = new(42, Started.AddMilliseconds(skewMs));
+            var gate = new ProvenReaderGate(new InboxReaderAdverts(source, dir));
+            Assert.Equal(proven, gate.Proven(new(S, 42, Started.AddMilliseconds(skewMs).UtcTicks)));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
     [Fact]
     public void A_reader_proven_long_ago_keeps_its_proof_through_a_moment_unseen_and_loses_it_only_after_seven_days_unseen()
     {

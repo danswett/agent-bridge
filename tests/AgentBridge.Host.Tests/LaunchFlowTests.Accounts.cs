@@ -83,6 +83,9 @@ public sealed partial class LaunchFlowTests
     [InlineData("work\nlaunch forged line")]
     [InlineData("-work")]
     [InlineData("")]
+    [InlineData("Login")]
+    [InlineData("default")]
+    [InlineData("DEFAULT")]
     public async Task A_malformed_account_is_refused_before_anything_logs_it(string account)
     {
         var result = await Launcher(WithTokens(new AgentToken("work", "copilot", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")))

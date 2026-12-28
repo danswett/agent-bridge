@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Host;
 using AgentBridge.Inbox.Store;
@@ -16,6 +17,10 @@ namespace AgentBridge.Inbox.Keeper;
 // - #7218 F1: an operation this journal's runtime admitted (this keeper's lifetime) is also asked of that runtime's adapter-lifetime query, and
 //   its answer counts only as evidence for the same turn the admission named. A replacement keeper's runtime never admitted it, so it asks nothing
 //   and the receipt keeps what the journal proved; no durable ingestion query is claimed for the runtime.
+// - #8397: an adapter that holds a prompt before writing it (IWriteMarked; ACP, behind the open turn) left its row `submitting` for as long as
+//   it was held, so a keeper killed meanwhile stranded a prompt no byte of which had left: its successor could only call it unknown, for ever.
+//   Such a row now starts as held, and the adapter has the written mark committed before the prompt's first byte. A successor that finds the
+//   row still held has proof nothing was written and releases it for one more attempt; a marked row is unknown as before, never sent again.
 public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IInboxAdapter
 {
     public const string Submitting = "keeper:submitting", NotSubmitted = "keeper:not-submitted";
@@ -25,6 +30,22 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
     // admission) or the runtime no longer knows the operation, so terminal evidence whose persist failed is found again on a later pass.
     readonly Dictionary<Guid, string?> admitted = [];
     volatile Capabilities? declared;
+    // The attempts whose prompt the adapter may still be holding unwritten; null when the adapter does not report its write.
+    readonly ConcurrentDictionary<Guid, long>? holding = Mark(store, runtime);
+
+    // The mark is committed on the adapter's own dispatch path, under no lock of the keeper or the host. Anything but a committed mark
+    // (a store that cannot be written, a row no longer this attempt's) answers false, and the adapter then writes nothing.
+    static ConcurrentDictionary<Guid, long>? Mark(InboxStore store, IInboxAdapter runtime)
+    {
+        if (runtime is not IWriteMarked marked) { return null; }
+        var holding = new ConcurrentDictionary<Guid, long>();
+        marked.BeforeWrite = id =>
+        {
+            try { return holding.TryGetValue(id, out var attempt) && store.MarkWritten(id, attempt) is null; }
+            catch (Exception error) when (error is not OutOfMemoryException) { return false; }
+        };
+        return holding;
+    }
 
     // Test-only crash points; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action<string>? Fault { get; set; }
@@ -42,7 +63,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         };
     }
 
-    public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SendAsync(envelope, ct));
+    public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SendAsync(envelope, ct), holding);
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SteerAsync(envelope, ct));
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct) =>
         Submit(envelope.Fields.OperationId, () => runtime.AnswerAsync(questionId, envelope, ct));
@@ -51,7 +72,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
 
     // One caller per operation from its journal read to its record: a concurrent same-ID submit answers unknown at once rather than waiting,
     // and nothing is held across operations, so a control (cancel, answer) reaches the runtime while another operation's admission waits.
-    async Task<AdapterResult> Submit(Guid id, Func<Task<AdapterResult>> call)
+    async Task<AdapterResult> Submit(Guid id, Func<Task<AdapterResult>> call, ConcurrentDictionary<Guid, long>? held = null)
     {
         if (!Enter(id)) { return new(Outcome.Unknown, Reason: Submitting); }
         try
@@ -60,7 +81,8 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             if (prior is { State: KeeperState.Admitted, Result: { } recorded }) { return recorded; }
             if (prior is { State: KeeperState.Submitting }) { return new(Outcome.Unknown, Reason: Submitting); }
             var attempt = (prior?.Attempt ?? 0) + 1;
-            if (store.BeginSubmit(id, attempt, InboxHost.Dispatching) is { } refused) { return new(Outcome.Refused, Reason: "keeper:" + refused, ProvenNoEffect: true); }
+            if (store.BeginSubmit(id, attempt, InboxHost.Dispatching, held is not null) is { } refused) { return new(Outcome.Refused, Reason: "keeper:" + refused, ProvenNoEffect: true); }
+            held?.TryAdd(id, attempt);
             Fault?.Invoke("after-submitting");
             AdapterResult result;
             try { result = await call(); }
@@ -72,7 +94,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             store.EndSubmit(id, attempt, result);
             return result;
         }
-        finally { Leave(id); }
+        finally { held?.TryRemove(id, out _); Leave(id); }
     }
 
     bool Enter(Guid id) { lock (gate) { return inflight.Add(id); } }
@@ -81,7 +103,15 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
     public async Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct)
     {
         var none = new AdapterResult(Outcome.Evidence, Reason: NotSubmitted, ProvenNoEffect: true);
-        if (store.Submission(operationId) is not { State: not KeeperState.NotSubmitted } row) { return none; }
+        var row = store.Submission(operationId);
+        // #8397: still held with nothing written, and no call of this keeper in flight for it: the dead keeper's prompt never left. The row
+        // is released, and says why, so the receipt shows a prompt put back this way (and is told again if that receipt write was lost).
+        if (row is { State: KeeperState.Submitting, Written: false } && Enter(operationId))
+        {
+            try { if (store.Unsent(operationId, row.Attempt, InboxHost.Resent) is null) { row = store.Submission(operationId); } }
+            finally { Leave(operationId); }
+        }
+        if (row is not { State: not KeeperState.NotSubmitted }) { return row?.Result?.Reason == InboxHost.Resent ? none with { Reason = InboxHost.Resent } : none; }
         Exception? failed = null;
         if (declared?.Allows(Cap.DurableIngestionQuery) == true && await RuntimeQuery(operationId, ct, e => failed = e) is { Outcome: Outcome.Evidence } q)
         {
@@ -96,7 +126,8 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         if (await Live(operationId, null, ct) is { } seen) { return seen; }
         // A runtime that could not be asked has not answered: the failure goes to the caller, which asks again, rather than a lasting unknown.
         if (failed is not null) { throw new IOException("keeper: the runtime's outcome query failed", failed); }
-        return new(Outcome.Unknown, Reason: Submitting);
+        // A marked row's write had begun: whether the prompt arrived cannot be known, and it says so rather than a bare "submitting".
+        return new(Outcome.Unknown, Reason: row.Written == true ? InboxHost.Unconfirmed : Submitting);
     }
 
     // The runtime's proof that an uncertain attempt never arrived clears it for a same-row retry. It is asked again holding the operation, so

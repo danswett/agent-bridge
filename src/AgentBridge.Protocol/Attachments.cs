@@ -55,7 +55,13 @@ public sealed record AttachmentDiscarded(bool Discarded);
 public sealed record AttachmentRef
 {
     public required string Id { get; init; }
+    // Host-only, never on the wire: what a signed message from another agent says the file is. A held file
+    // that is not exactly it (a different upload under the same id) is never claimed for that message.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public AttachmentFacts? Signed { get; init; }
 }
+
+public sealed record AttachmentFacts(string Name, long Size, string Sha256);
 
 public sealed record ReplyAttachmentBinding
 {

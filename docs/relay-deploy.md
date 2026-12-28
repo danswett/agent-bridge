@@ -490,6 +490,21 @@ No enforce-flag, kill-switch, repository-setting, variable or credential changes
 
 ## Rollback
 
+### Device-roster storage compatibility
+
+Device-roster storage keeps the complete parent-first V1 `entries` list, including ancestors
+admitted through the byte reserve; `roster-get` returns that same log. A previous relay can
+replay and rewrite it without losing removal parents, but lacks the ordinary-byte reserve
+and larger append-frame limit: rollback does not preserve those new admission bounds.
+As a defensive compatibility check, any stored blob with a nonempty `evidence` list outside
+`entries` is refused as `unavailable` by the current relay on reads and appends; this does
+not imply a released relay wrote that format. Enforced admission fails closed,
+including after restart. Observe-mode transport remains observe. Roll-forward alone does
+not migrate that format. Preserve all signed ancestry for a separately reviewed migration;
+never delete evidence or reset mode to regain availability.
+
+### Image rollback and recovery
+
 - **Failed production smoke:** automatically restore the validated pre-rollout latest-ready digest; RelaySmoke checks its restored version
   and enabled `relay.slipgates.com`. The run stays failed. Inspect errors/summary; failed rollback/recovery smoke needs SRE.
   No recursive rollback, timed bake or device-reconnection monitoring ([issue 577](https://github.com/danswett/agent-bridge/issues/577)).
@@ -703,7 +718,8 @@ Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it need
 * Environment for the app: `Relay__RoleSeats__Enabled=true`, `Relay__RoleSeats__TableEndpoint`,
   `Relay__RoleSeats__TableName`, `Relay__RoleSeats__ManagedIdentityClientId`. No key or secret.
   With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
-  and renew seats.
+  and renew seats. `Relay__RoleSeats__LaunchIndex=true` (off by default) also keeps the launch-request
+  index on the same table and advertises `launchIndexV1` ([design](design/roster-launch-request-index.md)).
 
 Turn it on as for the roster: staging first (the merge applies it through `infra-deploy.yml`, whose what-if shows only the
 table service, the table, the one role assignment and the four variables), then production with a person's approval. The

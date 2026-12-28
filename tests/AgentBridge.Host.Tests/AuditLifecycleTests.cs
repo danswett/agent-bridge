@@ -166,7 +166,7 @@ public sealed class AuditLifecycleTests : LaunchFlowFixture
     [Theory]
     [InlineData(false, false), InlineData(false, true)]
     [InlineData(true, false), InlineData(true, true)]
-    public void Flushed_evidence_ahead_of_its_checkpoint_is_incomplete_not_a_coverage_break(bool launch, bool rotate)
+    public void Flushed_evidence_ahead_of_its_checkpoint_heals_when_whole_and_chained(bool launch, bool rotate)
     {
         Pair(false);
         Pair(true);
@@ -176,15 +176,17 @@ public sealed class AuditLifecycleTests : LaunchFlowFixture
         Assert.True(Writer().Append(intent));
         File.WriteAllBytes(Head(launch), checkpoint);
         var before = Evidence();
+        // #7041 A1: nothing was lost, so the reader proves it complete without writing anything.
         var report = GateAuditProjection.Read(Profile, run);
         Assert.False(report.Invalidated);
-        Assert.Contains("audit-incomplete", report.IncompleteReasons);
+        Assert.DoesNotContain("audit-incomplete", report.IncompleteReasons);
         Assert.DoesNotContain("coverage-break", report.IncompleteReasons);
-        Assert.False(Writer().Verify(launch).Intact);
+        Assert.True(Writer().Verify(launch).Intact);
         Assert.Equal(checkpoint, File.ReadAllBytes(Head(launch)));
         foreach (var (file, bytes) in before) { Assert.Equal(bytes, File.ReadAllBytes(file)); }
         Assert.True(Writer().Append(intent with { Outcome = launch ? "started" : "ended", Gate = intent.Gate! with { Phase = "terminal" } }));
-        Assert.Contains("audit-incomplete", GateAuditProjection.Read(Profile, run).IncompleteReasons);
+        Assert.DoesNotContain("audit-incomplete", GateAuditProjection.Read(Profile, run).IncompleteReasons);
+        Assert.NotEqual(checkpoint, File.ReadAllBytes(Head(launch)));
     }
 
     [Theory]

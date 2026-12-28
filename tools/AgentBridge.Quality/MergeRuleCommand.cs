@@ -232,7 +232,7 @@ static partial class MergeRuleCommand
 
     static string Fragment(bool checks) => """
         fragment pr on PullRequest {
-          number title state isDraft baseRefName headRefOid
+          number title state isDraft baseRefName headRefOid createdAt
         """ + (checks ? " body" : "") + """
 
           labels(first: 100) { totalCount nodes { name } }
@@ -430,12 +430,25 @@ static partial class MergeRuleCommand
             bool dirty;
             // A scoped coalesced writer, head-locked or not, holds its head after HeadLockPasses judgements while main moves.
             var scoped = args.Contains("--head-lock") || args.Contains("--coalesce") && !args.Contains("--all");
+            // With stack tops judged a sweep reads more, and a read that keeps failing leaves it undrained with no problem to
+            // stop on: it would repeat until the job's timeout and never record its checkpoint (Dec 17: merge-rule silent for
+            // seven hours; Dec 18: three test runs spun for twenty minutes on exactly this). So such a sweep is bounded.
+            var bounded = args.Contains("--all") && !scoped && (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on";
             var passes = 0;
             do
             {
                 var lastPass = scoped && passes >= HeadLockPasses - 1;
                 result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty, lastPass);
                 passes++;
+                if (dirty && bounded && passes >= SweepPasses)
+                {
+                    // Incomplete, as a sweep with a problem ends: no checkpoint or marker was written, and the next event or cron sweeps again.
+                    var gaveUp = $"the sweep was still not drained after {SweepPasses} passes; ended incomplete, with no checkpoint";
+                    output.WriteLine($"::warning::merge-rule: {gaveUp}.");
+                    if (args.ToList().IndexOf("--summary") is >= 0 and var at && at + 1 < args.Count)
+                        File.AppendAllText(args[at + 1], $"{Environment.NewLine}merge-rule: {gaveUp}.{Environment.NewLine}");
+                    return result | 1;
+                }
             } while (dirty);
             return result;
         }
@@ -459,6 +472,38 @@ static partial class MergeRuleCommand
                 failure.Data["MergeRule diagnostic output failure"] = error;
             }
         }
+    }
+
+    // Main's session as every pass and the merge step's recompute read it: the same switches, so the same evidence hashes alike.
+    static Session NewSession(IGitHub github, MergeRuleConfig config, string configPath, string slug, Func<DateTimeOffset>? utcNow,
+        Func<string, string?> variable, Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, TextWriter output, bool headLock) =>
+        new(github, config, slug, config.Arm64Waiver?.Active() == true)
+        {
+            Now = utcNow ?? (() => DateTimeOffset.UtcNow),
+            StartRead = startRead ?? OnOwnThread,
+            CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && variable(codexWaiver.Switch) == "on",
+            PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
+            // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
+            ReleaseTrain = string.Equals(variable("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
+            FreshnessMaxAgeHours = FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS")),
+            FreshnessShadow = FreshnessOn(variable("FRESHNESS_RULE")),
+            FreshnessEnforce = FreshnessEnforced(variable("FRESHNESS_RULE")),
+            StackTops = variable("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
+            HeadLock = headLock,
+        };
+
+    static string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+        JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
+
+    /// <summary>
+    /// Main's generation as a sweep starting now would compute it from main's CI evidence (the merge step's late-carry
+    /// recompute), or null when main's CI can't be read. It reads with <paramref name="github"/> and never posts.
+    /// </summary>
+    internal static string? MainGeneration(IGitHub github, string configPath, string slug, Func<string, string?> variable, TextWriter output)
+    {
+        var session = NewSession(github, MergeRuleConfig.Load(configPath), configPath, slug, null, variable, null, output, headLock: false);
+        session.Main = ReadMain(session, out _);
+        return session.Main.State == "error" ? null : Generation(session);
     }
 
     static int RunPass(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout,
@@ -505,20 +550,7 @@ static partial class MergeRuleCommand
         if (options.ContainsKey("force-sweep") && !coalesce)
             throw new ArgumentException("--force-sweep requires --coalesce.");
         var now = (utcNow ?? (() => DateTimeOffset.UtcNow))();
-        var session = new Session(github, config, slug, config.Arm64Waiver?.Active() == true)
-        {
-            Now = utcNow ?? (() => DateTimeOffset.UtcNow),
-            StartRead = startRead ?? OnOwnThread,
-            CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && (variable ?? Environment.GetEnvironmentVariable)(codexWaiver.Switch) == "on",
-            PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
-            // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
-            ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
-            FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
-            FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
-            FreshnessEnforce = FreshnessEnforced((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
-            StackTops = (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
-            HeadLock = headLock,
-        };
+        var session = NewSession(github, config, configPath, slug, utcNow, variable ?? Environment.GetEnvironmentVariable, startRead, output, headLock);
         var problems = 0;
 
         session.Main = ReadMain(session, out var mainLog);
@@ -528,8 +560,6 @@ static partial class MergeRuleCommand
         if (session.Main.State == "error")
             problems++;
 
-        string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
-            JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
         if (options.TryGetValue("carry", out var carry))
             return Carry(session, origin, options, carry, generation, configPath, output);
@@ -633,6 +663,9 @@ static partial class MergeRuleCommand
                     && (state == "pending" || current.GetProperty("state").GetString() == state)
                     && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success"))
                     return (recorded = true).Value;
+                // Late carry: a checkpoint posted for a generation main's evidence no longer hashes to (a late G1 over G2) is replaced.
+                if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() is { } named && named != generation)
+                    output.WriteLine($"merge-rule: restoring generation {generation[..16]} over {MergeRule.Printable(named[..Math.Min(16, named.Length)])}, which main's evidence no longer hashes to.");
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
                 RecordCheckpoint(session, origin.BaseCommit, "merge-rule-generation", state, generation);
                 return (recorded = true).Value;
@@ -850,6 +883,8 @@ static partial class MergeRuleCommand
 
     /// <summary>How many times a head-locked writer judges its head while main keeps changing under it.</summary>
     internal const int HeadLockPasses = 3;
+    /// <summary>How many passes a sweep makes while stack tops are judged before it ends incomplete (Run).</summary>
+    internal const int SweepPasses = 3;
     internal const string HoldDescription = "Main changed while this head was judged; waiting for a sweep to judge it again";
     internal const string UnrecordedDescription = "Judged on a main generation not recorded yet; waiting for a sweep to record and judge it";
 
@@ -1920,7 +1955,25 @@ static partial class MergeRuleCommand
     {
         var facts = FetchOne(session, number, checks: true, history: true);
         var (files, complete, whole) = FilesOf(session, SizeBase(session, facts), facts.HeadSha);
-        return facts with { Files = files, FilesComplete = complete, Whole = whole };
+        facts = facts with { Files = files, FilesComplete = complete, Whole = whole };
+        return facts with { MissingDocs = MissingDocs(session, facts) };
+    }
+
+    /// <summary>
+    /// design_line's typo guard: the docs the Design: line names that the diff doesn't change, looked up at the head. Only a 404 means
+    /// missing; any other failed read throws, so the verdict errors rather than guesses.
+    /// </summary>
+    static List<string> MissingDocs(Session session, PullRequestFacts facts)
+    {
+        var missing = new List<string>();
+        if (session.Config.DesignLine is not { } rule || !rule.Applies(facts))
+            return missing;
+        foreach (var doc in DesignLineConfig.Docs(facts.Body).Where(d => !facts.Files.Contains(d, StringComparer.Ordinal)))
+        {
+            try { using var _ = session.Rest($"repos/{session.Slug}/contents/{doc}?ref={facts.HeadSha}"); }
+            catch (InvalidOperationException e) when (e.Message.Contains("(HTTP 404)", StringComparison.Ordinal)) { missing.Add(doc); }
+        }
+        return missing;
     }
 
     /// <summary>
@@ -2133,7 +2186,7 @@ static partial class MergeRuleCommand
     /// that fails after a page was read, or a pull request on the head that can't be read, gives
     /// the error with what was read, as FetchOpen does: no head gets success from it.
     /// </summary>
-    static (List<PullRequestFacts> Prs, string? Error) FetchOnHead(Session session, string head, PullRequestFacts? known)
+    static (List<PullRequestFacts> Prs, string? Error) FetchOnHead(Session session, string head, PullRequestFacts? known, bool tops = true)
     {
         var (owner, name) = Split(session.Slug);
         var numbers = new List<int>();
@@ -2187,7 +2240,7 @@ static partial class MergeRuleCommand
         }
         if (known is not null && prs.All(p => p.Number != known.Number))
             prs.Add(known);
-        return session.StackTops ? StackJudged(session, prs, error) : (prs, error);
+        return session.StackTops ? StackJudged(session, prs, error, tops) : (prs, error);
     }
 
     /// <summary>
@@ -2195,11 +2248,11 @@ static partial class MergeRuleCommand
     /// native stack, its top, since a layer's review, checks or push change the top's verdict. A layer by itself, or a pull
     /// request into another branch that is in no stack, is not judged.
     /// </summary>
-    static (List<PullRequestFacts> Prs, string? Error) StackJudged(Session session, List<PullRequestFacts> prs, string? error)
+    static (List<PullRequestFacts> Prs, string? Error) StackJudged(Session session, List<PullRequestFacts> prs, string? error, bool tops)
     {
         var judged = prs.Where(p => p.BaseRef == session.Config.Base || p.StackTop).ToList();
         foreach (var pr in prs)
-            if (!session.HeadLock && StackOf(session, pr) is { Top: { } top } && judged.All(j => j.Number != top))
+            if (tops && !session.HeadLock && StackOf(session, pr) is { Top: { } top } && judged.All(j => j.Number != top))
                 try
                 {
                     FetchOne(session, top, checks: false, history: false, out var light);
@@ -2327,6 +2380,8 @@ static partial class MergeRuleCommand
         {
             Title = pr.TryGetProperty("title", out var title) ? title.GetString() ?? "" : "",
             Body = pr.TryGetProperty("body", out var prBody) && prBody.ValueKind == JsonValueKind.String ? prBody.GetString() ?? "" : "",
+            CreatedAt = pr.TryGetProperty("createdAt", out var opened) && opened.ValueKind == JsonValueKind.String
+                ? DateTimeOffset.Parse(opened.GetString()!, CultureInfo.InvariantCulture) : null,
             Checks = checks,
             FullyRead = checksRead,
             LabelsComplete = !Truncated(pr.GetProperty("labels"), labels.Count),
@@ -2343,6 +2398,22 @@ static partial class MergeRuleCommand
         run.GetProperty("event").GetString() is "pull_request_target" or "workflow_run" or "schedule"
         && run.TryGetProperty("file", out var file) && file.ValueKind == JsonValueKind.Object
         && config.IgnoreWorkflowPaths.Contains(file.GetProperty("path").GetString() ?? "", StringComparer.Ordinal);
+
+    /// <summary>
+    /// Copilot's own review run (owner ruling Dec 18): GitHub starts it as a dynamic workflow whose one job is named
+    /// copilot_reviewer, and under a hosted backlog it sits queued for long after everything else is green. The review
+    /// it posts is still judged as a review (or waived); its check run is not judged as a check. Only GitHub starts a
+    /// dynamic run, so a pull request's workflow can't take this exemption by naming a job so.
+    /// </summary>
+    static bool CopilotReviewRun(MergeRuleConfig config, JsonElement run, JsonElement suite)
+    {
+        if (run.GetProperty("event").GetString() != "dynamic")
+            return false;
+        var checkRuns = suite.GetProperty("checkRuns");
+        var jobs = checkRuns.GetProperty("nodes");
+        return jobs.GetArrayLength() > 0 && !Truncated(checkRuns, jobs.GetArrayLength())
+            && jobs.EnumerateArray().All(cr => cr.GetProperty("name").GetString() == config.CopilotReviewer);
+    }
 
     /// <summary>
     /// The head's check runs, as the verdict reads them. A workflow that ran more than once on the
@@ -2385,7 +2456,7 @@ static partial class MergeRuleCommand
                     }
                     continue;
                 }
-                if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal) || IgnoredRun(config, wr))
+                if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal) || IgnoredRun(config, wr) || CopilotReviewRun(config, wr, suite))
                     continue;
                 static bool Cancelled(JsonElement s) => s.GetProperty("status").GetString() == "COMPLETED" && s.GetProperty("conclusion").GetString() == "CANCELLED";
                 if (!latestRun.TryGetValue(workflow, out var current)

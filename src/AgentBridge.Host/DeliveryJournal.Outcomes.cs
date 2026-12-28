@@ -9,6 +9,9 @@ public sealed partial class DeliveryJournal
 {
     readonly Dictionary<string, DeliveryJournalRecord> terminals = new(StringComparer.Ordinal);
 
+    // Handed to an adopted session's inbox (InboxAdoption): custody moved there, so it is not a terminal outcome for its sender.
+    internal bool HandedToInbox(Guid request) { lock (gate) { return terminals.TryGetValue(request.ToString("D"), out var r) && r is { State: "dropped", Reason: DeliveryLaneScheduler.Inbox }; } }
+
     static bool SentBy(DeliveryJournalRecord record, DeliverySender sender) =>
         record.Header.From.Split(" (", StringSplitOptions.None)[0] == new DeliverySender(sender.Id, Owner: sender.Owner).From;
 
@@ -40,7 +43,8 @@ public sealed partial class DeliveryJournal
     {
         lock (gate)
         {
-            if (!terminals.TryGetValue(request.ToString("D"), out var record) || record.Session != target || !SentBy(record, sender))
+            if (!terminals.TryGetValue(request.ToString("D"), out var record) || record.Session != target || !SentBy(record, sender) ||
+                record is { State: "dropped", Reason: DeliveryLaneScheduler.Inbox })
             { return null; }
             var outcome = record.State == "delivered" ? "delivered" : record.Reason == "targetEnded" ? "targetEnded" : "refused";
             var code = outcome != "refused" ? null : record.Reason switch

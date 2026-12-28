@@ -51,3 +51,21 @@ relay or at the machine. That the asker over the pipe is that session's own hook
 - **C: the listing and the surfaces.** The tracker lists the prompt as answerable (not `atMachine`) when readable and not truncated; `host-answers.md`,
   the app and push follow; the setting `permissions.claudeApproval` (default off) appears here.
 - **D: the live check** from #4277's body, then turning it on.
+
+## C in detail (proposed; needs the owner's yes through the Chief before code)
+
+C ships in three PRs, each off unless `permissions.claudeApproval` is true (default false, Windows only):
+
+- **C1, host.** The setting. When on, the host builds one `ClaudeApprovalBroker` and hands `ClaudeApprovalWait` to `LocalApi` (the pins that nothing
+  constructs them move to "only when the setting is on"). On `Register` the host lists the prompt as an approval `Question` whose id is new per
+  registration and maps, in memory, to `(session, request, digest of the text listed)`; the listed message is that exact text, so the app needs no
+  new field. `sessions.answer` for such an id calls `Resolve("person:" + the relay channel's device id, session, request, digest, allow|deny)`:
+  the local pipe and an agent never reach it (`Principal`), and a text that changed gets a new id, so an old answer is `Unknown`. A message with
+  escapes reuses #803 (`Escaped`, signed `Confirm` for Approve). The broker's result maps to the existing `AnswerOutcome`s; nothing types a key.
+- **C2, hook.** The hook client: when the setting is on, the `PermissionRequest` hook sends `approval.wait` and prints the verdict
+  (`allow` or `deny`), else nothing. Before it sends, it proves the pipe server is the host (the server process's image and owner, as
+  `agent.hello` checks the client), so a same-user process squatting the pipe name cannot hand it an allow. The file-based
+  `ClaudeApproval.AuthenticatedChannel` contract is retired, not enabled.
+- **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
+
+Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".

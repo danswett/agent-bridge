@@ -324,8 +324,8 @@ public sealed class ReceiptCommandTests
             var rule = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
             Directory.CreateDirectory(Path.Combine(dir, "quality"));
             Run("update-ref", "refs/remotes/origin/main", Commit("quality/merge-rule.yml", rule, "trusted rule"));
-            File.WriteAllText(Path.Combine(dir, "quality", "merge-rule.yml"), rule.Replace("posters: [danswett, agent-bridge-receipts]", "posters: [mallory]", StringComparison.Ordinal));
-            Assert.Equal(["danswett", "agent-bridge-receipts"], ReceiptCarry.Posters(git));
+            File.WriteAllText(Path.Combine(dir, "quality", "merge-rule.yml"), rule.Replace("posters: [danswett, agent-bridge-receipts, slipgates-reviewers]", "posters: [mallory]", StringComparison.Ordinal));
+            Assert.Equal(["danswett", "agent-bridge-receipts", "slipgates-reviewers"], ReceiptCarry.Posters(git));
         }
         finally
         {

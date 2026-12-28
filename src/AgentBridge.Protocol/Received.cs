@@ -21,6 +21,11 @@ public sealed class StrictAttribute(Strictness why) : Attribute
     public Strictness Why { get; } = why;
 }
 
+// A field only the person's own surfaces carry (it can hold secrets): stripped for every other
+// reader (SensitiveFields), never in a log line, a notification or Home Assistant.
+[AttributeUsage(AttributeTargets.Property)]
+public sealed class SensitiveAttribute : Attribute;
+
 // A record that could not be read under the rule; Path says where (JSONPath, "$.question.id").
 public sealed class MalformedRecordException(string path, string why)
     : JsonException($"{path}: {why}", path, null, null);

@@ -118,7 +118,11 @@ public sealed class FleetLaunchGrantTests : IDisposable
         var actual = HostSettings.Load(folder).Settings.Launch;
         Assert.NotNull(grant.CheckDispatch(actual, Request));
         Assert.Null(grant.CheckUngrantedDispatch(actual, Request));
-        Assert.Equal("workspace", grant.CheckUngrantedDispatch(actual, Request with { Workspace = "other" }));
+        // #9067: an unlisted name is unknown; an existing folder by full path outside the list dispatches.
+        Assert.Equal("workspace-unknown", grant.CheckUngrantedDispatch(actual, Request with { Workspace = "other" }));
+        Assert.Null(grant.CheckUngrantedDispatch(actual, Request with { Workspace = Path.GetTempPath() }));
+        Assert.Equal("workspace-unknown", grant.CheckUngrantedDispatch(actual, Request with { Workspace = Path.Combine(folder, "missing") }));
+        Assert.Equal("workspace-unknown", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "workspace-unknown")));
         Assert.Equal("workspace", grant.CheckUngrantedDispatch(actual with { Workspaces = [new("workers", Path.GetTempPath(), false)] }, Request));
         Assert.Equal("workspace", grant.CheckUngrantedDispatch(actual with { Workspaces = [new("workers", folder, true)] }, Request));
         Assert.Contains("workspace", FleetLaunchCommands.Reasons);
