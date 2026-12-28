@@ -137,6 +137,13 @@ public sealed partial class LaunchFlowTests
             ClaudeResumable(Claude, api, "Claude");
             File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(api), Claude + ".jsonl"), DateTime.UtcNow.AddDays(-1));
             for (var i = 0; i < 199; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Recent {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+            // 202 Copilot folders, all written within milliseconds: the store reads only the newest 200 by folder time, so which two
+            // drop was a tie. Dated as their sessions are, the 199 and Newest are the 200 read.
+            var now = DateTime.UtcNow;
+            Directory.SetLastWriteTimeUtc(Path.Combine(f.CopilotHome, "session-state", Newest), now.AddHours(-1));
+            Directory.SetLastWriteTimeUtc(Path.Combine(f.CopilotHome, "session-state", Stuck), now.AddHours(-2));
+            Directory.SetLastWriteTimeUtc(Path.Combine(f.CopilotHome, "session-state", Oldest), now.AddHours(-3));
+            service.Resumable.Forget();
             const string Target = "44444444-4444-4444-8444-000000000000";
 
             var (entry, _, problem) = await service.TransferableAsync(Target).WaitAsync(Patience);
@@ -488,5 +495,33 @@ public sealed partial class LaunchFlowTests
             cancel.Cancel();
             if (held.Reached.Task.IsCompletedSuccessfully) { await held.Ended.Task.WaitAsync(Patience); }
         }
+    }
+
+    // Blocks the resume's first ownership read, which comes before the session is looked up.
+    sealed class WaitsOnRead(string id, Held held) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId)
+        {
+            if (sessionId == id) { held.Reached.TrySetResult(); held.Release.Wait(); }
+            return false;
+        }
+    }
+
+    // #8170 read: a resume is held from retention before its session is looked up, not only once it starts, so a read that waits
+    // cannot let retention archive the folder the launch is about to resume. (#9537: a resume no longer walks the folder checks.)
+    [Fact]
+    public async Task A_resume_waiting_before_its_lookup_is_already_held_from_retention()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: false, ownership: h => new WaitsOnRead(Stuck, h));
+        // Vetoed at dispatch, so nothing starts once the check is let go.
+        var launch = service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Resume = Stuck }, "test", () => "test veto");
+        try
+        {
+            await held.Reached.Task.WaitAsync(Patience);
+            Assert.True(service.LaunchHolds(Stuck));
+        }
+        finally { held.Release.Set(); }
+        Assert.Equal(LaunchOutcome.Refused, (await launch.WaitAsync(Patience)).Outcome);
+        Assert.Empty(starter.Specs);
     }
 }

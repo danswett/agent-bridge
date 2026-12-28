@@ -152,10 +152,13 @@ public static class AccountsCommands
         bool pinned = false, string profile = "default")
     {
         if (!CopilotCredentials.LooksLikeToken(value)) { error.WriteLine($"That is not a token ({value.Length} characters, or a space or control character in it); nothing changed."); return 1; }
-        // The same identity check a launch makes, so a token for the wrong account is never saved.
-        var checkedAccount = await check(name, value, expectedLogin);
+        // The same identity check a launch makes, against the login a launch would want (expectedLogin, else launch.copilotAccount),
+        // so a token for the wrong account is never saved.
+        var copilotPin = string.IsNullOrWhiteSpace(expectedLogin) ? Text(ConfigCommands.Object(ConfigCommands.Read(path), "launch"), "copilotAccount") : null;
+        var checkedAccount = await check(name, value, string.IsNullOrWhiteSpace(expectedLogin) ? copilotPin : expectedLogin);
         if (checkedAccount.Refusal is { } why) { error.WriteLine($"Not saved: {why}."); return 1; }
 
+        using (TargetLock(name))
         using (HostConfigFile.Lock(Path.GetDirectoryName(path)!))
         {
             var root = ConfigCommands.Read(path);
@@ -166,12 +169,15 @@ public static class AccountsCommands
                 return 1;
             }
             var launch = ConfigCommands.Object(root, "launch");
+            if (string.IsNullOrWhiteSpace(expectedLogin) && Text(launch, "copilotAccount") != copilotPin)
+            { error.WriteLine($"Not saved: launch.copilotAccount changed in {path} while the token was checked; nothing changed. Run accounts set again."); return 1; }
             if (launch["tokens"] is not (null or JsonArray)) { error.WriteLine($"Not written: launch.tokens in {path} is not a list; nothing changed."); return 1; }
             var tokens = launch["tokens"] as JsonArray ?? new JsonArray();
             launch["tokens"] = tokens;
             for (var i = tokens.Count - 1; i >= 0; i--)
             {
-                var existing = Text(tokens[i], "name");
+                // As written, untrimmed: a padded name is invalid config for the whole-config check to refuse, not this token.
+                var existing = tokens[i] is JsonObject o && o["name"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
                 if (string.Equals(existing, name, StringComparison.Ordinal)) { tokens.RemoveAt(i); }
                 else if (string.Equals(existing, name, StringComparison.OrdinalIgnoreCase))
                 { error.WriteLine($"'{existing}' is already a token, and Credential Manager does not tell names apart by case; choose another name. Nothing changed."); return 1; }
@@ -189,10 +195,11 @@ public static class AccountsCommands
             try
             {
                 previous = vault.Read(target);
-                // A saved value that does not read as a token could not be put back if config.json then fails, so it is never replaced.
+                // Read is null for a saved value it cannot decode or that does not read as a token, which a putback could not restore
+                // if config.json then fails: left as it is.
                 if (previous is null && vault.Exists(target))
                 {
-                    error.WriteLine($"{target} already holds a value that is not a token; remove it first (cmdkey /delete:{target}). Nothing changed.");
+                    error.WriteLine($"Token '{name}' is saved in Credential Manager but cannot be read as a token, so it is not replaced; remove it first (cmdkey /delete:{target}). Nothing changed.");
                     return 1;
                 }
                 vault.Write(target, value);
@@ -330,6 +337,35 @@ public static class AccountsCommands
                 (previous is null ? "which config.json does not list; remove it there." : "not the earlier one; run accounts set again."));
             return false;
         }
+    }
+
+    // The arguments without --profile and its name, which Program reads itself; null for a --profile with no name after it.
+    internal static List<string>? WithoutProfile(IReadOnlyList<string> args)
+    {
+        var rest = new List<string>(args);
+        var p = rest.IndexOf("--profile");
+        if (p >= 0 && p + 1 >= rest.Count) { return null; }
+        if (p >= 0) { rest.RemoveRange(p, 2); }
+        return rest;
+    }
+
+    // A token's credential is this user's, the same for every profile, so its whole change (read, write, config.json, putback) is
+    // serialized across profiles and processes, not only under the profile's config lock. Names are case-blind, as Credential Manager's.
+    internal static IDisposable TargetLock(string name)
+    {
+        var mutex = new Mutex(false, @"Local\AgentBridge.agent-token." + name.ToUpperInvariant());
+        try
+        {
+            if (!mutex.WaitOne(TimeSpan.FromSeconds(30))) { throw new IOException($"token '{name}' is being changed by another accounts command; try again"); }
+        }
+        catch (AbandonedMutexException) { }
+        catch { mutex.Dispose(); throw; }
+        return new Held(mutex);
+    }
+
+    sealed class Held(Mutex mutex) : IDisposable
+    {
+        public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
     }
 
     static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);

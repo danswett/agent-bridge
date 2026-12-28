@@ -5,6 +5,8 @@ public enum BridgeCommandAction: String, Sendable {
     case transfer = "session.transfer"
     case trust = "launch.trust:trust"
     case quit = "launch.trust:quit"
+    case approveEscaped = "session.approve:escaped"
+    case replyClear = "session.reply:clear"
 }
 
 /// The body is sent as exact bytes, so another machine carrying a command cannot
@@ -20,8 +22,22 @@ public struct BridgeSignedCommand: Sendable, Equatable {
     }
 
     public static func sign(action: BridgeCommandAction, targetMachinePublicKey: Data, targetSession: String,
-                            to: String, signerPrivateKey: Data, requestID: UUID = UUID(), now: Date = Date()) throws -> Self
+                            to: String, signerPrivateKey: Data, requestID: UUID = UUID(), now: Date = Date(),
+                            question: String? = nil, shown: String? = nil) throws -> Self
     {
+        // An escaped approval's confirmation names its question and the digest of what was read; a clear names only
+        // the digest of the box it deletes. Each always does, and nothing else carries either.
+        let digest = shown.map { $0.utf8.count == 64 && $0.utf8.allSatisfy { (48 ... 57).contains($0) || (97 ... 102).contains($0) } } ?? false
+        switch action {
+        case .approveEscaped:
+            guard let question, !question.isEmpty, question.utf8.count <= 256,
+                  !question.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }), digest
+            else { throw BridgeOperationError("The confirmation's question or shown text is invalid.") }
+        case .replyClear:
+            guard question == nil, digest else { throw BridgeOperationError("The clear's shown text is invalid.") }
+        default:
+            guard question == nil, shown == nil else { throw BridgeOperationError("Only an escaped approval's confirmation names a question.") }
+        }
         let signer = try P256.KeyAgreement.PrivateKey(rawRepresentation: signerPrivateKey)
         let machine = try publicKey(targetMachinePublicKey)
         let signerID = deviceID(signer.publicKey.x963Representation)
@@ -30,15 +46,16 @@ public struct BridgeSignedCommand: Sendable, Equatable {
         guard !targetSession.isEmpty, targetSession.utf8.count <= 256,
               !targetSession.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw BridgeOperationError("The command's session or question is invalid.") }
         if action != .transfer, to != machineID {
-            throw BridgeOperationError("A folder-trust answer must return to the machine asking it.")
+            throw BridgeOperationError("A folder-trust answer or approval must return to the machine asking it.")
         }
+        let confirmed = try (question.map { try ",\"question\":\(quote($0))" } ?? "") + (shown.map { try ",\"shown\":\(quote($0))" } ?? "")
         let timestamp = now.timeIntervalSince1970.rounded(.down)
         guard timestamp.isFinite, timestamp >= 0, timestamp <= 253_402_300_499 else { throw BridgeOperationError("The command's time is invalid.") }
         let issued = Int64(timestamp)
         let expires = issued + 300
         // Field order matches the published C#/PWA vectors; the MAC always uses these
         // bytes directly, without a JSON decode/re-encode step on the receiving side.
-        let json = try "{\"v\":1,\"action\":\(quote(action.rawValue)),\"request\":\(quote(requestID.uuidString.lowercased())),\"principal\":{\"kind\":\"user\",\"device\":\(quote(signerID))},\"target\":{\"machine\":\(quote(machineID)),\"session\":\(quote(targetSession))},\"to\":\(quote(to)),\"issuedAt\":\(issued),\"expiresAt\":\(expires)}"
+        let json = try "{\"v\":1,\"action\":\(quote(action.rawValue)),\"request\":\(quote(requestID.uuidString.lowercased())),\"principal\":{\"kind\":\"user\",\"device\":\(quote(signerID))},\"target\":{\"machine\":\(quote(machineID)),\"session\":\(quote(targetSession))\(confirmed)},\"to\":\(quote(to)),\"issuedAt\":\(issued),\"expiresAt\":\(expires)}"
         let bytes = Data(json.utf8)
         let body = BridgeBase64URL.encode(bytes)
         guard body.utf8.count <= 2048 else { throw BridgeOperationError("The signed command is too large.") }

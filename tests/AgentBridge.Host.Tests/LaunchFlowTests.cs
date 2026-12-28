@@ -118,7 +118,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null, string? configFolder = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null, string? configFolder = null,
+        Func<string?>? gitStamp = null, Action<string?>? folderCheck = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -159,6 +160,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             AgentWorktreeCheck = agentWorktreeCheck,
             AgentWorktreeRefusalAudit = agentWorktreeRefusalAudit,
             FleetAdmission = () => new AgentBridge.Host.Delivery.Launch.FleetLimits(8, 6), // the host's defaults (#2770)
+            GitStamp = gitStamp,
+            BeforeFolderCheck = folderCheck is null ? null : (folder, _) => folderCheck(folder),
             InboxReadAtLaunch = inboxRead,
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
@@ -412,6 +415,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
+    public async Task A_token_shaped_token_name_is_withheld_from_the_refusal_and_host_log()
+    {
+        var pasted = "ghp_" + new string('a', 18) + new string('1', 18);
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/" + pasted] = "fake-pat" });
+
+        var unknown = await Launcher(WithAccount("copilot", new(false, pasted)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+        var unsaved = await Launcher(WithAccount("copilot", new(false, pasted), new AgentToken(pasted, "copilot", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new FakeTokenStore([])).LaunchAsync(LaunchOf(), "phone");
+        var broken = await Launcher(WithAccount("copilot", new(false, pasted), new AgentToken(pasted, "copilot", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new ThrowingTokenStore()).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.All(new[] { unknown, unsaved, broken }, r => Assert.Equal(LaunchOutcome.Refused, r.Outcome));
+        Assert.All(new[] { unknown, unsaved, broken }, r => Assert.DoesNotContain(pasted, r.Reason));
+        Assert.DoesNotContain(logged, l => l.Contains(pasted));
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
     public async Task A_Copilot_token_that_is_listed_but_not_saved_or_a_host_with_no_credential_store_refuses_and_starts_nothing()
     {
         var config = WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null));
@@ -419,11 +438,34 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var unsaved = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new FakeTokenStore([])).LaunchAsync(LaunchOf(), "phone");
         var noStore = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
 
-        Assert.Contains("not saved", unsaved.Reason);
+        Assert.Contains("missing or not a valid token", unsaved.Reason);
         Assert.Contains("credential store", noStore.Reason);
         Assert.Equal(LaunchOutcome.Refused, unsaved.Outcome);
         Assert.Equal(LaunchOutcome.Refused, noStore.Outcome);
         Assert.Empty(starter.Specs);
+    }
+
+    sealed class ThrowingTokenStore : AgentBridge.Host.Core.Usage.ICredentialStore
+    {
+        public string? Read(string target) => throw new InvalidOperationException("store broke near fake-leaked-pat");
+    }
+
+    [Fact]
+    public async Task A_token_store_that_throws_names_the_token_logs_no_value_and_starts_nothing()
+    {
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var worktrees = Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0;
+
+        var result = await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null)), account: account, tokenStore: new ThrowingTokenStore()).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.StartsWith("could not read token 'work'", result.Reason);
+        Assert.DoesNotContain("fake-leaked-pat", result.Reason);
+        Assert.DoesNotContain(logged, l => l.Contains("fake-leaked-pat"));
+        Assert.Contains(logged, l => l.Contains("reading token 'work' failed: InvalidOperationException"));
+        Assert.Empty(account.Named);
+        Assert.Empty(starter.Specs);
+        Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
     }
 
     [Fact]
@@ -531,6 +573,21 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig>(c.Agents) { ["codex"] = c.Agent("codex") with { Account = AgentAccount.StoredLogin, ExtraArgs = extras.Split('|') } } });
         var result = await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("codex") with { Prompt = "go" }, "phone");
         Assert.Equal((LaunchOutcome.Refused, true), (result.Outcome, result.Reason?.Contains("provider") == true));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Q23 on #10114: Claude reads settings.json env and apiKeyHelper ahead of its stored login, so a login launch refuses them.
+    [Theory]
+    [InlineData("""{"env":{"ANTHROPIC_API_KEY":"x"}}""")]
+    [InlineData("""{"apiKeyHelper":"x"}""")]
+    [InlineData("{not json")]
+    public async Task A_Claude_login_source_refuses_settings_that_bill_ahead_of_it(string settings)
+    {
+        Directory.CreateDirectory(f.ClaudeHome);
+        File.WriteAllText(Path.Combine(f.ClaudeHome, "settings.json"), settings);
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var result = await Launcher(WithAccount("claude", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("claude") with { Prompt = "go" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Empty(starter.Specs);
     }
 

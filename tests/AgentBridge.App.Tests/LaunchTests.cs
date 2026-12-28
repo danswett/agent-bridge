@@ -267,7 +267,7 @@ public sealed class LaunchTests : IAsyncLifetime
             {
                 ui.Post(() => { launch.Prompt = prompt; launch.Launch(); });
                 // Receiving the request is not its outcome or the reload it starts. Opened skips a reload while one is still running.
-                await refreshed.Task.WaitAsync(FakeHost.Patience);
+                await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(10));
             }
             finally { launch.PropertyChanged -= Changed; }
         }
@@ -401,6 +401,25 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("Copilot bridge 2", Assert.Single(Sent()).GetProperty("fleetName").GetString());
         // The name sent is that session's before the roster lists it: the next suggestion goes past it.
         await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 3", "a fresh suggestion past the name just taken");
+    }
+
+    // #9752: a machine whose fleet names are off shows no box and says why; nothing is suggested or sent. Older hosts say nothing: on.
+    [Fact]
+    public async Task A_machine_with_fleet_names_off_hides_the_box_says_so_and_sends_none()
+    {
+        Assert.True(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("", TestUi.Read(() => launch.FleetNamesOffText));
+        options = options with { FleetNames = false };
+        await launch.RefreshAsync();
+        Assert.False(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("Fleet names are off on Test PC.", TestUi.Read(() => launch.FleetNamesOffText));
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(Assert.Single(Sent()).TryGetProperty("fleetName", out _));
+        options = options with { FleetNames = true };
+        await launch.RefreshAsync();
+        Assert.True(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("", TestUi.Read(() => launch.FleetNamesOffText));
     }
 
     // A name this page sent is taken until the roster lists it; from then the roster alone says, so once that session ends the name is free.
@@ -942,7 +961,7 @@ public sealed class LaunchTests : IAsyncLifetime
             return new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
         };
         ui.Post(launch.Launch);
-        await gate.Task.WaitAsync(FakeHost.Patience);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await host.StopAsync();
         host.Start();
 
@@ -963,7 +982,7 @@ public sealed class LaunchTests : IAsyncLifetime
             return new LaunchResult(LaunchOutcome.Busy, "Busy: Copilot in bridge is waiting for a person to answer whether to trust that folder");
         };
         ui.Post(launch.Launch);
-        await gate.Task.WaitAsync(FakeHost.Patience);
+        await gate.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await host.StopAsync();
         host.Start();
 
@@ -1588,16 +1607,20 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         foreach (var (h, label) in new[] { (localHost, "here"), (remoteHost, "there") })
         {
             h.Capabilities.Add(LaunchProtocol.Capability);
+            // Both announce their changes (B2), so a held answer stays fresh across a switch.
+            h.Capabilities.Add(LaunchProtocol.Notice);
             h.On(LaunchProtocol.Options, _ => new LaunchOptions
             {
                 Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
                 Workspaces = [new LaunchWorkspace { Label = label, Path = $"/{label}" }, new LaunchWorkspace { Label = $"{label}-2", Path = $"/{label}-2" }],
                 Defaults = new LaunchDefaults { Agent = "claude", Workspace = label, Permissions = LaunchProtocol.Ask },
+                // launch.options.notice requires a versioned answer (v1-launch.md); these hosts never change, so 1.
+                Version = 1,
             });
             h.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Started) { Session = $"{label}-new" });
         }
         remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("remote-id", "Build server", "linux", "0.1.0"),
-            [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, TransferProtocol.Capability]));
+            [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.Notice, TransferProtocol.Capability]));
         localHost.Start();
         remoteHost.Start();
         link.Endpoints["remote-id"] = remoteHost.Endpoint;
@@ -1637,6 +1660,56 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
     }
 
+    // #7710 (L6) done-when 4: switching back to a machine draws its held choices at once and, while they are fresh, does not ask it again.
+    [Fact]
+    public async Task Switching_back_to_a_machine_draws_its_held_choices_without_asking_it_again()
+    {
+        // The page's own posts, held during the switch so its refresh cannot draw the held choice for it.
+        var pageUi = new HoldingDispatcher();
+        var launch = LaunchPage.Open(main, pageUi);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm && launch.Workspace?.Value == "here" && launch.CanReload, "both machines");
+        // Counted before the first switch away, so the first switch back cannot hide an extra request.
+        var asked = localHost.Sent(LaunchProtocol.Options).Count;
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && launch.CanReload, "the other machine's choices");
+        Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
+        await SwitchHeldAsync(0, "here", "here,here-2", "this machine's choices");
+        Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
+        await SwitchHeldAsync(1, "there", "there,there-2", "back on the other machine");
+        Assert.Single(remoteHost.Sent(LaunchProtocol.Options));
+        ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "here" && launch.CanReload, "back on this machine");
+        Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
+
+        // Every draw during a switch back shows the held choice: no empty or stale frame. The UI draws only
+        // once the setter returns, so the frame after it and every change after that are the draws.
+        async Task SwitchHeldAsync(int to, string workspace, string workspaces, string what)
+        {
+            var draws = new List<(bool Form, bool Picker, string? Workspace, string Workspaces)>();
+            var drawing = false;
+            void Draw(object? s, System.ComponentModel.PropertyChangedEventArgs e)
+            {
+                if (drawing) draws.Add((launch.ShowForm, launch.ShowWorkspace, launch.Workspace?.Value, string.Join(",", launch.Workspaces.Select(w => w.Value))));
+            }
+            var switched = new TaskCompletionSource();
+            pageUi.Hold();
+            ui.Post(() =>
+            {
+                launch.PropertyChanged += Draw;
+                launch.SelectedMachine = launch.Machines[to];
+                drawing = true;
+                Draw(null, new(null));
+                switched.SetResult();
+            });
+            await switched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // The refresh is held, so this frame is the switch's own draw.
+            Assert.Equal((true, true, workspace, workspaces), Assert.Single(draws));
+            pageUi.Release();
+            await Wait.UntilAsync(() => launch.CanReload, what);
+            ui.Post(() => launch.PropertyChanged -= Draw);
+            Assert.All(draws, d => Assert.Equal((true, true, workspace, workspaces), d));
+        }
+    }
     [Fact]
     public async Task The_machines_are_this_one_first_then_those_that_can_launch_then_the_rest_by_name_each_saying_why()
     {
@@ -1653,7 +1726,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         // Listed is not choosable: picking one that cannot launch changes nothing.
         var picked = new TaskCompletionSource();
         ui.Post(() => { launch.SelectedMachine = launch.Machines[2]; launch.SelectedMachine = launch.Machines[4]; picked.SetResult(); });
-        await picked.Task.WaitAsync(FakeHost.Patience);
+        await picked.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(Machine.LocalKey, launch.SelectedMachine?.Value);
         Assert.True(launch.ShowForm);
     }
@@ -1675,7 +1748,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.True(launch.ShowResumeIncomplete);
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
-        await waiting.Task.WaitAsync(FakeHost.Patience);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.False(launch.ShowResumeIncomplete);
         Assert.False(launch.ShowForm);
         release.SetResult();
@@ -2151,12 +2224,14 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         await Task.Delay(300);
-        var asked = link.Asked;
+        var (asked, fresh) = (link.Asked, link.AskedFresh);
 
         // This machine's own host appears on the relay: no machine is added, but it can be asked now.
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
 
         await Wait.UntilAsync(() => link.Asked > asked, "discovery to ask again");
+        // Only the machines not answered yet: a machine coming online asks no other again (#7697).
+        Assert.Equal(fresh, link.AskedFresh);
     }
 
     [Fact]

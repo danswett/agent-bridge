@@ -25,10 +25,21 @@ public sealed class HeadlessLaunchRequestTests
         Headless() with { Workspace = null, Resume = "11111111-1111-4111-8111-111111111111" },
         Headless() with { Transfer = new LaunchTransfer { From = "host", Session = "s" } },
         Headless() with { OneShot = true },
-        Headless() with { Attachments = [new AttachmentRef { Id = Guid.NewGuid().ToString() }] },
     };
 
     [Theory, MemberData(nameof(NotHeadlessable))]
-    public void Only_an_explicit_new_copilot_session_without_attachments_or_one_shot_is_headless(LaunchRequest request) =>
+    public void Only_an_explicit_new_copilot_session_without_one_shot_is_headless(LaunchRequest request) =>
         Assert.Contains("headless", LaunchProtocol.Check(request));
+
+    // #8288 row 11: a headless launch takes attachments only for a kind whose keeper sends them with its first prompt (Copilot's); any other
+    // kind is refused by name, never has them dropped.
+    [Fact]
+    public void A_headless_launch_takes_attachments_only_for_a_kind_whose_keeper_sends_them()
+    {
+        AttachmentRef[] files = [new() { Id = Guid.NewGuid().ToString() }];
+        Assert.Null(LaunchProtocol.Check(Headless() with { Attachments = files }));
+        Assert.Null(LaunchProtocol.Check(Headless() with { Prompt = null, Attachments = files }));
+        Assert.Equal("headless claude can't take attachments yet", LaunchProtocol.Check(Headless() with { Agent = "claude", Attachments = files }));
+        Assert.Equal("headless codex can't take attachments yet", LaunchProtocol.Check(Headless() with { Agent = "codex", Attachments = files }));
+    }
 }
