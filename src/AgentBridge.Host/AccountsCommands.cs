@@ -141,6 +141,17 @@ public static class AccountsCommands
         }
     }
 
+    // The arguments without --profile and its name, which Program reads itself.
+    internal static List<string>? WithoutProfile(IReadOnlyList<string> args)
+    {
+        var rest = new List<string>(args);
+        var p = rest.IndexOf("--profile");
+        if (p >= 0) { rest.RemoveRange(p, Math.Min(2, rest.Count - p)); }
+        return rest;
+    }
+
+    internal static IDisposable TargetLock(string name) => new MemoryStream();
+
     static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);
 
     // A string member as LaunchConfig reads it (trimmed), or null for anything else (a hand-edited config may hold a number).
