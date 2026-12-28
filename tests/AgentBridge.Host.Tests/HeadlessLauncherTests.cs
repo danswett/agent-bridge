@@ -692,6 +692,15 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(retried)!.Suspended);
         Assert.True(Store()!.Launch(reopened)!.GivenUp);
         Assert.Equal(kept with { Key = retried }, Assert.Single(later.Suspended()));
+        // #10372 review (PRRT_kwDOVZt1Uc7Jxzv5): a spawn file that cannot be read at the spawn is not marked, so no keeper is started
+        // (one started unmarked would read after a restart as none, and be taken over while it may run).
+        var count = spawned.Count;
+        using (new FileStream(Path.Combine(root, "launches", retried.ToString("N") + ".json"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal((null, "keeper-unknown"), Open(gone: _ => true).Reopenable(session));
+            Assert.NotNull(await later.ResumeAsync(Start(retried), session, CancellationToken.None));
+        }
+        Assert.Equal(count, spawned.Count);
     }
 
     // #10078 review (P1): a holder that appeared after the caller's check is read again in the adoption, last before it commits; it refuses
