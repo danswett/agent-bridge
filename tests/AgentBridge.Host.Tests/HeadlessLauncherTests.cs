@@ -2002,6 +2002,32 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(kept, File.ReadAllText(file));
     }
 
+    // #9860 review: LaunchService checks a retry's own permissions, so an allowAll replay of a resume adopted to ask is refused while the host
+    // cannot answer permission prompts (never a keeper in Ask mode no one answers), and resumes in Ask once it can.
+    [Fact]
+    public async Task A_replay_of_a_resume_kept_to_ask_is_refused_while_the_host_cannot_answer_permissions()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session) with { AllowAll = false }, CancellationToken.None)).Outcome);
+        store!.Dispose();
+        store = null; // the host stops before the resumed keeper registered
+
+        var before = spawned.Count;
+        var refused = await Open(exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Contains("permission", refused.Reason);
+        Assert.Equal(before, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+
+        var answering = Open(TimeSpan.FromMilliseconds(50), exited: _ => true);
+        answering.ApprovesPermissions = () => true;
+        _ = answering.LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Assert.Equal(before + 1, spawned.Count);
+        Assert.False(spawned[^1].Start.AllowAll);
+    }
+
     // #8257 review: a suspended replay's slot proof is read before its nonce turns over: a stale one refuses it with no keeper, and the row
     // keeps its nonce, so the earlier attempt is left as it was.
     [Fact]
