@@ -353,6 +353,20 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
         Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
     }
+
+    // Q35 P1 on #9624: a token-shaped account name is never repeated in the refusal or written to host.log, only withheld.
+    [Theory]
+    [InlineData("ghp_0123456789abcdefghijklmnopqrstuvwxyzAB")]
+    [InlineData("sk-short1")]
+    public async Task A_token_shaped_account_name_is_withheld_from_the_refusal_and_the_host_log(string name)
+    {
+        var result = await Launcher(WithAccount("copilot", new(false, name)), account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
+        Assert.Equal((LaunchOutcome.Refused, "copilot-account"), (result.Outcome, result.Code));
+        Assert.Contains("(withheld: not a token name)", result.Reason);
+        Assert.DoesNotContain(name, result.Reason);
+        Assert.Contains(logged, l => l.Contains("reason=copilot-account cause=", StringComparison.Ordinal));
+        Assert.DoesNotContain(logged, l => l.Contains(name, StringComparison.Ordinal));
+    }
     [Fact]
     public async Task A_Copilot_login_source_skips_the_check_and_clears_every_token_override_in_the_child()
     {

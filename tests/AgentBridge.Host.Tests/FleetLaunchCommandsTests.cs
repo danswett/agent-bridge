@@ -1398,6 +1398,7 @@ public sealed class FleetLaunchCommandsTests
     [InlineData("policy", "the Copilot CLI's sign-in on box-a was rejected by GitHub (403)", false)]
     [InlineData("copilot-account", "token ghp_0123456789abcdefghijklmnopqrstuvwxyzAB was rejected", false)]
     [InlineData("copilot-account", "token github_pat_11AAAAAAA was rejected", false)]
+    [InlineData("copilot-account", "launch.agents.copilot.account names token 'sk-short1', which is not listed", false)]
     [InlineData("copilot-account", "line one\nline two", false)]
     public void A_receipt_detail_is_kept_only_when_bounded_and_token_free(string code, string text, bool kept)
     {
