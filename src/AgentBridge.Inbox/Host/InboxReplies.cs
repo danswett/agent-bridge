@@ -193,6 +193,9 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     static ReplyResult Map(Receipt receipt) => receipt switch
     {
         { Reconciling: true } r => new(AnswerOutcome.Unconfirmed, r.Reason),
+        // #10374: its turn or runtime ended without proof it was processed, and its body is gone: never queued (the sender would wait for
+        // good) nor delivered; stale, with the reason, so the sender sends it again.
+        { State: ProviderAdmitted or RuntimeIngested, Reason: Receipt.TurnSettled or Receipt.RuntimeGone } r => new(AnswerOutcome.Stale, r.Reason),
         { State: RuntimeIngested or Applied or Processed or AnswerResolved } => new(AnswerOutcome.Delivered),
         { State: ProviderAdmitted } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "provider-admitted"),
         { State: Queued } r => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + (r.Reason ?? "queued")),
