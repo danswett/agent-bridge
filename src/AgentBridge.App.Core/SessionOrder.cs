@@ -76,6 +76,17 @@ public sealed class SessionOrder
         public List<string> CollapsedGroups { get; set; } = [];  // this device's, never roamed
         public string? GroupDeviceTag { get; set; }
         public JsonObject? Staged { get; set; }  // a synced record written but not yet drawn (OrderSync Write, before ReleaseBatch)
+        public string? Account { get; set; }  // whose Pinned, Order, GroupRecords, GroupListed and Staged these are; null is this device's own
+        public Dictionary<string, Scoped> Accounts { get; set; } = [];  // the others, set aside by UseAccount; "" is this device's own
+    }
+
+    sealed class Scoped
+    {
+        public List<string> Pinned { get; set; } = [];
+        public List<string> Order { get; set; } = [];
+        public GroupRecordSet GroupRecords { get; set; } = new();
+        public Dictionary<string, DateTimeOffset> GroupListed { get; set; } = [];
+        public JsonObject? Staged { get; set; }
     }
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -128,6 +139,8 @@ public sealed class SessionOrder
     public event Action? OwnEdited;
     // Raised after ApplyBatch draws a synced record: redraw the list.
     public event Action? BatchApplied;
+    // Raised after UseAccount draws another account's order, its role holders dropped: read the seats again.
+    public event Action? AccountUsed;
 
     JsonObject Drawn() => new()
     {
@@ -191,10 +204,16 @@ public sealed class SessionOrder
 
     sealed class Store(SessionOrder o, Func<int> nowDay) : IOrderStore
     {
-        public bool Staged => o.state.Staged is not null;
+        // Bound to the account drawn when made (#759 W7): a cycle still in flight after a switch fails rather than reading or
+        // staging another account's registers.
+        readonly string? account = o.Account;
+        void Mine() { if (o.Account != account) { throw new OrderRecordException("account"); } }
+
+        public bool Staged => o.Account == account && o.state.Staged is not null;
 
         public string Read()
         {
+            Mine();
             var today = nowDay();
             DateLegacyTombstones(today);
             var all = o.All();
@@ -231,6 +250,7 @@ public sealed class SessionOrder
 
         public void Write(string text)
         {
+            Mine();
             o.Kept();
             o.state.Staged = OrderMerge.MergeOrder(o.state.Staged, OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
             o.Save();
@@ -239,6 +259,7 @@ public sealed class SessionOrder
 
         public void ApplyBatch(string text)
         {
+            Mine();
             o.Kept();
             var s = o.state;
             var merged = OrderMerge.MergeOrder(OrderMerge.MergeOrder(o.Drawn(), s.Staged), OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
@@ -264,6 +285,42 @@ public sealed class SessionOrder
     }
 
     public SessionGroups Groups { get; }
+
+    // The order that roams is one account's (#759 W7): that account's order is drawn, and the one drawn before is set aside until its
+    // account comes back. Null is this device's own order, as kept before roaming knew accounts: it never roams. Sort, unread and
+    // collapse stay the device's. True when the drawn order changed.
+    public string? Account => state.Account;
+
+    public bool UseAccount(string? account)
+    {
+        if (state.Account == account) { return false; }
+        var g = state.GroupRecords;
+        state.Accounts ??= [];
+        state.Accounts[state.Account ?? ""] = new()
+        {
+            Pinned = state.Pinned, Order = state.Order, Staged = state.Staged, GroupListed = new(state.GroupListed),
+            GroupRecords = new() { Rows = g.Rows, Groups = new(g.Groups), Membership = new(g.Membership) },
+        };
+        var next = state.Accounts.Remove(account ?? "", out var s) ? s : new Scoped();
+        state.Account = account;
+        state.Pinned = (next.Pinned ?? []).Where(k => k is not null).Distinct(StringComparer.Ordinal).ToList();
+        state.Order = (next.Order ?? []).Where(k => k is not null && !state.Pinned.Contains(k)).Distinct(StringComparer.Ordinal).ToList();
+        state.Staged = next.Staged is null ? null : OrderMerge.MergeOrder(next.Staged, null);
+        g.Rows = OrderMerge.MergeOrder(new JsonObject { ["rows"] = next.GroupRecords?.Rows?.DeepClone() }, null)["rows"]!.AsObject();
+        foreach (var (to, from) in new[] { (g.Groups, next.GroupRecords?.Groups), (g.Membership, next.GroupRecords?.Membership) })
+        {
+            to.Clear();
+            foreach (var (k, v) in from ?? []) { if (v is not null) { to[k] = v; } }
+        }
+        state.GroupListed.Clear();
+        foreach (var (k, v) in next.GroupListed ?? []) { state.GroupListed[k] = v; }
+        // The role seats read were the account before's; the next account's are read anew.
+        holders = new Dictionary<string, string>(StringComparer.Ordinal);
+        (shownPinned, shownSessions, pending) = ([], [], new(StringComparer.Ordinal));
+        Save();
+        AccountUsed?.Invoke();
+        return true;
+    }
 
     // Collapse is this device's (session-order-roaming.md §3): kept in the local file beside the order, never in the group registers.
     public bool IsGroupCollapsed(string id) => state.CollapsedGroups.Contains(id) && Groups.Items.Any(g => g.Id == id);
@@ -569,7 +626,9 @@ public sealed class SessionOrder
     {
         seenDirty = false;
         Groups.Saved();
-        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id));  // a deleted group takes its collapse with it
+        // A deleted group takes its collapse with it; one set aside with its account (UseAccount) keeps it.
+        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id)
+            && !(state.Accounts ?? []).Values.Any(s => s.GroupRecords?.Groups is { } gs && gs.TryGetValue(id, out var r) && r is { Tombstone: false }));
         if (ownEdit) { ownEdit = false; OwnEdited?.Invoke(); }
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         if (Failure == SessionOrderFailure.LoadFailed || path is null) { return; }
