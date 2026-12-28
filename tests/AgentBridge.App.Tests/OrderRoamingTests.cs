@@ -27,8 +27,8 @@ public sealed class OrderRoamingTests
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
         public int Calls, OrderPuts, FailOrderPuts, GetsStarted, GetsDone, OrderGets;
         public Func<RecordResult>? Answer;
-        public TaskCompletionSource? Hold, PutHold;
-        public int ManifestPutsStarted;
+        public TaskCompletionSource? Hold, PutHold, WrapGetHold;
+        public int ManifestPutsStarted, WrapGetsStarted, FailWrapPuts;
         public async Task<RecordResult> GetAsync(string kind, string id)
         {
             Interlocked.Increment(ref GetsStarted);
@@ -37,6 +37,11 @@ public sealed class OrderRoamingTests
             {
                 Calls++;
                 if (Hold is { } hold) { pulse.Fire(); await hold.Task; }
+                if (kind == AccountKeyring.KeywrapKind)
+                {
+                    Interlocked.Increment(ref WrapGetsStarted);
+                    if (WrapGetHold is { } wrapHold) { pulse.Fire(); await wrapHold.Task; }
+                }
                 return Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null));
             }
             finally { Interlocked.Increment(ref GetsDone); pulse.Fire(); }
@@ -57,6 +62,7 @@ public sealed class OrderRoamingTests
             Calls++;
             if (Answer is not null) { return Task.FromResult(Answer()); }
             if (kind == "order" && FailOrderPuts > 0) { FailOrderPuts--; return Task.FromResult(new RecordResult("transport", 0, null)); }
+            if (kind == AccountKeyring.KeywrapKind && FailWrapPuts > 0) { FailWrapPuts--; return Task.FromResult(new RecordResult("transport", 0, null)); }
             if (kind == "order") { OrderPuts++; }
             var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
             if (version != expected) { return Task.FromResult(new RecordResult("conflict", version, null)); }
@@ -211,6 +217,53 @@ public sealed class OrderRoamingTests
         var (calls, puts) = (records.Calls, records.OrderPuts);
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
+    }
+
+    // The creator is the only holder until its own wrap is in place; forgetting the key before then would leave
+    // the account with a manifest no device can ever open.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Off_or_sign_out_while_the_creators_own_wrap_is_pending_keeps_the_key(bool signOut)
+    {
+        var a = new Device(time, pulse);
+        var h = records.WrapGetHold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => records.WrapGetsStarted > 0);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
+        records.WrapGetHold = null;
+        h.SetResult();
+        await Until(() => records.GetsStarted == records.GetsDone);
+        Assert.True(a.HoldsKey);
+        Assert.False(records.Rows.ContainsKey($"{AccountKeyring.KeywrapKind}/{a.Identity.DeviceId}"));
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.True(records.Rows.ContainsKey($"{AccountKeyring.KeywrapKind}/{a.Identity.DeviceId}"));
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
+        Assert.False(a.HoldsKey);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Off_or_sign_out_after_the_creators_own_wrap_failed_keeps_the_key(bool signOut)
+    {
+        var a = new Device(time, pulse);
+        records.FailWrapPuts = 1;
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.False(records.Rows.ContainsKey($"{AccountKeyring.KeywrapKind}/{a.Identity.DeviceId}"));
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
+        Assert.True(a.HoldsKey);
+        var b = new Device(time, pulse);
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Keyring(records)).State);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.True(records.Rows.ContainsKey($"{AccountKeyring.KeywrapKind}/{a.Identity.DeviceId}"));
     }
 
     [Theory]

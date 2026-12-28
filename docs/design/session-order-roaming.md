@@ -180,7 +180,9 @@ order across my devices" switch, which is off by default. While the switch is on
 connected, it pulls the keyring and shows Waiting until a holder wraps the key to this device. It
 then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after the last own edit.
 Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
-or signing out forgets the epoch key and the floors. Known gaps:
+or signing out forgets the epoch key and the floors, but only once this device's own wrap of that
+key is confirmed on the relay: until then the kept key may be the account's only copy, so it stays
+until a later start confirms the wrap. Known gaps:
 - The app does not start it yet. Activation lands with account scoping (W7), so one account's order is never resealed under another's key.
 - The relay has no record-change push yet, so `OnChanged` is not wired.
 - The key and floors are kept in memory only.

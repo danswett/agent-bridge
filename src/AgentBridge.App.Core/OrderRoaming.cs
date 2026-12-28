@@ -125,9 +125,9 @@ public enum OrderRoamState { Off, Waiting, Synced, NotFullySynced, Unavailable }
 
 // Your order roams on Windows (#759 W4), rule for rule pwa/js/order-roam-wire.js: on and connected, the
 // keyring, then a pull now and every PullEvery, an own edit pushed PushDelay after the last, and what
-// arrives drawn only while the list is quiet. Off or signed out forgets the key and the floors. Timers
-// fire off the UI thread, so their work goes through post. The relay sends no record-change push yet,
-// so OnChanged is not wired: the periodic pull stands in for it.
+// arrives drawn only while the list is quiet. Off or signed out forgets the floors, and the key once its
+// own wrap is confirmed. Timers fire off the UI thread, so their work goes through post. The relay sends
+// no record-change push yet, so OnChanged is not wired: the periodic pull stands in for it.
 public sealed class OrderRoaming
 {
     public static readonly TimeSpan PushDelay = TimeSpan.FromSeconds(1), PullEvery = TimeSpan.FromSeconds(30);
@@ -141,6 +141,7 @@ public sealed class OrderRoaming
     (IAccountRecords Records, AccountKeyringIdentity? Identity, string? Account)? where;
     string? last;
     OrderFloors? floors;
+    (string Account, string Epoch)? wrapped;
     OrderSync? sync;
     int run;
     bool starting, serving;
@@ -261,9 +262,11 @@ public sealed class OrderRoaming
         var mine = ++run;
         starting = true;
         var guarded = new Guarded(this, mine, records);
+        var keyring = new AccountKeyring(guarded, identity, account, guarded);
         AccountKeyringPull got;
-        try { got = await new AccountKeyring(guarded, identity, account, guarded).PullAsync(); }
+        try { got = await keyring.PullAsync(); }
         catch (Exception e) when (e is not OutOfMemoryException) { got = new(AccountKeyringState.Unavailable, null, "keyring"); }
+        Wrapped(account, keyring);
         if (mine != run) { return; }
         starting = false;
         if (got is not { State: AccountKeyringState.Ready, Key: { } epochKey })
@@ -282,13 +285,20 @@ public sealed class OrderRoaming
     {
         if (serving || where is not { Account: { } account, Identity: { } identity, Records: var records }) { return; }
         serving = true;
+        AccountKeyring? keyring = null;
         try
         {
             var guarded = new Guarded(this, mine, records);
-            await new AccountKeyring(guarded, identity, account, guarded).PullAsync();
+            keyring = new AccountKeyring(guarded, identity, account, guarded);
+            await keyring.PullAsync();
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
-        finally { serving = false; }
+        finally { serving = false; if (keyring is not null) { Wrapped(account, keyring); } }
+    }
+
+    void Wrapped(string account, AccountKeyring keyring)
+    {
+        if (keyring.SelfWrapped is { } epoch) { wrapped = (account, epoch); }
     }
 
     sealed class CommitTransport(IOrderTransport inner, OrderSealer sealer) : IOrderTransport
@@ -380,7 +390,8 @@ public sealed class OrderRoaming
         {
             var key = AccountKeyring.StoreKey(account);
             // A staged candidate's create may still land on the relay; the next start keeps or retries it.
-            if (await kept.GetAsync(key) is { Length: 49 } v && v[48] == 1) { return; }
+            // A key with no confirmed wrap of this device's own may be the account's only copy: kept until one is.
+            if (await kept.GetAsync(key) is not { Length: 48 } v || wrapped != (account, Codec.Hex(v.AsSpan(0, 16)))) { return; }
             await kept.DeleteAsync(key);
         }
     }
