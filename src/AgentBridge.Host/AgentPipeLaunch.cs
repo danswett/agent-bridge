@@ -262,7 +262,7 @@ public sealed class AgentPipeLaunch
             try { fleetGrants!.Admit(fleet); }
             catch (FleetLaunchDenied) { gate.LaunchFinished(principal, request.Request); Save(() => store.Refuse(key, "refused")); throw; }
         }
-        sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, new(LaunchOutcome.Unconfirmed));
+        sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, new(LaunchOutcome.Unconfirmed), fleet?.Subject.Account);
         Pending(id, principal, request.Request, key, fleet);
         // Launching on the record first: a restart from here reads it as unconfirmed, never as one to start.
         try { store.Begin(key); }
@@ -278,7 +278,7 @@ public sealed class AgentPipeLaunch
                 : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet), fleet?.Input.Grant.ToString(),
             confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true),
             slotProof: fleet is not null && caller.Credential is null && RemoteSlotProof is { } prove ? (final, ct) => prove(fleet, final, ct) : null);
-        sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result);
+        sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result, fleet?.Subject.Account);
         if (result is { Outcome: LaunchOutcome.Started, Session: { } session })
         {
             // A registration is told before its outcome, so one still pending here is the audit's replay of

@@ -287,6 +287,20 @@ public sealed class LaunchStatusTests : IDisposable
         ledger.Publish(new(Request, "unconfirmed", null, null, false, At.AddMinutes(16)) { Principal = "first" });
         Assert.Null(Assert.Single(ledger.Read()).Session);
     }
+    // #9570: each fact keeps the account it was first recorded under across a restart, so its launch index row returns with it.
+    [Fact]
+    public void A_fact_keeps_the_account_it_was_first_recorded_under_across_a_restart()
+    {
+        var account = "account-a";
+        var ledger = new LaunchStatusLedger(root, _ => { }) { Account = () => account };
+        ledger.Publish(new(Request, "starting", null, "allowAll", false, At) { Principal = "agent:x/one" });
+        account = "account-b";
+        ledger.Publish(new(Request, "started", Guid.NewGuid().ToString("D"), null, false, At.AddSeconds(1)) { Principal = "agent:x/one" });
+        ledger.Publish(new(Guid.NewGuid().ToString("D"), "starting", null, null, false, At.AddSeconds(2)) { Principal = "agent:x/two" });
+        var read = new LaunchStatusLedger(root, _ => { }).Read();
+        Assert.Equal(("started", "account-a"), (read.Single(r => r.Principal == "agent:x/one").Outcome, read.Single(r => r.Principal == "agent:x/one").Account));
+        Assert.Equal("account-b", read.Single(r => r.Principal == "agent:x/two").Account);
+    }
     [Fact]
     public void Non_GUID_session_status_is_logged_without_interrupting_launch_completion()
     {

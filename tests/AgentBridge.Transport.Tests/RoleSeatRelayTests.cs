@@ -15,13 +15,13 @@ public sealed class RoleSeatRelayTests
 
     static readonly MethodInfo Send = typeof(RelayClient).GetMethod("SendTextAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-    static async Task<JsonElement> SeatAsync(RelayClient client, object message)
+    static async Task<JsonElement> SeatAsync(RelayClient client, object message, string type = "seat-result")
     {
         var id = JsonSerializer.SerializeToElement(message).GetProperty("id").GetInt64();
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         void On(JsonElement f)
         {
-            if (f.TryGetProperty("t", out var t) && t.GetString() == "seat-result" && f.GetProperty("id").GetInt64() == id) { reply.TrySetResult(f); }
+            if (f.TryGetProperty("t", out var t) && t.GetString() == type && f.GetProperty("id").GetInt64() == id) { reply.TrySetResult(f); }
         }
         client.Unhandled += On;
         try
@@ -164,6 +164,53 @@ public sealed class RoleSeatRelayTests
         var seat = read.GetProperty("seat");
         Assert.Equal(("active", 1), (seat.GetProperty("binding").GetProperty("state").GetString(), seat.GetProperty("holderEpoch").GetInt32()));
         Assert.DoesNotContain(host.Id, read.GetRawText());
+    }
+
+    // #9925: the launch index has its own per-socket cap. With two index reads held in flight a third is refused at once,
+    // while a seat renewal on the same socket still commits.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Launch_index_requests_have_their_own_cap_and_never_crowd_out_a_seat_renewal()
+    {
+        var table = new RoleSeatTestTable();
+        await using var relay = await TestRelay.StartAsync(o =>
+        {
+            o.TokenKey = Convert.ToBase64String(new byte[32]);
+            o.RoleSeats.Enabled = true; o.RoleSeats.Table = table; o.RoleSeats.LaunchIndex = true;
+        });
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "desk", "host");
+        await using var phone = await relay.ConnectAsync(token, "phone", "pwa");
+        Assert.Contains(LaunchIndexIngress.RelayCapability, host.Relay.Capabilities);
+        Assert.Null(Error(await SeatAsync(phone.Relay, new { t = "seat-open", id = 1, roleId = Seat, roleClass = "builder" })));
+        var now = DateTimeOffset.UtcNow;
+        await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(new
+        {
+            v = 1, machine = host.Id, epoch = "0123456789abcdef", seq = 1, at = now, truncated = false,
+            sessions = new[] { new { id = "aaaaaaaaaaaaaaaa", node = "agent_bridge_aaaaaaaaaaaaaaaa", sessionId = Hosted, name = "lane", state = "idle", since = now } },
+        }));
+        const string Activation = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        Assert.Null(Error(await SeatAsync(host.Relay, new { t = "seat-claim", id = 2, roleId = Seat, epoch = 0, holderSessionId = Hosted, activationId = Activation })));
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = 0;
+        table.BeforePrefixQuery = async prefix =>
+        {
+            if (prefix != "L~") { return; }
+            Interlocked.Increment(ref held);
+            await gate.Task;
+        };
+        Task<JsonElement> Index(int id) => SeatAsync(host.Relay, new { t = "launch-index-get", id, machine = "0123456789abcdef0123456789abcdef",
+            requestId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", principal = "agent:builder-1" }, "launch-index-result");
+        var first = Index(10);
+        var second = Index(11);
+        await Wait.UntilAsync(() => Volatile.Read(ref held) == 2, "two launch-index reads held in flight");
+
+        Assert.Equal("unavailable", Error(await Index(12)));
+        Assert.Null(Error(await SeatAsync(host.Relay, new { t = "seat-renew", id = 13, roleId = Seat, epoch = 1, holderSessionId = Hosted, activationId = Activation })));
+
+        gate.SetResult();
+        Assert.Equal((null, null), (Error(await first), Error(await second)));
     }
 
     // A connecting device whose key is the roster fixture's own (as RosterEnforceTests).

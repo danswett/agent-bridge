@@ -107,4 +107,20 @@ public sealed class LaunchIndexIngressTests
         var expired = await Get();
         Assert.Equal(("expired", false), (expired.GetProperty("answer").GetString(), expired.GetProperty("view").GetProperty("complete").GetBoolean()));
     }
+
+    // #9925: a put delayed past its journal's outcome time carries that changedAt through ingress, and expiry follows it, not receipt.
+    [Fact]
+    public async Task A_delayed_put_keeps_its_journal_changedAt_and_expires_from_it()
+    {
+        Assert.Null(Error(await Open()));
+        var outcome = table.Now + TimeSpan.FromMinutes(1);
+        table.Now += TimeSpan.FromMinutes(10);
+        var put = await Send(Target, "launch-index-put", new { machine = Target, callerDevice = Caller, principal = Agent, requestId = Request, revision = 1,
+            outcome = "unconfirmed", changedAt = outcome });
+        Assert.Null(Error(put));
+        var row = (await Get()).GetProperty("request");
+        Assert.Equal((outcome, outcome + TableRoleSeatStore.LaunchHorizon), (row.GetProperty("changedAt").GetDateTimeOffset(), row.GetProperty("expiresAt").GetDateTimeOffset()));
+        table.Now = outcome + TableRoleSeatStore.LaunchHorizon;
+        Assert.Equal("expired", (await Get()).GetProperty("answer").GetString());
+    }
 }
