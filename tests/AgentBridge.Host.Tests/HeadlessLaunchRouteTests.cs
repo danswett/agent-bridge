@@ -630,6 +630,29 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.True(records.BoundTo(reopening.Reopened[1].Key, Session));
     }
 
+    // #10372 review (Jvzvx, N5): a retry for a reopen its live caller still owns is refused, never adopted again under it.
+    [Fact]
+    public async Task A_reopen_in_progress_is_not_taken_over_by_a_retry()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f);
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var retrying = false; LaunchResult? retry = null;
+        reopening.AtResume = () =>
+        {
+            if (retrying) { return; }
+            retrying = true;
+            reopening.Source = kept with { Key = reopening.Reopened[0].Key };
+            var task = Task.Run(() => launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone"));
+            if (task.Wait(TimeSpan.FromSeconds(20))) { retry = task.Result; }
+        };
+        var first = await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.Equal(LaunchOutcome.Started, first.Outcome);
+        Assert.NotNull(retry);
+        Assert.NotEqual(LaunchOutcome.Started, retry.Outcome);
+        Assert.Single(reopening.Reopened);
+    }
+
     // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes
     [Fact]
     public async Task A_suspended_launch_is_not_resumed_while_launch_provenance_is_unreadable()

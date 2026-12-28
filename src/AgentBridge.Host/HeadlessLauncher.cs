@@ -464,7 +464,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         else
         {
             try { MarkKeeper(start.Key, keeper.Identity); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { log($"launch {request.ToString("D")[..8]}: its keeper could not be recorded, so it is not taken over: {e.GetType().Name}"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { log($"launch {request.ToString("D")[..8]}: its keeper could not be recorded, so it is not taken over: {e.GetType().Name}"); }
         }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
@@ -555,8 +555,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         KeeperProcess? keeper;
         if (row.Registered) { keeper = Stored(request); }
         // #10372 review (Jvzvx): a reopen's adoption left suspended (refused, or cut off by a restart) is taken over by a live retry, but only
-        // with no keeper started for it, or the one started proven gone; one marked but not recorded is unknown and refused.
-        else if (!row.Suspended || SpawnedKeeper(request) is not (true, var started)) { return ("resuming", default); }
+        // with no keeper started for it, or the one started proven gone; one marked but not recorded, or a spawn file not read, is unknown.
+        else if (!row.Suspended) { return ("resuming", default); }
+        else if (Spawned(request) is not { } spawned) { return ("keeper-unknown", default); }
+        else if (spawned is not (true, var started)) { return ("resuming", default); }
         else if (started is null) { return (null, new(request, $"{column} {named}")); }
         else { keeper = Process(started); }
         if (keeper is null || gone is null) { return ("keeper-unknown", default); }
@@ -564,14 +566,25 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return (null, new(request, $"{column} {named}"));
     }
 
-    // A reopen's spawn file (adopted) and the keeper a resume of it started: none, "" before its start, then its identity.
+    // A reopen's spawn file (adopted) and the keeper a resume of it started: none, "" before its start, then its identity. Only a missing file
+    // reads as not adopted; one that cannot be read throws (#10372 review Jxzv5), so it is never taken for a file with no keeper started.
     (bool Adopted, string? Keeper) SpawnedKeeper(Guid key)
     {
-        try { var json = JsonNode.Parse(File.ReadAllText(SpawnFile(key))); return (json?["adopted"]?.GetValue<bool>() == true, json?["keeper"]?.GetValue<string>()); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return (false, null); }
+        string text;
+        try { text = File.ReadAllText(SpawnFile(key)); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (false, null); }
+        var json = JsonNode.Parse(text);
+        return (json?["adopted"]?.GetValue<bool>() == true, json?["keeper"]?.GetValue<string>());
     }
 
-    // A spawn file that cannot be read is never taken over (SpawnedKeeper), so only a write that fails is thrown.
+    // SpawnedKeeper, or null when its spawn file cannot be read.
+    (bool Adopted, string? Keeper)? Spawned(Guid key)
+    {
+        try { return SpawnedKeeper(key); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
+    }
+
+    // A spawn file that cannot be read throws (SpawnedKeeper): before the start the keeper is then not started, after it it stays unknown.
     void MarkKeeper(Guid key, string keeper)
     {
         if (SpawnedKeeper(key) is not (true, _) || JsonNode.Parse(File.ReadAllText(SpawnFile(key))) is not JsonObject json) { return; }
