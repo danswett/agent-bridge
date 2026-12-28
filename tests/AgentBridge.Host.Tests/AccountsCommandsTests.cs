@@ -164,6 +164,24 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
     }
 
+    // The same for every other place a pasted token could land: remove's and use's name, import-env's name, and the agent.
+    [Theory]
+    [InlineData("ghp_SYNTHETIC_REVIEW_INPUT_NOT_A_REAL_CREDENTIAL")]
+    [InlineData("a123456789012345678901234567890123")]
+    public async Task A_token_pasted_into_any_accounts_argument_is_refused_without_being_repeated(string pasted)
+    {
+        Assert.Equal(2, await Run("remove", pasted));
+        Assert.Equal(2, await Run("use", "copilot", pasted));
+        Assert.Equal(2, await Run("import-env", pasted));
+        Assert.Equal(2, await Run("use", pasted, "login"));
+        Assert.Equal(2, await Run("set", "work", "--agent", pasted));
+
+        Assert.DoesNotContain(pasted, output.ToString() + error.ToString());
+        Assert.Empty(checks);
+        Assert.Empty(vault.Saved);
+        Assert.False(File.Exists(Path.Combine(folder, HostSettings.FileName)));
+    }
+
     [Theory]
     [InlineData("""{"launch":{"resumeCount":-1}}""")]
     [InlineData("""{"launch":{"tokens":[{"name":42,"agent":"copilot"}]}}""")]
