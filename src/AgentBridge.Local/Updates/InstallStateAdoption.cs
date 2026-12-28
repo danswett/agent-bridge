@@ -63,7 +63,7 @@ public static partial class InstallStateFile
 
     // Oldest first. A folder counts when SlotPointer.Remember left its verification beside it: that is written only
     // after every file was checked against the package. Whether it still verifies is for whoever starts it.
-    static List<VersionRef> VerifiedFolders(string root)
+    internal static List<VersionRef> VerifiedFolders(string root)
     {
         var slots = Path.Combine(root, "slots");
         if (Linked(slots) || !Directory.Exists(slots)) { return []; }

@@ -1,0 +1,74 @@
+using AgentBridge.Local.Updates;
+using Xunit;
+
+namespace AgentBridge.Local.Tests;
+
+public sealed class UpdateSupervisorTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("update-supervisor-").FullName;
+    static readonly VersionRef Works = ReconcileTests.N, Broken = ReconcileTests.X;
+
+    public void Dispose() => Directory.Delete(root, recursive: true);
+
+    void Verified(VersionRef version)
+    {
+        Directory.CreateDirectory(Path.Combine(root, version.Folder));
+        File.WriteAllText(Path.Combine(root, version.Folder) + ".verified.json", "{\"Target\":{}}");
+    }
+
+    // #6527 (VM7, Dec 8: "the host failed to start 3 times after the update", and the machine stayed on that release).
+    // Each look is a new supervisor, as after a restart: the count lives only in the record on disk.
+    [Fact]
+    public void A_release_whose_host_fails_to_start_three_times_is_returned_from_each_time_then_held_until_its_hold_ends()
+    {
+        Verified(Works);
+        Verified(Broken);
+        var first = InstallStateFile.Write(root, null, new(Works, null, null, 0, [])).Written!;
+        var machine = new FakeHostProcesses(first);
+        machine.Run("default", Works);
+        machine.CannotStart.Add(Broken.Version);
+        var log = new List<string>();
+        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], Broken)),
+            machine.Time, log.Add) { Poll = TimeSpan.FromMilliseconds(10) }.LookAsync());
+
+        for (var failed = 1; failed <= InstallState.FailedProofLimit; failed++)
+        {
+            Assert.Equal(new Step.Switch("default", Broken, machine.AliveNow.Single().Seen), Look());
+            var record = InstallStateFile.Read(root).State!;
+            Assert.Equal(Works, record.Current);
+            Assert.Equal(failed, record.FailedProofsOf(Broken.Version, machine.Time.GetUtcNow()));
+            Assert.Equal(Works, machine.AliveNow.Single().Version);
+        }
+
+        var held = Assert.IsType<Step.Nothing>(Look());
+        Assert.NotNull(held.LookAgainAt);
+        Assert.Equal(InstallState.FailedProofLimit, machine.Journal.Count(line => line.EndsWith($"start refused {Broken.Version}")));
+        Assert.Equal(Works, machine.AliveNow.Single().Version);
+
+        machine.Time.Advance(held.LookAgainAt!.Value - machine.Time.GetUtcNow() + TimeSpan.FromMinutes(1));
+        Assert.IsType<Step.Switch>(Look());
+        Assert.Equal(InstallState.FailedProofLimit + 1, machine.Journal.Count(line => line.EndsWith($"start refused {Broken.Version}")));
+        Assert.Equal(Works, InstallStateFile.Read(root).State!.Current);
+    }
+
+    // The record lost after an update (damaged, or never written by an older launcher): the look rebuilds it from the
+    // verified folders and the host's own folder, and touches no host.
+    [Fact]
+    public void A_look_with_no_record_rebuilds_it_from_the_folder_its_host_runs_from_and_starts_nothing()
+    {
+        Verified(Works);
+        Verified(Broken);
+        var machine = new FakeHostProcesses(new(Works, null, null, 0, []));
+        machine.Run("default", Works);
+
+        var step = machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+            machine.Time, _ => { }).LookAsync());
+
+        Assert.IsType<Step.RebuildState>(step);
+        var record = InstallStateFile.Read(root).State!;
+        Assert.Equal((Works, Broken), (record.Current, record.Pending));
+        Assert.DoesNotContain(machine.Effects, e => e.StartsWith("start") || e.StartsWith("end"));
+    }
+}
