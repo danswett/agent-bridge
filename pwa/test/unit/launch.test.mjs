@@ -388,7 +388,7 @@ function timerPanel(t, hidden = false) {
     return id;
   };
   const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
-    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, sayAlert: () => {}, h, document: doc, AbortController, TextEncoder,
     Date: class extends Date { static now() { return now; } },
     setInterval: (fn, ms) => schedule(fn, ms, true),
     setTimeout: (fn, ms) => schedule(fn, ms, false),
@@ -581,7 +581,7 @@ test("a refused value's picker waits for a newer refresh and is not focused once
   };
   const doc = { hidden: false, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
   const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
-    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder, Date, setInterval, setTimeout, clearInterval, clearTimeout,
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, sayAlert: () => {}, h, document: doc, AbortController, TextEncoder, Date, setInterval, setTimeout, clearInterval, clearTimeout,
   });
   let entry = null;
   let settled = null;
@@ -631,6 +631,37 @@ test("a refused value's picker waits for a newer refresh and is not focused once
   loads[old].resolve(options);
   await flush(); await flush();
   assert.equal(focused.length, 1, 'the superseded refresh focuses nothing more');
+});
+
+// #10340 review: every refusal is said assertively (ui.md 6.15 rule 9), the console-retired one drawn as a warning too.
+test('a refusal drawn as a warning is said assertively once, and the status line does not say it again', () => {
+  const said = [];
+  const h = (tag, props, ...children) => {
+    const el = {
+      ...props, children, dataset: {}, value: props?.value ?? '', textContent: '', attrs: {},
+      classList: { add() {}, toggle() {} },
+      setAttribute(k, v) { el.attrs[k] = v; }, removeAttribute(k) { delete el.attrs[k]; }, replaceChildren() {},
+      addEventListener() {}, querySelectorAll() { return []; }, contains() { return false; }, focus() {}, scrollIntoView() {},
+    };
+    return el;
+  };
+  const doc = { hidden: false, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, sayAlert: (text) => said.push(text), h, document: doc, AbortController, TextEncoder, Date, setInterval, setTimeout, clearInterval, clearTimeout,
+  });
+  let entry = null;
+  let settled = null;
+  const view = new Panel({ ...h('section'), querySelector: () => h('div') }, {
+    service: { get: () => entry, watch: (_, fn) => { settled = fn; return () => {}; } },
+  });
+  view.setTarget({ hostId: 'h1', load: () => new Promise(() => {}) });
+  view.setOpen(true);
+  entry = { hostId: 'h1', request: 'r1', attempts: 1, state: 'done', outcome: 'refused', reason: 'unsupported:console-retired' };
+  settled(entry);
+  settled(entry);
+  assert.deepEqual(said, ["Couldn't resume this session. If it's still in the session list, open it from there."]);
+  assert.equal(view.els.status.attrs['aria-live'], 'off');
+  view.clear();
 });
 
 // ---- A launch on its way across a reload (#7843 G20b) ----

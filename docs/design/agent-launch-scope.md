@@ -123,7 +123,8 @@ This grants no lane isolation: `agents.resume.roles` stays unset/empty until tru
   or, by the person's choice, `read+reply+launch` (#10155, so an adopted Chief can launch and end
   sessions; depth stays 0, and resume and `CaptureLocal` still refuse an adopted caller). Ending
   another session needs `read+reply+launch` whether `agents.restrictions` is on or off, on the local
-  and the remote path alike (#10240).
+  and the remote path alike (#10240). A batch end by record refuses such a caller with `policy` before it
+  reserves any Standing entry, so a refused caller leaves nothing behind (#10262).
 
 **Turning it off.** With the switch off, new scoped credential issuance and the next agent grant launch this machine receives are refused: the gate reads the
 file on every check. An agent's pipe launch with no grant is refused whatever the switch says. Script fleet launches and

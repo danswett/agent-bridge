@@ -245,6 +245,9 @@ public sealed class LaunchServiceOptions
     public Func<bool, bool>? InboxReadAtLaunch { get; init; }
     // The profile this host serves; FleetInboxPrompt names it, since inbox read otherwise reaches the "default" profile's host (#5942).
     public string HostProfile { get; init; } = "default";
+    // Where named tokens' values are read at launch (launch.tokens; Windows' Credential Manager in the product, a fake in tests).
+    // Null: no store, so a token source refuses with a plain reason (off Windows, Eng ruling Q4).
+    public AgentBridge.Host.Core.Usage.ICredentialStore? TokenStore { get; init; }
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
     public Func<Guid, string, string, bool>? AgentWorktreeRefusalAudit { get; init; }
     // The most launches left waiting at a question that are listed at once (#4742); a test lowers it.
@@ -1530,6 +1533,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
     public string? ReplacesOf(string session, SessionProcess? process) => provenance.ReplacesOf(session, process);
+    public LaunchOrigin? LaunchOf(string session, SessionProcess? process) => provenance.LaunchOf(session, process);
     public LaunchConfig FleetConfig => Config;
 
     public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
@@ -1863,7 +1867,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var (account, login) = await CheckAgentAccount(key, plan.Launcher.Id, ct);
-        if (account.Refusal is { } why) { return Refused(why); }
+        if (account.Refusal is { } why) { return AccountRefused(key, why); }
         // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
         // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
         // spawn (HeadlessStart.StillFresh). This path takes no queue turn, so the proof is bounded only by the caller's cancellation.
@@ -2189,7 +2193,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (Unsettled() is { } unsettled) { return Refused(unsettled); }
         if (!kept.AllowAll && !headless.AnswersPermissions) { return Refused(AskCannotAnswer); }
         var account = await CheckAgentAccount(key, "copilot", ct);
-        if (account.Account.Refusal is { } noAccount) { return Refused(noAccount); }
+        if (account.Account.Refusal is { } noAccount) { return AccountRefused(key, noAccount); }
         Func<string?>? proofFresh = null;
         if (proof is not null)
         {
@@ -2543,13 +2547,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // #9088: a Copilot account refusal carries its own code and is logged with its cause, never "policy" with none.
+    // The cause never echoes the token: it names a login or host only when the value has that shape.
+    LaunchResult AccountRefused(Guid key, string why)
+    {
+        log($"launch {Short(key)}: refused reason={CopilotAccountCode} cause={why}");
+        return Refused(why, CopilotAccountCode);
+    }
+
     // The account every Copilot-family path starts under: launch.agents.<agent>.account, else COPILOT_GITHUB_TOKEN checked against
     // launch.copilotAccount (P1 on #7183). An unread launch section refuses rather than fall back to the user-level token (Q16 on #10114).
     async Task<(LaunchAccount Account, bool Login)> CheckAgentAccount(Guid key, string agent, CancellationToken ct) => Config.Unread
         ? (LaunchAccount.Refuse("this host's launch settings could not be read, so the account they choose is unknown; no Copilot session was started"), false)
         : Config.Agent(agent).Account switch
     {
-        { Token: { } name } => (await CheckNamedToken(agent, name), false),
+        { Token: { } name } => (await CheckNamedToken(key, agent, name, Config.CopilotAccount, ct), false),
         { Login: true } => (new LaunchAccount(null, null), true),
         _ => (await CheckAccount(key, ct), false),
     };
@@ -2582,11 +2594,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return null;
     }
 
-    // A named token must be listed for copilot or agency; reading it from the credential store lands next (#7720), so it refuses until then.
-    Task<LaunchAccount> CheckNamedToken(string agent, string name) =>
-        Task.FromResult(Config.Tokens.FirstOrDefault(t => t.Name == name) is not { Agent: "copilot" or "agency" }
-            ? LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{name}', which is not a token listed for copilot or agency in launch.tokens; no Copilot session was started")
-            : LaunchAccount.Refuse($"token '{name}' cannot be read by this host yet; no Copilot session was started"));
+    // launch.agents.<agent>.account names a token (docs/design/agent-accounts.md): it must be listed in launch.tokens for copilot
+    // or agency (both run the Copilot CLI), saved in this user's credential store, and pass the identity check against its
+    // expectedLogin, else fallbackLogin (launch.copilotAccount, for copilot and Agency alike: a profile is not an account). The
+    // value is read here, only into the child's environment, and never logged or kept.
+    async Task<LaunchAccount> CheckNamedToken(Guid key, string agent, string name, string? fallbackLogin, CancellationToken ct)
+    {
+        if (Config.Tokens.FirstOrDefault(t => t.Name == name) is not { } listed || listed.Agent is not ("copilot" or "agency"))
+        { return LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{AgentToken.LogName(name)}', which is not a token listed for copilot or agency in launch.tokens; no Copilot session was started"); }
+        if (options.TokenStore is not { } store) { return LaunchAccount.Refuse($"token '{AgentToken.LogName(name)}' needs Windows' credential store, which this host does not have; no Copilot session was started"); }
+        if (launchAccount is null) { return LaunchAccount.Refuse("this host has no way to check the Copilot account, so no Copilot session was started"); }
+        string? value;
+        try { value = store.Read(listed.Target); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log($"launch {Short(key)}: reading token '{AgentToken.LogName(name)}' failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse($"could not read token '{AgentToken.LogName(name)}' from this user's credential store; no Copilot session was started");
+        }
+        if (string.IsNullOrWhiteSpace(value)) { return LaunchAccount.Refuse($"token '{AgentToken.LogName(name)}' is listed but missing or not a valid token in this user's credential store; no Copilot session was started"); }
+        try { return await launchAccount.CheckTokenAsync(name, value, listed.ExpectedLogin ?? fallbackLogin, ct); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log($"launch {Short(key)}: the account check for token '{AgentToken.LogName(name)}' failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse($"could not check the account for token '{AgentToken.LogName(name)}'; no Copilot session was started");
+        }
+    }
 
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {
@@ -2814,7 +2846,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (copilotFamily)
             {
                 (copilotAccount, copilotLogin) = await CheckAgentAccount(key, plan.Launcher.Id, ct);
-                if (copilotAccount.Refusal is { } why) { return Refused(why); }
+                if (copilotAccount.Refusal is { } why) { return AccountRefused(key, why); }
             }
 
             // A worker launched for a role keeps only the MCP servers launch.workerMcp lists for it
@@ -3038,7 +3070,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             else
             {
                 provenance.Preparing(key, sessionId, fleet || worker ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin, replaces: replaces);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin, replaces: replaces, agentCaller: agentPrincipal is not null);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
@@ -4231,6 +4263,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // An ungranted launch naming a workspace that is neither a listed label nor an existing folder by full path (#9067).
     public const string WorkspaceUnknownCode = "workspace-unknown";
     public const string BadArgumentCode = "bad-argument";
+    // The Copilot account check refused the launch (#9088): the token was rejected, the account is unsigned or unreachable.
+    public const string CopilotAccountCode = "copilot-account";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
     // the host cannot read, so that is only a hint here and never a refusal.

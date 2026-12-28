@@ -514,6 +514,8 @@ public sealed record Session
     public QueueDeferral? QueueDeferral { get; init; }
     // The host's mailbox has held this session's agent and system mail, untyped, past its stuck time (owner HOLD). Absent otherwise.
     public MailboxStuck? MailboxStuck { get; init; }
+    // The session reached the host's compaction cap (#10391): what the host did about it. Absent otherwise.
+    public CompactionCap? CompactionCap { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
@@ -521,6 +523,13 @@ public sealed record Session
 
 // session.mailboxStuck (v1-sessions.md): why the hold stands (reader-unproven, probe-unfit, mailbox-unfiled), the mail held now and since when.
 public sealed record MailboxStuck(string Reason, int Held, DateTimeOffset Since);
+
+// session.compactionCap (v1-sessions.md): the compactions counted, the cap, the host's action ("reached" so far) and when it first saw the cap.
+public sealed record CompactionCap(int Count, int Cap, string Action, DateTimeOffset At)
+{
+    // For an agent-driven session: false while the host's tell to hand over has not been taken (the lead is alerted anyway), true once it is.
+    public bool? Told { get; init; }
+}
 
 public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
     long OldestAgeSeconds, bool DraftBlocked)

@@ -6,7 +6,8 @@ namespace AgentBridge.Host;
 
 // Files with a session.answer (#695 S1): claimed and staged exactly as a reply's, then named once,
 // one "Attached: <path>" line each, after the person's words in the question's one free-text place.
-// A resend under the same request types the same words again and claims nothing.
+// A resend under the same request types the same words again and claims nothing; other words, fields or files
+// under the same request are refused.
 sealed class AnswerFiles(AttachmentStore store)
 {
     public const string Line = "Attached: ";
@@ -14,8 +15,8 @@ sealed class AnswerFiles(AttachmentStore store)
     const int Remembered = 256;
 
     readonly object gate = new();
-    // Each request's peer, session, question and files, and the words it typed once they were typed. One sent again
-    // while the first is still going waits for it, then types its words; one under the same request for anything else is refused.
+    // Each request's peer, session, question, words, fields and files, and the words it typed once they were typed. One sent
+    // again while the first is still going waits for it, then types its words; one under the same request for anything else is refused.
     readonly Dictionary<string, (string Key, TaskCompletionSource<AnswerRequest?> Named)> sent = new(StringComparer.OrdinalIgnoreCase);
     readonly Queue<string> order = new();
 
@@ -23,13 +24,14 @@ sealed class AnswerFiles(AttachmentStore store)
     {
         if (request.Attachments is not { Count: > 0 } refs) { return await answer(request with { Attachments = null }); }
         if (Attachments.RefsProblem(refs, "answer") is { } bad) { return Refused(bad); }
-        var key = string.Join('\n', peer, request.Id, request.Question, string.Join(',', refs.Select(r => r.Id.ToLowerInvariant())));
+        var fields = request.Fields is null ? "" : string.Join('\u001f', request.Fields.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => k.Key + "=" + k.Value.GetRawText()));
+        var key = string.Join('\n', peer, request.Id, request.Question, request.Text ?? "", fields, string.Join(',', refs.Select(r => r.Id.ToLowerInvariant())));
         var mine = new TaskCompletionSource<AnswerRequest?>(TaskCreationOptions.RunContinuationsAsynchronously);
         (string Key, TaskCompletionSource<AnswerRequest?> Named) earlier;
         lock (gate) { if (!sent.TryGetValue(request.Request, out earlier)) { sent[request.Request] = (key, mine); } }
         if (earlier.Named is { } first)
         {
-            if (earlier.Key != key) { return Refused("this request already went with other files; send a new request"); }
+            if (earlier.Key != key) { return Refused("this request already went with other files or words; send a new request"); }
             return await first.Task is { } again ? await answer(again) : await SendAsync(peer, request, asked, answer);
         }
         AnswerRequest? named = null;

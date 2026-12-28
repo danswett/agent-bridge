@@ -56,10 +56,19 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
     // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
     internal Func<string, TimeSpan?>? TurnAge { get; set; }
+    // #10374 (A): told of each person's message the store took, so a session an update holds is given back to read it; agent mail waits.
+    internal Action<string>? PersonWrote { get; set; }
 
     public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
     {
         var result = await AppendAsync(account(), request, peer, ct, first: false);
+        // Only a sender marked the owner's (Eng R8): agent mail can come without a Sender (LiteDeliver's typed path when the session turns
+        // inbox-owned under it, ReplyService routing it to the inbox), and must not wake. Unmarked person paths wait for MaxHeld.
+        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued)
+        {
+            try { PersonWrote?.Invoke(request.Id); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"inbox: a held session could not be woken for a person's message ({e.GetType().Name})"); }
+        }
         // Only mail still queued waits for the turn: an admitted one (an injected steer), one being cancelled, or one the dispatcher holds
         // for good (revision-limit, no-effect retries spent: it does not run when the turn ends) is not held behind it.
         return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
