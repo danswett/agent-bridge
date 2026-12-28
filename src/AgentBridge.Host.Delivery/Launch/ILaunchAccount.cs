@@ -20,7 +20,7 @@ public interface ILaunchAccount
     // A named token's value (launch.tokens), read from the credential store at launch: the same identity check, its reasons naming
     // the token, never the value. A checker that cannot check one refuses.
     Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken) =>
-        Task.FromResult(LaunchAccount.Refuse($"this host cannot check the named token '{name}', so no Copilot session was started"));
+        Task.FromResult(LaunchAccount.Refuse($"this host cannot check the named token '{Launch.AgentToken.LogName(name)}', so no Copilot session was started"));
 
     // auth is launch.copilotAuth (#6893): which credential the child spends.
     Task<LaunchAccount> CheckAsync(string? expectedLogin, CopilotAuth auth, CancellationToken cancellationToken) => CheckAsync(expectedLogin, cancellationToken);

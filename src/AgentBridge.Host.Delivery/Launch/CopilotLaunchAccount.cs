@@ -50,7 +50,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         var signed = cli();
         var login = signed?.Login.Trim();
-        var fix = expectedLogin is { Length: > 0 } ? $"run copilot and /login as {expectedLogin}" : "run copilot and /login";
+        var fix = expectedLogin is { Length: > 0 } ? $"run copilot and /login as {Launch.AgentToken.LogLogin(expectedLogin)}" : "run copilot and /login";
         if (string.IsNullOrEmpty(login))
         {
             return Task.FromResult(LaunchAccount.Refuse(auth == CopilotAuth.Cli
@@ -64,7 +64,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {
-            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started; {fix}"));
+            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {login}, not the account this host is set to launch with ({Launch.AgentToken.LogLogin(expectedLogin)}); no Copilot session was started; {fix}"));
         }
         if (storedToken(login!)?.Trim() is not { } signedInToken || !CopilotCredentials.LooksLikeToken(signedInToken))
         {
@@ -79,8 +79,8 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
     public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken)
     {
         token = token.Trim();
-        return CopilotCredentials.LooksLikeToken(token) ? Verify(token, $"token '{name}'", CopilotAuth.Pat, expectedLogin, cancellationToken)
-            : Task.FromResult(LaunchAccount.Refuse($"token '{name}' in the credential store is not a token ({token.Length} characters), so no Copilot session was started"));
+        return CopilotCredentials.LooksLikeToken(token) ? Verify(token, $"token '{Launch.AgentToken.LogName(name)}'", CopilotAuth.Pat, expectedLogin, cancellationToken)
+            : Task.FromResult(LaunchAccount.Refuse($"token '{Launch.AgentToken.LogName(name)}' in the credential store is not a token ({token.Length} characters), so no Copilot session was started"));
     }
 
     async Task<LaunchAccount> Verify(string token, string source, CopilotAuth auth, string? expectedLogin, CancellationToken cancellationToken)
@@ -98,7 +98,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse($"could not check {Subject(source)}: GitHub did not say whose token this is; no Copilot session was started"); }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {
-            return LaunchAccount.Refuse($"{source} belongs to {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started");
+            return LaunchAccount.Refuse($"{source} belongs to {login}, not the account this host is set to launch with ({Launch.AgentToken.LogLogin(expectedLogin)}); no Copilot session was started");
         }
 
         // A quota reading never refuses a launch (owner P0, Dec 13): none left, unreadable or not reported is logged and the
