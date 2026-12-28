@@ -363,10 +363,14 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     public bool IsHeld(Guid launch) => held.TryGetValue(launch, out var first) && (first.Committed is not null || clock() - first.At <= HeldFor);
 
     // #8257 review: a launch refused after its prompt was held lets the hold go now, rather than counting against the account's room for
-    // HeldFor. A hold its keeper already committed is kept: that prompt is still owed to the session.
+    // HeldFor, and gives its attachments' claim back (#10373 review). A hold its keeper already committed is kept: that prompt is still owed
+    // to the session.
     public void Release(Guid launch)
     {
-        if (held.TryGetValue(launch, out var first) && first.Committed is null) { held.TryRemove(new(launch, first)); }
+        if (held.TryGetValue(launch, out var first) && first.Committed is null && held.TryRemove(new(launch, first)))
+        {
+            first.Files?.Store.Release(first.Files.Claim);
+        }
     }
 
     // After keeper.session commits the session, on each ack (a retry's too). Null when nothing is held for the launch. Busy is retried a few
