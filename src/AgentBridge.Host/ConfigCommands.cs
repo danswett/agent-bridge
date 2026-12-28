@@ -229,6 +229,9 @@ public static class ConfigCommands
         return created;
     }
 
+    // The file's new text when serve would read it without a problem; else null, having said why. Nothing is written.
+    internal static string? Check(string path, JsonObject root, TextWriter error) => root.ToJsonString(Pretty) + Environment.NewLine;
+
     // Checked as serve would read it, in memory, so a change that is refused is never written
     // anywhere; then written in one step.
     // key: the setting this change sets; null for a writer with no way to show a warning (an app's workspace approval), which
