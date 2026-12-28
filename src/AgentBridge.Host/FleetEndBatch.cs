@@ -169,10 +169,12 @@ public sealed partial class FleetStopCommands
     (string?, long) Standing(AgentCredential caller, Guid grant)
     {
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller, grant == Guid.Empty && HostSettings.RestrictionsOff(folder)); }
+        // #10503: the Chief ends by record at any scope, in a batch as one by one; each item is still checked as a single end.
+        var chief = grant == Guid.Empty && Chief(caller);
+        try { subject = FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller, grant == Guid.Empty && (chief || HostSettings.RestrictionsOff(folder))); }
         catch (FleetLaunchDenied) { return ("caller", 0); }
-        // #10262 (after #10240): by record, only read+reply+launch may end; refuse before any reservation.
-        if (grant == Guid.Empty && caller.Scope != AgentProtocol.ScopeReadReplyLaunch) { return ("policy", 0); }
+        // #10262 (after #10240): by record, only read+reply+launch (or the Chief) may end; refuse before any reservation.
+        if (grant == Guid.Empty && caller.Scope != AgentProtocol.ScopeReadReplyLaunch && !chief) { return ("policy", 0); }
         var (denied, generation) = ((string?)null, 0L);
         var result = grant == Guid.Empty ? new GrantStoreResult(GrantStoreProblem.None) : store.Transaction(state =>
         {

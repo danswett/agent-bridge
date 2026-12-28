@@ -215,7 +215,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // Owner, Dec 13 (Phase 1 is grantless): `fleet end --target` by the target's own launch record (FleetStopCommands decides what is sent).
     // Sealed and sent once like a launch, with the subject stated beside the envelope; no warm-up retry, the end being repeatable by request id.
     // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
-    // `stillChief` re-reads this host's Chief role: an attestation (ChiefOverride) is sealed only if the caller is still the Chief after signing.
+    // `stillChief` re-reads this host's Chief role (#10503): the Chief may send an end at any scope, only while it is still the Chief
+    // before signing and after, and its role withdrawn while the answer is awaited cancels it.
     // `restrictionsOff` re-reads this host's agents.restrictions, as a local by-record end does (FleetStopCommands): with restrictions on
     // (or unread, null) only a depth-0 launch-scoped caller may send one, checked before signing and again before sending; with them off it
     // still needs read+reply+launch (adopted included), never read or read+reply (#10240).
@@ -236,18 +237,21 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             return Done("refused", reason);
         }
         if (!On()) { return Refuse("kill-switch"); }
+        // #10503: the Chief ends by record at whatever scope its launch gave it; stillChief re-reads the role before signing and after.
+        var chief = stillChief?.Invoke() == true;
         var account = link.Account;
         var device = Resolve(input.Target);
         if (string.IsNullOrEmpty(account) || device is null) { return Refuse("target-offline"); }
-        if (device == link.Self || input.Grant != Guid.Empty || caller.Scope != AgentProtocol.ScopeReadReplyLaunch) { return Refuse("policy"); }
+        if (device == link.Self || input.Grant != Guid.Empty || caller.Scope != AgentProtocol.ScopeReadReplyLaunch && !chief) { return Refuse("policy"); }
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
+        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted() || chief); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var signed = signer();
         // Making the key can wait on its file lock: a kill, a caller that lapsed or a Chief role withdrawn meanwhile signs and sends nothing.
         if (!On()) { return Refuse("kill-switch"); }
         if (signed is not { } sign || !credentials.IsLive(caller) || link.Account != account) { return Refuse("policy"); }
-        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
+        if (chief && stillChief?.Invoke() != true) { return Refuse("policy"); }
+        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted() || chief); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         if (input.ChiefOverride == true && stillChief?.Invoke() != true) { return Refuse("person-required"); }
         // The receiver ends only on its own device id, so the payload it verifies names that, never a node id.
@@ -265,7 +269,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         catch (ArgumentException) { return Refuse("policy"); }
         // From here the end may have reached the peer: a kill, or a sealed Chief attestation whose role is withdrawn, while the relay opens or the answer
         // is awaited cancels it, reported unconfirmed.
-        Func<bool>? hold = input.ChiefOverride == true ? () => stillChief?.Invoke() == true : null;
+        Func<bool>? hold = chief || input.ChiefOverride == true ? () => stillChief?.Invoke() == true : null;
         try
         {
             var (reply, cancelled) = await RequestWatchedAsync(device, account, FleetRemoteEnd.Op, request, ct, hold);

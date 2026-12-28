@@ -170,9 +170,10 @@ public static class McpTools
         {
             answer["reason"] = reason;
             if (FleetEndCommands.Hint(reason) is { } next) { answer["next"] = next; }
-            // end is listed for any session.launch scope (#10155), but the host only accepts it at read+reply+launch (#10240).
+            // end is listed for any session.launch scope (#10155), but the host only accepts it at read+reply+launch (#10240) or from the Chief
+            // (#10503). A session the host launched cannot be adopted, so adoption is never the advice.
             else if (reason == "policy" && host is IMcpConnection c && !c.Has("sessions.launch"))
-            { answer["next"] = "ending sessions needs read+reply+launch: adopt this session with 'agents adopt <session> --scope read+reply+launch'"; }
+            { answer["next"] = "ending another session needs read+reply+launch or the Chief role (agents.chiefRole): ask the Chief to end it"; }
         }
         return answer;
     }
