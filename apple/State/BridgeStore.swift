@@ -133,8 +133,8 @@ final class BridgeStore {
 
     /// One host per machine: the live one, then the local one. A Mac reaches itself both locally and
     /// through the relay, as two HostStores with one machine ID.
-    static func canonical(_ hosts: [HostStore], machineOf: (HostStore) -> String = BridgeStore.machineID(of:)) -> [HostStore] {
-        let groups = Dictionary(grouping: hosts, by: machineOf)
+    static func canonical(_ hosts: [HostStore], machineOf: @MainActor (HostStore) -> String = BridgeStore.machineID(of:)) -> [HostStore] {
+        let groups = Dictionary(grouping: hosts) { machineOf($0) }
         return groups.values.compactMap { group in
             group.sorted {
                 if $0.isLive != $1.isLive {
@@ -749,7 +749,7 @@ final class BridgeStore {
 
     /// peers and machineOf default to the store's hosts and their hello; tests pass their own.
     func registerSessions(_ sessions: [BridgeSession], host: HostStore, among peers: [HostStore]? = nil,
-                          machineOf: (HostStore) -> String = BridgeStore.machineID(of:))
+                          machineOf: @MainActor (HostStore) -> String = BridgeStore.machineID(of:))
     {
         let machineID = machineOf(host)
         _ = peers ?? hosts
