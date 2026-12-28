@@ -2319,7 +2319,95 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
     }
 
-    // #9498 review: with this machine shown, its loopback's notice is its own reload, not a reason to read the others again.
+    [Fact]
+    public async Task A_session_picked_to_bring_over_stays_picked_when_its_machine_fails_a_reload()
+    {
+        Laptop();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
+        ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
+        laptopHost.On(LaunchProtocol.Options, _ => throw new InvalidOperationException("busy"));
+        var asked = laptopHost.Sent(LaunchProtocol.Options).Count;
+        _ = launch.RefreshAsync(everywhere: true);
+        await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > asked, "the laptop asked again");
+        await Wait.UntilAsync(() => launch.SourcesSettled, "discovery settled");
+
+        Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
+    }
+
+    // Copilot review (#9498): back on a machine, a session picked there from another stays picked while that one does not answer.
+    [Fact]
+    public async Task A_session_picked_to_bring_over_stays_picked_on_coming_back_when_its_machine_fails()
+    {
+        Laptop();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
+        ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
+        await Wait.UntilAsync(() => launch.Resume?.Value == $"@{LaptopId}/{Brought}", "the session picked");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
+        await Wait.UntilAsync(() => launch.SelectedMachine?.Value == launch.Machines[0].Value && launch.ShowForm, "this machine shown");
+        laptopHost.On(LaunchProtocol.Options, _ => throw new InvalidOperationException("busy"));
+        var asked = laptopHost.Sent(LaunchProtocol.Options).Count;
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > asked, "the laptop asked again");
+        await Wait.UntilAsync(() => launch.SourcesSettled, "discovery settled");
+
+        Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume?.Value);
+    }
+
+    // Copilot review (#9498): a machine that comes to serve transfers (hello.changed) is asked for what it hands on.
+    [Fact]
+    public async Task A_machine_that_comes_to_serve_transfers_is_asked_for_its_sessions()
+    {
+        var serves = false;
+        laptopHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"),
+            serves ? [Capabilities.SessionsRead, Capabilities.HelloChanged, TransferProtocol.ServeCapability] : [Capabilities.SessionsRead, Capabilities.HelloChanged]));
+        await LaptopOnlineAsync();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        await Wait.UntilAsync(() => launch.SourcesSettled, "discovery settled");
+        var asked = laptopHost.Sent(LaunchProtocol.Options).Count;
+        Assert.DoesNotContain(launch.Resumes, r => r.Value == $"@{LaptopId}/{Brought}");
+
+        serves = true;
+        await laptopHost.SendAsync(Events.HelloChanged, new { });
+
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        Assert.True(laptopHost.Sent(LaunchProtocol.Options).Count > asked);
+    }
+
+    // Copilot review (#9498): a notice from the machine shown is its own reload, not a reason to read every other machine again.
+    [Fact]
+    public async Task A_notice_from_the_machine_shown_does_not_read_the_others_again()
+    {
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("remote-id", "Build server", "linux", "0.1.0"),
+            [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.Notice, TransferProtocol.Capability]));
+        Laptop();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        await Wait.UntilAsync(() => launch.SourcesSettled, "discovery settled");
+        var (there, laptop, here) = (remoteHost.Sent(LaunchProtocol.Options).Count, laptopHost.Sent(LaunchProtocol.Options).Count, localHost.Sent(LaunchProtocol.Options).Count);
+
+        await remoteHost.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 99 });
+        await Wait.UntilAsync(() => remoteHost.Sent(LaunchProtocol.Options).Count > there, "the machine shown asked again");
+        await Wait.UntilAsync(() => launch.SourcesSettled, "discovery settled");
+
+        Assert.Equal(laptop, laptopHost.Sent(LaunchProtocol.Options).Count);
+        Assert.Equal(here, localHost.Sent(LaunchProtocol.Options).Count);
+    }
+
+    // Copilot review (#10378): with this machine shown, its loopback's notice is its own reload too, not a reason to read the others again.
     [Fact]
     public async Task A_notice_through_the_loopback_with_this_machine_shown_does_not_read_the_others_again()
     {
@@ -2331,13 +2419,14 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered here");
         await Wait.UntilAsync(() => launch.SourcesSettled, "discovery settled");
-        var (laptop, here) = (laptopHost.Sent(LaunchProtocol.Options).Count, localHost.Sent(LaunchProtocol.Options).Count);
+        var (laptop, there, here) = (laptopHost.Sent(LaunchProtocol.Options).Count, remoteHost.Sent(LaunchProtocol.Options).Count, localHost.Sent(LaunchProtocol.Options).Count);
 
         await localHost.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 99 });
         await Wait.UntilAsync(() => localHost.Sent(LaunchProtocol.Options).Count > here, "the machine shown asked again");
-        await Task.Delay(300);
+        await Wait.UntilAsync(() => launch.SourcesSettled, "the notice handled");
 
         Assert.Equal(laptop, laptopHost.Sent(LaunchProtocol.Options).Count);
+        Assert.Equal(there, remoteHost.Sent(LaunchProtocol.Options).Count);
     }
 
     // #9498 review: notices that keep coming while the others are read never keep their answer from being taken.
@@ -2372,12 +2461,14 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
-        ui.Post(() => { launch.Prompt = "Carry on"; launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')); });
+        var picked = "";
+        ui.Post(() => { launch.Prompt = "Carry on"; launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')); picked = launch.Resume!.Value; });
         const string Other = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
         laptopHost.On(LaunchProtocol.Options, _ => LaptopOptions(
             new ResumableSession { Id = Other, Agent = AgentKind.Claude, Launcher = "claude", Title = "Other" }));
-        _ = launch.RefreshAsync();
-        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Other}"), "the new list");
+        _ = launch.RefreshAsync(everywhere: true);
+        // Until every machine has answered, a pick waits listed (Partly); the laptop's full answer drops it.
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Other}") && launch.Resumes.All(r => r.Value != picked), "the new list");
 
         Assert.Null(launch.Resume);
         Assert.Contains("no longer offered", launch.Note);
@@ -2390,6 +2481,23 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.Problem.Length > 0, "not launched");
         Assert.StartsWith("Not launched: the session picked to resume is no longer offered", launch.Problem);
         Assert.Empty(remoteHost.Sent(LaunchProtocol.Launch));
+    }
+
+    [Fact]
+    public async Task Reload_asks_a_machine_again_even_when_its_cached_sessions_are_fresh()
+    {
+        laptopHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"),
+            [Capabilities.SessionsRead, TransferProtocol.ServeCapability, LaunchProtocol.Notice]));
+        Laptop();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
+        const string Newer = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+        laptopHost.On(LaunchProtocol.Options, _ => LaptopOptions(
+            new ResumableSession { Id = Newer, Agent = AgentKind.Claude, Launcher = "claude", Title = "Newer" }));
+        _ = launch.RefreshAsync(everywhere: true);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Newer}"), "the newer session offered");
     }
 
     [Fact]
