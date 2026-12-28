@@ -114,8 +114,9 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
     }
 
     // #9088: a reason is returned to the sender and logged, so a configured or reported value goes in only when it has the shape
-    // it claims; a token pasted into launch.copilotAccount is described by its length, never echoed.
-    static string Shown(string? login) => login is { Length: > 0 } && LoginShape.IsMatch(login) ? login : $"(not a GitHub login, {login?.Length ?? 0} characters)";
+    // it claims; a token pasted into launch.copilotAccount is described by its length, never echoed, even when it is also
+    // login-shaped (sk-..., or a 32+ mixed run): AgentToken.IsName applies the same secret-shape rejection as a token name.
+    static string Shown(string? login) => login is { Length: > 0 } && LoginShape.IsMatch(login) && Launch.AgentToken.IsName(login) ? login : $"(not a GitHub login, {login?.Length ?? 0} characters)";
     static string ShownHost(string host) => HostShape.IsMatch(host.Trim()) ? host.Trim() : $"(not a host URL, {host.Length} characters)";
     static readonly Regex LoginShape = new("^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$", RegexOptions.CultureInvariant);
     static readonly Regex HostShape = new(@"^https?://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?/?$", RegexOptions.CultureInvariant);

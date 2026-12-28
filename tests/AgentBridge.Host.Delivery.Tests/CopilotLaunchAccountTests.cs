@@ -106,6 +106,21 @@ public sealed class CopilotLaunchAccountTests
         Assert.Equal("the Copilot CLI's sign-in belongs to someone-else, not the account this host is set to launch with (octo-pat); no Copilot session was started", result.Refusal);
     }
 
+    // #9624 review: a token pasted into launch.copilotAccount is login-shaped yet never echoed in the refusal or the log.
+    [Theory]
+    [InlineData("sk-short1")]
+    [InlineData("a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6")]
+    public async Task A_secret_shaped_pin_is_withheld_from_the_refusal_and_the_log(string pin)
+    {
+        var log = new List<string>();
+
+        var pat = await Account(Answers("octo-pat", "{}"), log: log).CheckAsync(pin, CopilotAuth.Pat, CancellationToken.None);
+        var cli = await Account(Answers("octo-pat", "{}"), token: null, log: log, cli: "octo-pat").CheckAsync(pin, CopilotAuth.Cli, CancellationToken.None);
+
+        Assert.All(new[] { pat.Refusal, cli.Refusal }, r => { Assert.Contains("(not a GitHub login,", r); Assert.DoesNotContain(pin, r); });
+        Assert.DoesNotContain(log, l => l.Contains(pin, StringComparison.Ordinal));
+    }
+
     // A stored sign-in that is missing or not a token refuses, never falls back to the PAT, and asks GitHub nothing; one
     // GitHub refuses is named as the sign-in.
     [Theory]
