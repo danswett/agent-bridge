@@ -288,9 +288,12 @@ public static class AccountsCommands
             bool? uses;
             // Only a config.json the folder plainly lacks is no use. Any failure, not only a JsonException (a duplicate name is an
             // ArgumentException, thrown when its object is first read), or a shape serve does not read, leaves its use unknown.
-            // A link (symlink or other reparse point) is not the plain file serve reads, so its use is unknown too.
+            // A link (symlink or other reparse point) is not the plain file serve reads, so its use is unknown too, as is a file
+            // serve refuses whole (a newer schema, say), whatever its launch section holds.
             try { uses = !Directory.EnumerateFileSystemEntries(other, HostSettings.FileName).Any() ? false
-                    : File.Exists(config) && !File.GetAttributes(config).HasFlag(FileAttributes.ReparsePoint) ? Uses(ConfigCommands.Read(config)["launch"], name, same) : null; }
+                    : !File.Exists(config) || File.GetAttributes(config).HasFlag(FileAttributes.ReparsePoint) ? null
+                    : HostSettings.Parse(File.ReadAllText(config), config).Problem is not null ? null
+                    : Uses(ConfigCommands.Read(config)["launch"], name, same); }
             catch (Exception e) when (e is not OperationCanceledException) { uses = null; }
             if (uses is null) { found.Add($"'{profile}' (its config.json could not be read)"); }
             else if (uses == true) { found.Add($"'{profile}'"); }
