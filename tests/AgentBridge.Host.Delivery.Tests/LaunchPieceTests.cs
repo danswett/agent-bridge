@@ -1951,6 +1951,10 @@ public sealed class LaunchPieceTests : IDisposable
     [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":"x","name":"y"}}}}""", "account")]
     [InlineData("""{"agents":{"copilot":{"account":{"source":"login","source":"login"}}}}""", "account")]
     [InlineData("""{"tokens":[],"tokens":[{"name":"x","agent":"copilot"}]}""", "launch names tokens twice")]
+    // Q35 P1 on #10115: expectedLogin is a GitHub login, never a pasted token.
+    [InlineData("""{"tokens":[{"name":"x","agent":"copilot","expectedLogin":"ghp_x"}]}""", "launch.tokens[0].expectedLogin")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"copilot","expectedLogin":"sk-ghp_x"}]}""", "launch.tokens[0].expectedLogin")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"copilot","expectedLogin":"two words"}]}""", "launch.tokens[0].expectedLogin")]
     public void A_token_list_or_account_that_is_not_exactly_names_turns_launching_off_and_says_where(string json, string where)
     {
         var (config, problems) = Config(json);
