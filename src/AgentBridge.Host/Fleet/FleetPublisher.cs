@@ -18,7 +18,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<string, SessionProcess?, string?>? replaces = null,
     Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null, Func<string, SessionProcess?, string?>? doorbell = null,
     Func<string, SessionProcess, string, bool>? activated = null, Func<string, ContextWindowUse?>? contextUse = null,
-    Func<string, SessionProcess?, LaunchOrigin?>? launchOrigin = null, Func<bool>? shareMetadata = null)
+    Func<string, SessionProcess?, LaunchOrigin?>? launchOrigin = null, Func<bool>? shareMetadata = null,
+    Func<string, AssignmentRecord?>? assignmentOf = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -40,12 +41,21 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     // relay offers; #8996 replaces this with the reader-negotiated gate.
     public static bool LaunchGroupOffered(IReadOnlySet<string> relayCapabilities) => false;
 
+    // The assignment group (#4972 R4b), held for the same reason until #8996.
+    public static bool AssignmentGroupOffered(IReadOnlySet<string> relayCapabilities) => false;
+
+    // Who wrote the row's held assignment, as the observation's source; a release or no record publishes no group. A store from
+    // before the launch marker kept the activation, read as the session's own. A revision past 2^53-1 cannot be published.
+    static (string Source, long Revision)? AssignmentSource(AssignmentRecord? record) =>
+        record is not { Assignment: not null, Revision: <= 9007199254740991 } held ? null
+        : (held.By switch { FleetAssignments.Launch => "launcher-claim", FleetAssignments.Person => "person-claim", _ => "session-claim" }, held.Revision);
+
     // The connection owner coalesces source events; force the first snapshot on each new connection.
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false, bool relaySupportsStopIntent = false, bool relaySupportsActivityTimes = false, bool relaySupportsDoorbell = false, bool relaySupportsMetadataLaunch = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false, bool relaySupportsStopIntent = false, bool relaySupportsActivityTimes = false, bool relaySupportsDoorbell = false, bool relaySupportsMetadataLaunch = false, bool relaySupportsMetadataAssignment = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -103,7 +113,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var intents = relaySupportsStopIntent ? stopIntents?.Invoke() : null;
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // #4972 R4a: the person's consent is read on every publish, so turning it off withdraws the group from the next record.
-            var launchShared = share && relaySupportsMetadataLaunch && launchOrigin is not null && shareMetadata?.Invoke() == true;
+            var consented = share && (relaySupportsMetadataLaunch || relaySupportsMetadataAssignment) && shareMetadata?.Invoke() == true;
+            var launchShared = consented && relaySupportsMetadataLaunch && launchOrigin is not null;
+            // R4b: only a row's own activation holds an assignment, so the group needs durable errors' activation id.
+            var assignmentShared = consented && relaySupportsMetadataAssignment && assignmentOf is not null;
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
@@ -155,9 +168,11 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
                         screenIdle = proof?.ScreenIdle, mainInputReady = proof?.MainInputReady, screenObservedAt = proof?.Stamp,
-                        // The compared content carries a fixed time, so only a changed launch, not the clock, wakes a publish.
-                        metadata = launchShared && launchOrigin!(s.Id, fields.Process) is { } origin
-                            ? RosterRoleMetadata.Launch(origin.Request, origin.LauncherKind, observedAt ?? "2000-01-01T00:00:00Z") : (JsonElement?)null,
+                        // The compared content carries a fixed time, so only a changed launch or assignment, not the clock, wakes a publish.
+                        metadata = RosterRoleMetadata.Session(
+                            launchShared && launchOrigin!(s.Id, fields.Process) is { } origin ? (origin.Request, origin.LauncherKind) : null,
+                            assignmentShared && durableRow is { Activation: var held } ? AssignmentSource(assignmentOf!(held)) : null,
+                            observedAt ?? "2000-01-01T00:00:00Z"),
                     }, ProtocolJson.Options), omitted);
                     return relaySupportsFieldObservedAtV2 && stamp is not null
                         ? Stamped(row, stamp, intents?.At.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture)) : row;
