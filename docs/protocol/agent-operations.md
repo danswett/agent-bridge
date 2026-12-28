@@ -159,6 +159,14 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 A session that was not launched into its role (a person-started coordinator) claims that role's seat itself, as a launch into the role does once it registers: `agent-bridge-host agents claim-seat --role <catalog role>`, run inside the session. The session is the one the connection's live `session` agent credential names (at least `read+reply`; a script credential is refused), never one the caller names, and `role` must be in this host's role catalog (`fleet.roles`), whose `kind` is the seat's class. The host claims through its seat client with one activation per session and role, so claiming again while holding the seat re-adopts it, and renews the binding until the session goes. The relay applies the launch-time holder checks: `refused: fleet.seat-claim role <name>: seat held` while another session holds it, `seat not-allowed` until this host publishes the session, `seat unavailable` with no relay offering `roleSeatsV1`. The answer is `{ "role", "roleClass", "roleId", "epoch" }`.
 
+### Claiming or releasing a committed assignment (#9062)
+
+```json
+{ "id": 6, "op": "fleet.assign", "data": { "action": "claim", "assignment": { "project": "agent-bridge", "repository": "danswett/agent-bridge", "workItems": [9062], "prs": [9663] } } }
+```
+
+`agent-bridge-host fleet assign claim --project <name> --repo <owner/name> [--item <n>]... [--pr <n>]...` or `fleet assign release`, run inside the session, changes the committed assignment of that session's own activation (roster-anchor.md B2). Only these three properties are accepted: `action`, which is `claim` with an `assignment` (ids only, as `session.launch` takes) or `release` without one, and an optional `session`. For a session, the activation is the one this host saved for the connection's live `session` agent credential's proven process (at least `read+reply`; a script credential is refused). The host never mints one here, so a session process the host has not published is refused with `has no activation on this host`. A session naming another session is refused with `a session changes only its own assignment`. The person, in the app or at the host command line outside any agent, names the session with `session` (`--session <id>`, without `agent.hello`) and writes as `person`, to the activation this host saved for the process that session runs now; a process with an unknown start, or one not yet published, is refused with `has no activation on this host` and its predecessor is never changed. Any other caller is refused. Nothing is written when the assignment store is unusable or a write to it fails (`the assignment store is unusable`). The answer is `{ "action", "session" }`.
+
 ### Subject custody holder (#6865)
 
 ```json

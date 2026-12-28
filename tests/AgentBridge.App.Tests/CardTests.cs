@@ -3032,15 +3032,19 @@ public sealed class CardTests : IAsyncLifetime
         host.Capabilities.Add(QuestionProtocol.Capability);
         await using var c = host.Connect();
         await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
-        var asked = 0;
-        host.On(QuestionProtocol.Op, _ => { asked++; return new QuestionResult { Question = Make.Choice() with { Waiting = asked }, Digest = $"d{asked}" }; });
+        // The fake host answers with whatever is listed now, so an extra ask (a re-sync or a
+        // reconnect) can't hand back a Waiting the listing never had (#10264).
+        var listed = 1;
+        host.On(QuestionProtocol.Op, _ => { var n = Volatile.Read(ref listed); return new QuestionResult { Question = Make.Choice() with { Waiting = n }, Digest = $"d{n}" }; });
         host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
         var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 1 }), Whole(c));
         try
         {
             await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            var before = host.Sent(QuestionProtocol.Op).Count;
+            Volatile.Write(ref listed, 2);
             card.Update(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 2 }));
-            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2, "asked again");
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count > before, "asked again");
             await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question again");
             card.Question!.Choose(card.Question.Fields[0].Options[1]);
             await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");

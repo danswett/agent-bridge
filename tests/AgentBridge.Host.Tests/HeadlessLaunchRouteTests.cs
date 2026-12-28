@@ -1051,13 +1051,20 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool Composed => true;
         public bool OwnsIt = true;
         public Action? OnSuspended;
+        // #10126: a slow hosted runner sees the keeper's runtime register only after the resume is committed.
+        public TimeSpan RegisterAfter = TimeSpan.Zero;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
         public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)]; }
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             var started = at ?? DateTimeOffset.UtcNow;
-            f.CopilotSession(Session, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, pid, "copilot --acp", started);
+            void Register()
+            {
+                f.CopilotSession(Session, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+                f.Processes.Run(AgentKind.Copilot, pid, "copilot --acp", started);
+            }
+            if (RegisterAfter <= TimeSpan.Zero) { Register(); }
+            else { _ = Task.Delay(RegisterAfter, CancellationToken.None).ContinueWith(_ => Register(), TaskScheduler.Default); }
             start.Committed?.Invoke(session);
             return Task.FromResult<string?>(null);
         }
@@ -1070,8 +1077,10 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData(true, false)]
     public async Task A_session_resumed_after_an_update_is_a_launch_of_this_host_once_its_keeper_registers(bool allowAll, bool owned)
     {
-        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned };
-        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        // #10126: only the owned resume registers late; the unowned one registers at once so the follow reaches Owns and rejects it.
+        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned, RegisterAfter = owned ? TimeSpan.FromMilliseconds(600) : TimeSpan.Zero };
+        // An owned resume waits as long as its keeper takes to register: a frozen clock never runs its follow out, so the test timeout bounds it.
+        var launcher = Launcher(Config(), headless: resuming, follow: owned ? null : TimeSpan.FromMilliseconds(300));
         var resumed = new List<(string Session, LaunchedWith With)>();
         var started = 0;
         launcher.SessionResumed += (s, w) => { lock (resumed) { resumed.Add((s, w)); } };
@@ -1080,7 +1089,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         launcher.ResumeSuspended(CancellationToken.None);
 
         var settled = owned ? "resumed session" : "was not seen registering";
-        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains(settled) && (owned ? l.Contains("registered (pid 7100)") : true)), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+        Assert.True(SpinWait.SpinUntil(() => logged.ToArray().Any(l => l.Contains(settled) && (owned ? l.Contains("registered (pid 7100)") : true)), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
         await Task.Delay(50);
         lock (resumed)
         {
@@ -1132,7 +1141,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         f.CopilotSession(Session, 7099, lockWrite: DateTimeOffset.UtcNow.AddMinutes(-5));
         f.Processes.Run(AgentKind.Copilot, 7099, "copilot --acp", DateTimeOffset.UtcNow.AddMinutes(-10));
         await source.RefreshAsync();
-        var launcher = Launcher(Config(), headless: new Resuming(f, Guid.NewGuid(), allowAll, self.Id, live), follow: TimeSpan.FromMilliseconds(300));
+        var launcher = Launcher(Config(), headless: new Resuming(f, Guid.NewGuid(), allowAll, self.Id, live), follow: TimeSpan.FromSeconds(30));
         var folder = Directory.CreateDirectory(Path.Combine(f.Root, "lite")).FullName;
         using var key = P256KeyPair.Generate();
         var typist = new Typist();
