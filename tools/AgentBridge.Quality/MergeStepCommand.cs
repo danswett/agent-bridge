@@ -34,10 +34,15 @@ static class MergeStepCommand
     internal const string Open = """
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
-            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt }
+            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt } labels(first: 20) { nodes { name } }
             commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state description } } } } } } } } }
         """;
-    internal const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.headRefName | startswith("landing/") | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
+    internal const string OpenJq = OpenSelect + " | .number";
+    const string OpenSelect = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.headRefName | startswith("landing/") | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$"))))))""";
+    // #10451 (b): the step's own list, each number marked " P0" when labelled so. A run merges one pull request, so P0s go
+    // first (Dec 28: P0s #10424 and #10408 waited behind older ones). jq orders only within a page, so Run sorts. landing-plan
+    // keeps OpenJq: numbers only, in created order.
+    internal const string RankedJq = OpenSelect + """ | "\(.number)\(if any(.labels.nodes[]?.name; IN(["P0", "priority:P0"][])) then " P0" else "" end)" """;
     // A run reads about 1 GraphQL point a page of 50 open pull requests and about 2 a candidate (its snapshot). Below this
     // many points left this hour it reads nothing, as merge-rule-sweep's floor does, so a busy hour can't spend the budget.
     internal const int MinRate = 500;
@@ -95,6 +100,10 @@ static class MergeStepCommand
         $"The merge step did not merge this pull request at {head}: arm-check refused it.\n\n```text\n"
         + string.Join('\n', said.Split('\n').Where(l => l.StartsWith("arm: no reason=", StringComparison.Ordinal)).Select(l => l["arm: no reason=".Length..].Replace('`', '\'')))
         + $"\n```\n\nNothing more is posted for this head; this comment is edited if the reasons change. {RefusalMarker(head)}";
+
+    // #10451 (a): the job summary's reasons, each in a code span it can't close (as Told's fence), so none renders or mentions.
+    internal static string Refused(string said) => "arm-check refused it: " + string.Join("; ",
+        said.Split('\n').Where(l => l.StartsWith("arm: no reason=", StringComparison.Ordinal)).Select(l => $"`{l["arm: no reason=".Length..].Replace('`', '\'')}`"));
 
     internal static string RefusalMarker(string head) => $"<!-- merge-step-refusal head={head} -->";
 
@@ -225,16 +234,19 @@ static class MergeStepCommand
             output.WriteLine($"::warning::merge-step: only {left} GraphQL points left this hour (under {MinRate}); nothing was judged");
             return 0;
         }
-        var open = Gh(["api", "graphql", "--paginate", .. repo, "-f", "query=" + Open, "--jq", OpenJq]);
+        var open = Gh(["api", "graphql", "--paginate", .. repo, "-f", "query=" + Open, "--jq", RankedJq]);
         if (open.Exit != 0) return 1;
         var merged = new JsonArray();
         var failed = 0;
         var stop = false;
-        foreach (var pr in open.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        var lines = open.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        // OrderBy is stable: each group keeps the list's created order.
+        foreach (var line in lines.OrderBy(l => l.EndsWith(" P0", StringComparison.Ordinal) ? 0 : 1))
         {
+            var pr = line.EndsWith(" P0", StringComparison.Ordinal) ? line[..^3] : line;
             if (!Regex.IsMatch(pr, @"\A[0-9]+\z"))
             {
-                output.WriteLine($"::error::not a pull request number: {pr}");
+                output.WriteLine($"::error::not a pull request number: {line}");
                 return 1;
             }
             if (cancelled())
@@ -412,7 +424,11 @@ static class MergeStepCommand
             }
             if (rc != 0 || head.Length == 0)
             {
-                if (rc == 1 && !StaleOnly(said).Success && Regex.IsMatch(oid, @"\A[0-9a-f]{40}\z")) Tell(pr, oid, said);
+                if (rc == 1 && !StaleOnly(said).Success && Regex.IsMatch(oid, @"\A[0-9a-f]{40}\z"))
+                {
+                    Summary($"- #{pr} was not merged at {oid}: {Refused(said)}\n");
+                    Tell(pr, oid, said);
+                }
                 return true;
             }
             if (state is not ("CLEAN" or "UNSTABLE"))

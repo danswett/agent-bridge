@@ -102,6 +102,27 @@ public sealed class MergeStepTests : IDisposable
         Assert.StartsWith("merged=[]\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
+    // #10451 (b): a run merges one pull request, so the list's order is who lands first. P0s are judged first, each group
+    // still oldest first; P0s #10424 and #10408 once waited behind older pull requests (Dec 28).
+    [Fact]
+    public void P0_pull_requests_are_judged_and_merged_before_older_ones()
+    {
+        var run = Run(list: "7\n8 P0\n9\n10 P0\n");
+
+        Assert.Equal(["8", "10", "7", "9"], made.Where(m => m.StartsWith("snapshot ", StringComparison.Ordinal))
+            .Select(m => System.Text.RegularExpressions.Regex.Match(m, "number=([0-9]+)").Groups[1].Value));
+        Assert.StartsWith("merged=[{\"pr\":8,", File.ReadAllText(outputs), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_ranked_list_marks_P0_by_either_label_and_keeps_landing_plans_list_numbers_only()
+    {
+        Assert.Contains("labels(first: 20) { nodes { name } }", MergeStepCommand.Open, StringComparison.Ordinal);
+        Assert.StartsWith(MergeStepCommand.OpenJq[..^" | .number".Length], MergeStepCommand.RankedJq, StringComparison.Ordinal);
+        Assert.EndsWith(" | .number", MergeStepCommand.OpenJq, StringComparison.Ordinal);
+        Assert.Contains("""["P0", "priority:P0"]""", MergeStepCommand.RankedJq, StringComparison.Ordinal);
+    }
+
     static void Hold(JsonNode pr) => pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
 
     // auto-arm.yml's theory for the step, on the port: it merges only on arm-check's yes, a CLEAN or UNSTABLE state and main
@@ -351,12 +372,23 @@ public sealed class MergeStepTests : IDisposable
 
     static string Posted(string call) => call[(call.IndexOf(" -f body=", StringComparison.Ordinal) + 9)..];
 
+    // #10451 (a): the refusal is named in the job summary every run too, told already or not, posted or not: P0s #10424 and
+    // #10408 were refused for 30 minutes with the reason only on the pull requests (Dec 28).
+    const string RefusedLine = "- #7 was not merged at " + Head + ": arm-check refused it: `hold label 'hold'`\n";
+
+    [Fact]
+    public void A_refusals_summary_line_quotes_each_reason_in_a_code_span_it_cannot_close()
+    {
+        Assert.Equal("arm-check refused it: `hold label 'hold'''@someone'`; `second`",
+            MergeStepCommand.Refused("warning: ignored\narm: no reason=hold label 'hold```@someone'\narm: no reason=second"));
+    }
+
     [Fact]
     public void A_refused_candidate_is_told_why_once_a_head()
     {
         var run = Run(Hold);
 
-        Assert.Equal((0, "marks comment", ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal((0, "marks comment", RefusedLine), (run.Exit, run.Calls, run.Summary));
         var read = made.Single(m => m.StartsWith("marks ", StringComparison.Ordinal));
         Assert.Contains("repos/o/r/issues/7/comments?per_page=100", read, StringComparison.Ordinal);
         Assert.Contains($".user.type == \"Bot\" and (.body | contains(\"{Refusal}\"))) | {{id, body}}", read, StringComparison.Ordinal);
@@ -374,7 +406,7 @@ public sealed class MergeStepTests : IDisposable
         var earlier = new JsonObject { ["id"] = 42, ["body"] = same ? Told : Told.Replace("hold label", "an older reason", StringComparison.Ordinal) }.ToJsonString();
         var run = Run(Hold, marks: earlier + "\n");
 
-        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Equal((0, calls, RefusedLine), (run.Exit, run.Calls, run.Summary));
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
         if (!same)
         {
@@ -392,7 +424,7 @@ public sealed class MergeStepTests : IDisposable
     {
         var run = Run(Hold, failing: failing, marks: marks);
 
-        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Equal((0, calls, RefusedLine), (run.Exit, run.Calls, run.Summary));
         Assert.Contains($"::warning::#7 not told why it was not merged at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
     }
 
@@ -476,7 +508,10 @@ public sealed class MergeStepTests : IDisposable
             if (shape == "dirty") pr["mergeStateStatus"] = "DIRTY";
         }, vars: vars, stack: stack);
 
-        Assert.Equal((0, calls, ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        // A refusal told on the pull request is named in the summary too (#10451); nothing else here writes one.
+        if (calls.StartsWith("marks", StringComparison.Ordinal)) Assert.StartsWith($"- #7 was not merged at {(shape == "other-head" ? Main : Head)}: arm-check refused it: `", run.Summary, StringComparison.Ordinal);
+        else Assert.Equal("", run.Summary);
         Assert.DoesNotContain("#7 refreshed at", run.Log, StringComparison.Ordinal);
         Assert.DoesNotContain("would refresh", run.Log, StringComparison.Ordinal);
         if (why.Length > 0) Assert.Contains($"#7 not refreshed at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
