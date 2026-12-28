@@ -37,7 +37,7 @@ public sealed class WindowsCredentialVault : ICredentialVault
 
     public bool Exists(string target)
     {
-        if (!CredReadW(target, Generic, 0, out var handle)) { return false; }
+        if (!CredReadW(target, Generic, 0, out var handle)) { return Marshal.GetLastWin32Error() is var code && code == NotFound ? false : throw new Win32Exception(code); }
         CredFree(handle);
         return true;
     }
