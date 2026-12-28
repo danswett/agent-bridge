@@ -401,6 +401,8 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
         switch (Json.Str(e, "type"))
         {
             case "subagent.started":
+                // One with no identity at all cannot be followed: a running agent may be lost, so the read is no evidence.
+                if (agentId is null && Json.Str(data, "toolCallId") is not { Length: > 0 }) { MarkMalformed(); break; }
                 work.AgentStarted(Json.Str(data, "toolCallId"), agentId, at, Json.Str(data, "executionMode") == "background", Info(data));
                 break;
             case "subagent.completed":

@@ -137,6 +137,26 @@ public class TranscriptFileSizeTests
         Assert.True(partial.Value.Consumed < new FileInfo(path).Length);
     }
 
+    // #10267 S7Rs: a line the parser could not use, or a tail that skipped content, is no clean read either: only a whole committed reading.
+    [Fact]
+    public async Task A_malformed_line_makes_the_read_snapshot_unread()
+    {
+        using var f = new Fixture();
+        const string id = "6f6f6f6f-6f6f-46f6-86f6-6f6f6f6f6f6f";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+        Assert.True(Assert.Single(source.ReadSnapshot()).Read);
+        Fixture.Append(path, "{\"type\":\"assistant.turn_start\",\"data\":{");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        var (session, read) = Assert.Single(source.ReadSnapshot());
+        Assert.Equal(SessionStatus.Idle, session.Status);
+        Assert.False(read);
+    }
+
     // #8458 HsmcQ: the reading's session is the committed, unbudgeted one the stop checks read (GetForStop), never the listed form, whose
     // budget can drop every sub-agent (escaped text) while a running task agent counts in no background.
     [Fact]
@@ -416,6 +436,26 @@ public class TranscriptFileSizeTests
         f.Time.Advance(TimeSpan.FromSeconds(1));
         tracker.Update(discovered);
         Assert.Equal(new FileInfo(path).Length, tracker.TranscriptConsumed);
+    }
+
+    // #10267 M54K: a well-formed subagent.started with neither agentId nor toolCallId cannot be followed, so a dated Idle after it is no reading.
+    [Fact]
+    public void A_subagent_start_with_no_identity_gives_no_reading()
+    {
+        using var f = new Fixture();
+        const string id = "6b6b6b6c-6b6b-46b6-86b6-6b6b6b6b6b6b";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        var started = System.Text.Json.Nodes.JsonNode.Parse(Copilot.SubagentStarted("c1", "a1", 6))!.AsObject();
+        started.Remove("agentId");
+        started["data"]!.AsObject().Remove("toolCallId");
+        Fixture.Append(path, Copilot.User("more", 4), Copilot.TurnStart(5), started.ToJsonString(), Copilot.TurnEnd(8));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.Null(tracker.TranscriptConsumed);
     }
 
     // #10267 thread at SessionState.cs:180: an undated status change after a dated idle leaves the status undated, so its idle gives no reading.

@@ -212,10 +212,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate) { return [.. Sorted().Select(e => e.ListForm)]; }
     }
 
-    // Each session with whether its transcript has been read cleanly, under one lock so the pair is consistent.
+    // Each session with whether its transcript has been read cleanly, under one lock so the pair is consistent: the whole transcript, read
+    // in the same committed pass, with no line the parser could not use (TranscriptConsumed is null for those).
     public IReadOnlyList<(Session Session, bool Read)> ReadSnapshot()
     {
-        lock (_gate) { return [.. Sorted().Select(e => (e.ListForm, e.TranscriptRead))]; }
+        lock (_gate) { return [.. Sorted().Select(e => (e.ListForm, e.TranscriptRead && e.TranscriptComplete && e.TranscriptConsumed is not null))]; }
     }
 
     public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()

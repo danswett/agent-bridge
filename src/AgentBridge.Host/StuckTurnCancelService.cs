@@ -68,8 +68,9 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<(Session Session
             seen.Add(session.Id);
             if (!watched.TryGetValue(session.Id, out var watch) || watch.Turn != turn.Turn || watch.Epoch != epoch) { watched[session.Id] = watch = new(turn.Turn, epoch, at); }
             if (watch.Done) { continue; }
-            // A failed replay keeps the last good build, so its Idle is not evidence (#10267 Q33).
-            if (!Quiet(session) || !read) { watched[session.Id] = new(turn.Turn, epoch, at); continue; }
+            // A failed replay keeps the last good build, so its Idle is not evidence (#10267 Q33); the hold starts at the first clean read.
+            if (!read) { watched.Remove(session.Id); continue; }
+            if (!Quiet(session)) { watched[session.Id] = new(turn.Turn, epoch, at); continue; }
             var left = new[] { Hold - time.GetElapsedTime(watch.QuietFrom, at), Hold - (now - turn.Since), Hold - (now - session.StatusSince) }.Max();
             if (left > TimeSpan.Zero) { Due(left); continue; }
             var result = cancel(session.Id, Key(session.Id, turn.Turn, epoch), turn.Turn, epoch, Host);

@@ -64,6 +64,7 @@ public sealed class StuckTurnCancelServiceTests
         rig.After(TimeSpan.FromHours(1));
         Assert.Empty(rig.Cancels);
         rig.Read = true;
+        rig.After(TimeSpan.FromMinutes(1));
         rig.After(StuckTurnCancelService.Hold - TimeSpan.FromSeconds(1));
         Assert.Empty(rig.Cancels);
         rig.After(TimeSpan.FromSeconds(1));
