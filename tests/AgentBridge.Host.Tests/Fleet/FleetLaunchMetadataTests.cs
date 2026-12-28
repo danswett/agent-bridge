@@ -60,6 +60,55 @@ public sealed class FleetLaunchMetadataTests
         Assert.False(FleetPublisher.LaunchGroupOffered(offered));
     }
 
+    // #9130 review: a signed row carrying the group needs `msig` too, or every reader refuses the publication (#8996 N1).
+    [AgentBridge.Transport.Tests.WindowsFact("hostSign custody uses Windows DPAPI")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task The_host_signer_adds_the_metadata_signature_a_signed_launch_group_needs()
+    {
+        var profile = Directory.CreateTempSubdirectory("launch-msig-").FullName;
+        try
+        {
+            byte[] point;
+            using (var key = AgentBridge.Host.HostSignKey.LoadOrCreate(profile, AgentBridge.Transport.KeyStorage.Dpapi)) { point = key.PublicPoint; }
+            consent = true;
+            source.Sessions = [FleetPublisherTests.NewSession(1)];
+            var launched = source.Sessions[0].Id;
+            var publisher = new FleetPublisher(source, "machine", time: time, sign: r => FleetRecordSigning.SignExisting(r, profile),
+                launchOrigin: (id, _) => id == launched ? new LaunchOrigin(Request, "agent") : null, shareMetadata: () => consent);
+            Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsMetadataLaunch: true));
+            Assert.True(Rows()[HaContract.NodeId(launched)].TryGetProperty("metadata", out _));
+            Assert.True(FleetRecordSigning.VerifyMetadata(sent[^1], point));
+            Assert.True(FleetRecordSigning.Verify(RosterMetadataSignature.Base(sent[^1]), point));
+        }
+        finally { Directory.Delete(profile, true); }
+    }
+
+    // A one-record publication that fits with `sig` alone but not with `msig` as well drops rows rather than failing.
+    [Fact]
+    public async Task The_record_budget_reserves_room_for_both_signatures_on_a_row_carrying_the_group()
+    {
+        consent = true;
+        source.Sessions = [FleetPublisherTests.NewSession(1), FleetPublisherTests.NewSession(2)];
+        var launched = source.Sessions[0].Id;
+        FleetPublisher Make(string machine, Func<JsonElement, JsonElement>? sign) => new(source, machine, time: time, sign: sign,
+            launchOrigin: (id, _) => id == launched ? new LaunchOrigin(Request, "agent") : null, shareMetadata: () => consent);
+        var baseline = 0;
+        Assert.True(await Make("m", null).PublishAsync((r, _) => { baseline = System.Text.Encoding.UTF8.GetByteCount(r.GetRawText()); return Task.CompletedTask; },
+            force: true, relaySupportsMetadataLaunch: true));
+        var cap = AgentBridge.Protocol.RegistryStreamProtocol.LegacyMaxRecordBytes;
+        // Unsigned plus `sig` fits exactly; `msig` would pass the cap.
+        var publisher = Make(new string('m', 1 + cap - 105 - baseline), r =>
+        {
+            var signed = System.Text.Json.Nodes.JsonNode.Parse(r.GetRawText())!.AsObject();
+            signed["sig"] = new string('s', 96);
+            if (RosterMetadataSignature.Carries(r)) { signed[RosterMetadataSignature.Member] = new string('s', 96); }
+            return JsonSerializer.SerializeToElement(signed);
+        });
+        Assert.True(await publisher.PublishAsync((r, _) => { sent.Add(r.Clone()); return Task.CompletedTask; },
+            force: true, relaySupportsMetadataLaunch: true, relayRecordMaxBytes: cap));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, cap);
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
