@@ -1867,7 +1867,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var (account, login) = await CheckAgentAccount(key, plan.Launcher.Id, ct);
-        if (account.Refusal is { } why) { return Refused(why); }
+        if (account.Refusal is { } why) { return AccountRefused(key, why); }
         // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
         // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
         // spawn (HeadlessStart.StillFresh). This path takes no queue turn, so the proof is bounded only by the caller's cancellation.
@@ -2193,7 +2193,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (Unsettled() is { } unsettled) { return Refused(unsettled); }
         if (!kept.AllowAll && !headless.AnswersPermissions) { return Refused(AskCannotAnswer); }
         var account = await CheckAgentAccount(key, "copilot", ct);
-        if (account.Account.Refusal is { } noAccount) { return Refused(noAccount); }
+        if (account.Account.Refusal is { } noAccount) { return AccountRefused(key, noAccount); }
         Func<string?>? proofFresh = null;
         if (proof is not null)
         {
@@ -2547,6 +2547,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // #9088: a Copilot account refusal carries its own code and is logged with its cause, never "policy" with none.
+    // The cause never echoes the token: it names a login or host only when the value has that shape.
+    LaunchResult AccountRefused(Guid key, string why)
+    {
+        log($"launch {Short(key)}: refused reason={CopilotAccountCode} cause={why}");
+        return Refused(why, CopilotAccountCode);
+    }
+
     // The account every Copilot-family path starts under: launch.agents.<agent>.account, else COPILOT_GITHUB_TOKEN checked against
     // launch.copilotAccount (P1 on #7183). An unread launch section refuses rather than fall back to the user-level token (Q16 on #10114).
     async Task<(LaunchAccount Account, bool Login)> CheckAgentAccount(Guid key, string agent, CancellationToken ct) => Config.Unread
@@ -2838,7 +2846,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (copilotFamily)
             {
                 (copilotAccount, copilotLogin) = await CheckAgentAccount(key, plan.Launcher.Id, ct);
-                if (copilotAccount.Refusal is { } why) { return Refused(why); }
+                if (copilotAccount.Refusal is { } why) { return AccountRefused(key, why); }
             }
 
             // A worker launched for a role keeps only the MCP servers launch.workerMcp lists for it
@@ -4255,6 +4263,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // An ungranted launch naming a workspace that is neither a listed label nor an existing folder by full path (#9067).
     public const string WorkspaceUnknownCode = "workspace-unknown";
     public const string BadArgumentCode = "bad-argument";
+    // The Copilot account check refused the launch (#9088): the token was rejected, the account is unsigned or unreachable.
+    public const string CopilotAccountCode = "copilot-account";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
     // the host cannot read, so that is only a hint here and never a refusal.
