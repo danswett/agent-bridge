@@ -78,6 +78,94 @@ public sealed partial class HeadlessLauncherTests
         StillTheKeepersClaim(working.Op!.Value);
     }
 
+    // #10374: mail queued for a session and not yet read.
+    Guid Mail(string session)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes("are you there?");
+        var op = Guid.NewGuid();
+        Assert.NotNull(Store()!.Admit(Envelope.Create(new(1, op, "acct", new(session, AddressMode.SuccessorAllowed, null), Guid.NewGuid(), 1, 1, Verb.Append,
+            MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)),
+            bytes, DateTimeOffset.UtcNow, null, "c", null, null), new(OriginKind.Person, "local", null))).Receipt);
+        return op;
+    }
+    void Read(Guid op) => Assert.Null(Store()!.Transition(op, Store()!.Outcome(op)!.Value.Revision, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+
+    // #10374 (B, Eng R8): P0, sessions held deaf for hours while one other stayed in a turn: an unattended update's retries kept adopting
+    // the same holds. One held MaxHeld is given back to read its mail, and no retry holds it again until that mail is read.
+    [Fact]
+    public async Task A_keeper_held_MaxHeld_is_given_back_and_not_held_again_until_its_mail_is_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var headless = Open(clock: () => now);
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        var mail = Mail(idle.Session);
+        now += HeadlessLauncher.MaxHeld - TimeSpan.FromSeconds(1);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+
+        now += TimeSpan.FromSeconds(1);
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+
+        Read(mail);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
+    // #10374 review: mail the dispatcher parks for good stays queued; the keeper it was given back for counts as reading only MaxHeld, so it
+    // does not refuse every later unattended update.
+    [Fact]
+    public async Task A_keeper_given_back_stops_counting_as_reading_MaxHeld_later_even_if_its_mail_stays_queued()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var headless = Open(clock: () => now);
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Mail(idle.Session);
+        now += HeadlessLauncher.MaxHeld;
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+
+        now += HeadlessLauncher.MaxHeld;
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
+    // #10374 (A, Eng R8): a person's message to a session held between an unattended update's tries gives the hold back at once; the
+    // next try does not hold it again while that message is unread. A session no update holds is left alone.
+    [Fact]
+    public async Task A_persons_message_wakes_a_session_held_between_an_updates_tries()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+        headless.Wake(idle.Session);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+
+        var mail = Mail(idle.Session);
+        headless.Wake(idle.Session);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+        Read(mail);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
     // A person's press (owner, Dec 18) never refuses for a turn: past its bound a keeper in a turn outside the installation is left running;
     // one inside it or unreadable is suspended and asked to end over its turn for the new host to resume. 7HWbt-/7HhjY8: so is an idle one; an
     // idle one outside it is given back, still registered, and never asked to end. 7HWbua: a press goes on when a suspended keeper's link
