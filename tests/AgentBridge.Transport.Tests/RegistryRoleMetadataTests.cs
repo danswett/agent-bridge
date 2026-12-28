@@ -230,6 +230,17 @@ public sealed class RegistryRoleMetadataTests
         Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
     }
 
+    // #10104 review: with neither group a row builds nothing, so the dark path allocates nothing per row.
+    [Fact]
+    public void Neither_group_builds_no_envelope()
+    {
+        Assert.Null(RosterRoleMetadata.Session(null, null, "2026-12-01T09:00:00Z"));
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var none = RosterRoleMetadata.Session(null, null, "2026-12-01T09:00:00Z");
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Null(none);
+    }
+
     // A known name describes the record's own name, so it needs one; lifecycle is a launcher's claim only.
     [Fact]
     public void A_known_name_needs_the_records_name_and_each_group_keeps_its_own_sources()
