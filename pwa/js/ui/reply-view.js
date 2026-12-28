@@ -39,6 +39,12 @@ const THUMBNAIL_MAX = 16 * 1024 * 1024;
 // after layout to move the conversation; only a phone with less room than that lowers it.
 const REST = 92;
 const GROW_MAX = 164;
+// The conversation kept above the box on a short screen: the jump pill with its gap, so the pill
+// never covers the session's top.
+const PILL_ROOM = 60;
+// A screen this short (a phone held sideways) rests at one line, as app.css does, so the pane keeps
+// room above the box for the jump pill and the conversation.
+const SHORT = '(max-height: 500px)';
 
 // After busy, Send comes back after this long, as for an answer.
 export const REPLY_BUSY_PAUSE_MS = 2000;
@@ -47,6 +53,17 @@ export const REPLY_BUSY_PAUSE_MS = 2000;
 // again: only words added at its end, which can make it taller but never shorter (#2736).
 export function fitStands(before, after) {
   return before !== null && after.startsWith(before);
+}
+
+// The lower of where the session's header is now and where it will rest: it slides by --ty, so a fit
+// made while it comes back or slides away still leaves the jump pill clear of it.
+function restingBottom(top) {
+  if (!top) { return 0; }
+  const transform = getComputedStyle(top).transform;
+  const now = transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m42 : 0;
+  const ty = parseFloat(top.style.getPropertyValue('--ty') || getComputedStyle(top).getPropertyValue('--ty')) || 0;
+  const bottom = top.getBoundingClientRect().bottom;
+  return Math.max(bottom, bottom - now + ty);
 }
 
 // Urgent is a toggle button beside Attach (#10325): pressed, the reply steers into the running turn;
@@ -167,6 +184,10 @@ export class ReplyBox {
   #resize = null;
   #width = 0;
   #fitFrame = 0;
+  // Refits when the jump pill, the question notice or the session's top change after the box was fitted.
+  #floatWatch = null;
+  #slideWatch = null;
+  #floatView = null;
   // Takes the person to the question the reply waits on, and focuses its first choice.
   #onGoToQuestion = null;
   // Told whenever the box's words or state are drawn again (a phone's compact copy of them).
@@ -204,6 +225,8 @@ export class ReplyBox {
     this.#onReturn();
     doc.defaultView.addEventListener('reply-return-change', this.#onReturn, { signal });
     this.#phone?.addEventListener('change', this.#onPhone);
+    // Turning a phone changes only its height, which the width watch below does not see.
+    globalThis.matchMedia?.(SHORT)?.addEventListener?.('change', () => this.fit(), { signal });
     // The box's width decides where its words wrap, and it has none until it is drawn.
     if (typeof globalThis.ResizeObserver === 'function') {
       this.#resize = new ResizeObserver(() => {
@@ -241,6 +264,7 @@ export class ReplyBox {
     clearTimeout(this.#busyTimer);
     this.#phone?.removeEventListener('change', this.#onPhone);
     this.#resize?.disconnect();
+    this.#watchFloating(null);
     if (this.#fitFrame) { cancelAnimationFrame(this.#fitFrame); }
     for (const f of this.#files) { if (f.url) { URL.revokeObjectURL(f.url); } }
   }
@@ -254,6 +278,7 @@ export class ReplyBox {
     const iphone = installedPhone(t.ownerDocument.documentElement);
     this.#fitted = null;
     if (!this.#phone?.matches && !iphone) {
+      this.#watchFloating(null);
       t.style.removeProperty('height');
       t.style.removeProperty('min-height');
       t.style.removeProperty('overflow-y');
@@ -268,15 +293,53 @@ export class ReplyBox {
     t.style.height = '0px';
     const full = t.scrollHeight;
     const slot = t.closest('.reply-slot'), conversation = t.closest('.conversation');
-    const max = iphone && slot && conversation
-      ? Math.max(44, Math.min(GROW_MAX, conversation.clientHeight - (slot.offsetHeight - t.offsetHeight)))
+    // An installed phone held sideways is short: the box stops where the jump pill above it would meet the session's top.
+    const view = t.closest('.session-view');
+    this.#watchFloating(iphone ? view : null);
+    const floating = [...(view?.querySelectorAll('.jump-latest, .question-waiting') ?? [])].some((el) => !el.hidden && el.getClientRects().length);
+    const cover = restingBottom(view?.querySelector('.session-top'));
+    const pad = slot ? slot.offsetHeight - t.offsetHeight : 0;
+    const room = iphone && slot && conversation
+      ? Math.max(44, Math.min(GROW_MAX, conversation.clientHeight - pad))
       : GROW_MAX;
+    const rest = globalThis.matchMedia?.(SHORT).matches ? 44 : REST;
+    // The short-screen stop only limits growth: the box never goes below its rest for it.
+    // The conversation's bottom, not the slot's: the compact footer moves the slot by --fy.
+    const max = iphone && slot && conversation && floating
+      ? Math.max(Math.min(rest, room), Math.min(room, conversation.getBoundingClientRect().bottom - Math.max(0, cover) - PILL_ROOM - pad))
+      : room;
     // Less room than three lines (an installed phone with its keyboard up on a short screen) lowers the least height to it.
-    const floor = Math.min(REST, max);
-    if (floor < REST) { t.style.minHeight = `${floor}px`; } else { t.style.removeProperty('min-height'); }
+    const floor = Math.min(rest, max);
+    if (floor < rest) { t.style.minHeight = `${floor}px`; } else { t.style.removeProperty('min-height'); }
     t.style.height = `${Math.max(floor, Math.min(full, max))}px`;
     t.style.overflowY = full > max ? 'auto' : 'hidden';
     t.scrollTop = top;
+  }
+
+  // A draft fitted before the jump pill or the question notice appeared is fitted again when they do.
+  // Only an installed iPhone limits the box by them, so nothing else watches. The header is watched
+  // too: its position (--ty) is written as it hides and comes back.
+  #watchFloating(view) {
+    if ((view ?? null) === this.#floatView) { return; }
+    this.#floatWatch?.disconnect();
+    this.#floatWatch = null;
+    this.#slideWatch?.abort();
+    this.#slideWatch = null;
+    this.#floatView = view ?? null;
+    if (!view) { return; }
+    if (typeof globalThis.MutationObserver !== 'function') { return; }
+    this.#floatWatch = new MutationObserver((changes) => {
+      if (changes.some((c) => c.target.matches?.('.jump-latest, .question-waiting, .session-top'))) { this.#refit(); }
+    });
+    this.#floatWatch.observe(view, { attributes: true, attributeFilter: ['hidden', 'class', 'style'], subtree: true });
+    // Once the header has slid away, the room it leaves is given back to the draft.
+    this.#slideWatch = new AbortController();
+    view.addEventListener('transitionend', (e) => { if (e.target.matches?.('.session-top')) { this.#refit(); } }, { signal: this.#slideWatch.signal });
+  }
+
+  #refit() {
+    cancelAnimationFrame(this.#fitFrame);
+    this.#fitFrame = requestAnimationFrame(() => this.fit());
   }
 
   get text() { return this.els.input.value; }

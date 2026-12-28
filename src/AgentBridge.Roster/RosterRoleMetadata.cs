@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AgentBridge.Roster;
 
@@ -42,6 +43,19 @@ public static class RosterRoleMetadata
     };
 
     static int Text(string s) => 2 + Encoding.UTF8.GetByteCount(s) + s.Sum(c => c is '"' or '\\' or '\b' or '\f' or '\n' or '\r' or '\t' ? 1 : c < ' ' ? 5 : 0);
+
+    // The launch group alone (#4972 R4a), from the host's committed launch record. The record is re-read for each publish, which
+    // revalidates it, so the observation carries the publish time; a bound record never changes, so its revision is fixed.
+    public static JsonElement? Launch(Guid request, string launcherKind, string observedAt)
+    {
+        var envelope = new JsonObject
+        {
+            ["o"] = new JsonArray(new JsonArray(1, observedAt, "host-observed", "untrusted", "known")),
+            ["launch"] = new JsonArray(0, new JsonObject { ["requestId"] = request.ToString("D"), ["launcherKind"] = launcherKind }),
+        };
+        using var doc = JsonDocument.Parse(envelope.ToJsonString());
+        return Read(doc.RootElement, named: false);
+    }
 
     // The shared envelope: `o` plus closed groups, each [index, value] using an observation from that group's sources.
     // `charged` is the key, its colon and the comma before it; `admitted` filters the groups this caller accepts.
