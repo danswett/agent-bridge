@@ -100,7 +100,10 @@ A client keeps the last answer per host and draws from it at once ([#7697](https
 again only when that may be out of date: a notice naming another version (at once while it shows the choices, otherwise when it next
 does), its link to the host having dropped since, or a reason of its own to look again (a launch's outcome, a trust answer, a busy
 machine's wait). It never asks on a timer or because other machines came and went. A host without the capability is asked each time the
-Launch page opens, as before, with the last answer drawn meanwhile.
+Launch page opens, as before, with the last answer drawn meanwhile. The sessions other machines can hand on are read from the
+answer kept for each one's own link in the same way; only a machine with no usable link of its own is asked over a short channel,
+closed at the deadline ([v1-transfer.md](v1-transfer.md), #7708): on
+the page, this machine's own are labelled by workspace and another's by machine.
 
 ## `session.launch`
 
@@ -270,7 +273,8 @@ person's launch or a restore, is reopened headless. A new keeper loads it, keepi
 roles and the inbox's hold on its input, in the folder and with the model and permissions its launch
 kept; the answer is `started` with that `session`. This needs headless on and its folder still
 approved (and not excluded for an agent's resume). One that asks for permissions also needs keepers
-that can answer them. The resume's prompt is not typed; send it once the session runs. Its keeper is
+that can answer them. A resume that carries a prompt or attachments is `refused` with "a headless
+reopen carries no prompt or attachments; send them once it has started", and no `code`. Its keeper is
 resumed only once it is proven gone, and only once. When the keeper may still run, or the host
 cannot tell, the resume is `refused` as before with "This session runs headless, but it isn't
 running now", and no `code`. A host from before this sent `unsupported:console-retired` as the reason, with no `code`, for a

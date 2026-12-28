@@ -900,6 +900,8 @@ public sealed partial class HostManager
         public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused;
         // A person's press (#8864): headless turns under way get this long to finish before the host refuses the stop.
         public TimeSpan? TurnWait;
+        // Only a person's press goes on past it (Q2, #9043); an unattended install's wait (AutoTurnWait) refuses past it.
+        public bool OverTurns;
         // Every same-account profile that joined (#6497), each with the host generation held, and
         // those asked to stop; one restoration of these is shared by a failed update and Quit.
         public readonly SortedDictionary<string, (string Folder, int Pid, DateTimeOffset? Started)> Joined = new(StringComparer.OrdinalIgnoreCase);
@@ -940,8 +942,10 @@ public sealed partial class HostManager
     }
 
     // Every host stopped for the update has suspended its headless keepers and asked them to end (inbox-contract §7.6); the install goes
-    // ahead only once they have exited, so Update.exe never ends one mid-turn. One still running past the wait refuses the install: the hosts
-    // come back, and the sessions resume. True when one was waited for.
+    // ahead only once they have exited. One still running past the wait refuses the install whatever the trigger (#10128): the app
+    // cannot tell a suspended keeper from one whose host crashed or never got the Stop, and Update.exe ending that one loses a live
+    // turn with no resume record. A person's press (#9043) only waits for turns longer; it does not install over a keeper. True when one
+    // was waited for (the files and hosts are then looked at again).
     async Task<bool> KeepersEndedAsync(CancellationToken ct)
     {
         var until = Time.GetUtcNow() + KeeperWait;
@@ -983,7 +987,7 @@ public sealed partial class HostManager
 
     // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
     public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false,
-        bool keepsHostRunning = false, TimeSpan? turnWait = null)
+        bool keepsHostRunning = false, TimeSpan? turnWait = null, bool overTurns = false)
     {
         if (keepsHostRunning) { ApplyKeepingHosts(begin, apply); return; }
         fileBudget ??= new InstallationFiles.Budget(Time);
@@ -991,7 +995,7 @@ public sealed partial class HostManager
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
         var recovery = new UpdateRecovery { Ownership = new InstallOwnership(Guid.NewGuid().ToString("N"), userSid,
-            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null), TurnWait = turnWait };
+            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null), TurnWait = turnWait, OverTurns = overTurns };
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
@@ -1156,6 +1160,7 @@ public sealed partial class HostManager
     bool stopPossiblyAccepted;
     (int Pid, DateTimeOffset? Started)? stoppingHost;
     TimeSpan? stoppingTurnWait;
+    bool stoppingOverTurns;
     // Every stop begun, refused or not: what a start owed from an earlier stop checks, so a later stop (a person's, in
     // Settings) is never undone by it (#7819).
     int stops;
@@ -1192,6 +1197,7 @@ public sealed partial class HostManager
         {
             stoppingInstall = recovery?.Ownership;
             stoppingTurnWait = recovery?.TurnWait;
+            stoppingOverTurns = recovery?.OverTurns == true;
             await StopNowAsync(probeWait, ct, hold, host, recovery is not null);
         }
         finally
@@ -1313,11 +1319,11 @@ public sealed partial class HostManager
             try
             {
                 var turnWait = replacement ? HostStopRequest.TurnWaitFor(stoppingTurnWait) : null;
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement, turnWait),
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement, turnWait, replacement && stoppingOverTurns),
                     timeout: replacement ? HostStopRequest.ReplacementCall + (turnWait ?? TimeSpan.Zero) : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
-            catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
+            catch (HostErrorException e) { throw new HostRefusedException(e.Message, e.InTurn); }
             catch (Exception e) when (e is IOException or TimeoutException)
             {
                 // The reply may have been lost after the host accepted and began stopping.
@@ -1847,8 +1853,12 @@ public sealed class WindowsLogonTasks : ILogonTasks
     }
 }
 
-// The host answered a stop or restart with no, and is still running.
-public sealed class HostRefusedException(string reason) : InvalidOperationException(reason);
+// The host answered a stop or restart with no, and is still running. InTurn: the sessions it named as in a turn
+// (#9044), or null when it named none (unknown, never "none busy").
+public sealed class HostRefusedException(string reason, IReadOnlyList<string>? inTurn = null) : InvalidOperationException(reason)
+{
+    public IReadOnlyList<string>? InTurn { get; } = inTurn;
+}
 
 // The host was not stopped: a usage probe tied to it is still finishing, or it could not say (#238).
 public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner)

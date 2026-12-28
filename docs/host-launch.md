@@ -154,7 +154,10 @@ Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from t
 running image does not hold the installation; each keeps its version until its next start. An update
 still waits for every headless keeper to be between turns, then suspends them and the new host resumes
 their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy keeper delays it, never
-interrupted. A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
+interrupted. A person's Update press waits for turns only up to its bound, then goes on: a keeper still in a turn that runs
+outside the installation is left running (it registers again with the new host), while one running from the
+installation, or one whose image cannot be read is suspended over its turn and asked to
+end, and the new host resumes it (#9043). The app installs only once every such keeper has exited; one still running past its keeper wait (its host crashed or never got the Stop) refuses the install, so a live turn is never ended without a resume record (#10128). A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
 so a copy cut short, partly deleted or altered at the same length is moved aside and copied again. The host
 hashes a copy once per process, then holds every file open shared only for reading until its package changes,
 so on Windows the verified copy cannot be written, deleted or moved while that host may start it; other
@@ -216,7 +219,7 @@ subject, and the target applies these same rules to its own launch record ([flee
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0,
 adopted or not (#10155; the same subject check as a granted launch). A `read` or `read+reply` caller is refused
-`policy` whether `agents.restrictions` is on or off, for a local end and one sent to another host alike (#10240). Phase 1 is grantless (owner, Dec 15, "don't make it overly
+`policy` whether `agents.restrictions` is on or off, for a local end and one sent to another host alike (#10240); a batch end by record refuses it before reserving any Standing entry, so nothing leaks (#10262). Phase 1 is grantless (owner, Dec 15, "don't make it overly
 restrictive"): any such session may end any session on this host whose process the host knows, whoever started it. No launch
 record, role, display role, standing, workspace or provenance is asked for, and uncommitted or unpushed work does not refuse it.
 The only guard is a working (mid-turn) session: it is refused `working` unless the end says `force` (`fleet end --force`). A

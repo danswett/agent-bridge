@@ -298,6 +298,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     readonly Dictionary<Guid, Flight> flights = [];
     // #10218: ids whose resend shared its flight with another attempt; that attempt may have delivered or be unsettled.
     readonly HashSet<Guid> overlapped = [];
+    // #10228: ids whose resend round has begun and not ended; any other attempt meanwhile overlaps.
+    readonly HashSet<Guid> resending = [];
 
     public string Self => inner.Self;
     public string Account => inner.Account;
@@ -329,6 +331,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
 
     // Reads and clears whether another attempt overlapped this id's resend.
     internal bool Overlapped(Guid request) { lock (flights) { return overlapped.Remove(request); } }
+    // Ends the id's resend round, clearing its mark and any overlap left unread.
+    internal void EndResend(Guid request) { lock (flights) { resending.Remove(request); overlapped.Remove(request); } }
 
     // Only an agent's message carrying its principal can be re-sealed, so only it is held for resend.
     static bool Resendable(LiteCustodyItem item) => item is { Kind: "agent", Credential: not null };
@@ -346,6 +350,7 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         lock (flights)
         {
             if (resend && !custody.IsIdle(item.Request)) { throw new LiteCustodyException(Stale); }
+            if (resend) { resending.Add(item.Request); } else if (resending.Contains(item.Request)) { overlapped.Add(item.Request); }
             // Custody keeps an id bound to its message until explicit settlement.
             var fresh = custody.Hold(item);
             // A message with attachments is never resent: the resend re-seals the text alone, and the files are staged for this attempt only.
