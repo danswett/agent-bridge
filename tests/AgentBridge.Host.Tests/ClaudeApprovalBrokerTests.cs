@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Parsing;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -21,6 +22,19 @@ public sealed class ClaudeApprovalBrokerTests
     // The answer, carrying the digest of the command the person was shown.
     ClaudeApprovalBroker.Result Answer(string principal, string session, string request, string verdict, string shown = Hello, ClaudeApprovalBroker? on = null) =>
         (on ?? broker).Resolve(principal, session, request, ClaudeApprovalBroker.Digest(shown), verdict);
+
+    // #10181 (r5059845695): the hook trusts a pipe server whose image is the installed host, but a managed host
+    // would run any DOTNET_STARTUP_HOOKS assembly unchanged on disk and so could forge an allow. The shipped host
+    // must refuse startup hooks.
+    [Fact]
+    public void The_host_refuses_startup_hooks_so_an_unchanged_image_cannot_carry_injected_code()
+    {
+        var config = Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.runtimeconfig.json");
+        using var doc = JsonDocument.Parse(File.ReadAllText(config));
+        var props = doc.RootElement.GetProperty("runtimeOptions").GetProperty("configProperties");
+        Assert.True(props.TryGetProperty("System.StartupHookProvider.IsSupported", out var supported), "startup hooks not configured off");
+        Assert.False(supported.GetBoolean());
+    }
 
     [Theory]
     [InlineData("allow")]
@@ -275,6 +289,29 @@ public sealed class ClaudeApprovalBrokerTests
         Assert.Equal(AnswerOutcome.Refused, approve.Outcome);
         Assert.NotNull(broker.Held("s-1"));
         Assert.Equal(AnswerOutcome.Delivered, SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "deny"), Person, null).Outcome);
+    }
+
+    // #9517 review: the confirmation is asked again once the intent is written, just before the verdict; one that lapsed in between refuses
+    // with a refused terminal, and the prompt stays held.
+    [Fact]
+    public void A_confirmation_that_lapses_during_the_audit_write_refuses_before_the_verdict()
+    {
+        var (shown, marks) = ShownText.RevealMarked("Bash: echo ‮ safe", rightToLeft: true);
+        var listed = Hold(shown, marks);
+        var question = Listing(listed.Item4);
+        var confirmed = new Lapsing();
+        AnswerOutcome? terminal = null;
+        var result = SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "approve"), Person, confirmed, null, _ => o => terminal = o);
+        Assert.Equal((AnswerOutcome.Refused, "lapsed"), (result.Outcome, result.Reason));
+        Assert.Equal(2, confirmed.Calls);
+        Assert.Equal(AnswerOutcome.Refused, terminal);
+        Assert.NotNull(broker.Held("s-1"));
+    }
+
+    sealed class Lapsing : IEscapedConfirmation
+    {
+        public int Calls;
+        public string? Check(Question question) => ++Calls > 1 ? "lapsed" : null;
     }
 
     // G5 (#9077): read-only or agent-ha-bridge active refuses a held answer before any verdict and before the audit, and again just before Resolve.

@@ -469,6 +469,8 @@ const NOT_REPLAYED = {
   HealthBand: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
+  QueueActionRequest: 'queue.action discard/promote; the PWA queue view that sends it is deferred (#4891)',
+  QueueActionResult: 'queue.action result; the PWA queue view that reads it is deferred (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
   SubscribeResult: 'the PWA waits for sessions.synced and uses nothing of this result',
   SubscribeSince: 'built only within SubscribeRequest, from what the store holds',

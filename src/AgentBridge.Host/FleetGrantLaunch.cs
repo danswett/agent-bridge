@@ -391,7 +391,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal static GrantSubject Subject(AgentCredentials credentials, string account, string device, AgentCredential caller, bool ungranted = false)
     {
         if (!credentials.IsLive(caller) || caller.Kind != "session" || !ungranted && (caller.Scope != AgentProtocol.ScopeReadReplyLaunch
-            || caller.Depth != 0 || caller.LaunchId == AgentCredentials.AdoptedLaunch)) { throw new FleetLaunchDenied("policy"); }
+            || caller.Depth != 0)) { throw new FleetLaunchDenied("policy"); }
         return new(account, device, caller.Session, caller.Id, new(caller.RootPid, caller.RootStartUtc));
     }
     internal static string StoreReason(GrantStoreProblem problem) => problem switch

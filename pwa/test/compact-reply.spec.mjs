@@ -1,6 +1,6 @@
 // A phone's reply area (#935, ui.md §6.5, §6.2, §9). Below 760 px the box is three lines at rest (the
-// owner, Nov 23 about 23:30 PT: the collapse makes room, so the expanded box fills it), 100 tall,
-// with Attach before the text and Send after it, and grows a line at a time to six lines; a
+// owner, Nov 23 about 23:30 PT: the collapse makes room, so the expanded box fills it), 144 tall,
+// the text full width over Attach, Urgent and Send (#10325), and grows a line at a time to six lines; a
 // question waiting puts one line above it, whose link goes to the question; and while the person
 // reads, the area floats over the conversation's foot and mirrors the collapsing header (#631):
 // near the end it rides the scroll, away from it 32 up sends it away and 64 down brings it back, a
@@ -90,25 +90,57 @@ async function session(page, { long = true, query = '' } = {}) {
 test.describe('on a phone', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
-  test('the box is three lines at rest, 100 tall, Attach before the text and Send after it, in one row', async ({ page }) => {
-    const v = await session(page, { long: false });
-    const b = box(v);
-    expect(await height(b.locator('.reply-box'))).toBe(100);
-    // The reply area at rest: the box, and the slot's padding and edge.
-    expect(await height(v.locator('.reply-slot'))).toBe(121);
-    const at = (name) => b.getByRole(name === 'text' ? 'textbox' : 'button', { name: name === 'text' ? 'Reply' : name }).boundingBox();
-    const [attach, text, send] = [await at('Attach a file or image'), await at('text'), await at('Send')];
-    expect(attach.x + attach.width).toBeLessThanOrEqual(text.x);
-    expect(text.x + text.width).toBeLessThanOrEqual(send.x);
-    for (const r of [attach, send]) { expect(r.y + r.height).toBeCloseTo(text.y + text.height, 0); }
-    // Tab meets them in the order they are drawn: Attach, the text, then Send (ui.md §9).
-    await b.getByRole('button', { name: 'Attach a file or image' }).focus();
-    await page.keyboard.press('Tab');
-    await expect(input(v)).toBeFocused();
-    await page.keyboard.type('Hi');
-    await page.keyboard.press('Tab');
-    await expect(b.getByRole('button', { name: 'Send' })).toBeFocused();
+  // #2736: a keystroke that clears an error frees the room it took, so the box is measured again
+  // even when the words were only added to.
+  test('installed on an iPhone with little room, a scrolling draft grows back when a keystroke clears the error', async ({ page }) => {
+    const v = await session(page, { long: false, query: '&attach=0' });
+    await page.evaluate(() => { document.documentElement.dataset.platform = 'ios'; document.documentElement.dataset.standalone = 'true'; });
+    await page.setViewportSize({ width: 390, height: 270 });
+    await input(v).fill(`/clear\n${FIVE}\n${FIVE}`);
+    await box(v).getByRole('button', { name: 'Send' }).tap();
+    await expect(box(v).getByRole('alert')).toBeVisible();
+    // A width change refits the box with the error up, so the error's line is taken from the box.
+    const tall = await height(input(v));
+    await page.setViewportSize({ width: 391, height: 270 });
+    await expect.poll(() => height(input(v))).toBeLessThan(tall);
+    await input(v).focus();
+    await input(v).evaluate((t) => t.setSelectionRange(t.value.length, t.value.length));
+    const before = await height(input(v));
+    expect(await input(v).evaluate((t) => t.style.overflowY)).toBe('auto');
+    await page.keyboard.type('x');
+    await expect(box(v).getByRole('alert')).toBeHidden();
+    expect(await height(input(v))).toBeGreaterThan(before);
   });
+
+  // #10325: the text has the box's full width; Attach, Urgent and Send sit in one row under it.
+  for (const ios of [false, true]) {
+    test(`the box is three lines at rest, 144 tall, the text full width over Attach, Urgent and Send in one row${ios ? ' (installed on an iPhone)' : ''}`, async ({ page }) => {
+      const v = await session(page, { long: false });
+      if (ios) { await page.evaluate(() => { document.documentElement.dataset.platform = 'ios'; document.documentElement.dataset.standalone = 'true'; }); }
+      const b = box(v);
+      expect(await height(b.locator('.reply-box'))).toBe(144);
+      // The reply area at rest: the box, and the slot's padding and edge (slimmer when installed on an iPhone).
+      expect(await height(v.locator('.reply-slot'))).toBe(ios ? 153 : 165);
+      const at = (name) => b.getByRole(name === 'text' ? 'textbox' : 'button', { name: name === 'text' ? 'Reply' : name }).boundingBox();
+      const [frame, text, attach, urgent, send] = [await b.locator('.reply-box').boundingBox(), await at('text'), await at('Attach a file or image'), await at('Urgent'), await at('Send')];
+      // The text spans the box, less its padding.
+      expect(text.width).toBeGreaterThanOrEqual(frame.width - 20);
+      for (const r of [attach, urgent, send]) {
+        expect(r.y).toBeGreaterThanOrEqual(text.y + text.height - 0.5);
+        expect(r.y + r.height / 2).toBeCloseTo(send.y + send.height / 2, 0);
+        expect(r.height).toBeGreaterThanOrEqual(44);
+      }
+      expect(attach.x + attach.width).toBeLessThanOrEqual(urgent.x);
+      expect(urgent.x + urgent.width).toBeLessThanOrEqual(send.x);
+      // Tab meets them in the order they are drawn: the text, Attach, Urgent, then Send (ui.md §9).
+      await input(v).focus();
+      await page.keyboard.type('Hi');
+      for (const name of ['Attach a file or image', 'Urgent', 'Send']) {
+        await page.keyboard.press('Tab');
+        await expect(b.getByRole('button', { name })).toBeFocused();
+      }
+    });
+  }
 
   test('it is three lines at rest, grows a line at a time to six lines, then scrolls inside', async ({ page }) => {
     const v = await session(page, { long: false });
@@ -124,7 +156,7 @@ test.describe('on a phone', () => {
     // Emptied, it is three lines again.
     await t.fill('');
     expect(await height(t)).toBe(92);
-    expect(await height(box(v).locator('.reply-box'))).toBe(100);
+    expect(await height(box(v).locator('.reply-box'))).toBe(144);
   });
 
   test('three lines from the first paint: the box never has another height, and the transcript does not move for it', async ({ page }) => {
@@ -221,8 +253,8 @@ test.describe('on a phone', () => {
       return c;
     }));
     expect(await height(notice)).toBe(18);
-    // One line of notice, and the box: 147 at rest.
-    expect(await height(v.locator('.reply-slot'))).toBe(147);
+    // One line of notice, and the box: 191 at rest.
+    expect(await height(v.locator('.reply-slot'))).toBe(191);
     await expect(input(v)).toBeDisabled();
     // Read back up, the question out of sight, with the header folded to its bar.
     await settle(v);
@@ -331,7 +363,7 @@ test.describe('on a phone', () => {
     const max = await end(v);
     expect(max).toBeGreaterThan(600);
     // A session opens at its latest message, so the reply area is in full, at rest.
-    expect(await foot(v)).toMatchObject({ fy: 0, room: 73, state: 'rest', solid: false });
+    expect(await foot(v)).toMatchObject({ fy: 0, room: 117, state: 'rest', solid: false });
     await scrollTo(v, max);
     expect(await foot(v)).toMatchObject({ fy: 0, state: 'rest' });
     // The conversation keeps room for the whole area at its end: its last words clear of it.
@@ -340,7 +372,7 @@ test.describe('on a phone', () => {
     await scrollTo(v, max - 10);
     expect(await foot(v)).toMatchObject({ fy: 10, state: 'riding', solid: false });
     await scrollTo(v, max - 400);
-    expect(await foot(v)).toMatchObject({ fy: 73, state: 'compact', solid: true });
+    expect(await foot(v)).toMatchObject({ fy: 117, state: 'compact', solid: true });
     // The bar: 48, pinned to the conversation's foot, over the box's top, holding the placeholder.
     const bar = await v.locator('.reply-bar').boundingBox();
     const conv = await v.locator('.conversation').boundingBox();
@@ -359,15 +391,15 @@ test.describe('on a phone', () => {
     const max = await end(v);
     await scrollTo(v, max);
     await scrollTo(v, max - 400);
-    expect((await foot(v)).fy).toBe(73);
+    expect((await foot(v)).fy).toBe(117);
     await scrollTo(v, max - 337);
-    expect((await foot(v)).fy).toBe(73);
+    expect((await foot(v)).fy).toBe(117);
     await scrollTo(v, max - 336);
     expect(await foot(v)).toMatchObject({ fy: 0, state: 'returned', solid: false });
     await scrollTo(v, max - 367);
     expect((await foot(v)).fy).toBe(0);
     await scrollTo(v, max - 368);
-    expect(await foot(v)).toMatchObject({ fy: 73, state: 'compact' });
+    expect(await foot(v)).toMatchObject({ fy: 117, state: 'compact' });
     await scrollTo(v, max);
     expect(await foot(v)).toMatchObject({ fy: 0, state: 'rest' });
   });
@@ -408,7 +440,7 @@ test.describe('on a phone', () => {
     const max = await end(v);
     await scrollTo(v, max);
     await scrollTo(v, max - 400);
-    expect((await foot(v)).fy).toBe(73);
+    expect((await foot(v)).fy).toBe(117);
     // At once: no slide, the box whole in the same frame.
     const at = await v.evaluate((el) => {
       el.querySelector('form.reply textarea').focus();
@@ -425,7 +457,7 @@ test.describe('on a phone', () => {
     await scrollTo(v, max - 531);
     expect((await foot(v)).fy).toBe(0);
     await scrollTo(v, max - 532);
-    expect((await foot(v)).fy).toBe(73);
+    expect((await foot(v)).fy).toBe(117);
   });
 
   test('a question waiting at the end is clear of the reply area, its notice and all', async ({ page }) => {
@@ -434,7 +466,7 @@ test.describe('on a phone', () => {
     await expect(box(v).locator('.reply-held')).toBeVisible();
     await settle(v);
     await scrollTo(v, await end(v));
-    expect(await foot(v)).toMatchObject({ fy: 0, room: 99 });
+    expect(await foot(v)).toMatchObject({ fy: 0, room: 143 });
     const answer = await v.locator('.question-slot .answer').boundingBox();
     expect(answer.y + answer.height).toBeLessThanOrEqual((await v.locator('.reply-slot').boundingBox()).y);
   });
@@ -479,7 +511,7 @@ test.describe('on a phone', () => {
       sc.scrollTo({ top: sc.scrollTop - 40, behavior: 'instant' });
     }));
     expect(fade).toEqual({ fading: true, props: 'opacity', fy: '0px' });
-    await expect.poll(async () => (await foot(v)).fy).toBe(73);
+    await expect.poll(async () => (await foot(v)).fy).toBe(117);
     await expect(v.locator('.reply-slot')).not.toHaveCSS('opacity', '0');
   });
 
