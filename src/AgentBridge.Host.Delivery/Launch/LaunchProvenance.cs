@@ -389,7 +389,7 @@ internal sealed class LaunchProvenance
             if (unavailable || process is not { Id: > 0, StartedAt: not null }) { return null; }
             var mine = origins.Where(e => string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (mine.Any(e => e.Value.Process is null)) { return null; }
-            return mine.Where(e => e.Value.Process == process).ToArray() is [{ Value.LauncherKind: { } kind } only] ? new(only.Key, kind) : null;
+            return mine.Where(e => Same(e.Value.Process, process)).ToArray() is [{ Value.LauncherKind: { } kind } only] ? new(only.Key, kind) : null;
         }
     }
 
