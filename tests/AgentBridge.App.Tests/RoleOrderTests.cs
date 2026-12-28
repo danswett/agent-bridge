@@ -112,6 +112,55 @@ public sealed class RoleOrderTests : IDisposable
         Assert.Equal(id, order.Groups.GroupOf(K(D)));
     }
 
+    // #8199: the place and pin a first holder brings roam under the role's key, so another device that lists the session
+    // as the role draws them without waiting for the next edit.
+    [Fact]
+    public void A_first_holders_place_and_pin_roam_under_the_role()
+    {
+        var order = new SessionOrder(null);
+        Line(order, A, B, C);
+        Assert.True(order.Move(K(B), 1));
+        order.SetPinned(K(A), true);
+        var edits = 0;
+        order.OwnEdited += () => edits++;
+        order.SetHolders(Holds(A));
+        order.Arrange([E(A), E(B), E(C)]);
+
+        var other = new SessionOrder(null);
+        other.SetHolders(Holds(A));
+        other.Arrange([E(C), E(B), E(A)]);
+        // New rows that tie on activity sort by id, so the other device's own C-before-B is placed, not left to the GUIDs.
+        Assert.True(other.Place(K(B), K(C), after: true));
+        other.SyncStore().ApplyBatch(order.SyncStore().Read());
+        var drawn = other.Arrange([E(A), E(B), E(C)]);
+        Assert.Equal([A], Ids(drawn.Pinned));
+        Assert.Equal([C, B], Ids(drawn.Sessions));
+        Assert.True(edits > 0);
+    }
+
+    // Copilot review (#8448): a role register already staged from another device is the role's; adopting a pinned holder
+    // must not project over it with a newer counter that the batch would then keep.
+    [Fact]
+    public void A_staged_role_register_is_not_overwritten_when_a_pinned_holder_is_adopted()
+    {
+        var other = new SessionOrder(null);
+        other.SetHolders(Holds(A));
+        Line(other, A, B, C);
+        Assert.True(other.Move(K(A), 1));
+        var roamed = other.SyncStore().Read();
+
+        var order = new SessionOrder(null);
+        Line(order, A, B, C);
+        order.SetPinned(K(A), true);
+        order.SyncStore().Write(roamed);
+        order.SetHolders(Holds(A));
+        order.Arrange([E(A), E(B), E(C)]);
+        order.SyncStore().ApplyBatch(roamed);
+        var drawn = order.Arrange([E(A), E(B), E(C)]);
+        Assert.Empty(drawn.Pinned);
+        Assert.Equal([B, A, C], Ids(drawn.Sessions));
+    }
+
     // #8242 review: the role seats read are one account's, so a pin under the next account is its session's, not that role's.
     [Fact]
     public void An_account_switch_drops_the_role_holders_read_for_the_account_before()
