@@ -181,7 +181,11 @@ public static class AccountsCommands
         return new Held(mutex);
     }
 
-    internal static string TargetLockName(string name) => @"Local\AgentBridge.agent-token." + name.ToUpperInvariant();
+    // Global\ and this user's SID: Credential Manager's value is shared by every logon session of the user (RDP, runas, a
+    // service), which Local\ would not serialize (#7202 Q38/Q34 P2); the SID keeps other users' names apart. If another
+    // account holds the name, opening it is denied and the command fails closed.
+    internal static string TargetLockName(string name) =>
+        $@"Global\AgentBridge.agent-token.{(OperatingSystem.IsWindows() ? System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value : null) ?? Environment.UserName}.{name.ToUpperInvariant()}";
 
     sealed class Held(Mutex mutex) : IDisposable
     {
