@@ -549,49 +549,27 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("", again.ModelNote);
     }
 
-    // #7711 L7e (Q6): the Profile picked is remembered on the machine for that agent, the offered id only; another machine's and
-    // another agent's are never used, and one no longer offered falls back with its note and is never sent.
+    // #7720 (ui.md 6.15 rule 6): a profile is not an account. Profile has no control on the form, and a Profile an earlier app
+    // remembered is neither offered nor sent, so the session gets the default the machine shows (the Dec 13 P0 was a silent switch).
     [Fact]
-    public async Task Launch_remembers_the_profile_picked_for_each_agent_on_a_machine_and_nothing_else_about_it()
+    public async Task A_profile_an_earlier_app_remembered_is_never_sent_and_is_dropped_when_the_agent_is_remembered_again()
     {
         options = options with
         {
-            Agents =
-            [
-                new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Profiles = ["work", "home"], Defaults = new LaunchTuning { Profile = "home" } },
-                new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Profiles = ["home"] },
-            ],
+            Agents = [new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Profiles = ["work", "home"], Models = ["m1", "m2"], Defaults = new LaunchTuning { Profile = "home" } }],
         };
         await launch.RefreshAsync();
-        var prefs = new AppPreferences
-        {
-            LaunchChoices = new Dictionary<string, LaunchMemory> { ["elsewhere"] = new() { Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Profile: "work") } } },
-        };
-        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
-        var first = Page();
-        await Wait.UntilAsync(() => first.ShowForm, "the choices");
-        Assert.Equal("home", first.Profile!.Value);
-        ui.Post(() => { first.Profile = Pick(first.Profiles, "work"); first.Agent = Pick(first.Agents, "claude"); });
-        Assert.Equal("", first.Profile!.Value); // Claude starts from its own default, not Copilot's pick
-        Assert.Equal(new LaunchAgentMemory(Profile: "work"), prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"]);
-        var stored = JsonSerializer.Serialize(prefs.LaunchChoices[Machine.LocalKey]);
-        Assert.DoesNotContain("credit", stored, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("token", stored, StringComparison.OrdinalIgnoreCase);
+        var earlier = JsonSerializer.Deserialize<LaunchMemory>("""{"Agent":"copilot","Agents":{"copilot":{"Profile":"work"}}}""")!;
+        var prefs = new AppPreferences { LaunchChoices = new Dictionary<string, LaunchMemory> { [Machine.LocalKey] = earlier } };
+        var page = TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        await Wait.UntilAsync(() => page.ShowForm, "the choices");
+        Assert.Null(page.Settings().Profile);
 
-        var again = Page();
-        await Wait.UntilAsync(() => again.ShowForm, "the choices again");
-        ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
-        Assert.Equal(("work", ""), (again.Profile!.Value, again.ProfileNote));
-
-        options = options with { Agents = [options.Agents[0] with { Profiles = ["home"] }, options.Agents[1]] };
-        await launch.RefreshAsync();
-        var gone = Page();
-        await Wait.UntilAsync(() => gone.ShowForm, "the choices without it");
-        Assert.Equal("home", gone.Profile!.Value);
-        Assert.Equal("work is no longer offered on Test PC. Using the default.", gone.ProfileNote);
-        Assert.Equal("home", gone.Settings().Profile);
-        ui.Post(() => gone.Profile = Pick(gone.Profiles, ""));
-        Assert.Equal("", gone.ProfileNote);
+        ui.Post(() => { page.Model = Pick(page.Models, "m2"); page.Launch(); });
+        await Wait.UntilAsync(() => page.State == "started", "started");
+        var sent = Assert.Single(Sent());
+        Assert.False(sent.TryGetProperty("profile", out var p) && p.ValueKind != JsonValueKind.Null, $"sent a profile: {sent}");
+        Assert.DoesNotContain("Profile", JsonSerializer.Serialize(prefs.LaunchChoices![Machine.LocalKey]), StringComparison.Ordinal);
     }
 
     // A remembered value no longer offered falls back to the default, says so once at its control, and is never sent.
@@ -1243,7 +1221,7 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_profile_and_context_go_as_picked_and_start_again_from_defaults_for_another_agent()
+    public async Task Context_goes_as_picked_and_starts_again_from_defaults_for_another_agent_and_no_profile_is_sent_even_when_offered()
     {
         options = options with
         {
@@ -1254,23 +1232,22 @@ public sealed class LaunchTests : IAsyncLifetime
             ],
         };
         await launch.RefreshAsync();
-        Assert.True(launch.ShowProfile && launch.ShowContext);
-        Assert.Equal("home", launch.Profile!.Value);
+        Assert.True(launch.ShowContext);
 
-        ui.Post(() => { launch.Profile = Pick(launch.Profiles, "work"); launch.Context = Pick(launch.Contexts, "1m"); });
-        // Another agent: no profiles, its own contexts from its default; and back, from Copilot's defaults.
+        ui.Post(() => launch.Context = Pick(launch.Contexts, "1m"));
+        // Another agent: its own contexts from its default; and back, from Copilot's defaults.
         ui.Post(() => launch.Agent = Pick(launch.Agents, "claude"));
-        Assert.False(launch.ShowProfile);
         Assert.Equal("", launch.Context!.Value);
-        Assert.Null(launch.Settings().Profile);
         ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
-        Assert.Equal(("home", ""), (launch.Profile!.Value, launch.Context!.Value));
+        Assert.Equal("", launch.Context!.Value);
+        Assert.DoesNotContain("Profile", launch.MoreSummary, StringComparison.Ordinal);
 
-        ui.Post(() => { launch.Profile = Pick(launch.Profiles, "work"); launch.Context = Pick(launch.Contexts, "200k"); launch.Launch(); });
+        ui.Post(() => { launch.Context = Pick(launch.Contexts, "200k"); launch.Launch(); });
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         var sent = Assert.Single(Sent());
-        Assert.Equal(("copilot", "work", "200k"), (sent.GetProperty("agent").GetString(), sent.GetProperty("profile").GetString(), sent.GetProperty("context").GetString()));
+        Assert.Equal(("copilot", "200k"), (sent.GetProperty("agent").GetString(), sent.GetProperty("context").GetString()));
+        Assert.False(sent.TryGetProperty("profile", out var p) && p.ValueKind != JsonValueKind.Null, $"sent a profile: {sent}");
     }
 
     [Fact]
