@@ -1807,6 +1807,24 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(2, spawned.Count);
     }
 
+    // #9860 review (P1, f4ff3af3): a sign-in to another account while an adopted resume's keeper spawns disposes the adopting store; the
+    // cleanup cannot prove the adoption uncommitted there, so it keeps the spawn settings the suspended row needs to be resumed.
+    [Fact]
+    public async Task A_resume_whose_account_changes_during_its_spawn_keeps_its_spawn_settings()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var headless = Open(exited: _ => true, starts: () => { store?.Dispose(); store = null; account = "other"; return Keeper; });
+        var key = Guid.NewGuid();
+        var released = new List<Guid>();
+        headless.ReleaseFirstPrompt = released.Add;
+        await Record.ExceptionAsync(() => headless.LaunchAsync(Reopen(key, session), CancellationToken.None));
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        Assert.Empty(released);
+        store?.Dispose(); store = null; account = "acct";
+        Assert.True(Store()!.Launch(key)!.Suspended);
+    }
+
     // Eng's condition 7 (m827): every resume that cannot be taken is refused by name, before any keeper or spawn settings exist for it.
     [Theory]
     [InlineData("live"), InlineData("keeper-unknown"), InlineData("not-headless"), InlineData("session-released"), InlineData("resuming"), InlineData("resume-failed")]
