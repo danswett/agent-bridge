@@ -45,6 +45,26 @@ public class DiscoveryHoldTests
         Assert.Contains("session discovery complete again", log);
     }
 
+    // #7697: the launch service's resumable list follows Held, so a hold and its end are raised, and a pass that keeps it is not.
+    [Fact]
+    public async Task A_hold_and_its_end_are_each_raised_once()
+    {
+        using var f = new Fixture();
+        await using var source = f.Source();
+        var raised = 0;
+        ((ISessionSource)source).HeldChanged += () => raised++;
+        await source.RefreshAsync();
+
+        f.Processes.Unreadable(AgentKind.Copilot);
+        await source.RefreshAsync();
+        await source.RefreshAsync();
+        Assert.Equal(1, raised);
+
+        f.Processes.Unreadable(AgentKind.Copilot, false);
+        await source.RefreshAsync();
+        Assert.Equal(2, raised);
+    }
+
     [Fact]
     public async Task A_session_kept_by_a_hold_goes_on_being_read()
     {

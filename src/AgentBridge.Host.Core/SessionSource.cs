@@ -1184,7 +1184,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _held = held;
             foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.DiscoveryChanged, new DiscoveryChanged(held))); }
         }
+        HeldChanged?.Invoke();
     }
+
+    public event Action? HeldChanged;
 
     static bool Same(DiscoveryHeld? a, DiscoveryHeld? b) =>
         a is null ? b is null : b is not null && a.Reason == b.Reason && a.Agents.SequenceEqual(b.Agents);
