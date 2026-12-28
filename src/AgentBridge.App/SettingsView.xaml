@@ -452,6 +452,7 @@
                 <ToggleSwitch Header="Notify me when a session asks something" AutomationProperties.AutomationId="Toasts" IsOn="{x:Bind ViewModel.Toasts, Mode=TwoWay}" />
                 <ToggleSwitch Header="Notify me when a session finishes a turn" AutomationProperties.AutomationId="FinishedToasts" IsEnabled="{x:Bind ViewModel.Toasts, Mode=OneWay}" IsOn="{x:Bind ViewModel.FinishedToasts, Mode=TwoWay}" />
                 <ToggleSwitch Header="Sync session order across my devices" AutomationProperties.AutomationId="SyncOrder" IsOn="{x:Bind ViewModel.SyncOrder, Mode=TwoWay}" />
+                <TextBlock Text="{x:Bind ViewModel.OrderRoamStatus, Mode=OneWay}" AutomationProperties.AutomationId="OrderRoamStatus" Style="{StaticResource AbSecondaryText}" />
                 <ToggleSwitch Header="Start the app in the notification area when I sign in" AutomationProperties.AutomationId="AppAtSignIn" IsOn="{x:Bind ViewModel.AppStartsAtSignIn, Mode=TwoWay}" />
                 <!-- #742: the crash report on the next start goes without a click unless the person turns this off. -->
                 <ToggleSwitch Header="Send crash reports automatically" AutomationProperties.AutomationId="AutoSendCrashReports" IsOn="{x:Bind ViewModel.AutoSendCrashReports, Mode=TwoWay}" />
