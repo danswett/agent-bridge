@@ -2187,6 +2187,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return refused; }
         var (kept, why) = headless.Reopenable(id);
         if (kept is null) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({why})"); return refused; }
+        // #10372 review (Jvzvx): a reopen still owned by its live caller is not taken over.
+        if (reopening.ContainsKey(kept.Key)) { log($"launch {Short(key)}: session {Short(id)} not reopened headless (its reopen is in progress)"); return refused; }
         if (input) { return Refused("a headless reopen carries no prompt or attachments; send them once it has started"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         var agent = agentPrincipal is not null || worker;
@@ -2223,6 +2225,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             log($"launch {Short(key)}: session {Short(id)} not reopened headless ({notAdopted})");
             return adoptHolder is not null && notAdopted == adoptHolder ? Refused(HeldPrefix + adoptHolder) : refused;
         }
+        // A source taken over (a reopen left unfinished): its record is abandoned, so it reaches no later adopt.
+        try { if (provenance.AbandonUnbound(kept.Key)) { credentials?.AbandonUnnamed(Provisional(kept.Key)); } }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         var launched = new LaunchedWith { Agent = "copilot", Resume = id, Cwd = kept.Directory, Model = kept.Model, Permissions = kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask };
         string? failed = null;
         try { failed = await ResumeOneAsync(headless, kept with { Key = key, Depth = depth }, "reopened after its keeper ended", ct, Held, account, () => Unsettled() ?? proofFresh?.Invoke(), keepHeld: true); }
