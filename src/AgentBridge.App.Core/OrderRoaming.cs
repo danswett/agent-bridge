@@ -202,6 +202,9 @@ public sealed class OrderRoaming
         _ => "",
     };
     public bool Running => pullTimer is not null || pushTimer is not null;
+    // For Settings' status line (#759 W5): a relay link to follow, and when the last cycle synced.
+    public bool Linked => where is not null;
+    public DateTimeOffset? SyncedAt { get; private set; }
     public event Action? Changed;
 
     public void SetEnabled(bool on)
@@ -211,6 +214,7 @@ public sealed class OrderRoaming
         if (on && where is not null) { _ = Begin(); }
         else if (!on) { End(); Report(OrderRoamState.Off); _ = Stop(); }
         Timers();
+        Changed?.Invoke();
     }
 
     // identity is null when there is no device key to give the keyring.
@@ -222,11 +226,12 @@ public sealed class OrderRoaming
         if (account is null || identity is null) { Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off); }
         else if (Enabled) { _ = Begin(); }
         Timers();
+        Changed?.Invoke();
     }
 
-    public void Disconnected() { End(); where = null; Timers(); }
+    public void Disconnected() { End(); where = null; Timers(); Changed?.Invoke(); }
 
-    public void SignedOut() { End(); where = null; _ = Stop(); last = null; Timers(); }
+    public void SignedOut() { End(); where = null; _ = Stop(); last = null; Timers(); Changed?.Invoke(); }
 
     // The last periodic pull's cycle, so a test can await it settling.
     internal Task Ticked { get; private set; } = Task.CompletedTask;
@@ -388,12 +393,15 @@ public sealed class OrderRoaming
         try { r = await cycle; }
         catch (Exception e) when (e is not OutOfMemoryException) { r = new(OrderSyncState.NotFullySynced); }
         if (mine != run) { return; }
-        Report(r.State switch
+        var state = r.State switch
         {
             OrderSyncState.Synced => OrderRoamState.Synced,
             OrderSyncState.Waiting => OrderRoamState.Waiting,
             _ => OrderRoamState.NotFullySynced,
-        });
+        };
+        if (state == OrderRoamState.Synced) { SyncedAt = time.GetUtcNow(); }
+        // Every settled cycle tells Settings, an unchanged state too: the status line's time moves on.
+        Report(state, again: true);
         Release();
     }
 
@@ -437,9 +445,9 @@ public sealed class OrderRoaming
         else if (!want && pullTimer is not null) { pullTimer.Dispose(); pullTimer = null; }
     }
 
-    void Report(OrderRoamState state)
+    void Report(OrderRoamState state, bool again = false)
     {
-        if (state == State) { return; }
+        if (state == State && !again) { return; }
         State = state;
         Changed?.Invoke();
     }
