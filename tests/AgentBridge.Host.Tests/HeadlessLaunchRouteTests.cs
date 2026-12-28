@@ -609,6 +609,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Single(reopening.Resumed);
         Assert.Empty(reopening.GivenUp);
         Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(reopening.Reopened[0].Key));
+
+        // #10367 (PRRT_kwDOVZt1Uc7JVhFa): a host restart cannot get the refused caller's dispatch or slot proof again, so recovery leaves it suspended.
+        (reopening.Stale, reopening.Rows) = (false, [kept with { Key = reopening.Reopened[0].Key }]);
+        logged.Clear();
+        Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless"))).ResumeSuspended(CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => reopening.Resumed.Count > 1 || logged.ToArray().Any(l => l.Contains("stays suspended")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
+        Assert.Single(reopening.Resumed);
+        Assert.Empty(reopening.GivenUp);
     }
 
     // #10078 review: with its launch records unreadable a host start cannot tell a held reopen from an update's suspension, so it resumes
