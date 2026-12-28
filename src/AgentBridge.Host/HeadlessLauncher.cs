@@ -507,14 +507,19 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // A loading row (a resumed keeper registered, its load unconfirmed) whose keeper has exited, with no wait of this host on it: marked
-    // resume-failed at the row's nonce. False while its keeper may still run (or cannot be told), or once another state won.
+    // resume-failed at the row's nonce, its spawn settings removed and its session's error raised (as GiveUpResume). False while its keeper
+    // may still run (or cannot be told), or once another state won. exited when wired, else gone (ResumeSource).
     bool FailedLoading(Guid request, LaunchRow row)
     {
-        if (pending.ContainsKey(request) || row.Keeper is not { } identity || Process(identity) is not { } keeper || exited?.Invoke(keeper) != true) { return false; }
+        if (pending.ContainsKey(request) || row.Keeper is not { } identity || Process(identity) is not { } keeper
+            || (exited is not null ? exited(keeper) : gone?.Invoke(keeper)) != true) { return false; }
         try { if (Existing()?.FailResume(request, row.Nonce) != true) { return false; } }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its row could not be marked resume-failed: {e.GetType().Name}"); return false; }
         var session = row.Session ?? "";
         log($"launch {request.ToString("D")[..8]}: session {session[..Math.Min(8, session.Length)]} was not confirmed loaded before its keeper ended, so it is marked {LaunchRow.ResumeFailedCode}");
+        try { File.Delete(SpawnFile(request)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        try { ResumeFailed?.Invoke(session, "its keeper ended before the resumed session was confirmed loaded"); }
+        catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its session's error could not be raised: {e.GetType().Name}"); }
         return true;
     }
 
