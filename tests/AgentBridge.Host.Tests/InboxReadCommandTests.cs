@@ -79,6 +79,37 @@ public sealed class InboxReadCommandTests : IDisposable
         Assert.Equal(Json(new { session = Session, page = Token }).GetRawText(), sent[^1].GetRawText());
     }
 
+    // #6669 slice 2: the compact pointer names no id. The host resolves it from the caller's ancestry; the command then takes that
+    // session's ledger lock and reads by id, so reads of one session still fetch, print and commit in turn.
+    [Fact]
+    public async Task A_read_without_an_id_reads_and_commits_as_the_session_the_host_resolved()
+    {
+        var resolved = Json(new { text = Page, page = Token, through = "m2", more = false, session = Session });
+        using var output = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.Ok, await InboxReadCommand.ExecuteAsync(["inbox", "read", "--through", "m2"], output, TextWriter.Null, Host(resolved), folder));
+        Assert.Equal(Page + Environment.NewLine, output.ToString());
+        Assert.Equal([Json(new { }).GetRawText(), Json(new { session = Session, through = "m2" }).GetRawText(),
+            Json(new { session = Session, page = Token }).GetRawText()], sent.Select(s => s.GetRawText()));
+        // #8847: the resolve asks for no page, and while another reader holds the session's ingest lock no page is requested.
+        sent.Clear();
+        using (new InboxIngestLog(folder, Session))
+        {
+            Assert.Equal(InboxReadCommand.Exit.Unavailable, await InboxReadCommand.ExecuteAsync(["inbox", "read", "--through", "m2"], TextWriter.Null, TextWriter.Null, Host(resolved), folder));
+        }
+        Assert.Equal([Json(new { }).GetRawText()], sent.Select(s => s.GetRawText()));
+        (string Reply, int Code)[] refused = [("ancestry-ambiguous", InboxReadCommand.Exit.AncestryAmbiguous), ("ancestry-foreign", InboxReadCommand.Exit.AncestryForeign)];
+        foreach (var (reason, code) in refused)
+        {
+            using var error = new StringWriter();
+            Assert.Equal(code, await InboxReadCommand.ExecuteAsync(["inbox", "read"], TextWriter.Null, error, Host(Json(new { refused = reason })), folder));
+            Assert.Contains("inbox read: refused " + reason, error.ToString());
+            Assert.Contains("--session-id", error.ToString());
+        }
+        using var unnamed = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, await InboxReadCommand.ExecuteAsync(["inbox", "read"], unnamed, TextWriter.Null, Host(Served(Page)), folder));
+        Assert.Empty(unnamed.ToString());
+    }
+
     [Fact]
     public async Task A_body_ingested_but_never_printed_is_printed_when_the_host_serves_its_page_again()
     {
@@ -348,7 +379,7 @@ public sealed class InboxReadCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData]
+    [InlineData("--page", "last")]
     [InlineData("--session-id")]
     [InlineData("--session-id", "")]
     [InlineData("--session-id", Session, "--through", "m2", "--page", "last")]

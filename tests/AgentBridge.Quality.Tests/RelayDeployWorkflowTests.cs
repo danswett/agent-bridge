@@ -243,6 +243,47 @@ public sealed class RelayDeployWorkflowTests
         finally { Directory.Delete(dir, true); }
     }
 
+    // Every source the relay image builds from (the Dockerfile's COPY lines) must trigger relay.yml and count as a change
+    // in the gate's diff against production: a Protocol or Roster change otherwise never reached the relay.
+    [Fact]
+    public void Every_path_the_relay_image_copies_triggers_the_workflow_and_the_production_gate()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var copied = new List<string>();
+        foreach (var line in File.ReadAllLines(Path.Combine(root, "src", "AgentBridge.Relay", "Dockerfile")).Select(l => l.Trim()))
+        {
+            var words = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || !(words[0].Equals("COPY", StringComparison.OrdinalIgnoreCase) || words[0].Equals("ADD", StringComparison.OrdinalIgnoreCase)))
+                continue;
+            // Every build-context source counts; only a copy from another stage reads nothing from the context. A form this
+            // cannot read (ADD, JSON array, heredoc, continuation) fails here rather than let an input go unwatched.
+            Assert.True(words[0] == "COPY" && !line.EndsWith('\\') && !line.Contains('[') && !line.Contains("<<"), $"Unsupported Dockerfile line: {line}");
+            var flags = words.Skip(1).TakeWhile(w => w.StartsWith("--")).ToList();
+            if (flags.Any(f => f.StartsWith("--from=")))
+                continue;
+            var operands = words.Skip(1 + flags.Count).ToList();
+            Assert.True(operands.Count >= 2, $"COPY without a source and destination: {line}");
+            copied.AddRange(operands.SkipLast(1));
+        }
+        Assert.Contains("src/AgentBridge.Protocol", copied);
+        Assert.Contains("src/AgentBridge.Roster", copied);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "relay.yml"))));
+        var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
+        var gate = Step(Steps(Job("gate")), "gate")["run"].ToString();
+        var diff = System.Text.RegularExpressions.Regex.Match(gate, @"git diff --quiet ""\$running"" ""\$GITHUB_SHA"" -- ([^;]+);")
+            .Groups[1].Value.Replace("\\", " ").Split((char[])[' ', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var path in copied)
+        {
+            foreach (var trigger in new[] { "push", "pull_request" })
+            {
+                var paths = ((YamlSequenceNode)((YamlMappingNode)on[trigger])["paths"]).Children.Select(c => c.ToString());
+                Assert.Contains(File.Exists(Path.Combine(root, path)) ? path : path + "/**", paths);
+            }
+            Assert.Contains(path, diff);
+        }
+    }
+
     private static YamlMappingNode Job(string name, string workflow = "relay.yml")
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);

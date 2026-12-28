@@ -36,8 +36,10 @@ import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
-import { TRANSFER, PRESS_LIFETIME_S, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { pinnedIdsFor } from './push-filters.js';
+import { holdersFrom, SeatReader } from './role-seats.js';
+import { replyAccount } from './reply-state.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
 import { Capabilities, PROTOCOL_VERSION } from './protocol.js';
 import { offlineMachines } from './ui/views.js';
@@ -555,6 +557,7 @@ async function startDemo() {
   demoUpdates.onChange(() => page.drawMachines());
   demoDiagnose?.onChange(() => page.drawMachines());
   fleet.onChange(() => page.drawMachines());
+  connection.on('registry', () => page.drawMachines());
   $('machines').hidden = false;
   hosts.restoreTarget(page.routedHost ?? null);
   fleet.start();
@@ -891,9 +894,13 @@ function begin(account) {
     opened: (open) => reading.open(open),
     blobs: () => (connection.relay ? new RelayBlobs(connection.relay) : null),
     relayMax: () => connection.relay?.blobs?.max ?? 0,
-    // The account's other machines' sessions, each signed for when picked.
+    // The account's other machines' sessions, each signed for when picked: only, one machine's again (null when it hands none on);
+    // kept, from what this page keeps of it, never asked; onUpdate, each answer as it comes.
     transfers: (targetId) => ({
-      remotes: () => collectRemote({ connection, targetId, me: identity.deviceId, makeClient: (ch) => new HostClient(ch) }),
+      remotes: ({ only = null, kept = false, onUpdate } = {}) => {
+        const sources = page.transferSources(targetId, (hostId, machineName) => channelSource({ connection, hostId, machineName, makeClient: (ch) => new HostClient(ch) }), { only, kept });
+        return only && sources.length === 0 ? Promise.resolve(null) : collectRemote({ sources, onUpdate });
+      },
       sign: (remote, session) => signTransfer({ key: identity.key, deviceId: identity.deviceId, machinePublic: remote.key, session, to: targetId }),
     }),    // Folder-trust questions answered from here, each with a command this device signs for the
     // machine on the other end of its channel, whose key the handshake proved, and sent there.
@@ -1035,6 +1042,31 @@ function begin(account) {
     }, 500);
   });
 
+  // Who holds which role (#4977 R9, role-seats.js), so a successor takes its predecessor's row: read
+  // once connected, soon after a session not seen before arrives or one ends, and at most once a
+  // gap when a session already seen changes, which is how a seat claimed after a read is seen.
+  // Roles are this account's: another account signed in here keeps none of their places.
+  const seatAccount = replyAccount(account);
+  const seatReader = new SeatReader({
+    read: () => connection.relay?.seatRead() ?? Promise.resolve(null),
+    apply: (seats) => { page.order.setHolders(holdersFrom(seats, seatAccount)); page.view.render(); },
+    fail: () => feedbackDiagnostics.recordEvent('seats.read-failed'),
+  });
+  const seatsSeen = new Set();
+  hosts.sessions.onChange((c) => {
+    const id = c?.session?.id ?? c?.id;
+    if (c?.type === 'upsert') {
+      if (typeof id !== 'string') { return; }
+      if (seatsSeen.has(id)) { seatReader.later(); return; }
+      seatsSeen.add(id);
+      seatReader.soon();
+    } else if (c?.type === 'remove' || c?.type === 'synced') {
+      if (typeof id === 'string') { seatsSeen.add(id); }
+      seatReader.soon();
+    }
+  });
+  connection.on('state', ({ state }) => { if (state === 'connected') { seatReader.soon(); } });
+
   // The same for a machine forgotten from another of the account's devices: it leaves the
   // offline list without coming online.
   let lastKnown = null;
@@ -1048,7 +1080,7 @@ function begin(account) {
   // "last seen 5m ago" moves on with nothing else to redraw the list: every machine may be offline.
   // So does "checked 5m ago" under a machine's updates.
   whileVisible(() => {
-    if (connection.known?.length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
+    if (connection.known?.length || connection.registry?.snapshot().length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
   }, 30000);
 
   connection.on('presence', () => {
@@ -1062,6 +1094,7 @@ function begin(account) {
     forgets.reconcile(now ?? []);
   });
   connection.on('presence', () => page.drawMachines());
+  const undrawRoster = connection.on('registry', () => page.drawMachines());
   connection.on('log', (line) => {
     const code = line.startsWith('relay message: ') ? 'relay-message-error' : line.startsWith('undeliverable to ') ? 'relay-undeliverable' : 'transport-error';
     feedbackDiagnostics.recordLog(code);
@@ -1087,6 +1120,8 @@ function begin(account) {
     }
   });
   connection.on('signed-out', () => {
+    // stop() below sends a last registry event: it must not redraw, and rearm, the cleared page.
+    undrawRoster();
     void sentImages.clear();
     // The account's sessions and remembered machine go with it; a reconnect within the
     // same sign-in keeps them, but a new sign-in may be a different account.

@@ -21,7 +21,12 @@ public sealed record Receipt(ReceiptState State, bool Reconciling = false, strin
         [CancelUnknown] = [Cancelled, AlreadyCompleted],
     };
     static readonly ReceiptState[] NoEffect = [Expired, Superseded, RejectedStale, Withdrawn, TargetEnded];
-    public bool IsTerminal => !Next.ContainsKey(State);
+    // Steered mail stays provider-admitted, as the runtime never shows it ingested; once its turn has ended it is final (inbox-contract §3).
+    public const string SteerSettled = "steer-settled";
+    // A turn its own idle settled without the prompt response (#8442): runtime-ingested, never claimed processed, and final.
+    public const string IdleSettled = "idle-settled";
+    public bool IsTerminal => !Next.ContainsKey(State) || this is { State: ProviderAdmitted, Reconciling: false, Reason: SteerSettled }
+        or { State: RuntimeIngested, Reconciling: false, Reason: IdleSettled };
     public Receipt Move(ReceiptState to, string? reason = null) =>
         Next.TryGetValue(State, out var allowed) && allowed.Contains(to) && !(Reconciling && NoEffect.Contains(to))
             ? new(to, false, reason) : throw new InvalidOperationException($"illegal receipt transition {State} -> {to}");

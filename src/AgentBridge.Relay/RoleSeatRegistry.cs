@@ -18,7 +18,14 @@ public sealed class RoleSeatRegistry(TimeProvider time)
     public sealed record Binding(string HolderSessionId, string ActivationId, int HolderEpoch, DateTimeOffset ExpiresAt);
 
     // Holder is the current binding, if any. Route through ActiveHolder, which applies the registry's own clock.
-    public sealed record Seat(string RoleId, string RoleClass, SeatState State, int HolderEpoch, Binding? Holder)
+    // Pending (the durable store, seat succession): a binding that lapsed or was quiesced and has not yet been confirmed stopped,
+    // with the host that claimed it. It routes to no one and is admitted nothing, and no other holder may claim the seat until
+    // that host confirms the exact binding ended (seat-end) or a person vacates it. Quiesced: a person asked for the handoff, so
+    // the pending holder may not take the seat back (after a mere lapse it may). PendingEnded: its host confirmed that binding
+    // ended, or a person vacated it; a successor may claim once its lease has also expired by store time. Never set by this
+    // in-memory registry.
+    public sealed record Seat(string RoleId, string RoleClass, SeatState State, int HolderEpoch, Binding? Holder, Binding? Pending = null, string? PendingHost = null,
+        bool Quiesced = false, bool PendingEnded = false)
     {
         internal bool Active(DateTimeOffset now) => State == SeatState.Open && Holder is { } h && h.HolderEpoch == HolderEpoch && now < h.ExpiresAt;
     }

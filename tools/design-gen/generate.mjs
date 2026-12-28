@@ -14,8 +14,9 @@
 // (lib/app-icon.mjs): design/app-icon/*.svg, pwa/icon.svg, pwa/icons/*.png, the app's
 // Assets/AgentBridge.ico and AgentBridge.png, the Apple asset catalog in
 // design/apple/Assets.xcassets (app icon and menu-bar template) and the Android drawables in
-// design/android, whose rasters are compared by their pixels. design/preview.png is drawn
-// by preview.mjs, which needs a browser.
+// design/android, whose rasters are compared by their pixels. The PWA's iOS splash screens
+// (lib/splash.mjs): pwa/splash/*.png, light and dark, and the <link> tags in pwa/index.html that
+// pick them. design/preview.png is drawn by preview.mjs, which needs a browser.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
@@ -28,6 +29,7 @@ import { appleFontsSwift, appleFontsPlist, androidFonts } from './lib/emit-nativ
 import { toCssColor } from './lib/color.mjs';
 import { staleAppIcons, writeAppIcons } from './lib/app-icon.mjs';
 import { brandFiles } from './lib/emit-brand.mjs';
+import { splashTargets, withSplashLinks, staleSplash, writeSplash } from './lib/splash.mjs';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -49,7 +51,7 @@ function themeColours(root, tokens) {
     // One value only: the dark shell, which the installed app has always opened on.
     manifest = manifest.replace(re, `$1${toCssColor(shell.dark)}$2`);
   }
-  return { 'pwa/index.html': index, 'pwa/manifest.webmanifest': manifest };
+  return { 'pwa/index.html': withSplashLinks(index, splashTargets()), 'pwa/manifest.webmanifest': manifest };
 }
 
 // Every face the clients are told about must exist, with its licence: a face that isn't there
@@ -142,16 +144,16 @@ export function write(root = repoRoot) {
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   if (process.argv.includes('--check')) {
-    // The app icon's rasters take seconds to draw, so they stay out of generate(), which the tests
-    // call many times over, and have their own test.
-    const stale = [...staleFiles(), ...staleAppIcons(repoRoot)];
+    // The app icon's rasters and the splash screens take seconds to draw, so they stay out of
+    // generate(), which the tests call many times over, and have their own tests.
+    const stale = [...staleFiles(), ...staleAppIcons(repoRoot), ...staleSplash(repoRoot)];
     if (stale.length) {
       console.error(`Stale against design/ (run node tools/design-gen/generate.mjs and commit the result):\n${stale.map((s) => `  ${s}`).join('\n')}`);
       process.exit(1);
     }
     console.log('Every generated file matches design/.');
   } else {
-    const written = [...write(), ...writeAppIcons(repoRoot)];
+    const written = [...write(), ...writeAppIcons(repoRoot), ...writeSplash(repoRoot)];
     console.log(written.length ? `Wrote:\n${written.map((s) => `  ${s}`).join('\n')}` : 'Every generated file already matches design/.');
   }
 }

@@ -152,7 +152,8 @@ uses the application's own directory to locate the sibling host executable.
 
 In today's installed layout, the active pathname
 `root\current\agent-bridge-host.exe` stays the same across completed updates.
-This is not the proposed [slot-activation layout](update-coordinator.md).
+This is not the [slot-activation layout](update-coordinator.md), which
+[#8400](https://github.com/danswett/agent-bridge/issues/8400) (owner decision D1) replaces with one layout on every machine.
 Here, `current` is not a version-numbered directory that needs
 another `PATH` entry for each release. The
 [existing update layout](../app-windows.md#updates-velopack-one-version-for-app-and-host)

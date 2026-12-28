@@ -48,6 +48,20 @@ public sealed class LiteAgentSendTests : IDisposable
         if (kind == LiteKind.Delivered) { Assert.Equal(Started, at.GetDateTimeOffset()); }
     }
 
+    // #8536: the receipt carries the receiver's doorbell-off code on an accepted send only, never on a refusal.
+    [Theory]
+    [InlineData(LiteKind.Delivered, true)]
+    [InlineData(LiteKind.Queued, true)]
+    [InlineData(LiteKind.Refused, false)]
+    [InlineData(LiteKind.Undeliverable, false)]
+    public async Task Only_an_accepted_sender_outcome_carries_its_doorbell_code_in_the_pipe_reply(LiteKind kind, bool carried)
+    {
+        sender.Next = sender.Next with { Kind = kind, Doorbell = LiteDoorbell.Unproven };
+        var json = JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options);
+        Assert.Equal(carried, json.TryGetProperty("doorbell", out var code));
+        if (carried) { Assert.Equal(LiteDoorbell.Unproven, code.GetString()); }
+    }
+
     // e-s (inbox-contract §7.2): only a send held pending host-updating carries its retryAfter onto the pipe.
     [Theory]
     [InlineData(LiteKind.Pending)]
@@ -308,6 +322,28 @@ public sealed class LiteAgentSendTests : IDisposable
             entry.GetProperty("dataSha256").GetString());
         Assert.DoesNotContain(text, entry.GetRawText());
         Assert.DoesNotContain(text, entries[1].GetRawText());
+        Assert.False(entry.TryGetProperty("files", out _));
+    }
+
+    [Fact]
+    public async Task A_send_with_files_audits_their_names_sizes_and_hashes_and_never_their_paths()
+    {
+        var folder = Path.Combine(root, "private-folder");
+        var sha = new string('a', 64);
+        sender.Next = new LiteOutcome(LiteKind.Delivered, null, "r") { Files = [new LiteFile("f1", "notes.txt", 12, sha), new LiteFile("f2", "shot.png", 34, sha)] };
+        var reply = Assert.IsType<LiteSendReply>(await Send(hello, JsonSerializer.Serialize(new
+        {
+            machine = Device, session = Sess, text = "see these", attachments = new[] { Path.Combine(folder, "notes.txt"), Path.Combine(folder, "shot.png") },
+        })));
+
+        Assert.Equal("delivered", reply.Outcome);
+        var rows = AuditLines();
+        Assert.Equal(["notes.txt", "shot.png"], rows[0].GetProperty("files").EnumerateArray().Select(f => f.GetProperty("name").GetString()));
+        Assert.False(rows[0].GetProperty("files")[0].TryGetProperty("size", out _));
+        var read = rows[1].GetProperty("files").EnumerateArray().ToArray();
+        Assert.Equal(["notes.txt:12", "shot.png:34"], read.Select(f => $"{f.GetProperty("name").GetString()}:{f.GetProperty("size").GetInt64()}"));
+        Assert.All(read, f => Assert.Equal(sha, f.GetProperty("sha256").GetString()));
+        Assert.All(rows, r => Assert.DoesNotContain("private-folder", r.GetRawText()));
     }
 
     [Theory]
@@ -582,6 +618,7 @@ public sealed class LiteAgentSendTests : IDisposable
             var reply = Assert.IsType<LiteSendReply>(await Expect(caller, markers));
             Assert.Equal(kind.ToString().ToLowerInvariant(), reply.Outcome);
             var written = Assert.Single(before);
+            Assert.True(Assert.Single(sender.Calls).Input.ExpectsReply);
             Assert.Equal(kept ? Guid.Parse(written) : null, reply.Correlation);
             Assert.Equal(kind == LiteKind.Refused ? true : null, reply.NothingSent);
         }

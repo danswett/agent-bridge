@@ -4,7 +4,7 @@ import { P256KeyPair } from '../../js/noise-p256.js';
 import { deviceIdOf } from '../../js/identity.js';
 import { fromBase64url, toBase64url } from '../../js/blobs.js';
 import { fromUtf8, utf8 } from '../../js/bytes.js';
-import { TRANSFER, collectRemote, collectingRemote, commandKey, macOf, signTransfer, signTrust } from '../../js/transfer.js';
+import { TRANSFER, channelSource, collectRemote, collectingRemote, commandKey, macOf, signTransfer, signTrust, transferSourcesOf } from '../../js/transfer.js';
 import { checkLaunch, readLaunchResult } from '../../js/launch.js';
 import { HostClient } from '../../js/host-client.js';
 import { LaunchService } from '../../js/launch-service.js';
@@ -85,63 +85,125 @@ test('what a transfer started as is read from the outcome', () => {
   assert.equal(readLaunchResult({ outcome: 'started', launched: { agent: 'copilot' } }).launched.transfer, null);
 });
 
-// Hosts behind scripted channels: hello, then launch.options, each from the table.
-function fakeConnection(hosts, presence) {
-  const opened = [];
-  const closed = [];
-  return {
-    presence,
-    opened,
-    closed,
-    async openChannel(id) {
-      opened.push(id);
-      const h = hosts[id];
-      if (!h || h.offline) { throw new Error('the handshake timed out'); }
-      return { id, hs: { remoteStatic: h.key }, close() { closed.push(id); } };
-    },
-    client(channel) {
-      const h = hosts[channel.id];
-      return {
-        hello: async () => ({ machine: { name: h.name }, capabilities: h.capabilities }),
-        launchOptions: async () => ({ resumable: h.resumable }),
-        close: () => channel.close(),
-      };
-    },
-  };
-}
+// #7708: each other machine is read from what the page keeps for its own link, never over a channel opened to look.
+const remoteSource = (hostId, machineName, read) => ({ hostId, machineName, key: new Uint8Array(65).fill(4), read });
 
-test("the other machines' sessions come from those that hand them on, with each one's key", async () => {
-  const key = new Uint8Array(65).fill(4);
-  const session = { id: 's1', agent: 'copilot', launcher: 'copilot', title: 'One' };
-  const hosts = {
-    target: { name: 'Target', capabilities: [TRANSFER.capability, TRANSFER.serve], key, resumable: [session] },
-    studio: { name: 'Studio PC', capabilities: [TRANSFER.serve], key, resumable: [session] },
-    old: { name: 'Old', capabilities: ['sessions.launch'], key, resumable: [session] },
-    empty: { name: 'Empty', capabilities: [TRANSFER.serve], key, resumable: [] },
-    asleep: { offline: true },
-  };
-  const presence = ['me', 'target', 'studio', 'old', 'empty', 'asleep'].map((id) => ({ id, name: id, kind: id === 'me' ? 'pwa' : 'host' }));
-  const c = fakeConnection(hosts, presence);
-  const out = await collectRemote({ connection: c, targetId: 'target', me: 'me', makeClient: (ch) => c.client(ch) });
-  assert.deepEqual(out.map((m) => [m.hostId, m.machineName, m.resumable.map((r) => r.id)]), [['studio', 'Studio PC', ['s1']]]);
-  assert.deepEqual(out[0].key, key);
-  assert.deepEqual(c.opened, ['studio', 'old', 'empty', 'asleep']);
-  assert.deepEqual(c.closed.sort(), ['empty', 'old', 'studio']);
+test("the other machines' sessions come from each link's kept answer, newest first, and a failed read is named", async () => {
+  const s = (id, updatedAt) => ({ id, agent: 'copilot', launcher: 'copilot', title: id, updatedAt });
+  const out = await collectRemote({ sources: [
+    remoteSource('studio', 'Studio PC', async () => ({ resumable: [s('old', '2026-12-01T00:00:00Z'), s('new', '2026-12-02T00:00:00Z')] })),
+    remoteSource('empty', 'Empty', async () => ({ resumable: [] })),
+    remoteSource('laptop', 'Laptop', async () => { throw new Error('not connected'); }),
+  ] });
+  assert.deepEqual(out.map((m) => [m.hostId, m.machineName, m.failed === true, (m.resumable ?? []).map((r) => r.id)]),
+    [['studio', 'Studio PC', false, ['new', 'old']], ['laptop', 'Laptop', true, []]]);
+  assert.deepEqual(out[0].key, new Uint8Array(65).fill(4));
 });
 
-test('a lookup of the other machines\' sessions counts as under way until its last channel is done, so the connection never rests under it', async () => {
-  let open;
-  const connection = {
-    presence: [{ id: 'studio', name: 'studio', kind: 'host' }],
-    openChannel: () => new Promise((resolve) => { open = resolve; }),
-  };
-  const asking = collectRemote({ connection, targetId: 'target', me: 'me', makeClient: () => ({ hello: async () => ({ capabilities: [] }), close() {} }) });
-  assert.equal(collectingRemote(), true, 'while a channel opens');
+test('a machine that does not answer by the deadline is named as failed, on the clock given', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const asking = collectRemote({ sources: [remoteSource('slow', 'Slow', () => new Promise(() => {}))], deadlineMs: 15000 });
+  assert.equal(collectingRemote(), true, 'while it is asked');
+  t.mock.timers.tick(14999);
   await Promise.resolve();
-  open({ id: 'studio', close() {} });
-  assert.deepEqual(await asking, []);
+  assert.equal(collectingRemote(), true, 'not before the deadline');
+  t.mock.timers.tick(1);
+  assert.deepEqual((await asking).map((m) => [m.hostId, m.failed]), [['slow', true]]);
   assert.equal(collectingRemote(), false);
 });
+
+// Review [36]: a kept answer is published at once, not held behind a silent machine's deadline; the silent one is named when it expires.
+test("a cached machine's sessions show before a silent machine's deadline, and the silent one is named when it passes", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = { id: 'r', agent: 'copilot', launcher: 'copilot', title: 'r', updatedAt: '2026-12-01T00:00:00Z' };
+  const updates = [];
+  const asking = collectRemote({ sources: [remoteSource('silent', 'Silent', () => new Promise(() => {})), remoteSource('studio', 'Studio PC', async () => ({ resumable: [s] }))],
+    deadlineMs: 15000, onUpdate: (list, pending) => updates.push([list.map((m) => [m.hostId, m.failed === true]), pending]) });
+  await new Promise((r) => { setImmediate(r); });
+  assert.deepEqual(updates, [[[['studio', false]], ['silent']]], 'the kept answer, with the silent machine still waiting');
+  t.mock.timers.tick(15000);
+  assert.deepEqual((await asking).map((m) => [m.hostId, m.failed === true]), [['silent', true], ['studio', false]]);
+  assert.deepEqual(updates.at(-1), [[['silent', true], ['studio', false]], []]);
+});
+
+// Copilot review (#8868): a machine that now hands nothing on is told at once, so its old sessions go then, not at a silent one's deadline.
+test("a machine with nothing to hand on is told at once, empty, and left out of the end", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const updates = [];
+  const asking = collectRemote({ sources: [remoteSource('silent', 'Silent', () => new Promise(() => {})), remoteSource('empty', 'Empty', async () => ({ resumable: [] }))],
+    deadlineMs: 15000, onUpdate: (list, pending) => updates.push([list.map((m) => [m.hostId, m.failed === true, m.resumable?.length ?? null]), pending]) });
+  await new Promise((r) => { setImmediate(r); });
+  assert.deepEqual(updates, [[[['empty', false, 0]], ['silent']]]);
+  t.mock.timers.tick(15000);
+  assert.deepEqual((await asking).map((m) => [m.hostId, m.failed === true]), [['silent', true]]);
+});
+
+// Copilot review (#8868): a shown machine a restart took out of presence still has its link kept: it is a source, named when it cannot answer.
+test('a shown link out of presence for now is still a source, and named when it cannot answer', async () => {
+  const sources = transferSourcesOf({
+    presence: [{ kind: 'host', id: 'den', name: 'den name' }], shown: ['den', 'laptop', 'me'], skip: ['me', 'target'],
+    linkOf: (id) => (id === 'laptop' ? { phase: 'connecting', channel: null, capabilities: [] } : { phase: 'open', channel: { hs: { remoteStatic: new Uint8Array(65) } }, capabilities: [TRANSFER.serve] }),
+    nameOf: (id) => (id === 'laptop' ? 'Laptop' : null), read: async () => ({ resumable: [] }), unlinked: () => null,
+  });
+  assert.deepEqual(sources.map((s) => [s.hostId, s.machineName]), [['den', 'den name'], ['laptop', 'Laptop']]);
+  const out = await collectRemote({ sources });
+  assert.deepEqual(out.map((m) => [m.hostId, m.failed === true]), [['laptop', true]]);
+});
+
+test('a machine this page has no link to is asked over a short channel, its key and name from that channel', async () => {
+  const closed = [];
+  const connection = { openChannel: async (id) => ({ id, hs: { remoteStatic: new Uint8Array(65).fill(7) }, close: () => closed.push(id) }) };
+  const makeClient = (ch) => ({
+    hello: async () => ({ capabilities: ch.id === 'den' ? [TRANSFER.serve] : [], machine: { name: ch.id === 'den' ? 'Den PC' : '' } }),
+    launchOptions: async () => ({ resumable: [{ id: 'r', agent: 'copilot', launcher: 'copilot', title: 'r', updatedAt: '2026-12-01T00:00:00Z' }] }),
+    close: () => closed.push(ch.id),
+  });
+  const out = await collectRemote({ sources: ['den', 'older'].map((hostId) => channelSource({ connection, hostId, machineName: 'presence name', makeClient })) });
+  assert.deepEqual(out.map((m) => [m.hostId, m.machineName, m.resumable.map((r) => r.id)]), [['den', 'Den PC', ['r']]]);
+  assert.deepEqual(out[0].key, new Uint8Array(65).fill(7));
+  assert.deepEqual(closed.sort(), ['den', 'older']);
+});
+
+test('a shown machine whose link is not open yet is named as not answering; one with no key or no serve is asked over a short channel', async () => {
+  const key = new Uint8Array(65).fill(5);
+  const links = {
+    den: { phase: 'open', channel: { hs: { remoteStatic: key } }, capabilities: [TRANSFER.serve] },
+    laptop: { phase: 'connecting', channel: null, capabilities: [] },
+    plain: { phase: 'open', channel: { hs: { remoteStatic: key } }, capabilities: [] },
+    keyless: { phase: 'open', channel: { hs: {} }, capabilities: [TRANSFER.serve] },
+  };
+  const presence = ['me', 'target', 'den', 'laptop', 'plain', 'keyless', 'hidden'].map((id) => ({ kind: 'host', id, name: `${id} name` }));
+  const sources = transferSourcesOf({
+    presence, skip: ['me', 'target'], linkOf: (id) => links[id], nameOf: (id) => (id === 'laptop' ? 'Laptop' : null),
+    read: async () => ({ resumable: [{ id: 'r', updatedAt: '2026-12-01T00:00:00Z' }] }), unlinked: (hostId, machineName) => ({ hostId, machineName, short: true, read: async () => ({ resumable: [] }) }),
+  });
+  assert.deepEqual(sources.map((s) => [s.hostId, s.short === true]), [['den', false], ['laptop', false], ['plain', true], ['keyless', true], ['hidden', true]]);
+  const out = await collectRemote({ sources });
+  assert.deepEqual(out.map((m) => [m.hostId, m.machineName, m.failed === true]), [['den', 'den name', false], ['laptop', 'Laptop', true]]);
+});
+
+test("a machine asked over a short channel misses the same deadline as a linked one, is named the same way, and its channel is closed then", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const closed = [];
+  let opened;
+  const connection = { openChannel: (id) => new Promise((resolve) => { opened = () => resolve({ id, hs: { remoteStatic: new Uint8Array(65) }, close: () => closed.push(id) }); }) };
+  const makeClient = (ch) => ({ hello: () => new Promise(() => {}), launchOptions: () => new Promise(() => {}), close: () => closed.push(ch.id) });
+  const asking = collectRemote({ sources: [
+    channelSource({ connection, hostId: 'den', machineName: 'Den PC', makeClient }),
+    channelSource({ connection: { openChannel: async (id) => ({ id, hs: {}, close: () => closed.push(id) }) }, hostId: 'attic', machineName: 'Attic', makeClient }),
+  ] });
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(14999);
+  await Promise.resolve();
+  assert.deepEqual(closed, [], 'nothing closed before the deadline');
+  t.mock.timers.tick(1);
+  assert.deepEqual((await asking).map((m) => [m.hostId, m.machineName, m.failed]), [['den', 'Den PC', true], ['attic', 'Attic', true]]);
+  assert.deepEqual(closed, ['attic'], 'an open channel is closed at the deadline');
+  opened();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(closed, ['attic', 'den'], 'one opened after the deadline is closed at once');
+});
+
 test('a launch that brings a session over waits for the transfer, not just for a start', async () => {
   const sent = [];
   const t = { send(m) { sent.push(m); return Promise.resolve(); }, close() {}, onmessage: null, onclose: null };

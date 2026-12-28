@@ -107,7 +107,9 @@ jobs:
         run: |
           fail() { echo "::error title=full.yml by hand::$1"; exit 1; }
           if [ "$FORCE" != true ]; then
-            [ "$REF" = refs/heads/main ] || fail "a run without force-apt-fallback is for the main ref, not $REF"
+            # Or the release train's train/<sha> ref at that very commit (publish-pending, #9170): R1 for an older FAST-proved main commit
+            # whose own pushed run stood down; the commit step still requires its successful FAST push to main.
+            [ "$REF" = refs/heads/main ] || [ "$REF" = "refs/heads/train/$SHA" ] || fail "a run without force-apt-fallback is for the main ref or train/$SHA, not $REF"
             exit 0
           fi
           if [ "$REF" = refs/heads/main ] || [ "${REF#refs/heads/}" = "$REF" ]; then

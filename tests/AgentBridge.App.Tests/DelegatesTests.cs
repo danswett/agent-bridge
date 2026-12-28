@@ -475,14 +475,14 @@ public sealed class DelegatesTests : IAsyncLifetime
     [Fact]
     public void The_conversation_has_one_line_for_the_main_agents_delegates_starting_and_reporting_back_each_named_for_its_delegate()
     {
-        var events = TestUi.Read(() => Card("del").Delegates.Events.Select(e => (e.Text, e.AgentId, e.Glyph)).ToList());
+        var events = TestUi.Read(() => Card("del").Delegates.Events.Select(e => (e.Text, string.Join(",", e.Names.Select(n => n.Id)), e.Glyph)).ToList());
 
-        // Two started within a minute are one line; a nested delegate reports to its parent, not here.
+        // Two started within a minute are one line naming both (D3); one that started and reported
+        // back is one line (D2); a nested delegate reports to its parent, not here.
         Assert.Equal(
         [
-            ("Started 2 delegates · 17m", null, null),
-            ("Started delegate Lint the PWA · 15m", "lint", null),
-            ("Delegate Lint the PWA failed · 14m", "lint", StatusGlyph.Failed),
+            ("Started Read witness shell logic and Run full test suite · 17m", "witness,suite", null),
+            ("Delegate Lint the PWA · ran 1m, failed · 14m", "lint", StatusGlyph.Failed),
         ], events);
 
         // The name opens the delegate.
@@ -507,7 +507,7 @@ public sealed class DelegatesTests : IAsyncLifetime
         // An update from the host leaves it as the person left it, and the lines as they were.
         await host.SendAsync(Events.SessionUpsert, Delegating() with { UpdatedAt = Now.AddSeconds(3) });
         await Wait.UntilAsync(() => TestUi.Read(() => Card("del").Session.UpdatedAt == Now.AddSeconds(3)), "the update");
-        Assert.Equal((true, true, true, 3), TestUi.Read(() => (delegates.HasFold, delegates.EventsOpen, delegates.ShowLines, delegates.Events.Count)));
+        Assert.Equal((true, true, true, 2), TestUi.Read(() => (delegates.HasFold, delegates.EventsOpen, delegates.ShowLines, delegates.Events.Count)));
     }
 
     [Fact]
@@ -541,7 +541,7 @@ public sealed class DelegatesTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task One_line_stays_a_line_while_one_delegate_that_reported_back_has_two_and_folds_as_one_delegate()
+    public async Task One_line_stays_a_line_and_one_delegate_that_reported_back_is_one_line_not_a_fold()
     {
         var one = Delegating("one") with { Subagents = [Delegate("a", "Tidy changelog", started: -5)] };
         var two = Delegating("two") with { Subagents = [Delegate("a", "Tidy changelog", status: SubagentStatus.Ended, started: -5) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-4) }] };
@@ -550,8 +550,145 @@ public sealed class DelegatesTests : IAsyncLifetime
         await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "one") && main.Sessions.Any(c => c.Id == "two"), "the sessions");
 
         Assert.Equal((1, false, true), TestUi.Read(() => (Card("one").Delegates.Events.Count, Card("one").Delegates.HasFold, Card("one").Delegates.ShowLines)));
-        var folded = Card("two").Delegates;
-        Assert.Equal((2, true, false, "1 delegate · 1 reported back", false), TestUi.Read(() => (folded.Events.Count, folded.HasFold, folded.ShowLines, folded.FoldName, folded.HasFoldLink)));
+        var merged = Card("two").Delegates;
+        Assert.Equal((1, false, true), TestUi.Read(() => (merged.Events.Count, merged.HasFold, merged.ShowLines)));
+    }
+
+    // Sends a session and waits until its card shows that update.
+    async Task<DelegatesViewModel> Show(Session session)
+    {
+        await host.SendAsync(Events.SessionUpsert, session);
+        await Wait.UntilAsync(() => TestUi.Read(() => main.Sessions.FirstOrDefault(c => c.Id == session.Id)?.Session.UpdatedAt == session.UpdatedAt), "the update");
+        return TestUi.Read(() => Card(session.Id).Delegates);
+    }
+
+    static Session Of(string id, int rev, params Subagent[] subagents) => Delegating(id) with { Subagents = subagents, SubagentsMore = null, UpdatedAt = Now.AddSeconds(rev) };
+
+    static List<(string Key, StatusGlyph? Glyph, string Text)> Lines(DelegatesViewModel d) => TestUi.Read(() => d.Events.Select(e => (e.Key, e.Glyph, e.Text)).ToList());
+
+    [Fact]
+    public async Task A_delegate_that_starts_and_reports_back_is_one_line_changed_in_place_aged_by_its_report_and_saying_how_long_it_ran()
+    {
+        var d = await Show(Of("d2", 1, Delegate("s", "Run full test suite", started: -30)));
+        Assert.Equal([("d|s", null, "Started delegate Run full test suite · 30m")], Lines(d));
+        var start = TestUi.Read(() => d.Events.Single());
+
+        await Show(Of("d2", 2, Delegate("s", "Run full test suite", status: SubagentStatus.Ended, started: -30) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-9) }));
+        Assert.Equal([("d|s", StatusGlyph.Done, "Delegate Run full test suite · ran 21m, reported back · 9m")], Lines(d));
+        Assert.Same(start, TestUi.Read(() => d.Events.Single()));
+        // Its absolute times, in the viewer's own zone, for its tooltip and accessible name.
+        string Clock(double m) => Now.AddMinutes(m).ToLocalTime().ToString("t", System.Globalization.CultureInfo.CurrentCulture);
+        Assert.Equal($"Started {Clock(-30)}, reported back {Clock(-9)}", TestUi.Read(() => start.Tip));
+    }
+
+    [Fact]
+    public async Task A_merged_line_says_how_it_ended_and_one_stopped_with_no_outcome_or_no_start_says_ended()
+    {
+        var d = await Show(Of("ends", 1,
+            Delegate("a", "Lint", status: SubagentStatus.Idle, started: -15) with { EndedAt = Now.AddMinutes(-14) },
+            Delegate("b", "Docs", status: SubagentStatus.Ended, started: -13) with { EndedAt = Now.AddMinutes(-12) },
+            Delegate("c", "No start", status: SubagentStatus.Ended) with { StartedAt = null, Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-11) }));
+        Assert.Equal(
+        [
+            ("d|a", StatusGlyph.Idle, "Delegate Lint · ran 1m, ended · 14m"),
+            ("d|b", StatusGlyph.Ended, "Delegate Docs · ran 1m, ended · 12m"),
+            ("d|c", StatusGlyph.Done, "Delegate No start · reported back · 11m"),
+        ], Lines(d));
+    }
+
+    [Fact]
+    public async Task Delegates_started_within_a_minute_share_a_line_naming_two_then_and_N_more_which_expands_to_name_the_rest()
+    {
+        var d = await Show(Of("d3", 1, Delegate("t", "Tidy changelog", started: -9)));
+        var first = TestUi.Read(() => d.Events.Single());
+        await Show(Of("d3", 2, Delegate("t", "Tidy changelog", started: -9), Delegate("u", "Update screenshots", started: -8.5)));
+        // The line the first one had, now shared: the same line, kept in place.
+        Assert.Equal([("b|t", null, "Started Tidy changelog and Update screenshots · 9m")], Lines(d));
+        Assert.Same(first, TestUi.Read(() => d.Events.Single()));
+
+        var four = await Show(Of("four", 1, [.. new[] { "a", "b", "c", "d" }.Select((id, i) => Delegate(id, id.ToUpperInvariant(), started: -9 + i / 4.0))]));
+        var line = TestUi.Read(() => four.Events.Single());
+        Assert.Equal("Started 4 delegates: A, B and 2 more · 9m", TestUi.Read(() => line.Text));
+        Assert.Equal([("A", "a", 0), ("B", "b", 0), ("2 more", null, 2)], TestUi.Read(() => line.Parts.Where(p => p.IsName || p.IsMore).Select(p => (p.Text, p.AgentId, p.More)).ToList()));
+        ui.Post(() => line.Expanded = true);
+        Assert.Equal("Started 4 delegates: A, B, C and D · 9m", TestUi.Read(() => line.Text));
+        Assert.Equal(["a", "b", "c", "d"], TestUi.Read(() => line.Parts.Where(p => p.IsName).Select(p => p.AgentId!).ToList()));
+    }
+
+    // A name's link stays the same piece while its line's words change (its age, how long it ran), so keyboard focus on
+    // it is not lost; only its accessible name follows the words.
+    [Fact]
+    public async Task A_name_link_is_kept_in_place_when_its_lines_words_change()
+    {
+        var d = await Show(Of("keep", 1, Delegate("k", "Keep focus", started: -9)));
+        var line = TestUi.Read(() => d.Events.Single());
+        var name = TestUi.Read(() => line.Parts.Single(p => p.IsName));
+        var label = TestUi.Read(() => name.Label);
+
+        await Show(Of("keep", 2, Delegate("k", "Keep focus", status: SubagentStatus.Ended, started: -9) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-2) }));
+        Assert.Same(name, TestUi.Read(() => line.Parts.Single(p => p.IsName)));
+        Assert.NotEqual(label, TestUi.Read(() => name.Label));
+        Assert.StartsWith("Delegate Keep focus · ran 7m, reported back", TestUi.Read(() => name.Label));
+    }
+
+    // Two batches started at the same clock time on different days draw the same words; "N more" on one is never
+    // found in the other's line.
+    [Fact]
+    public async Task N_more_belongs_only_to_its_own_line_when_another_days_batch_reads_the_same()
+    {
+        var d = await Show(Of("days", 1, [.. new[] { "a", "b", "c" }.Select((id, i) => Delegate(id, "X" + i, started: -9 - 1440 + i / 4.0)),
+            .. new[] { "d", "e", "f" }.Select((id, i) => Delegate(id, "X" + i, started: -9 + i / 4.0))]));
+        var (earlier, later) = TestUi.Read(() => (d.Events.Single(e => e.Key == "b|a"), d.Events.Single(e => e.Key == "b|d")));
+        var more = TestUi.Read(() => later.Parts.Single(p => p.IsMore));
+        Assert.Equal(TestUi.Read(() => earlier.Parts.Single(p => p.IsMore).Label), TestUi.Read(() => more.Label));
+        Assert.False(TestUi.Read(() => earlier.Parts.Contains(more)));
+        Assert.True(TestUi.Read(() => later.Parts.Contains(more)));
+    }
+
+    // A start line another joins (review on #8893): one that started within the minute but already reported back
+    // leaves it with one name, still the line it was, so its link keeps its focus.
+    [Fact]
+    public async Task A_start_line_joined_by_one_that_already_reported_back_is_kept_in_place()
+    {
+        var d = await Show(Of("join", 1, Delegate("a", "A", started: -9)));
+        var start = TestUi.Read(() => d.Events.Single());
+        var name = TestUi.Read(() => start.Parts.Single(p => p.IsName));
+
+        await Show(Of("join", 2, Delegate("a", "A", started: -9), Delegate("b", "B", status: SubagentStatus.Ended, started: -8.8) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-2) }));
+        Assert.Equal(("b|a", null, "Started delegate A · 9m"), Lines(d)[0]);
+        Assert.Same(start, TestUi.Read(() => d.Events[0]));
+        Assert.Same(name, TestUi.Read(() => start.Parts.Single(p => p.IsName)));
+    }
+
+    // A name that moves within its line as another leaves it (review on #8893: B from the third piece to the first name)
+    // is the same piece moved, not a new one, so its link keeps its focus.
+    [Fact]
+    public async Task A_name_that_moves_within_its_line_is_the_same_piece()
+    {
+        var d = await Show(Of("move", 1, Delegate("a", "A", started: -9), Delegate("b", "B", started: -8.8), Delegate("c", "C", started: -8.6)));
+        var line = TestUi.Read(() => d.Events.Single());
+        var b = TestUi.Read(() => line.Parts.Single(p => p.AgentId == "b"));
+
+        await Show(Of("move", 2, Delegate("a", "A", status: SubagentStatus.Ended, started: -9) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-2) },
+            Delegate("b", "B", started: -8.8), Delegate("c", "C", started: -8.6)));
+        Assert.Equal("Started B and C · 8m", TestUi.Read(() => line.Text));
+        Assert.Same(b, TestUi.Read(() => line.Parts.Single(p => p.AgentId == "b")));
+    }
+
+    [Fact]
+    public async Task One_that_reports_back_leaves_the_shared_line_for_its_own_and_the_shared_line_keeps_its_place_until_one_is_left()
+    {
+        var d = await Show(Of("leave", 1, Delegate("a", "A", started: -9), Delegate("b", "B", started: -8.8), Delegate("c", "C", started: -8.6)));
+        Assert.Equal([("b|a", null, "Started 3 delegates: A, B and 1 more · 9m")], Lines(d));
+        var shared = TestUi.Read(() => d.Events.Single());
+
+        Subagent Back(string id, double ended, double started) => Delegate(id, id.ToUpperInvariant(), status: SubagentStatus.Ended, started: started) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(ended) };
+        await Show(Of("leave", 2, Back("a", -2, -9), Delegate("b", "B", started: -8.8), Delegate("c", "C", started: -8.6)));
+        Assert.Equal([("d|a", StatusGlyph.Done, "Delegate A · ran 7m, reported back · 2m"), ("b|a", null, "Started B and C · 8m")], Lines(d));
+        Assert.Same(shared, TestUi.Read(() => d.Events[1]));
+
+        await Show(Of("leave", 3, Back("a", -2, -9), Back("b", -1, -8.8), Delegate("c", "C", started: -8.6)));
+        Assert.Equal(("b|a", null, "Started delegate C · 8m"), Lines(d)[^1]);
     }
 
     [Fact]
@@ -566,7 +703,7 @@ public sealed class DelegatesTests : IAsyncLifetime
         var after = TestUi.Read(() => card.Delegates.Events.ToList());
         Assert.Equal(before.Count, after.Count);
         for (var i = 0; i < before.Count; i++) { Assert.Same(before[i], after[i]); }
-        Assert.Equal(["Started 2 delegates · 18m", "Started delegate Lint the PWA · 16m", "Delegate Lint the PWA failed · 15m"], TestUi.Read(() => after.Select(e => e.Text).ToList()));
+        Assert.Equal(["Started Read witness shell logic and Run full test suite · 18m", "Delegate Lint the PWA · ran 1m, failed · 15m"], TestUi.Read(() => after.Select(e => e.Text).ToList()));
     }
 
     [Fact]
@@ -706,7 +843,7 @@ public sealed class DelegatesTests : IAsyncLifetime
         Assert.Equal(("Delegate “main AGENT” asks", "Delegate “main AGENT” asks"), TestUi.Read(() => (card.StatusText, card.AsksText)));
         Assert.Equal("Delegate “main AGENT”", NeedsYouEntry.DelegateOf(card.Session));
         Assert.Equal(["Delegate “main AGENT”", "finished"], TestUi.Read(() => card.Delegates.Strip.Select(i => i.IsFold ? i.Id : i.Name).ToList()));
-        Assert.Contains(TestUi.Read(() => card.Delegates.Events.Select(e => e.Text).ToList()), t => t.StartsWith("Delegate “Main agent” reported back", StringComparison.Ordinal));
+        Assert.Contains(TestUi.Read(() => card.Delegates.Events.Select(e => e.Text).ToList()), t => t.StartsWith("Delegate “Main agent” · ran 1m, reported back", StringComparison.Ordinal));
 
         ui.Post(() => layout.OpenDelegate("nested"));
         Assert.Equal(("tnega niaM", "Delegate tnega niaM"), TestUi.Read(() => (card.Delegates.Detail.Name, card.Delegates.Detail.Heading)));

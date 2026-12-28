@@ -149,12 +149,17 @@ sealed class AnswerWatch
                 told = true;
                 AppLog.Write($"answers: held {(now - ownAt).TotalMilliseconds:0} ms after the person's own act (as theirs: {own}; checking: {checking}): {Brief(last)} -> {Brief(look)}");
             }
+            if (found) { Found = (last, look, now); }
             last = look;
             if (found) { foundChecking |= checking; moved(); }
             return found;
         }
         finally { reading = false; }
     }
+
+    // For the self-test's failure text only (HoldProbe.Cause): the last move found, as the looks before and after it.
+    // Kept, never read by the app, so a hold with no person's act near it can still say what moved.
+    internal (AnswerLook? Before, AnswerLook After, DateTimeOffset At)? Found { get; private set; }
 
     static string Brief(AnswerLook? l) => l is null ? "none" :
         $"{l.Answers.Count} at {string.Join(" ", l.Answers.Select(a => $"{a.X:0.#},{a.Y:0.#}"))}; question {l.Question}; window {l.WindowWidth}x{l.WindowHeight}; "

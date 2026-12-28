@@ -572,12 +572,17 @@ public sealed class NeedsYouTests : IAsyncLifetime
     public async Task The_count_the_tray_and_badge_show_is_the_lanes_and_follows_it()
     {
         host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        // The tray's tip follows the count as it changes, with no clock (#7700).
+        var tips = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        main.TrayTipChanged += tips.Enqueue;
         await SnapshotAsync();
         Assert.Equal(2, TestUi.Read(() => main.Waiting));
+        await Wait.UntilAsync(() => tips.LastOrDefault() == MainViewModel.TrayTip(2), "the tip for two");
         await AskAsync("idle", Make.Free() with { AskedAt = Make.T0.AddMinutes(9) });
         await Wait.UntilAsync(() => main.Waiting == 3, "three");
         Assert.Equal(TestUi.Read(() => main.NeedsYou.Count), TestUi.Read(() => main.Waiting));
         Assert.Equal("Needs you · 3", TestUi.Read(() => main.NeedsYouHeader));
+        Assert.Equal(MainViewModel.TrayTip(3), tips.LastOrDefault());
 
         foreach (var id in new[] { "idle", "form", "approval" })
         {
@@ -585,5 +590,6 @@ public sealed class NeedsYouTests : IAsyncLifetime
         }
         await Wait.UntilAsync(() => main.Waiting == 0, "none");
         Assert.False(TestUi.Read(() => main.HasNeedsYou));
+        Assert.Equal(MainViewModel.TrayTip(0), tips.LastOrDefault());
     }
 }

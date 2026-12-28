@@ -17,7 +17,7 @@
 import { h, icon } from './dom.js';
 import { designIcon } from './glyph.js';
 import { utf8Bytes } from '../answers.js';
-import { LongReply, ReplyLimits, checkReply, longReply, replyRequest } from '../replies.js';
+import { LongReply, ReplyLimits, checkReply, draftBytes, longReply, replyRequest, urgentNote } from '../replies.js';
 import { AttachmentLimits, describeSize, prepareAttachment } from '../attachments.js';
 import { CANCELLED } from '../reply-service.js';
 import { replyReturnSends, replyReturnHint } from './reply-return.js';
@@ -42,6 +42,18 @@ const GROW_MAX = 164;
 
 // After busy, Send comes back after this long, as for an answer.
 export const REPLY_BUSY_PAUSE_MS = 2000;
+
+// Whether a box last measured holding `before` can keep its height for `after` without measuring
+// again: only words added at its end, which can make it taller but never shorter (#2736).
+export function fitStands(before, after) {
+  return before !== null && after.startsWith(before);
+}
+
+// Urgent is a toggle button beside Attach (#10325): pressed, the reply steers into the running turn;
+// off, it waits for it (#6850). aria-pressed is its only state.
+export const replyMode = (urgent) => (urgent.getAttribute('aria-pressed') === 'true' ? 'steer' : 'queue');
+export const setUrgent = (urgent, on) => urgent.setAttribute('aria-pressed', on ? 'true' : 'false');
+export const toggleUrgent = (urgent) => setUrgent(urgent, replyMode(urgent) !== 'steer');
 
 // The outcome lines that outlive their cause end when it does (ui.md §7), by what ends them: the
 // pause after busy, the next edit of the box, the next turn of the session. A reply that may have
@@ -132,6 +144,8 @@ export class ReplyBox {
   #longFile = null;
   #composing = false;
   #claiming = false;
+  // The words the box last had its height measured for, or null (#2736).
+  #fitted = null;
   #session = null;
   // The busy outcome whose pause has been started, so a re-render does not start another.
   #busyFor = null;
@@ -157,6 +171,7 @@ export class ReplyBox {
   #onGoToQuestion = null;
   // Told whenever the box's words or state are drawn again (a phone's compact copy of them).
   #onChange = null;
+  #onSend = null;
   #onReturn = () => {
     this.els.send.title = replyReturnHint();
     this.els.send.setAttribute('aria-description', replyReturnHint());
@@ -165,10 +180,11 @@ export class ReplyBox {
   // replying: { service, hostId, sessionId }. attach: whether the machine takes files.
   // largeMax: the largest it takes through the blob store, 0 for none. onGoToQuestion: the
   // phone notice's link, to the question the reply waits on. onChange: told when the words change.
-  constructor({ machineName, replying, attach = false, largeMax = 0, onGoToQuestion = null, onChange = null, uuid = () => globalThis.crypto.randomUUID() }) {
+  constructor({ machineName, replying, attach = false, largeMax = 0, onGoToQuestion = null, onChange = null, onSend = null, uuid = () => globalThis.crypto.randomUUID() }) {
     this.machineName = machineName;
     this.#onGoToQuestion = onGoToQuestion;
     this.#onChange = onChange;
+    this.#onSend = onSend;
     this.replying = replying;
     this.uuid = uuid;
     this.idBase = `r${++seq}`;
@@ -187,7 +203,6 @@ export class ReplyBox {
     }
     this.#onReturn();
     doc.defaultView.addEventListener('reply-return-change', this.#onReturn, { signal });
-    this.#place();
     this.#phone?.addEventListener('change', this.#onPhone);
     // The box's width decides where its words wrap, and it has none until it is drawn.
     if (typeof globalThis.ResizeObserver === 'function') {
@@ -216,6 +231,7 @@ export class ReplyBox {
       this.#sent = { request: saved.request, text: saved.answer.text, files: [] };
       this.#show(saved);
     }
+    this.#note(saved);
   }
 
   destroy() {
@@ -229,31 +245,23 @@ export class ReplyBox {
     for (const f of this.#files) { if (f.url) { URL.revokeObjectURL(f.url); } }
   }
 
-  #onPhone = () => { this.#place(); this.#sync(); };
-
-  // A phone draws Attach before the text, so it comes before it in Tab and reading order too
-  // (ui.md §9); from 760 it is with Send again, after the text.
-  #place() {
-    const e = this.els;
-    const phone = !!this.#phone?.matches || installedPhone(e.form.ownerDocument.documentElement);
-    if ((e.attach.parentElement === e.box) === phone) { return; }
-    const had = e.attach.ownerDocument?.activeElement === e.attach;
-    if (phone) { e.box.insertBefore(e.attach, e.box.firstElementChild); } else { e.tools.prepend(e.attach); }
-    if (had) { e.attach.focus({ preventScroll: true }); }
-  }
+  #onPhone = () => { this.#sync(); };
 
   // A phone's box as tall as its words, from one line to six, then it scrolls inside. From 760 the
   // box is as the stylesheet draws it.
   fit() {
     const t = this.els.input;
     const iphone = installedPhone(t.ownerDocument.documentElement);
+    this.#fitted = null;
     if (!this.#phone?.matches && !iphone) {
       t.style.removeProperty('height');
       t.style.removeProperty('min-height');
       t.style.removeProperty('overflow-y');
+      this.#fitted = t.value;
       return;
     }
     if (!t.getClientRects().length) { return; }
+    this.#fitted = t.value;
     const top = t.scrollTop;
     // No least height at all while measuring, so the words alone decide (not the stylesheet's three lines).
     t.style.minHeight = '0px';
@@ -318,11 +326,14 @@ export class ReplyBox {
     this.#watchComposition(e.input);
     e.input.oninput = (ev) => {
       if (!ev.isComposing && e.input.value === '') { this.#clearUndo(); }
-      this.#clearError();
+      const slot = () => `${e.status.hidden}|${e.status.className}|${e.status.textContent}`;
+      const was = slot();
+      const cleared = this.#clearError();
       // The receipt's room is kept from Send until the box is typed in again (ui.md §6.5).
       this.#end('edit');
       if (!e.status.textContent) { e.status.classList.remove('room'); }
-      this.#sync();
+      // An error or receipt gone gives its room back to the box, so the box is measured again.
+      this.#sync(true, cleared || slot() !== was);
     };
     e.input.onkeydown = (ev) => {
       if (this.#composing || ev.isComposing || ev.keyCode === 229) { return; }
@@ -347,12 +358,15 @@ export class ReplyBox {
       e.picker.value = '';
       this.#add(files);
     });
-    // Attach, then Send (ui.md §6.5), with the active shortcut separate from Send's name.
+    // Attach, Urgent, then Send (ui.md §6.5, #10325), with the active shortcut separate from Send's name.
     e.attach = h('button', { type: 'button', class: 'icon-button attach', 'aria-label': 'Attach a file or image', title: 'Attach a file or image', hidden: !this.#attach, onclick: () => e.picker.click() }, icon('paperclip'), h('span', { class: 'attach-label' }, 'Attach'));
     e.send = h('button', { type: 'submit', class: 'button send', 'aria-label': 'Send', title: replyReturnHint() }, designIcon('send', { cls: 'ab-icon-20' }));
     e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again');
     e.cancel = h('button', { type: 'button', class: 'button secondary cancel', hidden: true, onclick: () => this.#cancel() }, 'Cancel');
     // The receipt's words, and apart from them the line a screen reader hears it on (receipt.js).
+    // Normal waits for the running turn; Urgent steers into it. Off again after each send (#6850).
+    e.urgent = h('button', { type: 'button', class: 'chip reply-urgent', 'aria-pressed': 'false', onclick: () => toggleUrgent(e.urgent) }, icon('urgent'), h('span', {}, 'Urgent'));
+    e.urgentNote = h('p', { class: 'note reply-urgent-note', role: 'status', hidden: true });
     e.status = h('p', { class: 'answer-status reply-status' });
     e.live = receiptLive();
     e.form = h('form', { class: 'reply', novalidate: true, 'aria-labelledby': `${id}-label` },
@@ -361,15 +375,16 @@ export class ReplyBox {
       e.box = h('div', { class: 'reply-box' },
         h('div', { class: 'text-wrap' }, e.input, e.bytes),
         e.files,
-        e.tools = h('div', { class: 'reply-tools' }, e.attach, e.send)),
+        // Under the text on every width, so it has the box's full width: Attach, Urgent, then Send (#10325).
+        e.tools = h('div', { class: 'reply-tools' }, e.attach, e.urgent, e.send)),
       e.hint, e.updating = h('p', { class: 'note reply-updating', hidden: true }), e.error,
       h('div', { class: 'answer-actions' }, e.resend, e.cancel),
       e.picker,
-      e.status, e.live);
+      e.urgentNote, e.status, e.live);
     if (installedPhone(e.form.ownerDocument.documentElement)) {
       // Move existing nodes before connection, never while a live region is announcing.
       const notices = e.form.ownerDocument.createDocumentFragment();
-      for (const node of [e.hint, e.updating, e.error, e.form.querySelector('.answer-actions'), e.status, e.live]) { notices.append(node); }
+      for (const node of [e.hint, e.updating, e.error, e.form.querySelector('.answer-actions'), e.urgentNote, e.status, e.live]) { notices.append(node); }
       e.form.insertBefore(notices, e.box);
     }
     e.form.addEventListener('submit', (ev) => { ev.preventDefault(); this.#send(); });
@@ -422,15 +437,26 @@ export class ReplyBox {
 
   #pending(entry = this.entry) { return this.#claiming || (!!entry && (entry.state === 'sending' || entry.state === 'waiting')); }
 
-  #sync() {
+  // `typed`: from a keystroke, which alone may leave the box unmeasured (#2736).
+  // `freed`: that keystroke also cleared an error or receipt, so the box's room changed.
+  #sync(typed = false, freed = false) {
     const e = this.els;
     const text = e.input.value;
-    const n = utf8Bytes(text);
-    const over = n > ReplyLimits.text;
-    e.bytes.textContent = over && this.#attach ? `${kib(n)}: goes whole as an attached ${LongReply.name}` : n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
-    e.bytes.classList.toggle('over', over && !this.#attach);
-    if (over && !this.#attach) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
-    e.hint.hidden = !/[\r\n\u2028\u2029]/.test(text);
+    // Bytes counted only once the draft could be near the notice: a keystroke in a short draft encodes nothing.
+    const n = draftBytes(text, ReplyLimits.text * 0.75);
+    const over = n !== null && n > ReplyLimits.text;
+    const words = over && this.#attach ? `${kib(n)}: goes whole as an attached ${LongReply.name}` : n !== null && n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
+    const hintHidden = !/[\r\n\u2028\u2029]/.test(text);
+    // The notice and hint share the slot with the box: either changing changes the room it has.
+    const roomStands = e.bytes.textContent === words && e.hint.hidden === hintHidden;
+    // Each written only when it changes, so a keystroke in an over-long draft writes none of them.
+    if (e.bytes.textContent !== words) { e.bytes.textContent = words; }
+    const invalid = over && !this.#attach;
+    if (e.bytes.classList.contains('over') !== invalid) { e.bytes.classList.toggle('over', invalid); }
+    if (e.input.hasAttribute('aria-invalid') !== invalid) {
+      if (invalid) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
+    }
+    if (e.hint.hidden !== hintHidden) { e.hint.hidden = hintHidden; }
     const held = this.#held();
     const pending = this.#pending();
     const linked = e.toQuestion === e.toQuestion.ownerDocument.activeElement;
@@ -461,6 +487,8 @@ export class ReplyBox {
     e.form.dataset.hold = this.#hold.updating ? (this.#hold.drawn ? 'drawn' : 'quiet') : 'none';
     // Offline, the words can still be written, to go once it is back; a question would take them.
     e.input.disabled = !!this.#session?.question;
+    // Urgent goes with the words: held back by a question, it is no Tab stop (#6850).
+    e.urgent.disabled = e.input.disabled;
     // The link gone with the question it led to: focus goes to the words, not the top of the page.
     if (linked && (e.held.hidden || !e.held.contains(e.toQuestion)) && !e.input.disabled) { e.input.focus(); }
     e.attach.hidden = !this.#attach;
@@ -476,14 +504,22 @@ export class ReplyBox {
     if (!off && (pending || this.#busyTimer || this.#hold.updating)) { e.send.setAttribute('aria-disabled', 'true'); } else { e.send.removeAttribute('aria-disabled'); }
     if (!this.#hold.updating) { e.updating.hidden = true; e.updating.textContent = ''; }
     e.resend.disabled = !!this.#offline;
-    this.fit();
+    // A keystroke that only added words to a phone's measured box, with the box still holding them
+    // (or already scrolling at its tallest), leaves its height as it is: no zero-height measure and
+    // no restyle, though reading its scroll and client heights may still lay the box out. Off a
+    // phone fit() only clears styles, which costs nothing.
+    const t = e.input;
+    const holds = typed && !freed && roomStands && t.style.height !== '' && fitStands(this.#fitted, text)
+      && (t.style.overflowY === 'auto' || t.scrollHeight <= t.clientHeight);
+    if (!holds) { this.fit(); } else { this.#fitted = text; }
     this.#onChange?.();
   }
 
   #clearError() {
-    if (this.els.error.hidden) { return; }
+    if (this.els.error.hidden) { return false; }
     this.els.error.hidden = true;
     this.els.error.textContent = '';
+    return true;
   }
 
   #error(text) {
@@ -582,8 +618,9 @@ export class ReplyBox {
       hidden = long.file;
       if (hidden) { files.push(hidden); }
     }
-    // Checked as it will be sent, with a stand-in request the length of a real one.
-    const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text: body, attachments: files }));
+    // Checked as it will be sent, mode and all, with a stand-in request the length of a real one.
+    const mode = replyMode(this.els.urgent);
+    const problem = checkReply(replyRequest({ sessionId, request: '00000000-0000-4000-8000-000000000000', text: body, attachments: files, mode }));
     if (problem) {
       this.#error(`${capitalise(problem)}.`);
       this.els.input.focus();
@@ -598,13 +635,16 @@ export class ReplyBox {
     const sentText = replyRequest({ sessionId, request: '', text: body }).text;
     this.#claiming = true;
     this.#sync();
-    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files }); }
+    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files, mode }); }
     catch (error) { this.#error(error.message); return; }
     finally { this.#claiming = false; this.#sync(); }
     // Refused unsent: its machine takes nothing now.
     if (!entry) { for (const f of files) { f.offered = false; } return; }
+    setUrgent(this.els.urgent, false);
+    this.els.urgentNote.hidden = true;
     this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments };
     this.#show(this.entry);
+    if (!this.#lifecycle.signal.aborted) { this.#onSend?.(); }
   }
 
   #cancel() {
@@ -623,9 +663,19 @@ export class ReplyBox {
     } catch (error) { this.#error(error.message); }
   }
 
+  // The note under an accepted reply comes from the entry, the mode it went with, so a rebuilt box
+  // shows it too (Q12 on #9990). It is a live region, so only changed words are written.
+  #note(entry) {
+    if (entry?.state !== 'done' || !['delivered', 'queued'].includes(entry.outcome)) { return; }
+    const text = urgentNote(entry.detail, entry.answer?.mode === 'steer');
+    if (this.els.urgentNote.textContent !== text) { this.els.urgentNote.textContent = text; }
+    this.els.urgentNote.hidden = !text;
+  }
+
   #show(entry) {
     const e = this.els;
     let cleared = false;
+    this.#note(entry);
     if (entry?.state === 'done' && this.#sent?.request === entry.request) {
       const accepted = ['delivered', 'queued'].includes(entry.outcome);
       if (accepted) {

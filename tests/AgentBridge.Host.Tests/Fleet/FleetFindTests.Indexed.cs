@@ -7,6 +7,7 @@ using AgentBridge.Transport;
 using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
+using Xunit.Abstractions;
 
 public sealed partial class FleetFindTests
 {
@@ -115,62 +116,82 @@ public sealed partial class FleetFindTests
     static JsonElement IndexedEnd(long revision = 0) => Body(new
     { t = "registry", generation = "0123456789abcdef", revision, known = Array.Empty<object>() });
 
-    [Fact]
-    public async Task Indexed_find_1500_sessions_uses_one_fake_relay_bootstrap_and_projects_only_candidates()
+    // The p95 bound runs alone, after the parallel collections, so other tests cannot inflate it (#8978, #9785).
+    [Collection(WallClockTimingCollection.Name)]
+    public sealed class IndexedTiming(ITestOutputHelper output) : IDisposable
     {
-        if (!OperatingSystem.IsWindows()) { return; }
-        await using var stream = new OfflineRegistryStream();
-        stream.Start(); stream.Start();
-        await stream.Baseline(Enumerable.Range(0, 30).Select(m => IndexedFrame(m, 0)).Append(IndexedEnd()).ToArray());
-        var clock = new FakeTimeProvider(Started);
-        var reader = new RelayFleetRoster(time: clock);
-        reader.AttachRegistry(new IndexedConnection(stream));
-        var mode = new AgentBridge.Host.Lite.LiteKill(root);
-        IScopedFleetRoster lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account-a", new());
-        var op = new FleetList(store, reader, audit: new AgentAuditLog(root), messagingRoster: new LookupOnlyRoster(lite))
-        { LookupRetryDelay = (_, _) => Task.CompletedTask };
-        const string node = "agent_bridge_0000001d00000031";
-        var channel = Hello(AgentProtocol.ScopeRead);
-        var request = Body(new { sessionId = node });
-        var endToEnd = Stopwatch.StartNew();
-        Assert.Equal("found", JsonSerializer.SerializeToElement(await op.FindAsync(channel, request), Web).GetProperty("result").GetString());
-        endToEnd.Stop();
-        var samples = new List<double>();
-        for (var i = 0; i < 20; i++)
+        readonly FleetFindTests t = new(output);
+
+        public void Dispose() => t.Dispose();
+
+        [Fact]
+        public async Task Indexed_find_1500_sessions_uses_one_fake_relay_bootstrap_and_projects_only_candidates()
         {
-            var watch = Stopwatch.StartNew();
-            var reply = JsonSerializer.SerializeToElement(await op.FindAsync(channel, request), Web);
-            samples.Add(watch.Elapsed.TotalMilliseconds);
-            Assert.Equal("found", reply.GetProperty("result").GetString());
+            if (!OperatingSystem.IsWindows()) { return; }
+            await using var stream = new OfflineRegistryStream();
+            stream.Start(); stream.Start();
+            await stream.Baseline(Enumerable.Range(0, 30).Select(m => IndexedFrame(m, 0)).Append(IndexedEnd()).ToArray());
+            var clock = new FakeTimeProvider(Started);
+            var reader = new RelayFleetRoster(time: clock);
+            reader.AttachRegistry(new IndexedConnection(stream));
+            var mode = new AgentBridge.Host.Lite.LiteKill(t.root);
+            IScopedFleetRoster lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account-a", new());
+            var op = new FleetList(t.store, reader, audit: new AgentAuditLog(t.root), messagingRoster: new LookupOnlyRoster(lite))
+            { LookupRetryDelay = (_, _) => Task.CompletedTask };
+            const string node = "agent_bridge_0000001d00000031";
+            var channel = t.Hello(AgentProtocol.ScopeRead);
+            var request = Body(new { sessionId = node });
+            var endToEnd = Stopwatch.StartNew();
+            Assert.Equal("found", JsonSerializer.SerializeToElement(await op.FindAsync(channel, request), Web).GetProperty("result").GetString());
+            endToEnd.Stop();
+            var samples = new List<double>();
+            for (var i = 0; i < 20; i++)
+            {
+                var watch = Stopwatch.StartNew();
+                var reply = JsonSerializer.SerializeToElement(await op.FindAsync(channel, request), Web);
+                samples.Add(watch.Elapsed.TotalMilliseconds);
+                Assert.Equal("found", reply.GetProperty("result").GetString());
+            }
+            output.WriteLine($"offline fake relay 1500/30: first={endToEnd.Elapsed.TotalMilliseconds:F3} ms; p95={samples.Order().ElementAt(18):F3} ms; registry-get={stream.Gets} (20 bounded authenticated/audited lookups)");
+            Assert.True(samples.Order().ElementAt(18) < 300, "offline id lookup p95 must stay below 300 ms");
+            Assert.Equal(1, stream.Gets);
+            foreach (var id in new[] { node, node[13..], "0000001d-0000-0031-0000-000000000000" })
+            {
+                var selected = await lite.ReadForIdAsync(id, null, default);
+                Assert.Equal(2, selected.Machines.Count); // The target and the truncated-machine fallback.
+                Assert.Equal("found", JsonSerializer.SerializeToElement(FleetList.Find(selected, id, null), Web).GetProperty("result").GetString());
+            }
+            var pinned = await lite.ReadForIdAsync(node, $"{29:x32}", default);
+            Assert.Single(pinned.Machines);
+            stream.Change(IndexedFrame(29, 1, delta: true, empty: true));
+            var removed = await lite.ReadForIdAsync(node, null, default);
+            Assert.Equal("incomplete", JsonSerializer.SerializeToElement(FleetList.Find(removed, node, null), Web).GetProperty("result").GetString());
+            stream.Change(IndexedFrame(29, 2, delta: true));
+            var readers = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => lite.ReadForIdAsync(node, null, default))));
+            Assert.All(readers, snapshot => Assert.Equal(2, snapshot.Machines.Count));
+            clock.Advance(TimeSpan.FromSeconds(61));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(channel, request));
+            stream.Change(IndexedFrame(29, 4, delta: true)); // A gap fences all captures until the one stream-owned resync.
+            Assert.Throws<InvalidOperationException>(() => readers[0].CompleteRead(() => new object()));
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
+                Task.Run(() => Assert.ThrowsAsync<InvalidOperationException>(() => lite.ReadForIdAsync(node, null, default)))));
+            await stream.Baseline(Enumerable.Range(0, 30).Select(m => IndexedFrame(m, 4, at: clock.GetUtcNow())).Append(IndexedEnd(4)).ToArray());
+            Assert.Equal(2, stream.Gets);
+            Assert.Throws<InvalidOperationException>(() => readers[0].CompleteRead(() => new object()));
+            Assert.Equal("found", JsonSerializer.SerializeToElement(await op.FindAsync(channel, request), Web).GetProperty("result").GetString());
+            Assert.Equal(2, stream.Gets);
         }
-        output.WriteLine($"offline fake relay 1500/30: first={endToEnd.Elapsed.TotalMilliseconds:F3} ms; p95={samples.Order().ElementAt(18):F3} ms; registry-get={stream.Gets} (20 bounded authenticated/audited lookups)");
-        Assert.True(samples.Order().ElementAt(18) < 300, "offline id lookup p95 must stay below 300 ms");
-        Assert.Equal(1, stream.Gets);
-        foreach (var id in new[] { node, node[13..], "0000001d-0000-0031-0000-000000000000" })
-        {
-            var selected = await lite.ReadForIdAsync(id, null, default);
-            Assert.Equal(2, selected.Machines.Count); // The target and the truncated-machine fallback.
-            Assert.Equal("found", JsonSerializer.SerializeToElement(FleetList.Find(selected, id, null), Web).GetProperty("result").GetString());
-        }
-        var pinned = await lite.ReadForIdAsync(node, $"{29:x32}", default);
-        Assert.Single(pinned.Machines);
-        stream.Change(IndexedFrame(29, 1, delta: true, empty: true));
-        var removed = await lite.ReadForIdAsync(node, null, default);
-        Assert.Equal("incomplete", JsonSerializer.SerializeToElement(FleetList.Find(removed, node, null), Web).GetProperty("result").GetString());
-        stream.Change(IndexedFrame(29, 2, delta: true));
-        var readers = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => lite.ReadForIdAsync(node, null, default))));
-        Assert.All(readers, snapshot => Assert.Equal(2, snapshot.Machines.Count));
-        clock.Advance(TimeSpan.FromSeconds(61));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(channel, request));
-        stream.Change(IndexedFrame(29, 4, delta: true)); // A gap fences all captures until the one stream-owned resync.
-        Assert.Throws<InvalidOperationException>(() => readers[0].CompleteRead(() => new object()));
-        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
-            Task.Run(() => Assert.ThrowsAsync<InvalidOperationException>(() => lite.ReadForIdAsync(node, null, default)))));
-        await stream.Baseline(Enumerable.Range(0, 30).Select(m => IndexedFrame(m, 4, at: clock.GetUtcNow())).Append(IndexedEnd(4)).ToArray());
-        Assert.Equal(2, stream.Gets);
-        Assert.Throws<InvalidOperationException>(() => readers[0].CompleteRead(() => new object()));
-        Assert.Equal("found", JsonSerializer.SerializeToElement(await op.FindAsync(channel, request), Web).GetProperty("result").GetString());
-        Assert.Equal(2, stream.Gets);
+    }
+
+    // #9785: a p95 bound fails under parallel contention, so every fleet.find test that asserts one runs alone (#8978).
+    [Theory]
+    [InlineData("Indexed_find_1500_sessions_uses_one_fake_relay_bootstrap_and_projects_only_candidates")]
+    [InlineData("Indexed_discovery_matches_linear_candidates_on_1500_sessions_and_incomplete_machines")]
+    public void A_fleet_find_test_with_a_wall_clock_bound_runs_in_the_wall_clock_collection(string test)
+    {
+        var method = typeof(FleetFindTests).Assembly.GetTypes().SelectMany(t => t.GetMethods()).Single(m => m.Name == test);
+        var collection = method.DeclaringType!.CustomAttributes.SingleOrDefault(a => a.AttributeType == typeof(CollectionAttribute));
+        Assert.Equal(WallClockTimingCollection.Name, collection?.ConstructorArguments[0].Value);
     }
 
     [Fact]

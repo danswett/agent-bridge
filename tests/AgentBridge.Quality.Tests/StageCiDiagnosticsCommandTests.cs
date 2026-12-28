@@ -136,6 +136,62 @@ public sealed class StageCiDiagnosticsCommandTests : IDisposable
         Assert.False(Directory.Exists(Out));
     }
 
+    static byte[] Png(int size)
+    {
+        var bytes = new byte[size];
+        new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }.CopyTo(bytes, 0);
+        Random.Shared.NextBytes(bytes.AsSpan(8));
+        return bytes;
+    }
+
+    [Fact]
+    public void Selftest_publishes_only_the_allowlisted_launch_gallery_pictures_byte_for_byte()
+    {
+        var retry = Directory.CreateDirectory(Path.Combine(root, "retry"));
+        Write("app-exit-cause.json", Cause);
+        File.WriteAllText(Path.Combine(retry.FullName, "app-exit-cause.json"), Cause);
+        var busy = Png(4096);
+        var open = Png(100);
+        File.WriteAllBytes(Path.Combine(Results, "result.launch-busy.dark.png"), busy);
+        File.WriteAllBytes(Path.Combine(retry.FullName, "result.launch-more-open.light.png"), open);
+        foreach (var other in new[] { "result.launch.png", "result.launched.png", "result.launch-other.dark.png",
+            "result.launch-busy.dark.jpg", "result.launch-busy.dark.png.png", "private-canary.png" })
+            File.WriteAllBytes(Path.Combine(Results, other), Png(64));
+        Assert.Equal(0, Run("selftest", "--retry-results", retry.FullName).Code);
+        Assert.Equal(busy, File.ReadAllBytes(Path.Combine(Out, "gallery-1", "result.launch-busy.dark.png")));
+        Assert.Equal(open, File.ReadAllBytes(Path.Combine(Out, "gallery-2", "result.launch-more-open.light.png")));
+        Assert.Equal(4, Directory.GetFiles(Out, "*", SearchOption.AllDirectories).Length);
+    }
+
+    [Theory]
+    [InlineData("signature")]
+    [InlineData("large")]
+    [InlineData("folder")]
+    [InlineData("junction")]
+    public void A_gallery_name_that_is_not_a_small_plain_png_fails_closed(string kind)
+    {
+        Write("app-exit-cause.json", Cause);
+        var path = Path.Combine(Results, "result.launch-refused.light.png");
+        var target = Directory.CreateDirectory(Path.Combine(root, "target"));
+        switch (kind)
+        {
+            case "signature": File.WriteAllText(path, "private-canary"); break;
+            case "large": File.WriteAllBytes(path, Png(8 * 1024 * 1024 + 1)); break;
+            case "folder": Directory.CreateDirectory(path); break;
+            default:
+                if (!OperatingSystem.IsWindows()) { Directory.CreateSymbolicLink(path, target.FullName); break; }
+                using (var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                    ["/c", "mklink", "/J", path, target.FullName]) { CreateNoWindow = true })!)
+                { process.WaitForExit(); Assert.Equal(0, process.ExitCode); }
+                break;
+        }
+        var result = Run("selftest");
+        Assert.Equal(1, result.Code);
+        Assert.False(Directory.Exists(Out));
+        Assert.DoesNotContain("private-canary", result.Text, StringComparison.Ordinal);
+        if (kind == "junction") Directory.Delete(path);
+    }
+
     [Fact, Trait("Category", "Process")]
     public void Linked_inputs_are_refused_and_their_targets_are_left_untouched()
     {

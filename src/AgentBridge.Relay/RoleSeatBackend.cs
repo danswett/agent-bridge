@@ -10,8 +10,15 @@ namespace AgentBridge.Relay;
 public sealed class RoleSeatBackend
 {
     internal TableRoleSeatStore? Store { get; }
+    // The launch index's scope key (launchIndexV1), derived from TokenKey like the partitions; null leaves the index off.
+    internal byte[]? LaunchScopeKey { get; }
 
-    public RoleSeatBackend(RelayOptions options) => Store = Create(options);
+    public RoleSeatBackend(RelayOptions options)
+    {
+        Store = Create(options);
+        LaunchScopeKey = Store is not null && options.RoleSeats.LaunchIndex
+            ? HMACSHA256.HashData(Convert.FromBase64String(options.TokenKey!), "agent-bridge launch index scope v1"u8) : null;
+    }
 
     static TableRoleSeatStore? Create(RelayOptions o)
     {

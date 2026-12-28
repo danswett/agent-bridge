@@ -13,6 +13,8 @@ public sealed record LaunchConfig
 
     // false turns launching off on this machine: hello leaves sessions.launch out.
     public bool Enabled { get; init; } = true;
+    // The section was refused (SectionOff), so whatever it chose, an agent's account among it, is unknown: resuming refuses too.
+    public bool Unread { get; init; }
     public bool HiddenConsole { get; init; } = true;
     public IReadOnlyList<WorkspaceConfig> Workspaces { get; init; } = [];
     public string? DefaultWorkspace { get; init; }
@@ -30,6 +32,14 @@ public sealed record LaunchConfig
     public IReadOnlyList<string> Profiles { get; init; } = [];
     public string? DefaultProfile { get; init; }
     public int ResumeCount { get; init; } = 12;
+    // launch.resumableKeep and resumableMinAgeDays (#6230, ResumableRetention): the newest Copilot sessions kept resumable,
+    // and how long one past them must be quiet before it is archived. 0 is off. Until launch.resumableArchive, a pass only counts.
+    public int ResumableKeep { get; init; }
+    public double ResumableMinAgeDays { get; init; } = 14;
+    public bool ResumableArchive { get; init; }
+    // A retention value that was wrong, and so left as it was. Said (logged and shown), never one of Read's Problems: those
+    // stop launching and resuming, and retention is not worth that.
+    public IReadOnlyList<string> RetentionWarnings { get; init; } = [];
     public IReadOnlyDictionary<string, AgentConfig> Agents { get; init; } = new Dictionary<string, AgentConfig>();
     // launch.tokens (docs/design/agent-accounts.md): the machine's named tokens, names only.
     public IReadOnlyList<AgentToken> Tokens { get; init; } = [];
@@ -42,8 +52,10 @@ public sealed record LaunchConfig
     // The devices, by id, a person approved at the machine to answer from: none until they do.
     public IReadOnlyList<string> RemoteFolderTrustDevices { get; init; } = [];
     // The GitHub login a Copilot or Agency launch must be made as (launch.copilotAccount). Unset asks only
-    // that COPILOT_GITHUB_TOKEN be valid (#1518); quota never refuses (owner, Dec 13).
+    // that the credential spent be valid (#1518); quota never refuses (owner, Dec 13).
     public string? CopilotAccount { get; init; }
+    // launch.copilotAuth (#6893): auto (default), pat or cli.
+    public CopilotAuth CopilotAuth { get; init; } = CopilotAuth.Auto;
     public SessionJobCaps SessionCaps { get; init; } = new();
     // launch.workerMcp: for each role a coordinator may launch a worker as, the MCP servers (by
     // name, as in the person's own mcp-config.json) that worker keeps (#1525). A role not here
@@ -65,8 +77,9 @@ public sealed record LaunchConfig
     public static (LaunchConfig Config, IReadOnlyList<string> Problems) Read(JsonElement? launch)
     {
         var problems = new List<string>();
+        var retention = new List<string>();
         if (launch is not { } l || l.ValueKind == JsonValueKind.Null) { return (Default, problems); }
-        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object" + SectionOff]); }
+        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false, Unread = true }, ["launch is not an object" + SectionOff]); }
         try
         {
             var config = Default;
@@ -96,9 +109,38 @@ public sealed record LaunchConfig
             if (Get(l, "profiles") is { } profiles) { config = config with { Profiles = Strings(profiles, "launch.profiles") }; }
             if (Get(l, "defaultProfile") is { } dp) { config = config with { DefaultProfile = Text(dp, "launch.defaultProfile") }; }
             if (Get(l, "resumeCount") is { } rc) { config = config with { ResumeCount = (int)Number(rc, "launch.resumeCount", 0, LaunchProtocol.MaxResumable, whole: true) }; }
+            // Retention is not worth turning launching off for: a bad value leaves it as it was.
+            if (Get(l, "resumableKeep") is { } rk)
+            {
+                try
+                {
+                    var keep = (int)Number(rk, "launch.resumableKeep", 0, 1_000_000, whole: true);
+                    if (keep is > 0 and < 50) { throw new FormatException("launch.resumableKeep is not 0 (off) or at least 50"); }
+                    config = config with { ResumableKeep = keep };
+                }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
+            }
+            if (Get(l, "resumableMinAgeDays") is { } ra)
+            {
+                try { config = config with { ResumableMinAgeDays = Number(ra, "launch.resumableMinAgeDays", 1, 36_500) }; }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
+            }
+            if (Get(l, "resumableArchive") is { } rar)
+            {
+                try { config = config with { ResumableArchive = Bool(rar, "launch.resumableArchive") }; }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
+            }
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
-            if (Get(l, "tokens") is { } tokens) { config = config with { Tokens = ReadTokens(tokens) }; }
+            if (Once(l, "tokens", "launch") is { } tokens) { config = config with { Tokens = ReadTokens(tokens) }; }
+            if (Get(l, "copilotAuth") is { } cau)
+            {
+                config = config with { CopilotAuth = Text(cau, "launch.copilotAuth") switch
+                {
+                    "auto" or null => CopilotAuth.Auto, "pat" => CopilotAuth.Pat, "cli" => CopilotAuth.Cli,
+                    var other => throw new FormatException($"launch.copilotAuth '{other}' is not auto, pat or cli"),
+                } };
+            }
             if (Get(l, "sessionCaps") is { } caps)
             {
                 if (caps.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.sessionCaps is not an object"); }
@@ -131,23 +173,24 @@ public sealed record LaunchConfig
                 foreach (var bad in ids.Where(i => !TransferProtocol.IsDeviceId(i))) { problems.Add($"launch.remoteFolderTrustDevices: '{bad}' is not a device id; ignored"); }
                 config = config with { RemoteFolderTrustDevices = [.. ids.Where(TransferProtocol.IsDeviceId)] };
             }
-            if (Get(l, "agents") is { } agents)
+            if (Once(l, "agents", "launch") is { } agents)
             {
                 if (agents.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.agents is not an object"); }
                 var map = new Dictionary<string, AgentConfig>(StringComparer.Ordinal);
                 foreach (var entry in agents.EnumerateObject())
                 {
                     if (!LaunchProtocol.Agents.Contains(entry.Name)) { problems.Add($"launch.agents.{entry.Name} is not an agent this host launches; ignored"); continue; }
+                    if (map.ContainsKey(entry.Name)) { throw new FormatException($"launch.agents names {entry.Name} twice"); }
                     map[entry.Name] = ReadAgent(entry.Value, $"launch.agents.{entry.Name}");
                 }
                 config = config with { Agents = map };
             }
-            return (config, problems);
+            return (retention.Count == 0 ? config : config with { RetentionWarnings = retention }, problems);
         }
         catch (FormatException e)
         {
             problems.Add(e.Message + SectionOff);
-            return (Default with { Enabled = false }, problems);
+            return (Default with { Enabled = false, Unread = true }, problems);
         }
     }
 
@@ -219,7 +262,7 @@ public sealed record LaunchConfig
         if (Get(a, "efforts") is { } efforts) { config = config with { Efforts = Strings(efforts, $"{at}.efforts") }; }
         if (Get(a, "contexts") is { } contexts) { config = config with { Contexts = Strings(contexts, $"{at}.contexts") }; }
         if (Get(a, "extraArgs") is { } extra) { config = config with { ExtraArgs = Strings(extra, $"{at}.extraArgs", unique: false) }; }
-        if (Get(a, "account") is { } account) { config = config with { Account = ReadAccount(account, $"{at}.account") }; }
+        if (Once(a, "account", at) is { } account) { config = config with { Account = ReadAccount(account, $"{at}.account") }; }
         return config;
     }
 
@@ -228,11 +271,13 @@ public sealed record LaunchConfig
     {
         if (a.ValueKind != JsonValueKind.Object) { throw new FormatException($"{at} is not an object"); }
         var members = a.EnumerateObject().Select(p => p.Name).ToList();
+        // A member written twice is refused, never settled by whichever one the parser keeps (Copilot review, #7183).
+        if (members.Count != members.Distinct(StringComparer.Ordinal).Count()) { throw new FormatException($"{at} names a member twice"); }
         var source = Get(a, "source") is { } s ? Text(s, $"{at}.source") : null;
         if (source == "login" && members.All(m => m == "source")) { return AgentAccount.StoredLogin; }
-        if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Text(n, $"{at}.name") is { } name)
+        if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Name(n, $"{at}.name") is { } name)
         {
-            return AgentToken.IsName(name) ? new(false, name) : throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)");
+            return AgentToken.IsName(name) ? new(false, name) : throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -, never a token value)");
         }
         throw new FormatException($"{at} is not {{\"source\":\"login\"}} or {{\"source\":\"token\",\"name\":\"<name>\"}}");
     }
@@ -245,15 +290,18 @@ public sealed record LaunchConfig
         foreach (var e in t.EnumerateArray())
         {
             var at = $"launch.tokens[{tokens.Count}]";
-            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note")))
-            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note"); }
-            var name = Get(e, "name") is { } n ? Text(n, $"{at}.name") : null;
-            if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)"); }
+            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note"))
+                || e.EnumerateObject().GroupBy(p => p.Name, StringComparer.Ordinal).Any(g => g.Count() > 1))
+            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note, each at most once"); }
+            var name = Get(e, "name") is { } n ? Name(n, $"{at}.name") : null;
+            if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -, never a token value)"); }
             // Windows credential targets ignore case, so `work` and `Work` would be one secret.
             if (tokens.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))) { throw new FormatException($"launch.tokens names '{name}' twice"); }
             var agent = Get(e, "agent") is { } g ? Text(g, $"{at}.agent") : null;
             if (agent is null || !LaunchProtocol.Agents.Contains(agent)) { throw new FormatException($"{at}.agent is not one of {string.Join(", ", LaunchProtocol.Agents)}"); }
-            tokens.Add(new(name!, agent, Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null)
+            var expected = Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null;
+            if (expected is not null && !AgentToken.IsLogin(expected)) { throw new FormatException($"{at}.expectedLogin is not a GitHub login (1-39 of A-Za-z0-9 -, never a token value)"); }
+            tokens.Add(new(name!, agent, expected)
             { Note = Get(e, "note") is { } note ? Text(note, $"{at}.note") : null });
         }
         return tokens;
@@ -262,6 +310,10 @@ public sealed record LaunchConfig
     // Absent and null are the same thing, as on the wire.
     static JsonElement? Get(JsonElement o, string name) =>
         o.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null ? v : null;
+
+    // A member that chooses an account is read only when written once: a later null must not hide the first (Q16 on #10114).
+    static JsonElement? Once(JsonElement o, string name, string at) =>
+        o.EnumerateObject().Count(p => p.NameEquals(name)) > 1 ? throw new FormatException($"{at} names {name} twice") : Get(o, name);
 
     static bool Bool(JsonElement v, string at) => v.ValueKind switch
     {
@@ -276,6 +328,10 @@ public sealed record LaunchConfig
         var s = v.GetString()!.Trim();
         return s.Length == 0 ? null : s;
     }
+
+    // Names are read as written: a padded name is refused, not trimmed into another secret's name.
+    static string Name(JsonElement v, string at) =>
+        v.ValueKind == JsonValueKind.String ? v.GetString()! : throw new FormatException($"{at} is not a string");
 
     static double Number(JsonElement v, string at, double min, double max, bool whole = false)
     {
@@ -357,6 +413,32 @@ public sealed record AgentToken(string Name, string Agent, string? ExpectedLogin
     // The credential-store target for a name, as an opaque key (Eng ruling Q1): built only from a validated name, never parsed.
     public string Target => "AgentBridge/agent-token/" + Name;
 
+    // A name is never token-shaped (Q35 P1): a pasted value is refused here, so it is never stored, repeated or logged as a name.
     public static bool IsName(string? name) => name is { Length: >= 1 and <= 64 } && char.IsAsciiLetterOrDigit(name[0])
-        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') && !LooksLikeSecret(name);
+
+    // The one way to log a name: a name as written, anything else withheld and never echoed.
+    public static string LogName(string? name) => name is null ? "(no name)" : IsName(name) ? name : "(withheld: not a token name)";
+
+    // A GitHub login (1-39 of A-Za-z0-9 and -) that is not token-shaped, so a pasted token is never kept or repeated as one (Q35 P1).
+    public static bool IsLogin(string? login) => login is { Length: <= 39 } && IsName(login) && login.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');
+
+    // The one way to show a configured login: as written when it is one, otherwise withheld.
+    public static string LogLogin(string? login) => IsLogin(login) ? login! : "(withheld: not a login)";
+
+    static readonly string[] SecretPrefixes = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-"];
+
+    // A known token prefix, or a run of 32+ letters and digits mixing both (a key, hash or token body anywhere in it).
+    static bool LooksLikeSecret(string name)
+    {
+        if (SecretPrefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase))) { return true; }
+        int run = 0; bool letter = false, digit = false;
+        foreach (var c in name)
+        {
+            if (!char.IsAsciiLetterOrDigit(c)) { run = 0; letter = digit = false; continue; }
+            run++; letter |= char.IsAsciiLetter(c); digit |= char.IsAsciiDigit(c);
+            if (run >= 32 && letter && digit) { return true; }
+        }
+        return false;
+    }
 }
