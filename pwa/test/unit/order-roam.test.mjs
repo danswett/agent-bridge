@@ -358,3 +358,50 @@ test('a group move staged from another device survives a render before its batch
   sync.releaseBatch();
   assert.equal(order.groupFor(key('c')), tests);
 });
+
+// #9562 review: a move keys only its own list, so a staged pin from another device survives it.
+test('a move made while another device\'s pin is staged does not unpin that row', () => {
+  const one = device(relay()), two = device(relay());
+  one.order.setPinned(key('a'), true);
+  const store = two.order.syncStore();
+  store.write(one.order.syncStore().read());
+  two.order.place(key('c'), key('b'));
+  store.applyBatch(store.read());
+  assert.deepEqual(two.view(), { pinned: ['a'], sessions: ['c', 'b'] });
+});
+
+// #9562 review: a record refuses control characters in a group name, so one must never be kept or exported.
+test('a group name with a control character is refused, and one already kept does not stop the order roaming', () => {
+  const { order, storage } = device(relay());
+  assert.throws(() => order.createGroup('Builds\tTests'), { name: 'GroupNameError', code: 'characters' });
+  const id = order.createGroup('Builds');
+  assert.throws(() => order.renameGroup(id, 'Bu\u0007ilds'), { name: 'GroupNameError', code: 'characters' });
+  for (const [k, v] of storage.map) { storage.map.set(k, v.replace('"Builds"', '"Builds\\tTests"')); }
+  const again = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
+  again.arrange(list);
+  assert.equal(again.groups[0].name, 'Builds\tTests', 'the old name is still kept here');
+  again.setPinned(key('b'), true);
+  const text = again.syncStore().read();
+  assert.equal(Object.values(parseOrder(text).r).some((r) => r[3] === 1), true, 'the pin still roams');
+});
+
+// #9562 review: two copies of one device can write one counter; the merge's winner is new here even so.
+test('a membership that wins a same-counter tie is kept and listed from when it was drawn', () => {
+  let now = Date.UTC(2026, 11, 16);
+  const one = device(relay());
+  const [g1, g2] = [one.order.createGroup('Builds'), one.order.createGroup('Tests')].sort();
+  const copy = new SessionOrder({ storage: Object.assign(new MemoryStorage(), { map: new Map(one.storage.map) }), now: () => now });
+  one.order.setGroup(key('c'), g1);
+  copy.setGroup(key('c'), g2);
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => now });
+  order.arrange(list);
+  const store = order.syncStore();
+  store.write(one.order.syncStore().read()); store.applyBatch(store.read());
+  order.arrange(list);
+  now += 31 * 86400000;
+  store.write(copy.syncStore().read());
+  order.arrange(list);
+  store.applyBatch(store.read());
+  order.arrange(list);
+  assert.equal(order.groupFor(key('c')), g2);
+});

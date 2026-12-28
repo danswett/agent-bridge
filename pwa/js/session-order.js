@@ -17,9 +17,9 @@
 // Storage that can't be read or written (a blocked or full localStorage) falls back to Most
 // recent, as the issue asks: an order that can't be kept would be lost at the next reload.
 import { byActivity } from './sessions-store.js';
-import { groupOf, mergeOrder, nextCounter } from './order-merge.js';
+import { compareRegisters, groupOf, mergeOrder, nextCounter } from './order-merge.js';
 import { sessionStatus } from './status.js';
-import { validateGroupName } from './groups.js';
+import { roamableGroupName, validateGroupName } from './groups.js';
 import { ROLE_HOST, roleKey } from './role-seats.js';
 import { arrangeRows, keyBetween, spread } from './order-rows.js';
 import { OrderRecordError, parseOrder, toMergeForm } from './order-record.js';
@@ -42,6 +42,8 @@ export const orderKey = (hostId, id) => `${hostId ?? ''}\n${id}`;
 const keyOf = (e) => orderKey(e.hostId, e.session.id);
 // Whether a list or register entry is a session's order key. An empty or omitted host still makes one.
 const isOrderKey = (k) => typeof k === 'string' && k.includes('\n');
+// The same write: two copies of one device can spend one counter on different values (#9562 review).
+const sameRegister = (a, b) => (a && b ? compareRegisters(a, b) === 0 : a === b);
 
 const newer = byActivity;
 
@@ -225,12 +227,18 @@ export class SessionOrder {
   // list whose keys disagree with that order, or have no room left, is re-keyed whole.
   #project(key) {
     const s = this.#state;
-    const list = (s.pinned.includes(key) ? s.pinned : s.order).filter(isOrderKey);
+    const all = this.#all();
+    const pinned = s.pinned.includes(key);
+    // #9562 review: a row a staged register moves to the other list is the batch's to draw there;
+    // keying it here would rewrite that register with this list's pin.
+    const elsewhere = (k) => {
+      const r = all.rows[k];
+      return k !== key && r && !r.tombstone && (r.value?.pinned === true) !== pinned && !sameRegister(r, s.groupRecords.rows[k]);
+    };
+    const list = (pinned ? s.pinned : s.order).filter((k) => isOrderKey(k) && !elsewhere(k));
     if (!list.includes(key)) { return; }
     // The person placed it again, so it is theirs to draw, not a row this device saw end.
     s.endedRows = s.endedRows.filter((k) => k !== key);
-    const all = this.#all();
-    const pinned = s.pinned.includes(key);
     const keys = list.map((k) => {
       const r = all.rows[k];
       return k !== key && r && !r.tombstone && (r.value?.pinned === true) === pinned ? String(r.value?.key) : null;
@@ -307,7 +315,7 @@ export class SessionOrder {
       if (groupOf(s.groupRecords, k) === null) { continue; }
       // A staged membership newer than the drawn one is not this listing's to expire: the batch draws it.
       const drawn = s.groupRecords.membership[k];
-      const newer = all[k] && (all[k].counter !== drawn.counter || all[k].deviceTag !== drawn.deviceTag);
+      const newer = all[k] && !sameRegister(all[k], drawn);
       // A role's group is a stable preference: it outlasts a vacancy (session-order-roaming.md §13).
       if (!newer && !k.startsWith(`${ROLE_HOST}\n`) && Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
         this.#writeGroup('membership', k, null);
@@ -660,7 +668,9 @@ export class SessionOrder {
         kept();
         const all = this.#all();
         const pick = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => isOrderKey(k)));
-        const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups: all.groups }, { nowDay: nowDay() });
+        // A name kept before names were checked for what a record refuses stays on this device until renamed.
+        const groups = Object.fromEntries(Object.entries(all.groups).filter(([, g]) => g.tombstone || roamableGroupName(g.value)));
+        const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups }, { nowDay: nowDay() });
         if (fit.text === null) { throw new OrderRecordError(fit.reason); }
         // A record that left registered rows out is not this device's whole order: not synced.
         if (!fit.fullySynced) { throw new OrderRecordError('limit'); }
@@ -685,7 +695,7 @@ export class SessionOrder {
         s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
         // A membership another device wrote is kept from now, not from when the one it replaced was listed.
         for (const [k, r] of Object.entries(s.groupRecords.membership)) {
-          if (before[k]?.counter === r.counter && before[k]?.deviceTag === r.deviceTag) { continue; }
+          if (sameRegister(before[k], r)) { continue; }
           if (this.groupFor(k) === null) { delete s.groupListed[k]; } else { s.groupListed[k] = this.now(); }
         }
         s.staged = null;
