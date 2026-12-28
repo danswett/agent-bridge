@@ -1551,7 +1551,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   7. *Never order.* Time is a label. Order is by time sent (#1613) and no time moves a message.
 
   Closed-question and delegate lines move to the same formatter (#1601, #661).
-- **Delegate events** (#661, built in the PWA and the Windows app). A past-tense record of the main agent's own delegates starting and reporting back. The strip, the Delegates tab and
+- **Delegate events** (#661; D2 and D3 built in the PWA and the Windows app, D1 and D4 in the PWA, the Windows app's next). A past-tense record of the main agent's own delegates starting and reporting back. The strip, the Delegates tab and
   the chips (§6.3) are the present tense and the only live status, and the
   inspector holds the detail, so a line never says a delegate is working and never shows the
   working glyph. A fold's "still working" count (D3, below) is the one exception: a live count
@@ -1583,7 +1583,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     "5 delegates · 4 reported back › 1 still working". It shows no working glyph. It is closed
     until opened, and expands in
     place to its lines, indented under a rule (Disclosure, §5.3), and is remembered open or
-    closed per session for the visit, never saved to disk. The PWA and the Windows app both
+    closed per gap for the visit, never saved to disk. The PWA and the Windows app both
     draw it, with the same words and counts.
     - **The count is live, and never guessed.** Each delegate in the run is in exactly one
       count, from its entry in `subagents` ([v1-sessions](../protocol/v1-sessions.md#subagent))
@@ -2092,8 +2092,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     Assistant's included.
   - **Needs you, toasts, pushes:** no special case. Never an inline Approve (#202); a tap opens
     the card.
-  - The Mac, iPhone and iPad app does not have the sheet yet: its Approve on one is refused by the
-    host with the reason, and Deny goes (a known difference, #832).
+  - The Mac, iPhone and iPad app has the card and the sheet (#832), with Cancel in the toolbar.
+    Its confirm closes the sheet, and a send that fails shows under the question, which offers
+    **Approve once…** again (a known difference from "Not sent" in the sheet). The marks are not
+    boxed yet: the message is drawn as the other approvals are.
 - **Markdown the parser can't take** (#440): an agent's text that the Markdown parser fails on,
   or could read only slowly, is drawn as written: one paragraph of plain prose, its line breaks
   kept, never dropped and never read as Markdown. Since an agent can send text here on purpose,
@@ -2125,8 +2127,16 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Placeholder:** "Message the main agent". Replies only ever go to the main agent.
 - **A collaborator's session has none** (#519): the reply box is absent, and the read-only line
   stands in its place (§6.7).
-- **Controls:** Attach, then Send (Bridge, icon only, with a tooltip naming the shortcut:
-  Ctrl+Enter, or ⌘↩ on Apple).
+- **Controls:** one toolbar row under the text: Attach, Urgent, then Send at the far end (Bridge,
+  icon only, with a tooltip naming the shortcut: Ctrl+Enter, or ⌘↩ on Apple). The text has the
+  box's full width on every size (#10325).
+- **Normal or urgent** (#6850): a reply is normal by default and waits for the session's turn
+  (`mode: "queue"`); Urgent sends it now (`mode: "steer"`, what every reply did before). Urgent is
+  a chip with a bolt and the word, a toggle button with `aria-pressed`: outlined while off, filled
+  in the danger colour while on, reached by Tab and pressed with Space or Enter (#10325, which
+  replaced #9990's checkbox). Sending resets it to off. A normal reply a machine
+  delivered as urgent anyway (an older host, which names no mode) says "Sent as urgent: this
+  machine can't queue it". A queued reply keeps its mode once it settles, as the demo's do.
 - **Send answer shares Send's edge and receipt** (#773): a question card's Send answer, and an
   approval's Approve once, end at the same right edge as Send, and show the same in-flight and
   outcome states as Send: its ring, its check and the exception-only line, with the same quiet
@@ -2136,14 +2146,20 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Phone: three lines when expanded (the owner, 2026-11-23 about 23:30 PT, relayed by the
   Chief; was one line at rest, #935, 2026-11-05).** The owner: "It's supposed to collapse when
   scrolling to make more space, but the expanded version isn't tall enough. I think it should be
-  [three] lined to fill the space." Below 760 the expanded box is three lines of text, 100 tall
-  (the text 92), with Attach before the text and Send after it, both at its foot, as the native
-  composers do. The stylesheet holds the three lines from the first paint, so no frame is
+  [three] lined to fill the space." Below 760 the expanded box is three lines of text at the
+  box's full width (the text 92), over the toolbar row of Attach, Urgent and Send: 144 tall (100
+  before #10325 put the controls under the text so Urgent could be a chip, not a checkbox). The stylesheet holds the three lines from the first paint, so no frame is
   shorter and nothing changes height after layout to move the conversation: the box's height is
   never a scroll, so a wheel or a trackpad moves the conversation exactly as far as it says
   (#4243). It grows a line at a time from the fourth to six lines of text (164), then scrolls
   inside. Only a phone with less room than three lines (a short screen with the keyboard up)
-  lowers it, to what is there. The collapse is unchanged: reading away from the end still folds
+  lowers it, to what is there. A short screen (500 tall or less, a phone in landscape) rests at
+  one line, and while the jump pill or a question's chip floats above the box, the box grows
+  only as far as leaves that control clear and tappable below the header (#10328's FULL red at
+  852x393). The fit measures the header at the lower of where it is and where it will rest, so a header a
+  focused control brings back, or one sliding away, never covers the floating control, and the box
+  is fitted again once the header has slid away; only an installed
+  iPhone refits as the header or the floating controls move (#10358). The collapse is unchanged: reading away from the end still folds
   the area to its 48 bar, and that is the intended look, not a missing control.
 - **While a question waits** (§5.3), one line above the box in `needs` text: "Answer its
   question first. Go to the question". The link is a scroll the app makes to the question
@@ -3856,6 +3872,10 @@ only, the same fields and rules; the native form is that track's decision.
      changed; Fleet name, Headless, May start agents and Role are absent (new sessions only), and
      the Agent is the session's launcher. A transfer keeps Workspace (where it lands) and drops the
      same new-session controls. Clearing Resume brings the new-session form back as it was.
+   - **Fleet names off on the machine** (its `launch.options` says `fleetNames: false`, #9752):
+     Fleet name is absent, one quiet line says "Fleet names are off on *machine*.", and no name
+     is suggested or sent. An older host that says nothing is on. **Today** the Windows app does
+     this; the PWA still shows the box (#7713).
    - **First message** is several lines (Enter adds a line), at most 16 KiB, required with a
      reason for an agent with `needsPrompt` ("Codex starts only with a first message"), and takes
      attachments where the agent has `attachments`, as **Today**.

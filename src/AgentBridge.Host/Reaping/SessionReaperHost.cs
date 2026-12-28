@@ -21,7 +21,17 @@ public static class SessionReaperHost
 
     // Stale notices only, and only with both stalePolicy and supervisorActions on; without a host notice lane, none.
     internal static SupervisorActionAdapter? Actions(string folder, AgentAuditLog audit, Action<string> log, SystemNotices? notices)
-        => notices is null ? null : new(() => Settings(folder), audit, log, new SupervisorNoticeBoundary((session, key, text, observed) => notices.Notify(session, key, text, observed)));
+        => notices is null ? null : Actions(() => Settings(folder), entry => audit.Append(entry), log,
+            new SupervisorNoticeBoundary((session, key, text, observed) => notices.Notify(session, key, text, observed)));
+
+    // Both switches are rechecked at dispatch: either one turned off while evidence was read refuses the notice.
+    internal static SupervisorActionAdapter Actions(Func<SessionReaperSettings> settings, Func<AgentAuditEntry, bool> append,
+        Action<string> log, ISupervisorActionBoundary boundary)
+        => new(() =>
+        {
+            var config = settings();
+            return config.StalePolicy ? config : config with { SupervisorActions = false };
+        }, append, log, boundary);
 
     static SessionReaperSettings Settings(string folder)
     {

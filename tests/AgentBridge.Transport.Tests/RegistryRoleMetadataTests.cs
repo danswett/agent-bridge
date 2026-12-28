@@ -208,9 +208,9 @@ public sealed class RegistryRoleMetadataTests
     public void Usage_coverage_must_match_its_quality(string quality, string usage) =>
         Assert.Equal("bad-record", Direct($$"""{"o":[[1,"{{At}}","host-observed","untrusted","{{quality}}"]],"usage":[0,{{usage}}]}"""));
 
-    // Metadata is untrusted description: only the relay's validator, the host's fleet list and the shard-row check (validity
-    // only, the value discarded) touch it, and no host, relay or protocol code reads the parsed value, so no claim can
-    // authorize, route or seat anything (#4969).
+    // Metadata is untrusted description: only the relay's validator, the host's fleet list, the host's machine-metadata builder
+    // (#4974 R6a, which validates what it built), and the shard-row check (validity only, the value discarded) touch it, and no
+    // host, relay or protocol code reads the parsed value, so no claim can authorize, route or seat anything (#4969).
     // RosterMetadataSignature (#8996) uses only group and member names, to strip metadata from a signed base.
     // The fleet publisher only builds the launch group (#4972) and may call nothing else.
     [Fact]
@@ -225,7 +225,7 @@ public sealed class RegistryRoleMetadataTests
             files.Where(f => f.Text.Contains("RosterRoleMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.All(System.Text.RegularExpressions.Regex.Matches(files.Single(f => f.Name == "FleetPublisher.cs").Text, @"RosterRoleMetadata\.?\w*"),
             m => Assert.Equal("RosterRoleMetadata.Launch", m.Value));
-        Assert.Equal(["FleetList.cs", "RosterFields.cs", "RosterMachineMetadata.cs", "RosterMetadataSignature.cs"],
+        Assert.Equal(["FleetList.cs", "FleetMachineMetadata.cs", "RosterFields.cs", "RosterMachineMetadata.cs", "RosterMetadataSignature.cs"],
             files.Where(f => f.Text.Contains("RosterMachineMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
     }
