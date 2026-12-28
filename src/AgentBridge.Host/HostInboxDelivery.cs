@@ -301,10 +301,14 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     // held, or no room in the store for the new session's first append (#8568).
     public bool Hold(Guid launch, string prompt, string peer) => Hold(launch, prompt, peer, null, out _);
 
-    // #9860 review: HeadlessLauncher.FirstPromptHeld and ReleaseFirstPrompt.
-    public bool IsHeld(Guid launch) => false;
+    // #9860 review: HeadlessLauncher.FirstPromptHeld and ReleaseFirstPrompt. A refused or failed launch lets go of its hold (and gives back
+    // its attachments' claim) at once, not after HeldFor; a hold its session already committed is kept for its append.
+    public bool IsHeld(Guid launch) => held.ContainsKey(launch);
 
-    public void Release(Guid launch) { }
+    public void Release(Guid launch)
+    {
+        if (held.TryGetValue(launch, out var old) && old.Committed is null && held.TryRemove(new(launch, old))) { old.Files?.Store.Release(old.Files.Claim); }
+    }
 
     // #8288 row 11: a launch with attachments holds them with its first prompt, claimed now from the launching device's uploads (as a typed
     // launch claims them) and staged privately, so they are the launch's from here and its append names them (InboxPrompt). Null when held;
