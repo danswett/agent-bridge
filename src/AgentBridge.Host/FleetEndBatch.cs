@@ -171,6 +171,8 @@ public sealed partial class FleetStopCommands
         GrantSubject subject;
         try { subject = FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller, grant == Guid.Empty && HostSettings.RestrictionsOff(folder)); }
         catch (FleetLaunchDenied) { return ("caller", 0); }
+        // #10262 (after #10240): by record, only read+reply+launch may end; refuse before any reservation.
+        if (grant == Guid.Empty && caller.Scope != AgentProtocol.ScopeReadReplyLaunch) { return ("policy", 0); }
         var (denied, generation) = ((string?)null, 0L);
         var result = grant == Guid.Empty ? new GrantStoreResult(GrantStoreProblem.None) : store.Transaction(state =>
         {

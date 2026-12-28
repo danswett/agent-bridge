@@ -279,7 +279,7 @@ function mountPageLine() {
 }
 // A failure, on the page's alert line: one line for the page, so it is said whichever view
 // showed it, and only there, so it is never said twice (ui.md §9.1 A6).
-function sayAlert(text) {
+export function sayAlert(text) {
   if (typeof document === 'undefined') { return; }
   if (alertLine?.isConnected) {
     alertLine.textContent = text;

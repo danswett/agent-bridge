@@ -313,6 +313,49 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.BackgroundOf(Session, now));
     }
 
+    // N6b (#8288 row 6, Eng m1040): the form the keeper's session has open rides keeper.turn (§11.4 openQuestion) and becomes the session's:
+    // an id is open, null is none (Guid.Empty here), absent or malformed is unknown (null), never a refused turn; a stale report or a closed
+    // connection forgets it.
+    [Fact]
+    public void A_keepers_open_question_is_the_sessions_and_its_absence_is_unknown()
+    {
+        var channels = Channels();
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var q = Guid.Parse("5f0c8f1e-2b7a-4c3d-9e1f-0a1b2c3d4e5f");
+        JsonElement With(string? turn, string? json)
+        {
+            var data = KeeperTurnReport.Payload(request, turn is null ? null : new KeeperTurn(turn, now, 0, 0));
+            if (json is not null) { data["openQuestion"] = System.Text.Json.Nodes.JsonNode.Parse(json); }
+            return JsonSerializer.SerializeToElement(data);
+        }
+
+        Assert.Equal("reported", Result(channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request,
+            new KeeperTurn("acp-turn-1", now, 0, 0), openQuestion: q)), now)));
+        Assert.Equal(q, channels.OpenQuestionOf(Session, now));
+        Assert.Null(channels.OpenQuestionOf(Session, now + KeeperTurnReport.Stale));
+        Assert.Null(channels.OpenQuestionOf("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now));
+
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, "null"), now)));
+        Assert.Equal(Guid.Empty, channels.OpenQuestionOf(Session, now));
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, null), now)));
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+
+        foreach (var bad in new[] { "\"\"", "\"not-a-guid\"", "\"00000000-0000-0000-0000-000000000000\"", "\"5f0c8f1e2b7a4c3d9e1f0a1b2c3d4e5f\"", "1", "true", "[]", "{}" })
+        {
+            channels.Report(keeper, With(null, "null"), now);
+            Assert.Equal("reported", Result(channels.Report(keeper, With("acp-turn-2", bad), now)));
+            Assert.Equal("acp-turn-2", channels.TurnOf(Session, now)?.Turn.Turn);
+            Assert.Null(channels.OpenQuestionOf(Session, now));
+        }
+
+        channels.Report(keeper, With(null, $"\"{q:D}\""), now);
+        Assert.Equal(q, channels.OpenQuestionOf(Session, now));
+        keeper.Closing.SetResult();
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+    }
+
     // #10009 CCR: a close landing between a report's registration check and its writes forgets the connection first, so the report is refused
     // and caches nothing a closed connection could leave behind.
     [Fact]

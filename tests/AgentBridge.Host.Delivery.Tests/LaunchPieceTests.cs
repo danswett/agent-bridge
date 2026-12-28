@@ -1958,6 +1958,49 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Contains(problems, p => p.Contains(where));
         Assert.DoesNotContain(problems, p => p.Contains("ghp_x"));
     }
+    // Q35 P1: a pasted token is never a name, so it is refused without being repeated, and a name is logged only through LogName.
+    [Theory]
+    [InlineData("ghp_Q35testQ35testQ35testQ35testQ35test0")]
+    [InlineData("GHO_Q35testQ35testQ35testQ35testQ35test0")]
+    [InlineData("github_pat_Q35testQ35testQ35testQ35testQ35test")]
+    [InlineData("sk-ant-Q35testQ35testQ35testQ35test")]
+    [InlineData("0123456789abcdef0123456789abcdef01234567")]
+    public void A_token_shaped_name_is_refused_and_never_repeated_or_logged(string pasted)
+    {
+        Assert.False(AgentToken.IsName(pasted));
+        Assert.DoesNotContain(pasted, AgentToken.LogName(pasted), StringComparison.OrdinalIgnoreCase);
+        foreach (var json in new[]
+        {
+            "{\"tokens\":[{\"name\":\"" + pasted + "\",\"agent\":\"copilot\"}]}",
+            "{\"agents\":{\"copilot\":{\"account\":{\"source\":\"token\",\"name\":\"" + pasted + "\"}}}}",
+        })
+        {
+            var (config, problems) = Config(json);
+            Assert.False(config.Enabled);
+            Assert.NotEmpty(problems);
+            Assert.DoesNotContain(problems, p => p.Contains(pasted, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Theory]
+    [InlineData("work")]
+    [InlineData("spare.1")]
+    [InlineData("work-ghp_notes")]
+    [InlineData("skills")]
+    [InlineData("copilot-work-account-2026-dev-box")]
+    public void An_ordinary_name_is_still_a_name_and_is_logged_as_written(string name)
+    {
+        Assert.True(AgentToken.IsName(name));
+        Assert.Equal(name, AgentToken.LogName(name));
+    }
+
+    [Fact]
+    public void A_name_that_is_not_a_name_is_never_logged_as_written()
+    {
+        Assert.Equal("(no name)", AgentToken.LogName(null));
+        Assert.DoesNotContain("a/b", AgentToken.LogName("a/b"));
+        Assert.True(AgentToken.LogName(new string('a', 300)).Length <= 64);
+    }
     [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()
     {

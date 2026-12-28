@@ -9,7 +9,7 @@ using Xunit;
 
 // L3c-2 of headless launch: the host's headless path composed. A settled launch starts one keeper with the session's environment; only the
 // keeper spawned for that request and nonce registers; its session, named over keeper.session and inbox-owned, is what the launch answers.
-public sealed class HeadlessLauncherTests : IDisposable
+public sealed partial class HeadlessLauncherTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "headless-" + Guid.NewGuid().ToString("N"));
     readonly List<(HeadlessStart Start, IReadOnlyList<string> Arguments)> spawned = [];
@@ -925,7 +925,10 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
         now = now.AddMinutes(10);
-        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+        var past = await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);
+        Assert.Equal(1, past.Busy);
+        // #9044: the session still in its turn is named, not only counted.
+        Assert.Equal([busy.Session], past.InTurn);
         // The idle keeper stays held for the retry: it starts no turn meanwhile.
         Assert.True(Store()!.Launch(idle.Key)!.Suspended);
         Assert.Null(headless.TurnWaiting);
@@ -958,6 +961,25 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["keeper.end"], idle.Channel.Sent);
         Assert.Equal(["keeper.end"], busy.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+    }
+    // Q2 on #9043: an unattended hold carries no consent to go over a turn. A keeper that registers and begins a turn after the hold took
+    // every idle keeper refuses the stop at suspension; the holds are given back and no keeper is asked to end.
+    [Fact]
+    public async Task An_unattended_update_refuses_a_turn_begun_after_its_hold()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var idle = await Named(headless);
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        var late = await Named(headless);
+        Turn(late.Session);
+
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync(held));
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Empty(late.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Registered, Store()!.Launch(late.Key)!.Registered));
+        Assert.Empty(headless.Suspended());
     }
     // #9597 review (Q23 P2): a stop with no hold of its own gives back the holds an earlier refused update carried before it looks for keepers,
     // so the keeper held then is suspended and ended too; the stop is not Complete while that keeper is left running.
@@ -992,6 +1014,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         var turn = Turn(busy.Session);
         var now = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} has work in flight its keeper has not reported finished; none was interrupted)", now.Message);
+        // #9044: carried in full beside the reason (inTurn on the error frame), so the app can say which session by its title and offer to pause it.
+        Assert.Equal([busy.Session], now.InTurn);
         Assert.False(Store()!.Launch(idle.Key)!.Suspended);
 
         Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
@@ -1000,6 +1024,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         Turn(late.Session);
         var began = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync(held));
         Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (1 headless session began a turn while the update waited; none was interrupted, and every session held was resumed)", began.Message);
+        Assert.Equal([late.Session], began.InTurn);
         Assert.Equal((false, false), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
         Assert.Empty(idle.Channel.Sent);
         Assert.Empty(busy.Channel.Sent);

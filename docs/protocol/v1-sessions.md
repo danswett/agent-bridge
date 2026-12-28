@@ -1260,7 +1260,8 @@ accepting loss of outer ASCII spaces only; the foundation's host-only path requi
 Replay binds the original sender, session, signed wire request and person-pin generation, not
 per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
 foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
-are wired; PWA/app presentation follows separately.
+are wired; the Mac, iPhone and iPad app presents it (#865: the box, then a sheet naming what is deleted
+and sent, signed only when the shown box's digest is the host's); the PWA follows separately.
 
 A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
@@ -1807,6 +1808,7 @@ itself, once per launch, however often the question's `id` changes (it does when
 waiting for a folder-trust answer"), nothing the agent said and no folder, opening the machine's Needs you. It is not a new kind and not a planner: nothing
 sends a tap, and a question answered or gone before any device was sent it is forgotten without a notice. No other startup question is notified, and a launch that first asks in its last two minutes of being followed, or is past the [listed cap](v1-launch.md#left-waiting-at-a-question) before its notice went, gets none. It follows the device's own `notify` filters for the `question` kind.
 A device that filters a session's finished turns is still told when a question it was shown is no longer waiting: the host sends it the `resolved` notice, and drops a question not yet sent, when the turn ends.
+A session watch digest (the `question` kind, `needsYou` class) is filtered **per notice** (#10081): a session waiting at a prompt counts as that session's `question`; a session idle with work, missing, or finished counts as that session's `finished` turn; a host notice keeps the digest's own `question` check. Each device's digest is built from only the notices it wants, so two devices can get different digests from one pass; a device that wants none of them gets no digest, and one already queued is dropped. A queued digest is rebuilt against the same filters before it goes. A passive digest (#10326: only finished or idle-with-work notices, no host notice) goes as the `finished` kind in the `done` class, silent, at normal urgency, titled "N sessions finished/idle"; any prompt, missing or host notice keeps it `question`/`needsYou`.
 
 ### `push.unsubscribe`
 

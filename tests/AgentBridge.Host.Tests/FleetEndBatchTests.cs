@@ -678,4 +678,21 @@ public sealed partial class FleetStopTests
         // By record (empty grant), so the restrictions adopted-caller check is what decides.
         Assert.Equal("ended", (await Open().HandleBatchAsync(adopted, new(Guid.NewGuid(), Guid.Empty, [id]))).Results.Single().Outcome);
     }
+
+    [Fact]
+    public async Task A_low_scope_batch_by_record_is_refused_before_reserving_with_restrictions_off()
+    {
+        // #10262 (after #10240): restrictions off, only read+reply+launch ends by record; a refused caller leaves no reservation.
+        Settings();
+        Own();
+        foreach (var low in new[] { caller with { Scope = AgentProtocol.ScopeRead }, caller with { Scope = AgentProtocol.ScopeReadReply },
+            caller with { LaunchId = AgentCredentials.AdoptedLaunch, Scope = AgentProtocol.ScopeReadReply } })
+        {
+            var receipt = await Open().HandleBatchAsync(low, new(Guid.NewGuid(), Guid.Empty, [id]));
+            Assert.Equal("policy", receipt.Reason);
+            Assert.Empty(receipt.Results);
+        }
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == FleetEndBatch.Op);
+        Assert.Equal(0, injector.Calls);
+    }
 }
