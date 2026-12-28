@@ -911,6 +911,40 @@ public sealed class AgentPipeLaunchTests : IDisposable
         finally { Directory.Delete(empty, true); }
     }
 
+    // #10373 review: recovery after a restart (recoverOnly) only reads an audited start back, so a launch left with only its intent row is
+    // never reconciled there: reconciling can spawn a suspended headless resume's keeper without the pipe's live checks. The same request
+    // through the live path is reconciled.
+    [Fact]
+    public async Task Recovery_never_reconciles_a_launch_left_without_its_terminal_row()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        LaunchRequest? audited = null;
+        var evidence = launcher.BeforeTerminal!;
+        launcher.BeforeTerminal = (launch, peer, session) => { audited = launch; evidence(launch, peer, session); };
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        var first = await GrantedLaunch(pipe, body);
+        launcher.Reconciled = first.Result;
+        var principal = pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!);
+        var launch = audited!;
+        var service = new SessionService(source, new("machine", "Test", "windows", "0.1.0"), launcher: launcher);
+
+        var recovered = await service.RecoverAgentLaunchAsync(launch, principal, new AgentAuditLog(folder) { DeviceKey = key }, GateLaunchAudit.Ungranted);
+        Assert.NotEqual(LaunchOutcome.Started, recovered.Outcome);
+        Assert.Null(launcher.ReconciledWorker);
+        Assert.Equal(1, launcher.Launches);
+
+        var live = await GateLaunchAudit.LaunchAsync(launcher, launch, principal, new AgentAuditLog(folder) { DeviceKey = key },
+            new("local", "agent", principal, null, GateLaunchAudit.Ungranted));
+        Assert.Equal(LaunchOutcome.Started, live.Outcome);
+        Assert.True(launcher.ReconciledWorker);
+    }
+
     // #8257 review: a remembered unstarted answer (Unconfirmed while the keeper loads) is read again from the launch row on a retry, and the
     // terminal row names the process only when this request's own record bound it.
     [Theory]
