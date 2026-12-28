@@ -136,8 +136,8 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
     }
 
     // #10412 condition: quality-gate stays required, so an over-cap head stays red until main carries its exception row,
-    // and then the rerun's static rules pass (outcome success) and the size cap step turns green.
-    [Fact]
+    // and then the rerun's static rules pass (outcome success) and the size cap step turns green. Gate starts real pwsh processes.
+    [Fact, Trait("Category", "Process")]
     public void An_exception_row_on_main_turns_quality_gates_size_cap_step_green_and_without_one_it_stays_red()
     {
         var github = new FakeGitHub { Compare = Files(("docs/notes.md", 1000, null)) };
