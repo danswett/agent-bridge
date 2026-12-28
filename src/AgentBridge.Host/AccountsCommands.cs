@@ -171,7 +171,7 @@ public static class AccountsCommands
     // serialized across profiles and processes, not only under the profile's config lock. Names are case-blind, as Credential Manager's.
     internal static IDisposable TargetLock(string name)
     {
-        var mutex = new Mutex(false, @"Local\AgentBridge.agent-token." + name.ToUpperInvariant());
+        var mutex = new Mutex(false, TargetLockName(name));
         try
         {
             if (!mutex.WaitOne(TimeSpan.FromSeconds(30))) { throw new IOException($"token '{name}' is being changed by another accounts command; try again"); }
@@ -180,6 +180,8 @@ public static class AccountsCommands
         catch { mutex.Dispose(); throw; }
         return new Held(mutex);
     }
+
+    internal static string TargetLockName(string name) => @"Local\AgentBridge.agent-token." + name.ToUpperInvariant();
 
     sealed class Held(Mutex mutex) : IDisposable
     {

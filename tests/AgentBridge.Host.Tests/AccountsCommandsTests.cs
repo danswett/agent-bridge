@@ -36,7 +36,8 @@ public sealed class AccountsCommandsTests : IDisposable
         // Fail: every write after the first and every delete throw, as Credential Manager might mid-rollback.
         public Exception? Fail;
         int writes;
-        public void Write(string target, string value) { if (Fail is not null && ++writes > 1) { throw Fail; } Saved[target] = value; }
+        public int Writes;
+        public void Write(string target, string value) { Writes++; if (Fail is not null && ++writes > 1) { throw Fail; } Saved[target] = value; }
         public bool Delete(string target) => Fail is null ? Saved.Remove(target) : throw Fail;
     }
 
@@ -155,6 +156,8 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Equal(1, await Run("set", "work", "--agent", "copilot"));
         Assert.Contains("Not written", error.ToString());
         Assert.Equal("fake-older-pat", vault.Saved["AgentBridge/agent-token/work"]);
+        // Q34 P2: a write then a putback would leave the older value too; it is never written at all.
+        Assert.Equal(0, vault.Writes);
         Assert.Equal(config, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
     }
 
@@ -266,6 +269,18 @@ public sealed class AccountsCommandsTests : IDisposable
         }
         Assert.Equal(0, await run);
         Assert.Equal(Value, vault.Saved["AgentBridge/agent-token/work"]);
+    }
+
+    // #7202 Q38/Q34 P2: the credential is shared by every logon session of this user, so the lock is too (Global\, by SID),
+    // not only this session's (Local\). Case-blind, as Credential Manager's names.
+    [AgentBridge.Transport.Tests.WindowsFact("Credential Manager is Windows'")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void A_tokens_lock_spans_every_logon_session_of_this_user_only()
+    {
+        var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+
+        Assert.Equal($@"Global\AgentBridge.agent-token.{sid}.WORK", AccountsCommands.TargetLockName("work"));
+        Assert.Equal(AccountsCommands.TargetLockName("Work"), AccountsCommands.TargetLockName("WORK"));
     }
 
     // Copilot review (#7202): a trailing --profile names no profile; it is never read as the default one.
