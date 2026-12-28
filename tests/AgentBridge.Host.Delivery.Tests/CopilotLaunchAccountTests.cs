@@ -288,6 +288,22 @@ public sealed class CopilotLaunchAccountTests
         Assert.Contains(results, r => r.Refusal?.Contains("(withheld: not a token name)") == true);
     }
 
+    // Q35 P1 on #10115: a token pasted into expectedLogin is withheld from the mismatch refusal and the log, never repeated.
+    [Theory]
+    [InlineData("ghp_aaaaaaaaaaaaaaaaaa111111111111111111")]
+    [InlineData("sk-short1")]
+    public async Task A_token_shaped_expected_login_is_withheld_from_the_mismatch_refusal(string pasted)
+    {
+        var log = new List<string>();
+        var quota = """{"quota_snapshots":{"premium_interactions":{"remaining":5}}}""";
+        var result = await Account(Answers("danswett", quota), token: null, log: log).CheckTokenAsync("work", "fake-named-pat-not-a-secret", pasted, CancellationToken.None);
+
+        Assert.Contains("token 'work' belongs to danswett", result.Refusal);
+        Assert.Contains("(withheld: not a login)", result.Refusal);
+        Assert.DoesNotContain(pasted, result.Refusal);
+        Assert.DoesNotContain(log, l => l.Contains(pasted));
+    }
+
     [Fact]
     public async Task A_named_token_check_that_cannot_complete_names_the_token()
     {
