@@ -27,11 +27,11 @@ public class SessionWatchLoopTests
             (t, b, _) => Sent.Add((t, b)), () => Now, Logged.Add);
     }
 
-    static Task Start(Rig rig, CancellationToken ct, Func<CancellationToken, Task> wait) =>
+    static Task Start(Rig rig, CancellationToken ct, Func<CancellationToken, Task> wait, Func<string, bool>? launched = null) =>
         SessionWatchLoop.Start(() => rig.Snapshot(), () => rig.Held,
             new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
             (t, b, notices) => { rig.Sent.Add((t, b)); rig.Notices.AddRange(notices ?? []); },
-            rig.Logged.Add, ct, () => rig.Now, wait);
+            rig.Logged.Add, ct, () => rig.Now, wait, launched: launched);
 
     static Session Finished(string id) => Stuck(id, "private title") with
     {
@@ -54,13 +54,32 @@ public class SessionWatchLoopTests
         });
 
         var notice = Assert.Single(rig.Sent);
-        Assert.Equal("150 sessions need you", notice.Title);
-        Assert.Equal("150 finished and idle (end them?): " +
+        Assert.Equal("150 sessions finished/idle", notice.Title);
+        Assert.Equal("150 finished and idle: " +
             string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.Body);
         Assert.Equal(150, rig.Notices.Count);
         Assert.All(rig.Notices, n => { Assert.Equal(WatchRule.Finished, n.Rule); Assert.Null(n.Owner); });
         Assert.All(sessions, s => Assert.Equal(SessionStatus.Idle, s.Status));
         Assert.Empty(rig.Logged);
+    }
+
+    [Fact]
+    public async Task Start_with_default_rules_and_no_owner_rules_never_offers_an_agent_launched_fleet_session_as_finished()
+    {
+        Session[] sessions = [Finished("fleet-1"), Finished("person-1")];
+        var rig = new Rig { Snapshot = () => sessions.Select(s => s with { Status = SessionStatus.Working }).ToArray() };
+        using var cts = new CancellationTokenSource();
+        var passes = 0;
+        await Start(rig, cts.Token, _ =>
+        {
+            rig.Snapshot = () => sessions;
+            rig.Now = T.AddMinutes(passes++ == 0 ? 0 : 30);
+            if (passes == 3) cts.Cancel();
+            return Task.CompletedTask;
+        }, launched: id => id == "fleet-1");
+
+        var notice = Assert.Single(rig.Notices);
+        Assert.Equal("person-1", notice.Session);
     }
 
     [Fact]
@@ -112,7 +131,7 @@ public class SessionWatchLoopTests
             if (passes == 4) cts.Cancel();
             return Task.CompletedTask;
         });
-        Assert.Contains("finished and idle (end them?)", Assert.Single(rig.Sent).Body);
+        Assert.StartsWith("1 finished and idle: ", Assert.Single(rig.Sent).Body);
         Assert.Empty(rig.Logged);
     }
 
