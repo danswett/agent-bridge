@@ -9,8 +9,9 @@ namespace AgentBridge.Host.Fleet;
 // work item and PR numbers between them (roster-anchor.md). No titles, branches or other free text.
 public sealed record FleetAssignment(string Project, string Repository, IReadOnlyList<int> WorkItems, IReadOnlyList<int> Prs);
 
-// Assignment null is an explicit release; By is the writing activation, Person, or Launch for the bind at launch (a store
-// from before that marker kept the activation, and reads as the session's own). No record at all is unknown.
+// Assignment null is an explicit release; By is the writing activation, Person, or Launch for the bind at launch. On disk a
+// launch bind keeps its activation in `by` and marks `launched`, which a store from before the marker ignores and reads as the
+// session's own (#10104 review). No record at all is unknown.
 public sealed record AssignmentRecord(FleetAssignment? Assignment, string By, long Revision);
 
 public enum AssignmentWrite { Written, AlreadyBound, NotAllowed, Unusable }
@@ -24,14 +25,15 @@ public sealed class FleetAssignments
     public const string FileName = "fleet-assignments.json";
     public const int MaxEntries = 4096;
     public const string Person = "person";
-    // #4972 R4b: By on a launch bind, so a published source can tell the launcher's claim from the session's own.
+    // #4972 R4b: Read's By for a launch bind, so a published source can tell the launcher's claim from the session's own.
     public const string Launch = "launch";
     const string Schema = "agent-bridge.fleet-assignments/v1";
     const long MaxRevision = long.MaxValue / 2;
     static readonly TimeSpan Skew = TimeSpan.FromMinutes(5);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    sealed record Entry(FleetAssignment? Assignment, string By, long Revision, string WrittenAt);
+    sealed record Entry(FleetAssignment? Assignment, string By, long Revision, string WrittenAt,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? Launched = null);
     sealed record Saved(string? Schema, long Dropped, Dictionary<string, Entry>? Entries);
 
     readonly string path;
@@ -58,7 +60,7 @@ public sealed class FleetAssignments
 
     public AssignmentRecord? Read(string activationId)
     {
-        lock (gate) { return Usable && entries.TryGetValue(activationId, out var e) ? new(e.Assignment, e.By, e.Revision) : null; }
+        lock (gate) { return Usable && entries.TryGetValue(activationId, out var e) ? new(e.Assignment, e.Launched == true ? Launch : e.By, e.Revision) : null; }
     }
 
     // The committed claim at launch: once per activation, never over a claim or release already recorded.
@@ -68,7 +70,7 @@ public sealed class FleetAssignments
         lock (gate)
         {
             if (!Usable) { return AssignmentWrite.Unusable; }
-            return entries.ContainsKey(activationId) ? AssignmentWrite.AlreadyBound : Write(activationId, assignment, Launch);
+            return entries.ContainsKey(activationId) ? AssignmentWrite.AlreadyBound : Write(activationId, assignment, activationId, launched: true);
         }
     }
 
@@ -94,12 +96,12 @@ public sealed class FleetAssignments
         }
     }
 
-    AssignmentWrite Write(string activationId, FleetAssignment? assignment, string by)
+    AssignmentWrite Write(string activationId, FleetAssignment? assignment, string by, bool launched = false)
     {
         var now = time.GetUtcNow();
         var revision = checked(Math.Max(entries.Values.Select(e => e.Revision).DefaultIfEmpty(0).Max() + 1, now.ToUnixTimeMilliseconds() * 1000));
         var next = new Dictionary<string, Entry>(entries, StringComparer.Ordinal)
-        { [activationId] = new(Copy(assignment), by, revision, now.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)) };
+        { [activationId] = new(Copy(assignment), by, revision, now.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture), launched ? true : null) };
         var old = next.Where(e => e.Key != activationId).OrderBy(e => e.Value.WrittenAt, StringComparer.Ordinal).Take(next.Count - bound).ToList();
         foreach (var e in old) { next.Remove(e.Key); }
         var nextDropped = dropped + old.Count;
@@ -133,7 +135,9 @@ public sealed class FleetAssignments
         if (saved is not { Schema: Schema, Dropped: >= 0, Entries: { } loaded }) { return null; }
         foreach (var (key, e) in loaded)
         {
-            if (!Activation(key) || e is null || e.Revision is <= 0 or > MaxRevision || (e.By is not (Person or Launch) && !Activation(e.By))
+            // The write paths' own rules: a session writes only its own entry, and a launch mark is only on a bind (#10104 review).
+            if (!Activation(key) || e is null || e.Revision is <= 0 or > MaxRevision || (e.By != Person && e.By != key)
+                || (e.Launched is { } launched && (!launched || e.Assignment is null || e.By != key))
                 || (e.Assignment is not null && !Valid(e.Assignment))
                 || !DateTimeOffset.TryParseExact(e.WrittenAt, "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at)
                 || at > now + Skew)

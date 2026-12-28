@@ -49,6 +49,7 @@ public static class RosterRoleMetadata
     // so its revision is fixed. Assignment names who wrote it and its store revision; no provider is observed yet, so it is unknown.
     public static JsonElement? Session((Guid Request, string LauncherKind)? launch, (string Source, long Revision)? assignment, string observedAt)
     {
+        if (launch is null && assignment is null) { return null; }
         var o = new JsonArray();
         var envelope = new JsonObject { ["o"] = o };
         if (launch is { } l)
