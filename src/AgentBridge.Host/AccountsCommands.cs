@@ -186,8 +186,8 @@ public static class AccountsCommands
         public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
     }
 
-    // How a refusal names what was typed: as written only if it is a name (AgentToken.IsName, which turns away anything secret-shaped).
-    static string Shown(string typed) => AgentToken.IsName(typed) ? $"'{typed}'" : "That name (it looks like a token, so it is not repeated)";
+    // How a refusal names what was typed: as written only if AgentToken.IsLogin accepts it (#9624's one secret-shape rule).
+    static string Shown(string typed) => AgentToken.IsLogin(typed) ? $"'{typed}'" : "That name (it looks like a token, so it is not repeated)";
 
     static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);
 
