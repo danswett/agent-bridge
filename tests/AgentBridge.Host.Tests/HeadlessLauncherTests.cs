@@ -1485,7 +1485,9 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     [InlineData(1, false, false, true)]
     [InlineData(2, false, false, true)]
     [InlineData(2, false, true, true)]
-    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports(int registrations, bool closeReplaced, bool reportsIdle, bool closeFirst = false)
+    [InlineData(1, false, false, true, true)]
+    [InlineData(2, false, false, true, true)]
+    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports(int registrations, bool closeReplaced, bool reportsIdle, bool closeFirst = false, bool replay = false)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
@@ -1494,6 +1496,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         headless.Channels.Registered(key, keepers[0], "1.0.0");
         headless.Channels.Report(keepers[0], KeeperChannelsTests.Turn(key, "acp-turn-1"), DateTimeOffset.UtcNow);
         foreach (var keeper in keepers.Skip(1)) { headless.Channels.Registered(key, keeper, "1.0.0"); }
+        if (replay) { headless.Channels.Registered(key, keepers[^1], "1.0.0"); }
         if (closeReplaced) { foreach (var keeper in keepers.SkipLast(1)) { keeper.Closing.SetResult(); } }
         if (closeFirst) { keepers[^1].Closing.SetResult(); keepers.Add(new()); headless.Channels.Registered(key, keepers[^1], "1.0.0"); }
         if (reportsIdle) { headless.Channels.Report(keepers[^1], KeeperChannelsTests.Turn(key, null, null), DateTimeOffset.UtcNow); }
