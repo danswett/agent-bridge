@@ -1473,6 +1473,22 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, true, true), (Store()!.Launch(idle)!.Suspended, Store()!.Launch(busy)!.Registered, Store()!.Launch(current)!.Registered));
     }
 
+    // #10271 P1 at cfe2eb4b: a replacement connection that has not reported yet is not between turns; the old one's open turn was the evidence.
+    [Fact]
+    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, _, _) = await Named(headless);
+        var (old, replacement) = (new KeeperChannelsTests.Chan(), new KeeperChannelsTests.Chan());
+        headless.Channels.Registered(key, old, "1.0.0");
+        headless.Channels.Report(old, KeeperChannelsTests.Turn(key, "acp-turn-1"), DateTimeOffset.UtcNow);
+        headless.Channels.Registered(key, replacement, "1.0.0");
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
+        Assert.Empty(replacement.Sent);
+        Assert.True(Store()!.Launch(key)!.Registered);
+    }
+
     // #9148: a refresh asks a keeper that said it can be asked to end only between turns, never sends it keeper.end. One that finds a turn
     // open keeps its session as it was, held from any bulk resume while it is given back, and is tried again at a later refresh; one that
     // answers ending is resumed alone as before.

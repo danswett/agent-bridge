@@ -45,6 +45,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // #9148: each connection whose last keeper.turn said it ends between turns on request, and the end-if-between asked on each, awaiting
     // its answer; both forgotten when it closes.
     readonly ConcurrentDictionary<Guid, IProtocolChannel> between = new();
+    // #10271 review: a connection that replaced one with a turn open, until its first report; its turn is unknown, never between turns.
+    readonly ConcurrentDictionary<Guid, IProtocolChannel> unreported = new();
     readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, TaskCompletionSource<KeeperEndAnswer> Answer)> asked = new();
     public TimeSpan EndAnswer { get; init; } = TimeSpan.FromSeconds(5);
 
@@ -63,7 +65,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate)
         {
             // #8458 review: a connection replacing another takes none of its turn; what the old one reported is forgotten with it.
-            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { turns.TryRemove(request, out var _); Forget(request); }
+            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { if (turns.TryRemove(request, out var _)) { unreported[request] = channel; } Forget(request); }
             channels[request] = channel;
             releases[request] = release;
         }
@@ -74,6 +76,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
                 if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); openQuestions.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
                 ending.TryRemove(new(request, channel));
                 between.TryRemove(new(request, channel));
+                unreported.TryRemove(new(request, channel));
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -124,6 +127,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
             }
             if (data.TryGetProperty("ends", out var ends) && ends.ValueKind == JsonValueKind.String && ends.GetString() == KeeperEndIfBetween.Ends) { between[request] = channel; }
             else { between.TryRemove(new(request, channel)); }
+            unreported.TryRemove(new(request, channel));
             // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
             // informs a display, so it never costs the turn report its hold and cancel rest on.
             if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
@@ -316,6 +320,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public bool EndsBetween(Guid request)
     {
         lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && between.TryGetValue(request, out var said) && ReferenceEquals(channel, said); }
+    }
+
+    // #10271 review: the launch's connection replaced another and has not reported since.
+    public bool Unreported(Guid request)
+    {
+        lock (gate) { return channels.TryGetValue(request, out var channel) && unreported.TryGetValue(request, out var mark) && ReferenceEquals(channel, mark); }
     }
 
     // #9148: asks the keeper to end only if its session is between turns, and waits up to EndAnswer, from before the send, for its

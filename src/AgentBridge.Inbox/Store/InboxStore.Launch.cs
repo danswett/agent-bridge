@@ -429,6 +429,15 @@ public sealed partial class InboxStore
         return true;
     });
 
+    // #10271 review: from expected only (checked in the transaction), so a cleanup never overwrites a newer attempt's nonce.
+    public bool Resume(Guid requestId, Guid expected, Guid fresh) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND nonce = $2 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh, expected) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
     // Q8 (#8458 P1-2): a retryable resume whose keeper registered at its nonce but never loaded is suspended again at a fresh nonce, so the
     // next try can resume it and that keeper can never name it again. From that nonce only, while loading (#8257); false when another state won.
     public bool Resuspend(Guid requestId, Guid nonce, Guid fresh) => Progress(() =>
