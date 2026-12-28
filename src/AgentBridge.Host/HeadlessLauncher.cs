@@ -1137,8 +1137,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     // Q2: the candidate was taken before the claim; a keeper a person's end (claimed and released first) already asked to end, or
                     // that closed since, is exiting, never resumed. A reconnect since on the current release needs no refresh.
-                    if (!Channels.Live(request) || !Channels.Releases(current).Older.Contains(request) || Channels.Unreported(request)) { continue; }
-                    if (Channels.TurnOf(session, now) is null)
+                    if (!Channels.Releases(current).Older.Contains(request)) { continue; }
+                    if (Channels.Idle(request, now) is { } idle)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
                         // #9368: given up on any outcome but a keeper still up (never exited, or a throw while it runs): that one resumes at the next host start.
@@ -1152,7 +1152,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                             {
                                 notIdle.TryRemove(request, out _);
                                 bool? resumed = false;
-                                try { resumed = await EndRefreshedAsync(request, keeper, ct); }
+                                try { resumed = await EndRefreshedAsync(request, keeper, idle, ct); }
                                 // A throw (a send or a wait cancelled, a failed resume) keeps the launch while its keeper is still up, so a
                                 // bulk resume never starts the session beside it; that one resumes at the next host start.
                                 catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
@@ -1180,20 +1180,25 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's). Null when a keeper
             // that can be asked to end only between turns (#9148) answered that a turn is open: it is not ending. Asked or sent, the end is
             // bounded by EndSend; unanswered or unreached, the keeper may be ending, so its exit is waited for as after keeper.end.
-            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, AgentBridge.Transport.IProtocolChannel idle, CancellationToken ct)
             {
                 async Task<KeeperEndAnswer?> AskAsync()
                 {
                     using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     bound.CancelAfter(EndSend);
-                    try { return await Channels.EndIfBetweenAsync(request, bound.Token); }
+                    try { return await Channels.EndIfBetweenAsync(request, bound.Token, idle); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
                 }
                 var release = Channels.ReleaseOf(request) ?? "unknown";
                 if (!Channels.EndsBetween(request))
                 {
                     using var bound = new CancellationTokenSource(EndSend);
-                    await Channels.EndAsync(request, bound.Token);
+                    // #10271 Q36: a connection that replaced the idle one since is not between turns as far as the host knows.
+                    if (await Channels.EndAsync(request, idle, bound.Token) is null)
+                    {
+                        log($"[keeper-release] launch {request:D}: its keeper reconnected; it is not refreshed now");
+                        return null;
+                    }
                 }
                 else if (await AskAsync() is { Answered: true, Ending: false } answer)
                 {

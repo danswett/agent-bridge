@@ -65,7 +65,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate)
         {
             // #8458 review: a connection replacing another takes none of its turn; what the old one reported is forgotten with it.
-            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { if (turns.TryRemove(request, out var _)) { unreported[request] = channel; } Forget(request); }
+            // #10271 Q36: a replaced connection that had not reported since its own replacement hands that on, however many reconnects follow.
+            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel))
+            {
+                if (turns.TryRemove(request, out var _) | (unreported.TryGetValue(request, out var mark) && ReferenceEquals(mark, old))) { unreported[request] = channel; }
+                Forget(request);
+            }
             channels[request] = channel;
             releases[request] = release;
         }
@@ -314,7 +319,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // The launches whose keepers are connected now (an app update suspends these), and ending one by its launch.
     public IReadOnlyList<Guid> Connected() => [.. channels.Where(c => c.Value.IsOpen).Select(c => c.Key)];
 
-    public Task<bool> EndAsync(Guid request, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct);
+    public async Task<bool> EndAsync(Guid request, CancellationToken ct) => await SendAsync(request, KeeperServe.End, ct) is true;
+
+    // #10271 Q36: ends only the connection a refresh found idle; null, sending nothing, once another connection has replaced it.
+    public Task<bool?> EndAsync(Guid request, IProtocolChannel on, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct, on);
 
     // #9148: the launch's keeper said, on its connection now, that it can be asked to end only between turns.
     public bool EndsBetween(Guid request)
@@ -322,18 +330,26 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && between.TryGetValue(request, out var said) && ReferenceEquals(channel, said); }
     }
 
-    // #10271 review: the launch's connection replaced another and has not reported since.
-    public bool Unreported(Guid request)
+    // #10271 Q36: the launch's connection, observed in one step: open, never asked to end, reported since any replacement (one that has not is
+    // not between turns: its predecessor's open turn was the evidence), and with no fresh open turn. A refresh ends only this connection.
+    public IProtocolChannel? Idle(Guid request, DateTimeOffset now)
     {
-        lock (gate) { return channels.TryGetValue(request, out var channel) && unreported.TryGetValue(request, out var mark) && ReferenceEquals(channel, mark); }
+        lock (gate)
+        {
+            return channels.TryGetValue(request, out var channel) && channel.IsOpen && !(ending.TryGetValue(request, out var asked) && ReferenceEquals(channel, asked))
+                && !(unreported.TryGetValue(request, out var mark) && ReferenceEquals(channel, mark))
+                && !(turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale) ? channel : null;
+        }
     }
 
     // #9148: asks the keeper to end only if its session is between turns, and waits up to EndAnswer, from before the send, for its
     // keeper.end-result. Null when no keeper was reached (as EndAsync's false). No answer in time (a keeper that stops reading holds the send
     // no longer), or the connection closing first, is Unanswered: neither ending nor turn-open is inferred.
-    public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct)
+    // #10271 Q36: asked only on the connection on, if given; another connection in its place answers as a turn open.
+    public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null)
     {
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return null; }
+        if (on is not null && !ReferenceEquals(channel, on)) { return new(false, null); }
         var answer = new TaskCompletionSource<KeeperEndAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!asked.TryAdd(request, (channel, answer))) { return KeeperEndAnswer.Unanswered; }
         try
@@ -380,14 +396,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && !(ending.TryGetValue(request, out var asked) && ReferenceEquals(channel, asked)); }
     }
 
-    Task<bool> SendAsync(string session, string name, CancellationToken ct) =>
-        launchOf(session) is { } request ? SendAsync(request, name, ct) : Task.FromResult(false);
+    async Task<bool> SendAsync(string session, string name, CancellationToken ct) => launchOf(session) is { } request && await SendAsync(request, name, ct) is true;
 
     static object Refused(string reason, string message) => new { result = "refused", reason, message };
 
-    async Task<bool> SendAsync(Guid request, string name, CancellationToken ct)
+    async Task<bool?> SendAsync(Guid request, string name, CancellationToken ct, IProtocolChannel? on = null)
     {
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return false; }
+        if (on is not null && !ReferenceEquals(channel, on)) { return null; }
         // Marked before the send: a refresh that claims right after a person's end never sees the keeper as not ending. A close forgets it.
         if (name == KeeperServe.End) { lock (gate) { if (channels.TryGetValue(request, out var now) && ReferenceEquals(now, channel)) { ending[request] = channel; } } }
         // The connection can break between the open check and the send; that is the same as no keeper (the stop then terminates it).

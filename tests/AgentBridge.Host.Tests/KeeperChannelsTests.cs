@@ -683,4 +683,20 @@ public sealed class KeeperChannelsTests
         Assert.Equal(KeeperEndAnswer.Unanswered, await channels.EndIfBetweenAsync(request, default).WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal([KeeperEndIfBetween.Event], keeper.Sent);
     }
+
+    // #10271 Q36: a refresh ends only the connection it found idle; one that replaced it since (registered mid-refresh) is sent nothing.
+    [Fact]
+    public async Task A_refresh_end_reaches_only_the_connection_it_found_idle()
+    {
+        var channels = new KeeperChannels(s => s == Session ? request : null);
+        var (idle, replacement) = (new Chan(), new Chan());
+        channels.Registered(request, idle);
+        Assert.NotNull(channels.Report(idle, Ends(request), DateTimeOffset.UtcNow));
+        Assert.Same(idle, channels.Idle(request, DateTimeOffset.UtcNow));
+        channels.Registered(request, replacement);
+        Assert.Null(await channels.EndAsync(request, idle, default));
+        Assert.Equal(new KeeperEndAnswer(false, null), await channels.EndIfBetweenAsync(request, default, idle));
+        Assert.Empty(replacement.Sent);
+        Assert.Empty(idle.Sent);
+    }
 }

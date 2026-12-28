@@ -1473,20 +1473,29 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, true, true), (Store()!.Launch(idle)!.Suspended, Store()!.Launch(busy)!.Registered, Store()!.Launch(current)!.Registered));
     }
 
-    // #10271 P1 at cfe2eb4b: a replacement connection that has not reported yet is not between turns; the old one's open turn was the evidence.
-    [Fact]
-    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports()
+    // #10271 P1 at cfe2eb4b and 50b25f16 (Q36): a replacement connection that has not reported yet is not between turns, however many
+    // reconnects follow and whenever the replaced ones close; the first one's open turn was the evidence. A report on the latest decides.
+    [Theory]
+    [InlineData(2, false, false)]
+    [InlineData(3, false, false)]
+    [InlineData(4, false, false)]
+    [InlineData(3, true, false)]
+    [InlineData(3, false, true)]
+    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports(int registrations, bool closeReplaced, bool reportsIdle)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
         var (key, _, _) = await Named(headless);
-        var (old, replacement) = (new KeeperChannelsTests.Chan(), new KeeperChannelsTests.Chan());
-        headless.Channels.Registered(key, old, "1.0.0");
-        headless.Channels.Report(old, KeeperChannelsTests.Turn(key, "acp-turn-1"), DateTimeOffset.UtcNow);
-        headless.Channels.Registered(key, replacement, "1.0.0");
-        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
-        Assert.Empty(replacement.Sent);
-        Assert.True(Store()!.Launch(key)!.Registered);
+        var keepers = Enumerable.Range(0, registrations).Select(_ => new KeeperChannelsTests.Chan()).ToList();
+        headless.Channels.Registered(key, keepers[0], "1.0.0");
+        headless.Channels.Report(keepers[0], KeeperChannelsTests.Turn(key, "acp-turn-1"), DateTimeOffset.UtcNow);
+        foreach (var keeper in keepers.Skip(1)) { headless.Channels.Registered(key, keeper, "1.0.0"); }
+        if (closeReplaced) { foreach (var keeper in keepers.SkipLast(1)) { keeper.Closing.SetResult(); } }
+        if (reportsIdle) { headless.Channels.Report(keepers[^1], KeeperChannelsTests.Turn(key, null, null), DateTimeOffset.UtcNow); }
+        var resumed = 0;
+        await headless.RefreshAsync("1.0.1", (_, _) => { resumed++; return Task.CompletedTask; }, CancellationToken.None);
+        Assert.Equal(reportsIdle ? [AgentBridge.Inbox.Keeper.KeeperServe.End] : [], keepers[^1].Sent);
+        Assert.Equal((reportsIdle ? 1 : 0, !reportsIdle), (resumed, Store()!.Launch(key)!.Registered));
     }
 
     // #9148: a refresh asks a keeper that said it can be asked to end only between turns, never sends it keeper.end. One that finds a turn
