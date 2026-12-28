@@ -65,12 +65,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate)
         {
             // #8458 review: a connection replacing another takes none of its turn; what the old one reported is forgotten with it.
-            // #10271 Q36: a replaced connection that had not reported since its own replacement hands that on, however many reconnects follow.
-            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel))
-            {
-                if (turns.TryRemove(request, out var _) | (unreported.TryGetValue(request, out var mark) && ReferenceEquals(mark, old))) { unreported[request] = channel; }
-                Forget(request);
-            }
+            // #10271 Q36: a connection that had not reported since its replacement, or that closed with a turn open or unreported, hands that
+            // on, however many reconnects follow and whether or not it closed first.
+            var held = unreported.TryGetValue(request, out var mark) && !ReferenceEquals(mark, channel) && (!channels.TryGetValue(request, out var now) || ReferenceEquals(now, mark));
+            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { held |= turns.TryRemove(request, out var _); Forget(request); }
+            if (held) { unreported[request] = channel; }
             channels[request] = channel;
             releases[request] = release;
         }
@@ -78,10 +77,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); openQuestions.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
+                var current = channels.TryRemove(new(request, channel));
+                if (current) { if (turns.TryRemove(request, out var _)) { unreported[request] = channel; } usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); openQuestions.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
                 ending.TryRemove(new(request, channel));
                 between.TryRemove(new(request, channel));
-                unreported.TryRemove(new(request, channel));
+                // Kept for the next registration when it was the launch's connection (Register).
+                if (!current) { unreported.TryRemove(new(request, channel)); }
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }

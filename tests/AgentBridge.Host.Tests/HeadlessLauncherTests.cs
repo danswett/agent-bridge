@@ -1474,14 +1474,18 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     }
 
     // #10271 P1 at cfe2eb4b and 50b25f16 (Q36): a replacement connection that has not reported yet is not between turns, however many
-    // reconnects follow and whenever the replaced ones close; the first one's open turn was the evidence. A report on the latest decides.
+    // reconnects follow, whenever the replaced ones close, and when one closes before the next registers; the first one's open turn was the
+    // evidence. A report on the latest decides.
     [Theory]
     [InlineData(2, false, false)]
     [InlineData(3, false, false)]
     [InlineData(4, false, false)]
     [InlineData(3, true, false)]
     [InlineData(3, false, true)]
-    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports(int registrations, bool closeReplaced, bool reportsIdle)
+    [InlineData(1, false, false, true)]
+    [InlineData(2, false, false, true)]
+    [InlineData(2, false, true, true)]
+    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports(int registrations, bool closeReplaced, bool reportsIdle, bool closeFirst = false)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
@@ -1491,6 +1495,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         headless.Channels.Report(keepers[0], KeeperChannelsTests.Turn(key, "acp-turn-1"), DateTimeOffset.UtcNow);
         foreach (var keeper in keepers.Skip(1)) { headless.Channels.Registered(key, keeper, "1.0.0"); }
         if (closeReplaced) { foreach (var keeper in keepers.SkipLast(1)) { keeper.Closing.SetResult(); } }
+        if (closeFirst) { keepers[^1].Closing.SetResult(); keepers.Add(new()); headless.Channels.Registered(key, keepers[^1], "1.0.0"); }
         if (reportsIdle) { headless.Channels.Report(keepers[^1], KeeperChannelsTests.Turn(key, null, null), DateTimeOffset.UtcNow); }
         var resumed = 0;
         await headless.RefreshAsync("1.0.1", (_, _) => { resumed++; return Task.CompletedTask; }, CancellationToken.None);
