@@ -902,6 +902,7 @@ public sealed partial class HostManager
         public TimeSpan? TurnWait;
         // Only a person's press goes on past it (Q2, #9043); an unattended install's wait (AutoTurnWait) refuses past it.
         public bool OverTurns;
+        public Func<string, Task>? BeforeStop;
         // Every same-account profile that joined (#6497), each with the host generation held, and
         // those asked to stop; one restoration of these is shared by a failed update and Quit.
         public readonly SortedDictionary<string, (string Folder, int Pid, DateTimeOffset? Started)> Joined = new(StringComparer.OrdinalIgnoreCase);
@@ -987,7 +988,7 @@ public sealed partial class HostManager
 
     // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
     public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false,
-        bool keepsHostRunning = false, TimeSpan? turnWait = null, bool overTurns = false)
+        bool keepsHostRunning = false, TimeSpan? turnWait = null, bool overTurns = false, Func<string, Task>? beforeStop = null)
     {
         if (keepsHostRunning) { ApplyKeepingHosts(begin, apply); return; }
         fileBudget ??= new InstallationFiles.Budget(Time);
@@ -995,7 +996,7 @@ public sealed partial class HostManager
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
         var recovery = new UpdateRecovery { Ownership = new InstallOwnership(Guid.NewGuid().ToString("N"), userSid,
-            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null), TurnWait = turnWait, OverTurns = overTurns };
+            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null), TurnWait = turnWait, OverTurns = overTurns, BeforeStop = beforeStop };
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
@@ -1161,6 +1162,7 @@ public sealed partial class HostManager
     (int Pid, DateTimeOffset? Started)? stoppingHost;
     TimeSpan? stoppingTurnWait;
     bool stoppingOverTurns;
+    Func<string, Task>? stoppingGate;
     // Every stop begun, refused or not: what a start owed from an earlier stop checks, so a later stop (a person's, in
     // Settings) is never undone by it (#7819).
     int stops;
@@ -1198,6 +1200,7 @@ public sealed partial class HostManager
             stoppingInstall = recovery?.Ownership;
             stoppingTurnWait = recovery?.TurnWait;
             stoppingOverTurns = recovery?.OverTurns == true;
+            stoppingGate = recovery?.BeforeStop;
             await StopNowAsync(probeWait, ct, hold, host, recovery is not null);
         }
         finally
@@ -1209,7 +1212,7 @@ public sealed partial class HostManager
                 recovery.Stopped = new(stoppedMarker ?? (owned is { Stopped: true } ? owned.Id : marked ? null : recovery.Stopped?.Marker),
                     stopPossiblyAccepted ? stoppingHost : recovery.Stopped?.Host, generation);
             }
-            stoppingInstall = null;
+            (stoppingInstall, stoppingGate) = (null, null);
             lifecycle.Release();
         }
     }
@@ -1314,6 +1317,8 @@ public sealed partial class HostManager
             // running, and a marker left then (the app ending, or the host crashing meanwhile) kept
             // a crashed host down (#238 review). Still before the stop, so a host that crashes while
             // stopping is not started again.
+            // Decided here, at the host that answered, not at an earlier probe: one started since is stopped only after it (#8730 Q34).
+            if (stoppingGate is { } gate) { await gate(status.Hello.Machine.Instance ?? $"{status.Status.ProcessId}@{status.Status.StartedAt:O}"); }
             if (installing) { restoreUpdateHost = true; }
             MarkStopped();
             try
