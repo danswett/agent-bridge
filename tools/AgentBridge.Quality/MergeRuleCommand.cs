@@ -1122,10 +1122,12 @@ static partial class MergeRuleCommand
                 bool Waived(string name, string? conclusion) => session.Arm64Waiver && config.Arm64Waiver?.Allows(name, conclusion) == true;
                 foreach (var name in jobs.Select(j => j.GetProperty("name").GetString()!).Distinct(StringComparer.Ordinal).Where(Required).Order(StringComparer.Ordinal))
                 {
-                    var real = jobs.Where(j => j.GetProperty("name").GetString() == name && j.GetProperty("status").GetString() == "completed"
-                            && (j.GetProperty("conclusion").GetString() == "success"
-                                || (j.GetProperty("conclusion").GetString() is not (null or "skipped" or "neutral") && !InfraOnly(session, j))))
-                        .OrderBy(RunAttempt).ThenBy(j => j.GetProperty("id").GetInt64()).Cast<JsonElement?>().LastOrDefault();
+                    // Newest attempt first, stopping at the first real result: an older failure a re-run already passed is never read, so its
+                    // annotations can't fail the read (#10440 review).
+                    var real = jobs.Where(j => j.GetProperty("name").GetString() == name && j.GetProperty("status").GetString() == "completed")
+                        .OrderByDescending(RunAttempt).ThenByDescending(j => j.GetProperty("id").GetInt64()).Cast<JsonElement?>()
+                        .FirstOrDefault(j => j!.Value.GetProperty("conclusion").GetString() == "success"
+                            || (j!.Value.GetProperty("conclusion").GetString() is not (null or "skipped" or "neutral") && !InfraOnly(session, j!.Value)));
                     if (real is not { } last || last.GetProperty("conclusion").GetString() is not { } ended || ended == "success" || Waived(name, ended)) { continue; }
                     var id = run.GetProperty("id").GetInt64();
                     var state = Cancelled(run) ? "was cancelled" : "is still going";

@@ -4135,6 +4135,24 @@ public partial class MergeRuleTests
         Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
     }
 
+    // Attempts are read newest-first and the first real result decides: a failure its re-run already passed is never read, so its
+    // annotations failing to load (404/5xx) can't turn main to error while the re-run's shards still go (#10440 review r5076544208).
+    [Fact]
+    public void A_failure_a_newer_attempt_already_passed_is_never_read_for_infra_annotations()
+    {
+        var jobs = ProductRun().Where(job => job.Key != "light-node").Select((job, i) => (object)new { id = job.Key == "plan" ? PlanJobBase + 6 : 6000 + i, name = job.Key,
+            status = job.Key == "product (windows-latest)" ? "in_progress" : "completed", conclusion = job.Key == "product (windows-latest)" ? null : job.Value,
+            run_attempt = 1, runner_id = 1, steps = Array.Empty<object>() }).ToList();
+        jobs.Add(new { id = 6100, name = "light-node", status = "completed", conclusion = "failure", run_attempt = 1, runner_id = 1,
+            steps = new[] { new { name = "Set up job", status = "completed", conclusion = "failure" } } });
+        jobs.Add(new { id = 6200, name = "light-node", status = "completed", conclusion = "success", run_attempt = 2, runner_id = 1, steps = Array.Empty<object>() });
+
+        var (posted, _) = JudgeRealMain(new() { [5] = ProductRun() }, going: 6,
+            raw: new() { [6] = JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }) }, notes: "gh cut this short");
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+    }
+
     // Main: run 6 (shaped as asked) above green run 5, or for "older-than-evidence" a green finished run 7 above it.
     static (string Posted, string Output) JudgedWithRunSix(string shape)
     {
