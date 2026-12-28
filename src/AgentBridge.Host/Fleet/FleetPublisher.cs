@@ -19,9 +19,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null, Func<string, SessionProcess?, string?>? doorbell = null,
     Func<string, SessionProcess, string, bool>? activated = null, Func<string, ContextWindowUse?>? contextUse = null,
     Func<string, SessionProcess?, LaunchOrigin?>? launchOrigin = null, Func<bool>? shareMetadata = null,
-    Func<string, AssignmentRecord?>? assignmentOf = null)
+    Func<string, AssignmentRecord?>? assignmentOf = null, Func<string, NameSource?>? nameOf = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
+    readonly Func<string, NameSource?>? nameSource = nameOf;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
     readonly SemaphoreSlim publishing = new(1, 1);
     long sequence;
@@ -44,6 +45,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     // The assignment group (#4972 R4b), held for the same reason until #8996.
     public static bool AssignmentGroupOffered(IReadOnlySet<string> relayCapabilities) => false;
 
+    public static bool NameGroupOffered(IReadOnlySet<string> relayCapabilities) => false;
+
     // Who wrote the row's held assignment, as the observation's source; a release or no record publishes no group. A store from
     // before the launch marker kept the activation, read as the session's own. A revision past 2^53-1 cannot be published.
     static (string Source, long Revision)? AssignmentSource(AssignmentRecord? record) =>
@@ -55,7 +58,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false, bool relaySupportsStopIntent = false, bool relaySupportsActivityTimes = false, bool relaySupportsDoorbell = false, bool relaySupportsMetadataLaunch = false, bool relaySupportsMetadataAssignment = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false, bool relaySupportsStopIntent = false, bool relaySupportsActivityTimes = false, bool relaySupportsDoorbell = false, bool relaySupportsMetadataLaunch = false, bool relaySupportsMetadataAssignment = false, bool relaySupportsMetadataName = false)
     {
         await publishing.WaitAsync(ct);
         try

@@ -5,6 +5,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
+public sealed record NameSource(string Name, string By, long Revision);
+
 // Host-owned display names, never populated from agent homes or session titles.
 public sealed class FleetNames
 {
@@ -18,7 +20,10 @@ public sealed class FleetNames
     // Signal-only handlers: commits notify under the store gate.
     public event Action? Committed;
 
-    public FleetNames(string folder)
+    public const string SourcesFileName = "fleet-name-sources.json";
+    public const int MaxSources = 4096;
+
+    public FleetNames(string folder, TimeProvider? time = null, Action<string>? log = null, int bound = MaxSources)
     {
         path = Path.Combine(folder, FileName);
         names = Load(path);
@@ -26,6 +31,10 @@ public sealed class FleetNames
     }
 
     public string? Get(string id) { lock (gate) { return names.GetValueOrDefault(id); } }
+
+    public bool SourcesUsable => true;
+    public long Dropped => 0;
+    public NameSource? Source(string id) => null;
 
     // SessionSource.FleetTitle: a headless (inbox-owned) session's fleet name, its title, since its ACP Copilot takes no --name; a
     // session a console Copilot runs keeps its own title (the fleet name is host state, not a title). Ownership is asked only of a
