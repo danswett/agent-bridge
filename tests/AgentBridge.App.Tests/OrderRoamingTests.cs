@@ -455,6 +455,7 @@ public sealed class OrderRoamingTests
         Assert.False(key.IsExportable);
         var identity = OrderRoaming.IdentityOf(Codec.Hex(SHA256.HashData(point).AsSpan(0, 16)), key);
         var b = new OrderRoaming(new SessionOrder(null), time, () => true, () => { }, kept: new MemoryKeyValueStore());
+        b.Changed += pulse.Fire;
         b.SetEnabled(true);
         b.Connected(records, identity, Account);
         await Until(() => b.State == OrderRoamState.Waiting);
