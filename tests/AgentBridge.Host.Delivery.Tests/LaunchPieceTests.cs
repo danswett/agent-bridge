@@ -75,6 +75,10 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(["--session-id", "S", "--model", "opus", "--effort", "max", "--autocompact", "1m", "--dangerously-skip-permissions", "--", "--not-a-flag"],
             Launchers.Arguments(L("claude"), "S", false, "opus", "max", "1m", true, [], "", "--not-a-flag"));
         Assert.Equal(["--resume", "S"], Launchers.Arguments(L("claude"), "S", true, "", "", "", false, [], "", ""));
+        // #1008: a person's yes to Claude's Bypass Permissions warning, and only with Allow all.
+        Assert.Equal(["--session-id", "S", "--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning, "--", "go"],
+            Launchers.Arguments(L("claude"), "S", false, "", "", "", true, [], "", "go", bypassAccepted: true));
+        Assert.Equal(["--session-id", "S", "--", "go"], Launchers.Arguments(L("claude"), "S", false, "", "", "", false, [], "", "go", bypassAccepted: true));
     }
 
     [Fact]
@@ -1476,6 +1480,21 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((Id, "Copilot session", @"C:\repos\app"), (found.Id, found.Summary, found.Folder));
     }
 
+    // #8170 read: retention archived a session while a read was in flight; that read's list is not kept, so the next read omits it.
+    [Fact]
+    public void A_read_forgotten_while_in_flight_is_not_kept()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        const string Id = "00000008-0000-4000-8000-000000000000";
+        var dir = Directory.CreateDirectory(Path.Combine(copilot, "session-state", Id)).FullName;
+        File.WriteAllText(Path.Combine(dir, "workspace.yaml"), "cwd: C:\\repos\\app\nsummary: Archived meanwhile\n");
+        using var store = new ResumableStore(copilot, root, root);
+        store.Scanned = _ => { Directory.Delete(dir, true); store.Forget(); store.Scanned = null; };
+
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == Id);
+        Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == Id);
+    }
+
     // #7698: each agent's store is read once and kept until its files change, however long that is, and every asker meanwhile shares the one read.
     static string StoredSession(string copilot, int n, string summary)
     {
@@ -1885,7 +1904,103 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((keep, days, warned, 0, true), (config.ResumableKeep, config.ResumableMinAgeDays, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
     }
 
+    [Theory]
+    [InlineData("""{}""", false, false)]
+    [InlineData("""{"resumableArchive":true}""", true, false)]
+    [InlineData("""{"resumableArchive":"yes"}""", false, true)]
+    public void Resumable_retention_only_counts_until_resumableArchive_is_true(string json, bool archive, bool warned)
+    {
+        var (config, problems) = Config(json);
+        Assert.Equal((archive, warned, 0, true), (config.ResumableArchive, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
+    }
 
+    [Fact]
+    public void Named_tokens_and_agent_accounts_are_read_as_names_only_and_their_credential_targets_come_from_the_name()
+    {
+        var (config, problems) = Config("""
+            { "tokens": [ { "name": "work", "agent": "copilot", "expectedLogin": "dswett" }, { "name": "spare.1", "agent": "agency", "note": "work profile" } ],
+              "agents": { "copilot": { "account": { "source": "token", "name": "work" } }, "claude": { "account": { "source": "login" } } } }
+            """);
+        Assert.Empty(problems);
+        Assert.True(config.Enabled);
+        Assert.Equal([new AgentToken("work", "copilot", "dswett"), new AgentToken("spare.1", "agency", null) { Note = "work profile" }], config.Tokens);
+        Assert.Equal("AgentBridge/agent-token/work", config.Tokens[0].Target);
+        Assert.Equal(new AgentAccount(false, "work"), config.Agent("copilot").Account);
+        Assert.Equal(AgentAccount.StoredLogin, config.Agent("claude").Account);
+        Assert.Null(config.Agent("codex").Account);
+    }
+
+    [Theory]
+    [InlineData("""{"tokens":[{"name":"a/b","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"tokens":[{"name":"-lead","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"gemini"}]}""", "launch.tokens[0].agent")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"copilot","value":"ghp_x"}]}""", "launch.tokens[0]")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"copilot"},{"name":"x","agent":"claude"}]}""", "names 'x' twice")]
+    [InlineData("""{"tokens":[{"name":"work","agent":"copilot"},{"name":"Work","agent":"copilot"}]}""", "names 'Work' twice")]
+    [InlineData("""{"tokens":{"name":"x"}}""", "launch.tokens is not a list")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"token"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"login","name":"x"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"env"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":"work"}}}""", "account")]
+    // Copilot review (#7183): a name is read as written, never trimmed into a different one.
+    [InlineData("""{"tokens":[{"name":" work ","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":" work "}}}}""", "account")]
+    // Copilot review (#7183): a member written twice is refused, not settled by whichever the parser keeps.
+    [InlineData("""{"tokens":[{"name":"x","name":"y","agent":"copilot"}]}""", "launch.tokens[0]")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"claude","agent":"copilot"}]}""", "launch.tokens[0]")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":"x","name":"y"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"login","source":"login"}}}}""", "account")]
+    [InlineData("""{"tokens":[],"tokens":[{"name":"x","agent":"copilot"}]}""", "launch names tokens twice")]
+    public void A_token_list_or_account_that_is_not_exactly_names_turns_launching_off_and_says_where(string json, string where)
+    {
+        var (config, problems) = Config(json);
+        Assert.False(config.Enabled);
+        Assert.Contains(problems, p => p.Contains(where));
+        Assert.DoesNotContain(problems, p => p.Contains("ghp_x"));
+    }
+    // Q35 P1: a pasted token is never a name, so it is refused without being repeated, and a name is logged only through LogName.
+    [Theory]
+    [InlineData("ghp_Q35testQ35testQ35testQ35testQ35test0")]
+    [InlineData("GHO_Q35testQ35testQ35testQ35testQ35test0")]
+    [InlineData("github_pat_Q35testQ35testQ35testQ35testQ35test")]
+    [InlineData("sk-ant-Q35testQ35testQ35testQ35test")]
+    [InlineData("0123456789abcdef0123456789abcdef01234567")]
+    public void A_token_shaped_name_is_refused_and_never_repeated_or_logged(string pasted)
+    {
+        Assert.False(AgentToken.IsName(pasted));
+        Assert.DoesNotContain(pasted, AgentToken.LogName(pasted), StringComparison.OrdinalIgnoreCase);
+        foreach (var json in new[]
+        {
+            "{\"tokens\":[{\"name\":\"" + pasted + "\",\"agent\":\"copilot\"}]}",
+            "{\"agents\":{\"copilot\":{\"account\":{\"source\":\"token\",\"name\":\"" + pasted + "\"}}}}",
+        })
+        {
+            var (config, problems) = Config(json);
+            Assert.False(config.Enabled);
+            Assert.NotEmpty(problems);
+            Assert.DoesNotContain(problems, p => p.Contains(pasted, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Theory]
+    [InlineData("work")]
+    [InlineData("spare.1")]
+    [InlineData("work-ghp_notes")]
+    [InlineData("skills")]
+    [InlineData("copilot-work-account-2026-dev-box")]
+    public void An_ordinary_name_is_still_a_name_and_is_logged_as_written(string name)
+    {
+        Assert.True(AgentToken.IsName(name));
+        Assert.Equal(name, AgentToken.LogName(name));
+    }
+
+    [Fact]
+    public void A_name_that_is_not_a_name_is_never_logged_as_written()
+    {
+        Assert.Equal("(no name)", AgentToken.LogName(null));
+        Assert.DoesNotContain("a/b", AgentToken.LogName("a/b"));
+        Assert.True(AgentToken.LogName(new string('a', 300)).Length <= 64);
+    }
     [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()
     {

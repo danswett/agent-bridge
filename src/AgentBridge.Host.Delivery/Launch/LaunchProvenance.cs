@@ -167,6 +167,8 @@ internal sealed class LaunchProvenance
             if (!origins.TryGetValue(request, out var earlier) || earlier.Process is not null) { return false; }
             origins[request] = earlier with { Session = session, Process = process };
             prepared.Remove(request);
+            // #10078 review: a reopened fleet session's earlier records are superseded here too, as Bound does, so the new runtime alone is its.
+            if (superseding.Remove(request)) { foreach (var old in origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(e => e.Key).ToList()) { origins.Remove(old); } }
             Save();
             return true;
         }
@@ -387,7 +389,7 @@ internal sealed class LaunchProvenance
             if (unavailable || process is not { Id: > 0, StartedAt: not null }) { return null; }
             var mine = origins.Where(e => string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (mine.Any(e => e.Value.Process is null)) { return null; }
-            return mine.Where(e => e.Value.Process == process).ToArray() is [{ Value.LauncherKind: { } kind } only] ? new(only.Key, kind) : null;
+            return mine.Where(e => Same(e.Value.Process, process)).ToArray() is [{ Value.LauncherKind: { } kind } only] ? new(only.Key, kind) : null;
         }
     }
 

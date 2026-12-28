@@ -30,7 +30,9 @@ public sealed class LaunchOriginTests : IDisposable
         Assert.Equal(new LaunchOrigin(request, kind), reopened.LaunchOf(Session, Process));
         Assert.Equal(new LaunchOrigin(request, kind), reopened.LaunchOf(Session.ToUpperInvariant(), Process));
         Assert.Null(reopened.LaunchOf(Session, Process with { Id = 761 }));
-        Assert.Null(reopened.LaunchOf(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        // A restart that re-estimates the start within SessionProcess.StartSlack is the same process; beyond it is not (#9130 review).
+        Assert.Equal(new LaunchOrigin(request, kind), reopened.LaunchOf(Session, Process with { StartedAt = Process.StartedAt!.Value.AddMilliseconds(500) }));
+        Assert.Null(reopened.LaunchOf(Session, Process with { StartedAt = Process.StartedAt!.Value.AddSeconds(2) }));
         Assert.Null(reopened.LaunchOf(Session, null));
         Assert.Null(reopened.LaunchOf(Guid.NewGuid().ToString(), Process));
     }
