@@ -899,6 +899,24 @@ async Task<int> ServeAsync(HostHandover handover)
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
     plannedStops.StopAborted = () => liteDeliver.Pump?.AbortStop();
     using var laneComposition = liteDeliver.Composition;
+    // #10391 S2a: the cap's tell and alert are host mail (sender agent-bridge-host, never the owner, so a keeper held for a person is not
+    // woken by it): an inbox append for an inbox-owned session, else the lane, as the stuck-mailbox flag reaches the Chief (LiteComposition).
+    // Each attempt is a new request: the lane keeps a refusal under its request id and answers a retry of it with the same refusal.
+    compactionCap.AlertRoles = () => HostSettings.Load(identity.Folder).Settings.Agents.CompactionCapAlert;
+    compactionCap.Seats = role => [.. source.Snapshot().Where(s => s.Status != SessionStatus.Ending && launcher.LaunchRole(s.Id) == role).Select(s => s.Id)];
+    compactionCap.Send = async (to, text) =>
+    {
+        var request = Guid.NewGuid();
+        var sender = new DeliverySender("agent-bridge-host");
+        if (Owned(to))
+        {
+            var taken = await inboxDelivery.ReplyAsync(new ReplyRequest { Id = to, Request = request.ToString(), Text = text, Sender = sender }, null, stop.Token);
+            return taken.Outcome is AnswerOutcome.Queued or AnswerOutcome.Delivered;
+        }
+        if (laneComposition is null || source.ProcessOf(to) is not { } process) { return false; }
+        var item = new DeliveryQueueItem(request, to, to, sender, text, identity.Account?.AccountId ?? "", process, DateTimeOffset.UtcNow);
+        return laneComposition.Offer(request, to, sender, text, () => true, durable: item).State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped);
+    };
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
     source.MailboxStuck = laneComposition is null ? null : laneComposition.ReadStuck;
     await using var lanePump = liteDeliver.Pump;

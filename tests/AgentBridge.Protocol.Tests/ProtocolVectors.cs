@@ -386,6 +386,7 @@ public static class ProtocolVectors
         var capped = new CompactionCap(16, 15, "reached", T0.AddMinutes(-3));
         f.Record<CompactionCap>(Host)
             .Valid("reached", capped)
+            .Valid("alerted-not-yet-told", new(15, 15, "alerted", T0) { Told = false })
             .Valid("unknown-action-from-a-newer-host", new(15, 15, "future-action", T0));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)

@@ -1672,6 +1672,16 @@
           }
         },
         {
+          "name": "alerted-not-yet-told",
+          "json": {
+            "count": 15,
+            "cap": 15,
+            "action": "alerted",
+            "at": "2026-10-28T04:22:43.182Z",
+            "told": false
+          }
+        },
+        {
           "name": "unknown-action-from-a-newer-host",
           "json": {
             "count": 15,
