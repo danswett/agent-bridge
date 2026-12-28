@@ -98,6 +98,8 @@ account only from the offered names (Phase 1: no grant). Removing a token used a
 2. **Token list and credential store:** config schema (`launch.tokens`, `launch.agents.<id>.account`), the
    Windows credential-store reader and writer, and a host CLI to set or remove a token; Copilot reads its named
    token through it. Migration of the user-level token.
+   Landing in parts: #10114 (schema and per-launch validation), #10115 (launch reads the named token from the
+   store, checks its login and injects it); the CLI and migration follow.
 3. **Per-launch `account`:** protocol field, launch options listing names per agent, validation and refusal codes,
    and the result and status naming the source.
 4. **App Settings:** the agent block's source picker and token management (name, agent, expected login; value
