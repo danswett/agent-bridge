@@ -920,11 +920,12 @@ public sealed partial class HeadlessLauncherTests : IDisposable
             end();
             return await hold;
         }
-        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        // #10374: within MaxHeld across both tries (AutoTurnWait), so the carried hold is the retry's to adopt.
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(3));
         await Until(() => headless.TurnWaiting is not null);
-        Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
+        Assert.Equal((1, now.AddMinutes(3)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
-        now = now.AddMinutes(10);
+        now = now.AddMinutes(3);
         var past = await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);
         Assert.Equal(1, past.Busy);
         // #9044: the session still in its turn is named, not only counted.
@@ -936,10 +937,10 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Empty(busy.Channel.Sent);
         // Q17: a turn that ends only past the bound still refuses the stop. The retry adopts the kept hold; unadopted, it is given back.
         headless.CarryHolds = TimeSpan.FromMilliseconds(200);
-        waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(3));
         await Until(() => headless.TurnWaiting is not null);
         Assert.True(Store()!.Launch(idle.Key)!.Suspended);
-        now = now.AddMinutes(10).AddSeconds(1);
+        now = now.AddMinutes(3).AddSeconds(1);
         Move(AgentBridge.Inbox.Contract.ReceiptState.Processed);
         Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
         await Until(() => Equals(idleKeeper, Store()!.Launch(idle.Key)));
@@ -983,6 +984,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     }
     // #9597 review (Q23 P2): a stop with no hold of its own gives back the holds an earlier refused update carried before it looks for keepers,
     // so the keeper held then is suspended and ended too; the stop is not Complete while that keeper is left running.
+    // #10374: the unattended wait is AutoTurnWait (3 min); a 10-min wait reached MaxHeld, so the carried hold was already given back.
     [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_stop_without_a_hold_ends_the_keepers_an_earlier_refused_update_carried()
     {
@@ -990,9 +992,9 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         var headless = Open(clock: () => now);
         var (idle, busy) = (await Named(headless), await Named(headless));
         var turn = Turn(busy.Session);
-        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(3));
         await Until(() => Store()!.Launch(idle.Key)!.Suspended);
-        now = now.AddMinutes(10);
+        now = now.AddMinutes(3);
         await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);
         Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
 

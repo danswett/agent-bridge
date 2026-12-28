@@ -42,7 +42,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Until its keeper names a session, however long that takes: a commit after the launch stopped waiting still hands over the first prompt.
     readonly ConcurrentDictionary<Guid, Pending> pending = new();
     // #8945 (c): launches a person's update holds now: suspended, but not to be resumed (their hold gives them back, or the update suspends them).
-    readonly ConcurrentDictionary<Guid, byte> holding = new();
+    // #10374: each with when it was first held, for MaxHeld.
+    readonly ConcurrentDictionary<Guid, DateTimeOffset> holding = new();
+    // #10374: keepers an update gave back early (Wake, MaxHeld), each with its session: not held again while that session is Undrained.
+    readonly ConcurrentDictionary<Guid, (string Session, DateTimeOffset At)> released = new();
+    // #10374: held keepers a person's message asked to wake; the update's wait gives them back at its next check.
+    readonly ConcurrentDictionary<Guid, byte> waking = new();
     // Launches given up (one byte each, for the host's life): a late keeper.session is refused (GivenUp), never committed after the give-up.
     readonly ConcurrentDictionary<Guid, byte> abandoned = new();
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
@@ -674,7 +679,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             // Holds an earlier refused update kept are given back first, before the keepers are listed (Q23): this stop suspends every
             // keeper itself, and a keeper still held then would be left out of it.
-            if (held is null && Interlocked.Exchange(ref carried, null) is { } carry) { GiveBack(carry.Store, carry.Holds); }
+            if (held is null && TakeCarried() is { } carry) { GiveBack(carry.Store, carry.Holds); }
             if (Existing() is not { } current) { return new([], true); }
             // #9855: a keeper still loading a resumed session is not connected yet, so it would be left out; the update waits for it.
             if (Loading(current) is > 0 and var loading)
@@ -1000,7 +1005,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // ones no retry adopts within CarryHolds are given back. Disposing the hold, or a cancelled wait, gives them back at once.
     public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default, bool overTurns = false)
     {
-        var carry = Interlocked.Exchange(ref carried, null);
+        var carry = TakeCarried();
         if (Existing() is not { } current)
         {
             if (carry is not null) { GiveBack(carry.Store, carry.Holds); }
@@ -1024,7 +1029,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             while (true)
             {
                 // The bound first (Q17): a last turn that ends only past it is gone over all the same.
-                if (total > 0 && clock() >= until)
+                var at = clock();
+                if (total > 0 && at >= until)
                 {
                     // Q2: only a person's press (overTurns) goes on; an unattended install refuses, its holds kept for the retry.
                     if (!overTurns)
@@ -1039,13 +1045,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     return new(this, current, holds, overTurns);
                 }
                 // Ha3Fr: a launch a refresh owns is left to it (its replacement may be registered but not yet named); the update's own
-                // suspension waits on the refresh (suspending) and then finds it again.
-                var (inTurn, held) = current.SuspendIdle([.. Connected(current)
-                    .Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                // suspension waits on the refresh (suspending) and then finds it again. #10374: one given back early is waited for like a
+                // turn until its mail is read, so the next try does not deafen it again. Freed after the bound, so a hold that reaches
+                // MaxHeld as a press goes on (PersonTurnWait is MaxHeld too) is used rather than given back and taken again.
+                holds = Free(current, holds, at);
+                var keepers = Connected(current).Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).ToList();
+                var reading = keepers.Select(k => Reading(current, k.Key, at)).OfType<string>().ToList();
+                var (inTurn, held) = current.SuspendIdle([.. keepers.Where(k => !released.ContainsKey(k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
-                busy = inTurn;
-                total = inTurn.Count + Loading(current);
+                busy = [.. inTurn, .. reading];
+                total = busy.Count + Loading(current);
                 TurnWaiting = total == 0 ? null : (total, until);
                 if (total == 0) { return new(this, current, holds, overTurns); }
                 await Task.Delay(KeeperCheck, ct);
@@ -1079,27 +1089,67 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             try { if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
         }
-        foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
+        foreach (var h in holds) { holding.TryRemove(h.Request, out _); waking.TryRemove(h.Request, out _); }
         if (lost.Count == 0) { return null; }
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
         return [.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()];
     }
-    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding[h.Request] = 0; } }
+    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding.TryAdd(h.Request, clock()); } }
+
+    // #10374 (B, Eng R8): the longest an update holds a keeper, carried across its tries or not. Past it the keeper is given back to read its
+    // mail; an unattended update that never finds every session idle at once held some sessions deaf for hours.
+    public static readonly TimeSpan MaxHeld = TimeSpan.FromMinutes(10);
+
+    // Holds past MaxHeld or woken by a person's message, given back and kept from the next hold until their mail is read; the rest returned.
+    List<KeeperHold> Free(InboxStore current, List<KeeperHold> holds, DateTimeOffset now)
+    {
+        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var since) && now - since >= MaxHeld)).ToList();
+        if (free.Count == 0) { return holds; }
+        foreach (var h in free) { released[h.Request] = (h.Session, now); }
+        log($"{free.Count} headless session(s) held for the update are given back to read their mail (a person wrote, or held {MaxHeld.TotalMinutes:0.#} min)");
+        GiveBack(current, free);
+        return [.. holds.Except(free)];
+    }
+
+    // The session of a keeper given back early whose mail is still unread (not to be held yet); null once it is read, and forgotten then.
+    // Only for MaxHeld after its release: mail the dispatcher parks for good (a revision limit, a sequence gap) stays queued, and must not
+    // refuse every later unattended update.
+    string? Reading(InboxStore current, Guid request, DateTimeOffset now)
+    {
+        if (!released.TryGetValue(request, out var r)) { return null; }
+        if (now - r.At < MaxHeld && current.Undrained(r.Session)) { return r.Session; }
+        released.TryRemove(request, out _);
+        return null;
+    }
+
+    // #10374 (A, Eng R8): a person's message to a session an update holds gives that hold back, at the wait's next check or, between an
+    // unattended update's tries, now. Agent mail waits for the update (or MaxHeld) as before.
+    public void Wake(string session)
+    {
+        if (Existing()?.LaunchOf(session) is not { } request || !holding.ContainsKey(request)) { return; }
+        waking[request] = 0;
+        // Under carryGate, so a retry adopting the carry meanwhile finds either all of it or what is still held, never none.
+        lock (carryGate) { if (Interlocked.Exchange(ref carried, null) is { } carry) { Carry(carry.Store, Free(carry.Store, carry.Holds, clock())); } }
+    }
+    Carried? TakeCarried() { lock (carryGate) { return Interlocked.Exchange(ref carried, null); } }
 
     // Holds an update refused past its bound kept for its retry (the app retries within 5 min), so sessions held then start no turn
-    // meanwhile; given back if no retry adopts them within CarryHolds.
+    // meanwhile; given back if no retry adopts them within CarryHolds, or by the first one's MaxHeld.
     public TimeSpan CarryHolds { get; set; } = TimeSpan.FromMinutes(10);
     sealed record Carried(InboxStore Store, List<KeeperHold> Holds);
     Carried? carried;
+    readonly object carryGate = new();
     void Carry(InboxStore current, List<KeeperHold> holds)
     {
         if (holds.Count == 0) { return; }
         var carry = new Carried(current, holds);
         if (Interlocked.Exchange(ref carried, carry) is { } older) { GiveBack(older.Store, older.Holds); }
-        _ = Task.Delay(CarryHolds).ContinueWith(_ =>
+        var due = holds.Select(h => holding.TryGetValue(h.Request, out var since) ? since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
+        _ = Task.Delay(due > TimeSpan.Zero ? due : TimeSpan.Zero).ContinueWith(_ =>
         {
             if (Interlocked.CompareExchange(ref carried, null, carry) != carry) { return; }
-            log($"no retry of the update came within {CarryHolds.TotalMinutes:0.#} min; the {carry.Holds.Count} headless session(s) held for it are given back");
+            log($"no retry of the update came within {due.TotalMinutes:0.#} min; the {carry.Holds.Count} headless session(s) held for it are given back");
+            foreach (var h in carry.Holds) { released[h.Request] = (h.Session, clock()); }
             GiveBack(carry.Store, carry.Holds);
         }, TaskScheduler.Default);
     }

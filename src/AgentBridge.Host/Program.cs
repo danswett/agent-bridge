@@ -717,6 +717,7 @@ async Task<int> ServeAsync(HostHandover handover)
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
         ? DateTimeOffset.UtcNow - at : null;
+    inboxDelivery.PersonWrote = headless.Wake;
     // FABLE step 9: a headless turn left open with mail held and nothing running is cancelled after 10 minutes (on unless stated false).
     var stuckTime = hostMeter.Time.For("StuckTurnCancelService");
     _ = new StuckTurnCancelService(source.Snapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,

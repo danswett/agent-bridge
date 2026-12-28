@@ -111,6 +111,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
 
     readonly List<string> logged = [];
     readonly List<(string Session, string Text)> flags = [];
+    AgentBridge.Host.Delivery.IInputOwnership? owners;
+    sealed class OwnedByInbox(string id) : AgentBridge.Host.Delivery.IInputOwnership { public bool InboxOwns(string sessionId) => sessionId == id; }
 
     Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null, DeliveryQueueStore? queue = null)
     {
@@ -125,7 +127,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
             _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
-            _ => new HashSet<Guid>()) { Current = bound, Log = logged.Add } : null;
+            _ => new HashSet<Guid>()) { Current = bound, Log = logged.Add, Ownership = owners } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -396,15 +398,17 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     [InlineData("off", false)]
     [InlineData("notFleetLaunched", false)]
     [InlineData("noIncarnation", false)]
+    [InlineData("inboxOwned", false)]
     public void DoorbellOff_names_a_covered_unproven_session_and_nothing_else(string state, bool named)
     {
         bound = _ => target;
         switch (state)
         {
-            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
+            case "unproven": doors.Close(target); owners = new OwnedByInbox("another"); break; // advertised at construction, then its reader disconnected
             case "off": doors.Close(target); mode = MessageDeliverySettings.Off; break;
             case "notFleetLaunched": doors.Close(target); mode = MessageDeliverySettings.Fleet; break;
             case "noIncarnation": doors.Close(target); bound = null; break;
+            case "inboxOwned": doors.Close(target); owners = new OwnedByInbox(S); break; // #10374 (C): its keeper reads the inbox, not a reader
         }
         var rig = Open();
         Assert.Equal(named ? LiteDoorbell.Unproven : null, rig.Mail!.DoorbellOff(S));

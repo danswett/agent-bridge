@@ -271,6 +271,17 @@ public sealed partial class InboxStore
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
         " WHERE o.id = $0", operationId, LaunchRow.SuspendedMark, LaunchRow.FailedMark) > 0;
 
+    // #10374: mail a session has not been given yet, or a turn of it still running. A keeper an update gave back is held again only once
+    // this is false, so the update's next try cannot deafen it again before its mail is read.
+    public bool Undrained(string session)
+    {
+        lock (gate)
+        {
+            return InFlight(session) || Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND r.state = $1",
+                session, (int)Contract.ReceiptState.Queued) > 0;
+        }
+    }
+
     public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
         r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));
 
