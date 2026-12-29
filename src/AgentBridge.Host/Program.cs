@@ -714,7 +714,7 @@ async Task<int> ServeAsync(HostHandover handover)
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
-        gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
+        exited: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper), gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
@@ -723,8 +723,8 @@ async Task<int> ServeAsync(HostHandover handover)
         { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.HoldAttachedFirstPrompt = (launch, prompt, peer, refs) => inboxDelivery.Hold(launch, prompt, peer, refs);
-    headless.ReleaseFirstPrompt = inboxDelivery.Release;
     headless.FirstPromptHeld = inboxDelivery.IsHeld;
+    headless.ReleaseFirstPrompt = inboxDelivery.Release;
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
         ? DateTimeOffset.UtcNow - at : null;
@@ -1314,6 +1314,9 @@ async Task<int> ServeAsync(HostHandover handover)
             UsageOptions.ClaudeAccountFor(agentHomes.Claude, agentHomes.ClaudeConfigDirExplicit), Path.Combine(agentHomes.Codex, "config.toml")], Log);
     }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
+    // #10503 S2: Make Chief seats a session's launch-recorded incarnation, audited first in the agent audit log.
+    manage.SeatProcess = service.SeatableProcess;
+    manage.SeatAudit = row => agentAudit.Append(row);
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));
     void CheckAgentMutation(string agent)
@@ -1558,8 +1561,12 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log)
-                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null }, null, CancellationToken.None,
-                    () => HostSettings.RestrictionsOff(identity.Folder)) };
+                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null },
+                    () => fleetStop!.Chief(caller), CancellationToken.None, () => HostSettings.RestrictionsOff(identity.Folder),
+                    () => fleetStop!.MachineOff() is null, input.ChiefOverride == true) };
+            // #10503 S2: the Chief's launch into agents.chiefRole hands it the Chief seat at bind.
+            grantPipe.IsChief = fleetStop.Chief;
+            grantPipe.SeatProcess = service.SeatableProcess;
             // Serve fleet.end from another host of this account, gated by the same lite kill as remote launch.
             service.FleetRemoteEnd = new FleetRemoteEnd(fleetStop, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
             var idleEligible = EndWhenIdleService.Eligible(session => FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)),
@@ -1625,8 +1632,7 @@ async Task<int> ServeAsync(HostHandover handover)
             if (route.Session == capped) { return (null, "its holder is the capped session"); }
             var caller = agentCredentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
             var sent = await liteSender.SendAsync(caller, new(route.Machine, route.Session, text, Request: Guid.NewGuid().ToString("D")) { Seat = route.Seat }, stop.Token);
-            return sent.Kind is AgentBridge.Host.Lite.LiteKind.Delivered or AgentBridge.Host.Lite.LiteKind.Queued or AgentBridge.Host.Lite.LiteKind.Pending
-                ? (true, "") : (false, $"{sent.Kind.ToString().ToLowerInvariant()}{(sent.Code is { } code ? $": {code}" : "")}");
+            return CompactionCapWatch.RemoteTaken(sent);
         };
     }
     compactionCap.Ready = true;

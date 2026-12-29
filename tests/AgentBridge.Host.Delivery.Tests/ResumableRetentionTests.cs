@@ -237,7 +237,7 @@ public sealed class ResumableRetentionTests : IDisposable
         public bool Composed => true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new NotSupportedException();
         public IReadOnlyList<HeadlessSuspended> Suspended() =>
-            [new(Guid.NewGuid(), session, "", null, false, 0), new(Guid.NewGuid(), Guid.NewGuid().ToString("D"), "", null, false, 0)];
+            [new(Guid.NewGuid(), session, Work(home), null, false, 0), new(Guid.NewGuid(), Guid.NewGuid().ToString("D"), Work(home), null, false, 0)];
         public IReadOnlySet<string>? SuspendedSessions() => new HashSet<string>();
         public async Task<string?> ResumeAsync(HeadlessStart start, string resumed, CancellationToken ct)
         {
@@ -267,14 +267,17 @@ public sealed class ResumableRetentionTests : IDisposable
         source.Live = [new Session { Id = waiting, Agent = AgentKind.Copilot, Status = SessionStatus.Waiting, StatusSince = T0, UpdatedAt = T0, Activity = new Activity() }];
         var service = new LaunchService(new DeliveryGate(), source, null!, null!, null!, new Locator(), null!, new LaunchServiceOptions
         {
-            CopilotHome = home, ClaudeHome = home, CodexHome = home, Time = time,
-            Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep, ResumableArchive = archive },
+            CopilotHome = home, ClaudeHome = home, CodexHome = home, Time = time, IsSystemDirectory = _ => false,
+            // Recovery admits a resume only into an approved workspace (#10367); temp is a system directory, so the fixture allows it.
+            Config = (keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep, ResumableArchive = archive }) with { Workspaces = [new("work", Work(home), false)] },
             Headless = headless?.Invoke(plain) ?? (unreadable ? new Suspending(null) : suspendOld ? new Suspending(plain) : null),
         }, l => { log.Add(l); OnLog?.Invoke(l); }, account: new Accepting());
         return (service, newest, plain, waiting);
     }
 
     Action<string>? OnLog;
+
+    static string Work(string home) => Directory.CreateDirectory(Path.Combine(home, "work")).FullName;
 
     bool Archived(string id) => Directory.Exists(Path.Combine(home, "session-state-archive", id));
 

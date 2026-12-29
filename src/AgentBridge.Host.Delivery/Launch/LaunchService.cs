@@ -62,6 +62,8 @@ public interface ISessionLauncher
     bool WasFleetLaunched(string session) => false;
     bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
+    // The role the records of this one incarnation carry; a launcher without per-incarnation records answers LaunchRole.
+    string? LaunchRoleOf(string session, SessionProcess process) => LaunchRole(session);
     string? SessionRoleOf(string session, SessionProcess? process) => null;
     LaunchConfig? FleetConfig => null;
     IReadOnlyList<LaunchStatus> LaunchStatuses() => [];
@@ -1565,6 +1567,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
+    public string? LaunchRoleOf(string session, SessionProcess process) => provenance.RoleOf(session, process);
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
@@ -2124,6 +2127,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
                         { return "its launch records are unreadable"; }
                     }
+                    // Recovery admits like a launch: the workspace must still be approved and not excluded, checked again just before the resume starts.
+                    string? Admit() => Approved(s.Directory, ct) is not { } w ? "its workspace is not approved" : options.AgentExcludedWorkspace?.Invoke(w.Label) == true || InExcluded(s.Directory) ? "its workspace is excluded" : null;
                     var now = reopened.Contains(s.Key) ? "it was reopened" : Reopened();
                     if (now is null)
                     {
@@ -2138,22 +2143,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         }
                         var unfinished = provenance.Unfinished(s.Key);
                         await ResumeOneAsync(headless, s, "after an app update", ct,
-                            () => Reopened() is { } r ? Keep + r : (unfinished ? ResumeUnsettled(s) : null), keepHeld: true);
+                            () => Reopened() is { } r ? Keep + r : (unfinished ? ResumeUnsettled(s) : null) ?? Admit(), stillFresh: Admit, keepHeld: true);
                     }
-                    else if (now != "it was reopened") { log($"launch {Short(s.Key)}: not resumed, {now}; it stays suspended"); }
-                    else
-                    {
-                        // A reopen left unfinished by a crash is a new launch too: its policy is checked again before it starts.
-                        if (ResumeUnsettled(s) is { } unsettled)
-                        {
-                            log($"launch {Short(s.Key)}: its unfinished reopen is no longer allowed ({unsettled}); it is given up");
-                            headless.GiveUpResume(s.Key, s.Session, unsettled);
-                            AbandonGivenUp(headless, s.Key);
-                            continue;
-                        }
-                        if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : (HeldBy(s.Session) is var h && h == "holders-unknown" ? Unsure + h : h) ?? ResumeUnsettled(s), keepHeld: true) is null)
-                        { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
-                    }
+                    // #10367: a reopen left unfinished (refused, or cut off by the restart) is not resumed here: its caller's dispatch and slot proof
+                    // cannot be got again, so it stays suspended, its record kept, until a live caller reopens it (and takes it over).
+                    else { log($"launch {Short(s.Key)}: not resumed, {(now == "it was reopened" ? "its reopen's caller cannot be checked again" : now)}; it stays suspended"); }
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
@@ -2188,6 +2182,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its given-up record could not be dropped ({e.GetType().Name}); it is kept"); }
     }
 
+    // KeeperTurnWatch: a launch suspended for a turn that never ended, resumed as after an update; null once loaded, else why (retry: RetryPrefix, kept suspended; read-only too).
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
+
     // #8439 part 2: the one launch whose keeper a refresh suspended, resumed as an update's is (its account and credential made again).
     public async Task ResumeRefreshedAsync(Guid key, CancellationToken ct)
     {
@@ -2217,23 +2215,29 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal static TimeSpan UnsureRetry = TimeSpan.FromSeconds(2);
     string? HeldBy(string id) => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
-        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false, bool liveReopen = false)
+        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false, bool liveReopen = false, bool retry = false, Func<string?>? readOnly = null)
     {
         var unfinished = provenance.Unfinished(s.Key);
-        var failed = await ResumeAttemptAsync(headless, s, why, ct, held, checkedAccount, stillFresh, keepHeld, liveReopen);
+        var failed = await ResumeAttemptAsync(headless, s, why, ct, held, checkedAccount, stillFresh, keepHeld, liveReopen, retry, readOnly);
         // A held result keeps its record: the row stays suspended (#9858 Q29).
         if (failed is not null && unfinished && !failed.StartsWith(HeldPrefix, StringComparison.Ordinal)) { AbandonGivenUp(headless, s.Key); }
         return failed;
     }
 
     async Task<string?> ResumeAttemptAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held,
-        (LaunchAccount Account, bool Login)? checkedAccount, Func<string?>? stillFresh, bool keepHeld, bool liveReopen)
+        (LaunchAccount Account, bool Login)? checkedAccount, Func<string?>? stillFresh, bool keepHeld, bool liveReopen, bool retry, Func<string?>? readOnly)
     {
         var retained = await ResumingHoldAsync(s.Session, ct);
         using var hold = retained.Hold;
-        if (retained.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
+        string Refuse(string refusal) // a retried (stuck-turn) resume stays suspended, never a give-up (Eng R5)
+        {
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refusal}"); return HeadlessStart.RetryPrefix + refusal; }
+            headless.GiveUpResume(s.Key, s.Session, refusal); return refusal;
+        }
+        if (retained.Refused is { } unheld) { return Refuse(unheld); }
         var (account, login) = checkedAccount ?? await CheckAgentAccount(s.Key, "copilot", ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        if (account.Refusal is { } refused) { return Refuse(refused); }
+        if (readOnly?.Invoke() is { } serving) { log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})"); return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})"; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
@@ -2258,7 +2262,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // starts: the keeper may call this after the live caller has let go of its key (#9858 review).
                 if (adopting && !liveReopen) { _ = FollowHeadless(s.Key, session, null, null, null); }
             },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Retry = retry, Effort = s.Effort, Context = s.Context,
             StillFresh = keepHeld && stillFresh is not null ? () => stale = stillFresh() : stillFresh,
             // #8257 review: read again inside the nonce update, after any store wait.
             Holder = held is null ? null : () => late = held(),
@@ -2384,6 +2388,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return refused; }
         var (kept, why) = headless.Reopenable(id);
         if (kept is null) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({why})"); return refused; }
+        // #10372 review (Jvzvx): a reopen still owned by its live caller is not taken over.
+        if (reopening.ContainsKey(kept.Key)) { log($"launch {Short(key)}: session {Short(id)} not reopened headless (its reopen is in progress)"); return refused; }
         if (input) { return Refused("a headless reopen carries no prompt or attachments; send them once it has started"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         var agent = agentPrincipal is not null || worker;
@@ -2410,7 +2416,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         var depth = agentPrincipal is not null ? 1 : kept.Depth;
         var (role, sessionRole, displayRole, agentOrigin) = (provenance.RoleKept(id), provenance.SessionRoleKept(id), provenance.DisplayRoleKept(id), provenance.AgentOriginKept(id));
-        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent); }
+        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent, fresh: true, takesOver: kept.Key); }
         catch (InvalidOperationException e) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({e.Message})"); return Refused("the launch record could not be written"); }
         string? adoptHolder = null;
         reopening[key] = 0; // recovery must not resume a reopen its live caller owns
@@ -2420,6 +2426,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             log($"launch {Short(key)}: session {Short(id)} not reopened headless ({notAdopted})");
             return adoptHolder is not null && notAdopted == adoptHolder ? Refused(HeldPrefix + adoptHolder) : refused;
         }
+        // A source taken over (a reopen left unfinished): its record is abandoned, so it reaches no later adopt.
+        try { if (provenance.AbandonUnbound(kept.Key)) { credentials?.AbandonUnnamed(Provisional(kept.Key)); } }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         var launched = new LaunchedWith { Agent = "copilot", Resume = id, Cwd = kept.Directory, Model = kept.Model, Permissions = kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask };
         string? failed = null;
         try { failed = await ResumeOneAsync(headless, kept with { Key = key, Depth = depth }, "reopened after its keeper ended", ct, Held, account, () => Unsettled() ?? proofFresh?.Invoke(), keepHeld: true, liveReopen: true); }

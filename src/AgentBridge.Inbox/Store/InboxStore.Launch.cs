@@ -200,12 +200,31 @@ public sealed partial class InboxStore
 
     // An app update suspends a registered keeper whose session is named (between turns: the caller asks the keeper first). The nonce turns
     // over, so the stopping keeper never registers again; the session stays inbox-owned, and what arrives for it waits for the resume.
-    public bool Suspend(Guid requestId, string keeper) => Progress(() =>
+    public bool Suspend(Guid requestId, string keeper) => Suspend(requestId, keeper, out _);
+
+    // Suspended: the fresh nonce it was suspended at, which an Unsuspend must still find (a resume meanwhile turns it over).
+    public bool Suspend(Guid requestId, string keeper, out Guid suspended)
+    {
+        var fresh = suspended = Guid.NewGuid();
+        return Progress(() =>
+        {
+            using var t = Begin();
+            if (Launch(requestId) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { return false; }
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{LaunchRow.SuspendedMark} {session}", fresh,
+                $"{keeper} {session}");
+            Commit();
+            return true;
+        });
+    }
+
+    // A stuck turn's suspension undone because its keeper could not be asked to end (Eng R5): registered again to the same keeper at the nonce
+    // it was registered with, so it goes on as before. False when the row is no longer that session's suspension (a resume, a give-up).
+    public bool Unsuspend(Guid requestId, string keeper, Guid nonce, Guid suspended) => Progress(() =>
     {
         using var t = Begin();
-        if (Launch(requestId) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { return false; }
-        Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
-            $"{keeper} {session}");
+        if (Launch(requestId) is not { Suspended: true, Session: { } session }) { return false; }
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3 AND nonce = $4", requestId, $"{keeper} {session}", nonce,
+            $"{LaunchRow.SuspendedMark} {session}", suspended) != 1) { return false; }
         Commit();
         return true;
     });
@@ -263,10 +282,35 @@ public sealed partial class InboxStore
 
     bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
         " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($6, $8, $9, $10))" +
-        " AND NOT (r.state = $2 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($7, $8, $9))) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        " AND NOT (r.state = $2 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($7, $8, $9)) AND IFNULL(r.reason, '') <> $11) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
         session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
         (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled, Contract.Receipt.IdleSettled,
-        Contract.Receipt.TurnSettled, Contract.Receipt.RuntimeGone, Contract.Receipt.SteerUnconfirmed) > 0;
+        Contract.Receipt.TurnSettled, Contract.Receipt.RuntimeGone, Contract.Receipt.SteerUnconfirmed, TurnClosedByHost) > 0;
+
+    // The reason a receipt is marked with when the host itself closed the turn its runtime took it in (CloseTurnByHost).
+    public const string TurnClosedByHost = "turn-closed-by-host:idle-unanswered";
+    static readonly TimeSpan CloseSlack = TimeSpan.FromSeconds(5);
+
+    // Keeper-turn-never-ends (Eng R5, Fable): the host closed the session's turn. What its runtime ingested or applied since the turn began
+    // (keeper clock; CloseSlack) is ended, outcome unknown, marked with this reason, so nothing redispatches or re-sends it and it stops
+    // holding an update; admitted, held, older, reconciling and final (LiveRow) receipts are untouched. The count marked.
+    public int CloseTurnByHost(string session, DateTimeOffset since) => Progress(() =>
+    {
+        using var t = Begin();
+        var open = Rows("SELECT r.op, r.state, r.revision FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
+            " AND r.state IN ($1, $2) AND r.reconciling = 0 AND (r.reason IS NULL OR r.reason <> $3) AND " + LiveRow() +
+            " AND (SELECT min(h.at) FROM receipt_history h WHERE h.op = r.op AND h.state IN ($1, $2)) >= $4",
+            r => (Op: r.GetGuid(0), State: (Contract.ReceiptState)r.GetInt32(1), Revision: r.GetInt64(2)),
+            session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, TurnClosedByHost, (since - CloseSlack).UtcTicks);
+        var closed = 0;
+        foreach (var (op, state, revision) in open.Where(o => o.Revision + 1 < MaxRevisions)) // the last revision stays free for a terminal move
+        {
+            Record(op, new(state, false, TurnClosedByHost), revision + 1);
+            closed++;
+        }
+        Commit();
+        return closed;
+    });
 
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
@@ -338,7 +382,8 @@ public sealed partial class InboxStore
             if (from is { } source)
             {
                 if (OwnerOf(session) != InputOwner.Inbox) { return "session-released"; }
-                if (LaunchOf(session) != source.Request || Launch(source.Request) is not { Registered: true, Keeper: { } k, Session: { } named }
+                // A suspended source (#10372 review): a reopen left unfinished, its keeper proven never started or gone by the caller.
+                if (LaunchOf(session) != source.Request || Launch(source.Request) is not { Keeper: { } k, Session: { } named } row || !(row.Registered || row.Suspended)
                     || named != session || source.Keeper != $"{k} {named}")
                 { return "stale-source"; }
             }
@@ -381,6 +426,27 @@ public sealed partial class InboxStore
     {
         using var t = Begin();
         if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
+    // #10271 review: from expected only (checked in the transaction), so a cleanup never overwrites a newer attempt's nonce.
+    public bool Resume(Guid requestId, Guid expected, Guid fresh) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND nonce = $2 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh, expected) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
+    // Q8 (#8458 P1-2): a retryable resume whose keeper registered at its nonce but never loaded is suspended again at a fresh nonce, so the
+    // next try can resume it and that keeper can never name it again. From that nonce only, while loading (#8257); false when another state won.
+    public bool Resuspend(Guid requestId, Guid nonce, Guid fresh) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Loading: true, Keeper: { } keeper, Session: { } session } row || row.Nonce != nonce) { return false; }
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND nonce = $3 AND keeper = $4", requestId,
+            $"{LaunchRow.SuspendedMark} {session}", fresh, nonce, $"{LaunchRow.LoadingMark}{keeper} {session}") != 1) { return false; }
         Commit();
         return true;
     });
