@@ -1584,9 +1584,9 @@ function confirmBypass(machineName) {
     const accept = h('button', { type: 'button', class: 'button primary', onclick: () => { yes = true; sheet.close(); } }, 'Yes, I accept');
     const content = [
       h('p', null, `Claude on ${machineName ?? 'the machine'} starts with Allow all, and shows this warning first. Your answer here is its answer there:`),
-      h('p', { class: 'trust-warning bypass-warning' }, BYPASS.warning),
+      h('p', { class: 'trust-warning bypass-warning', id: 'bypass-warning' }, BYPASS.warning),
     ];
-    const sheet = openSheet({ title: "Claude's Bypass Permissions warning", kind: 'alert', cancelLabel: null, content, footer: [no, accept], initialFocus: no,
+    const sheet = openSheet({ title: "Claude's Bypass Permissions warning", kind: 'alert', cancelLabel: null, content, footer: [no, accept], initialFocus: no, describedBy: 'bypass-warning',
       onClose: () => resolve(yes) });
   });
 }

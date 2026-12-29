@@ -925,6 +925,8 @@ test.describe('on a phone', () => {
     await field(page, 'prompt').fill('Tidy the docs.');
     await launchButton(page).tap();
     await expect(bypassSheet(page).locator('.bypass-warning')).toHaveText(/^WARNING: Claude Code running in Bypass Permissions mode\s+In Bypass Permissions mode,[\s\S]+running in Bypass Permissions mode\.$/);
+    // #9519 Q35: the alert's description is the warning itself, so a screen reader reads it with the title.
+    await expect(bypassSheet(page)).toHaveAccessibleDescription(/^WARNING: Claude Code running in Bypass Permissions mode\s+In Bypass Permissions mode,[\s\S]+running in Bypass Permissions mode\.$/);
     await expect(bypassSheet(page).getByRole('button', { name: 'No, exit' })).toBeFocused();
     await bypassSheet(page).getByRole('button', { name: 'No, exit' }).tap();
     await expect(status(page)).toHaveText("Not launched: Claude's Bypass Permissions warning was not accepted.");
