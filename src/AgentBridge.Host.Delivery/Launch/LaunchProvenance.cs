@@ -79,13 +79,20 @@ internal sealed class LaunchProvenance
 
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
     // them is a fleet launch (a session a person ever launched is never taken over). supersedesFleet (an ungranted worker's resume, Dec 15) does the
-    // same only when that holds, and otherwise keeps the earlier records and refuses nothing.
-    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null, string? resumes = null, bool? agentCaller = null)
+    // same only when that holds, and otherwise keeps the earlier records and refuses nothing. takesOver: an unfinished reopen of this session a
+    // live retry takes over (#10372 review r5081532952, r5081532972): its record carries the roles and lineage, and a fleet one counts for
+    // no supersession, as when #9858 resumed it in place; it is given up once the retry is adopted.
+    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null, string? resumes = null, bool? agentCaller = null, bool fresh = false, Guid? takesOver = null)
     {
         lock (gate)
         {
             Check();
+            var taken = takesOver is { } over && over != request && origins.GetValueOrDefault(over) is { Process: null } stranded
+                && string.Equals(stranded.Session, session, StringComparison.OrdinalIgnoreCase) ? stranded : null;
+            if (taken is not null) { (role, sessionRole, displayRole, agentOrigin) = (taken.Role, taken.SessionRole, taken.DisplayRole, taken.AgentOrigin); }
             if (origins.GetValueOrDefault(request)?.RecoveryPending == true) { throw new InvalidOperationException("refused: the earlier process tree is unresolved"); }
+            // A fresh key (a reopen's) that is already recorded belongs to another launch; overwriting it would let that launch's cleanup delete ours.
+            if (fresh && origins.ContainsKey(request)) { throw new InvalidOperationException("refused: the request key is already recorded"); }
             if (supersedes)
             {
                 var earlier = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -95,7 +102,7 @@ internal sealed class LaunchProvenance
             }
             // resumes: the session a headless resume reopens, prepared before its keeper names it (session "").
             else if (supersedesFleet && grant == "fleet" && (resumes ?? session) is { Length: > 0 } reopened
-                && origins.Where(o => o.Key != request && string.Equals(o.Value.Session, reopened, StringComparison.OrdinalIgnoreCase)).Select(o => o.Value).ToArray() is { Length: > 0 } fleetEarlier
+                && origins.Where(o => o.Key != request && !(taken is { Grant: "fleet" } && o.Key == takesOver) && string.Equals(o.Value.Session, reopened, StringComparison.OrdinalIgnoreCase)).Select(o => o.Value).ToArray() is { Length: > 0 } fleetEarlier
                 && fleetEarlier.All(o => o.Grant == "fleet" && o.Process is not null && !o.RecoveryPending))
             { superseding.Add(request); }
             origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces, LauncherKind: (agentCaller ?? agentOrigin) || grant == "fleet" ? "agent" : "person",
