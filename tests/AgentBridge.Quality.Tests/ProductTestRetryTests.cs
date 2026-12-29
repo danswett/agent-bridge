@@ -116,7 +116,7 @@ public sealed class ProductTestRetryTests : IDisposable
     [InlineData("hung", 1, 1)]
     [InlineData("missing-project", 1, 1)]
     [InlineData("foreign", 1, 1)]
-    [InlineData("ambiguous", 1, 1)]
+    [InlineData("ambiguous", 1, 2)]
     [InlineData("contract", 1, 1)]
     [InlineData("guard-contract", 1, 1)]
     [InlineData("malformed", 1, 1)]
