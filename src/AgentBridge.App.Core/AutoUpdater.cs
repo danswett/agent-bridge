@@ -678,7 +678,9 @@ public sealed class AutoUpdater
     }
 
     public const string WaitsForRestart = "it is downloaded and waits for Restart to update on this machine";
-    public const string PausesAndInstalls = "Restart to update on this machine pauses them and installs";
+    // A press suspends only keepers that run from this installation; one in a turn elsewhere keeps running and registers
+    // again with the new host (inbox-contract §7.6), so "pauses them" would over-promise.
+    public const string PausesAndInstalls = "Restart to update on this machine installs, pausing those that run from this installation; the others keep running";
     public const string DownloadFailing = "its download keeps failing, and is tried again in the background";
 
     // "Needs you: the update to X has waited since T because Y", or null (NeedsYouWhy). A reminder

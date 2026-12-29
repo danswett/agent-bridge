@@ -6358,7 +6358,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
         }
         Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
-        Assert.EndsWith($"; \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn; {AutoUpdater.PausesAndInstalls}", auto.State.Waiting);
+        Assert.EndsWith("; \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn; Restart to update on this machine installs, pausing those that run from this installation; the others keep running", auto.State.Waiting);
     }
 
     // #9044 (review on #9702): three 60-character CJK titles are 540 bytes, past Waiting's 512. The names are fitted to what
