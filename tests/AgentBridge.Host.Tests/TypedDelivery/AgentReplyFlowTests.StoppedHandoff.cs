@@ -57,12 +57,12 @@ public sealed partial class AgentReplyFlowTests
         var injects = 0;
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            if (Withdrawing(plan)) { console.Rows = ClaudeCleared(); return; }
             if (++injects == 1) { console.Rows = ClaudeIdle(frame[..100]); }
             else if (box is "foreign" or "foreign-restored") { console.Rows = ClaudeIdle(frame[..100] + "Z"); }
             else if (box == "whole-plan") { console.Rows = ClaudeIdle(frame); }
         };
-        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 0, SubmitWritten = false, EnterWritten = false };
 
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
@@ -70,15 +70,15 @@ public sealed partial class AgentReplyFlowTests
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         if (foreign)
         {
-            Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+            Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
             if (box is "whole-plan" or "foreign-restored") { console.Rows = ClaudeIdle(frame[..100]); }
             var resumed = await result.ResumeHandoff!();
             Assert.NotEqual(ReplyResult.ResumeCleared, resumed);
             if (box == "foreign-restored") { Assert.Equal("foreign-draft", resumed); }
-            Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+            Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
             return;
         }
-        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        AssertWithdrew();
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
