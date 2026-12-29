@@ -836,8 +836,7 @@ export class SessionCard {
     this.#chief = new MakeChief({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), make: () => {
       const ctx = this.answering();
       if (!this.#s || typeof ctx?.makeChief !== 'function') { throw new Error('Make Chief is no longer available'); }
-      // fleet.call() skips the session list's stale gate, so a list not current now sends nothing (r5081109094).
-      if (ctx.stale) { throw new Error(`the session list from ${this.machineName ?? 'the machine'} is not current; nothing was sent`); }
+      // Sent only on the session list's route, before and after signing (sendChief, r5081109094, r5081519394).
       return ctx.makeChief(this.#s.id);
     } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
