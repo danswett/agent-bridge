@@ -79,7 +79,7 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         var mailing = false;
         ReplyResult answer;
         try { answer = Map(lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable, recoverTyped: false,
-            mailing: () => mailing = true), lane.Mailed(id), fresh: true); }
+            mailing: () => mailing = true, trust: () => readOnly.Active() is null), lane.Mailed(id), fresh: true); }
         catch (Exception e) when (Unavailable(e))
         { answer = mailing && (lane.Uncertain || lane.Mailed(id)) ? Doubted() : new(AnswerOutcome.Refused,
             !mailing && lane.Uncertain ? "the reply was not queued for typing; nothing was typed" : "the delivery journal or mailbox store is unavailable; nothing was typed"); }
