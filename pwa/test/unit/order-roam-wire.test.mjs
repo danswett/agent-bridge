@@ -297,6 +297,19 @@ test('two windows adopting the order kept before accounts at once: only the firs
   assert.deepEqual(new SessionOrder({ storage, account: 'alice' }).groups.map((g) => g.name), ['Legacy'], 'the winner keeps it after a reload');
 });
 
+// #8195 review: a claim that could not be written leaves whose order it is unknown, so it never roams.
+test('an order adopted from before accounts whose claim could not be kept roams nothing (#8195 review)', async () => {
+  const storage = new MemoryStorage();
+  new SessionOrder({ storage }).createGroup('Legacy');
+  const full = Object.assign(Object.create(storage), { setItem: (k, v) => { if (k.endsWith('.claimed')) { throw new Error('quota'); } storage.setItem(k, v); } });
+  const relay = server();
+  const d = device(relay, { storage: full, account: 'bob' });
+  await d.roaming.connected(where);
+  assert.equal(await d.order.adoption, false);
+  assert.notEqual(d.roaming.state, 'synced');
+  assert.doesNotMatch(new TextDecoder().decode(relay.body ?? new Uint8Array()), /Legacy/);
+});
+
 test('two windows of one account adopting the order kept before accounts at once both keep it (#8195 review)', async () => {
   const storage = new MemoryStorage();
   new SessionOrder({ storage }).createGroup('Legacy');

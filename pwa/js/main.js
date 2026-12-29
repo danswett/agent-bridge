@@ -1196,6 +1196,8 @@ function begin(account) {
     hosts.close();
     fleet.clear();
     page.clear();
+    shell.setSignedIn(false);
+    for (const id of ['sessions', 'account', 'notify']) { $(id).hidden = true; }
     reading.stop();
     $('feedback').hidden = true;
     if (feedbackDialog.open) { feedbackDialog.close(); }

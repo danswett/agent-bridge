@@ -717,6 +717,9 @@ export class SessionOrder {
   // a local edit made while a record is staged survives the batch. staged() says one waits to draw.
   syncStore({ nowDay = () => Math.floor(this.now() / 86400000) } = {}) {
     const s = this.#state;
+    // #8195 review: an order adopted from before accounts whose claim was never kept (its marker
+    // or its lock failed) is not known to be this account's, so it does not roam until a reload claims it.
+    if (s.bareClaim) { throw new OrderRecordError('unavailable'); }
     // #8195 review: pins and an order kept from before row registers are only in these lists, so
     // such a state's lists with no register yet are keyed once, at counter 0: any register a
     // device wrote wins. A state stored since never is: its placements stay local.

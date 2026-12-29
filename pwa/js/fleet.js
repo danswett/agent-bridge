@@ -182,11 +182,14 @@ export class FleetStatus {
     this.#calls += 1;
     const made = async (channel) => (typeof data === 'function' ? data(channel?.hs?.remoteStatic ? new Uint8Array(channel.hs.remoteStatic) : null) : data);
     try {
+      // Sign-out retires the fleet but keeps the relay up for roaming (#8195 review): a press
+      // already waiting on its channel or its signed payload then sends nothing.
+      const live = () => { if (this.#retired) { throw new Error('signed out'); } };
       const link = this.#followed(id) ? this.hosts.link(id) : null;
-      if (link?.phase === 'open' && link.client) { return await link.client.request(op, await made(link.channel)); }
+      if (link?.phase === 'open' && link.client) { const d = await made(link.channel); live(); return await link.client.request(op, d); }
       const channel = await this.connection.openChannel(id, { timeoutMs: 10000 });
       const client = this.makeClient(channel);
-      try { return await client.request(op, await made(channel)); } finally { client.close(); }
+      try { live(); const d = await made(channel); live(); return await client.request(op, d); } finally { client.close(); }
     } finally {
       this.#calls -= 1;
     }

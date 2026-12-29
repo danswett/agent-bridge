@@ -178,6 +178,22 @@ test('after sign-out clears it, no look already queued or asked for later opens 
   assert.deepEqual(connection.opened, ['a'], 'a press after sign-out opens nothing either');
 });
 
+// The relay stays up for roaming after sign-out (#8195 review), so a press already waiting on its
+// channel or on its signed payload when sign-out clears the fleet must still send nothing.
+test('a press under way when sign-out clears the fleet sends nothing and closes its short channel', async () => {
+  for (const sign of [false, true]) {
+    const { connection, fleet } = fleetWith({ b: { machine: {}, capabilities: [] } });
+    const channels = [];
+    const open = connection.openChannel;
+    connection.openChannel = async (...a) => { const c = await open(...a); channels.push(c); return c; };
+    const press = fleet.call('b', 'update.install', sign ? () => { fleet.clear(); return {}; } : {});
+    if (!sign) { fleet.clear(); }
+    await assert.rejects(press);
+    assert.equal(connection.hosts.b.requests, undefined, sign ? 'cleared while signing' : 'cleared while opening');
+    assert.deepEqual(channels.map((c) => c.closed), [true]);
+  }
+});
+
 test('a machine that does not answer is not asked again in a hot loop, and its channel is closed', async () => {
   const { connection, fleet } = fleetWith({ a: { fail: true } });
   fleet.probe();

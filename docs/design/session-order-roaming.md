@@ -229,10 +229,12 @@ signs back in. The order kept before this, under no account, is adopted once by 
 to sign in here and the unscoped copy removed, so no second account can take it. Two windows
 signing in to two accounts at once can both read it first, so each copy is tagged and claimed
 under a Web Lock: only the first claim keeps it, the other window drops it, and nothing roams
-before its claim settles. Roaming stays off per account until that person turns it on. A sign-out
+before its claim settles. A claim that could not be kept (its marker or its lock failed) leaves
+the order on this device but out of roaming until a reload claims it. Roaming stays off per account until that person turns it on. A sign-out
 unhooks that account's switch from the other windows' changes, so an account signed in next
 without a reload is not driven by it. Before it awaits anything, signing out closes host routing
-and the fleet's looks at machines, clears the account's screens and starts clearing the saved
+and the fleet's looks and presses at machines (a press already waiting on its channel sends
+nothing), hides the signed-in shell, clears the account's screens and starts clearing the saved
 sign-in; only then does it wait on roaming's last relay requests. A reconnect meanwhile redraws
 nothing, restores nothing and starts no roaming, and a later sign-in starts with an empty status
 line. The residual risk is the rare device where an older

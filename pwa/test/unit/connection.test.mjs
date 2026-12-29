@@ -700,15 +700,15 @@ test('a relay-forced sign-out does not redraw the cleared page from the registry
 // the key, so the relay stays open until then (#8195 review). Nothing reaches a machine or shows
 // the account meanwhile: before anything is awaited, hosts close, the page clears and the sign-in
 // starts clearing (#8195 review).
-test('sign-out keeps the relay open until order roaming has signed out, with machines closed, the page and sign-in cleared before any wait', async () => {
+test('sign-out keeps the relay open until order roaming has signed out, with machines closed, the account hidden, the page and sign-in cleared before any wait', async () => {
   const calls = [];
   let finish;
   const pending = new Promise((resolve) => { finish = resolve; });
-  const elements = { signout: {}, feedback: {} };
+  const elements = { signout: {}, feedback: {}, sessions: {}, account: {}, notify: {} };
   const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
   const handler = source.match(/\$\('signout'\)\.onclick = async \(\) => \{[\s\S]*?\n  \};/)[0];
   vm.runInNewContext(`let earlyLink, followLink;\n${handler}`, {
-    $: (id) => elements[id], connection: { stop: () => calls.push('stop') }, setLinked() {},
+    $: (id) => elements[id], shell: { setSignedIn: (v) => calls.push(`signed-in ${v}`) }, connection: { stop: () => calls.push('stop') }, setLinked() {},
     sentImages: { clear: () => { calls.push('images'); return pending; } },
     hosts: { close: () => calls.push('close') }, fleet: { clear() {} }, page: { clear: () => calls.push('clear') },
     reading: { stop() {} }, feedbackDialog: { open: false },
@@ -719,9 +719,10 @@ test('sign-out keeps the relay open until order roaming has signed out, with mac
   });
   const signingOut = elements.signout.onclick();
   await flush();
-  assert.deepEqual(calls, ['close', 'clear', 'roaming', 'account', 'images']);
+  assert.deepEqual(calls, ['close', 'clear', 'signed-in false', 'roaming', 'account', 'images']);
+  assert.deepEqual(['sessions', 'account', 'notify'].map((id) => elements[id].hidden), [true, true, true], 'nothing of the account stays on screen');
   finish(); await signingOut;
-  assert.deepEqual(calls, ['close', 'clear', 'roaming', 'account', 'images', 'roamed', 'stop']);
+  assert.deepEqual(calls, ['close', 'clear', 'signed-in false', 'roaming', 'account', 'images', 'roamed', 'stop']);
 });
 
 // Roaming's second sign-out returns at once, so a second click must not close the relay early.
@@ -730,11 +731,11 @@ test('a second sign-out click while the first is pending does not close the rela
   let finish;
   const pending = new Promise((resolve) => { finish = resolve; });
   let first = true;
-  const elements = { signout: {}, feedback: {} };
+  const elements = { signout: {}, feedback: {}, sessions: {}, account: {}, notify: {} };
   const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
   const handler = source.match(/\$\('signout'\)\.onclick = async \(\) => \{[\s\S]*?\n  \};/)[0];
   vm.runInNewContext(`let earlyLink, followLink;\n${handler}`, {
-    $: (id) => elements[id], connection: { stop: () => calls.push('stop') }, sentImages: { clear: async () => {} }, setLinked() {},
+    $: (id) => elements[id], shell: { setSignedIn() {} }, connection: { stop: () => calls.push('stop') }, sentImages: { clear: async () => {} }, setLinked() {},
     hosts: { close() {} }, fleet: { clear() {} }, page: { clear() {} },
     reading: { stop() {} }, feedbackDialog: { open: false },
     roaming: {
@@ -768,11 +769,11 @@ for (const frame of ['baseline', 'change']) {
     if (frame === 'change') { r.onRegistry(registryKnown()); }
     let finish, clearing = false;
     const pending = new Promise((resolve) => { finish = resolve; });
-    const elements = { signout: {}, feedback: {} };
+    const elements = { signout: {}, feedback: {}, sessions: {}, account: {}, notify: {} };
     const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
     const handler = source.match(/\$\('signout'\)\.onclick = async \(\) => \{[\s\S]*?\n  \};/)[0];
     vm.runInNewContext(`let earlyLink, followLink;\n${handler}`, {
-      $: (id) => elements[id], connection: conn, sentImages: { clear: async () => {} }, setLinked() {},
+      $: (id) => elements[id], shell: { setSignedIn() {} }, connection: conn, sentImages: { clear: async () => {} }, setLinked() {},
       hosts: { close() {} }, fleet: { clear: () => conn.registry.applyGet([]) }, page: { clear() {} },
       reading: { stop() {} }, feedbackDialog: { open: false },
       roaming: { signedOut: async () => {} },
