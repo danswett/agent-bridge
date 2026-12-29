@@ -225,13 +225,13 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 S.Compactions++;
                 break;
             case "custom-title":
-                if (Json.Str(e, "customTitle") is { } set && !Invisible.Blank(set)) { S.CustomTitle = set; }
+                if (ClaudeTitle.Clean(Json.Str(e, "customTitle")) is { } set) { S.CustomTitle = set; }
                 break;
             case "ai-title":
-                S.AgentTitle = Text.NonBlank(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
+                S.AgentTitle = ClaudeTitle.Clean(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
                 break;
             case "summary":
-                S.AgentTitle ??= Text.NonBlank(Json.Str(e, "summary"));
+                S.AgentTitle ??= ClaudeTitle.Clean(Json.Str(e, "summary"));
                 break;
         }
     }
@@ -636,9 +636,11 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             S.FailTurn(at);
             Failed(apiError);
         }
-        else if (!synthetic && (said || askedForTools) && S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since)
+        else if (!synthetic && (said || askedForTools))
         {
-            S.Attention = null;
+            // As Copilot's Answered: the fleet's durable error clears only on an answer dated after it.
+            if (at is { } t && (S.AnsweredAt is null || t > S.AnsweredAt)) { S.AnsweredAt = t; }
+            if (S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since) { S.Attention = null; }
         }
         S.Activity(at);
     }

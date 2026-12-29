@@ -71,6 +71,31 @@ public class BackgroundTests
         Assert.Equal(Fixture.T0.AddSeconds(15), completed.UpdatedAt);
     }
 
+    // Owner P0 (Dec 12): end-when-idle ended paired readers in the gap between their background sub-agent finishing and the
+    // reader taking its result. Until the starter takes the notice, the session still waits on that agent, for a bounded time.
+    [Fact]
+    public async Task A_finished_background_agent_counts_until_its_notice_is_taken_or_the_owed_limit_passes()
+    {
+        await using var s = new Session_();
+        // The fixture's clock reads T0 + 1 h and only moves forward: these events are stamped just before it.
+        const int B = 3570;
+        await s.After(Delegate("t1", "a1", B));
+
+        var finished = await s.After(Copilot.TurnStart(B + 13, "a1"), Copilot.Assistant("Here is what I found.", B + 14, agentId: "a1"), Copilot.TurnEnd(B + 15, "a1"));
+        Assert.Equal((SessionStatus.Idle, new Background { Agents = 1 }), (finished.Status, finished.Activity.Background));
+
+        var taken = await s.After(Copilot.SubagentCompleted("t1", "a1", B + 15), Copilot.AgentIdle("a1", B + 16));
+        Assert.Null(taken.Activity.Background);
+
+        // A notice that never comes: counted only until the limit, then the session reads idle with nothing new written.
+        await s.After(Copilot.User("one more thing", B + 20, "a1"), Copilot.TurnStart(B + 20, "a1"), Copilot.Assistant("Done again.", B + 21, agentId: "a1"), Copilot.TurnEnd(B + 22, "a1"));
+        Assert.Equal(new Background { Agents = 1 }, (await s.After()).Activity.Background);
+        s.F.Time.SetUtcNow(Fixture.T0.AddSeconds(B + 22) + Limits.BackgroundNoticeOwed - TimeSpan.FromMilliseconds(1));
+        Assert.Equal(new Background { Agents = 1 }, (await s.After()).Activity.Background);
+        s.F.Time.SetUtcNow(Fixture.T0.AddSeconds(B + 22) + Limits.BackgroundNoticeOwed);
+        Assert.Null((await s.After()).Activity.Background);
+    }
+
     [Fact]
     public async Task A_completion_written_again_at_shutdown_does_not_count_down_an_agent_still_working()
     {
@@ -495,6 +520,26 @@ public class BackgroundTests
         Assert.Null(stale.Activity.Background);
         Assert.Equal(new Background { Shells = 1 }, stale.BackgroundUnaged);
         Assert.DoesNotContain("BackgroundUnaged", System.Text.Json.JsonSerializer.Serialize(stale, ProtocolJson.Options));
+    }
+
+    [Fact]
+    public async Task The_last_aged_out_shell_completing_clears_the_unaged_count_in_the_snapshot_the_stuck_turn_timer_reads()
+    {
+        await using var s = new Session_();
+        await s.After(Copilot.ToolResult("c1", "<command started in background with shellId: ci>", 8));
+        s.F.Time.Advance(Limits.BackgroundShellStale + TimeSpan.FromMinutes(1));
+        await s.Source.RefreshAsync();
+        var before = Assert.Single(s.Source.Snapshot());
+        Assert.Equal(new Background { Shells = 1 }, before.BackgroundUnaged);
+
+        // Nothing shown moves when an already-hidden shell ends; the host-only count must still (#8174 review).
+        Fixture.Append(s.Events, Copilot.ShellCompleted("ci", (int)(Limits.BackgroundShellStale + TimeSpan.FromMinutes(1)).TotalSeconds + 1));
+        await s.Source.RefreshAsync();
+        Assert.Null(s.Source.GetUnbudgeted(Id)!.BackgroundUnaged);
+        var after = Assert.Single(s.Source.Snapshot());
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(before, ProtocolJson.Options), System.Text.Json.JsonSerializer.Serialize(after, ProtocolJson.Options));
+        Assert.Null(after.BackgroundUnaged);
+        Assert.Null(s.Source.Get(Id)!.BackgroundUnaged);
     }
 
     [Fact]

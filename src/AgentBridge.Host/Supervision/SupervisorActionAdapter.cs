@@ -3,7 +3,7 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Supervision;
 
-internal enum SupervisorActionKind { End, Recover, Probe, NotifySession }
+internal enum SupervisorActionKind { End, Recover, Probe, NotifySession, NotifyBacklog }
 internal enum SupervisorActionOutcome { Refused, Requested, Verified, Unknown }
 internal sealed record SupervisorActionIntent(Guid Request, SessionHealthIdentity Target, SupervisorActionKind Kind);
 internal sealed record SupervisorActionResult(SupervisorActionOutcome Outcome, string Reason, bool ReceiptWritten);
@@ -55,6 +55,14 @@ internal sealed class SupervisorActionAdapter
         if (!Valid(intent)) return Finish(SupervisorActionOutcome.Refused, "invalid-intent");
         if (boundary is null) return Finish(SupervisorActionOutcome.Refused, "boundary-unavailable");
         if (!Write("attempted", "intent")) return Unavailable(SupervisorActionOutcome.Refused);
+        // A switch turned off while the attempt was audited still refuses, under the same request.
+        try { config = settings(); }
+        catch
+        {
+            Finish(SupervisorActionOutcome.Refused, "settings-unavailable");
+            throw;
+        }
+        if (!config.SupervisorActions) return Finish(SupervisorActionOutcome.Refused, "disabled");
         SupervisorActionOutcome outcome;
         try
         {
@@ -98,6 +106,7 @@ internal sealed class SupervisorActionAdapter
     {
         SupervisorActionKind.End => "supervisor.end", SupervisorActionKind.Recover => "supervisor.recover",
         SupervisorActionKind.Probe => "supervisor.probe", SupervisorActionKind.NotifySession => "supervisor.notify",
+        SupervisorActionKind.NotifyBacklog => "supervisor.notify-backlog",
         _ => "supervisor.invalid",
     };
 }

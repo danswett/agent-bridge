@@ -112,6 +112,26 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal((0, 0, 1), (link.Opened, link.PresenceRead, signed));
     }
 
+    // #10507: the compaction-cap alert goes by this route as the host's own caller. The target host must open and verify it as
+    // agent:<this host>/host:compaction-cap, signed with the live instance AgentCredentials keeps.
+    [WindowsFact(WindowsOnly)]
+    public async Task The_hosts_own_caller_is_queued_by_the_relay_and_verified_by_the_target_as_its_host_principal()
+    {
+        var credentials = new AgentCredentials(Path.Combine(folder, "credentials"), Self);
+        var host = credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
+        using var outbox = Outbox();
+        var sender = new AgentLiteSender(mode, link, credentials.IsLive, () => { signed++; return signing; }, OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
+        { Relay = new RelayMessageSender(outbox, _ => (target.Public, 7), relay, watchEvery: TimeSpan.FromMilliseconds(20)) };
+
+        var outcome = await sender.SendAsync(host, Input("compaction cap"), default);
+
+        Assert.Equal(LiteKind.Queued, outcome.Kind);
+        var put = Assert.Single(relay.Puts);
+        Assert.Equal($"agent:{Self}/host:compaction-cap", put.Binding.SenderPrincipal);
+        var peers = new Pinned(new LitePeer(Self, RelayMessageEvidenceTests.Point(signKey), "self"));
+        var delivery = new RelayMessageDelivery(put.Binding.Request, Session, Self, put.Binding.SenderPrincipal, put.Capsule, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Assert.Equal(("compaction cap", null), RelayMessageEvidence.Verify(DurableMessageCapsule.Open(put.Capsule, put.Binding, target), delivery, Account, Target, peers));
+    }
     [WindowsFact(WindowsOnly)]
     public async Task A_retry_after_a_lost_answer_and_a_restart_puts_the_same_id_and_ciphertext_without_a_new_key()
     {
@@ -170,6 +190,10 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     [InlineData("unavailable", LiteKind.Unconfirmed, "unavailable")]
     [InlineData("unknown", LiteKind.Unconfirmed, "unknown")]
     [InlineData("other-request", LiteKind.Unconfirmed, AgentLiteSender.BadAck)]
+    // O3: possibly typed, or a late outcome after expiry, is never offered as safe to resend; a confirmed delivery still wins.
+    [InlineData("host-uncertain", LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
+    [InlineData("session-uncertain", LiteKind.Delivered, null)]
+    [InlineData("expired-late", LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
     public async Task The_outcome_never_claims_more_than_the_relay_answered(string answer, LiteKind kind, string? code)
     {
         relay.Answer = c => answer switch
@@ -181,6 +205,9 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
             "refused" => new RelayMessageRefused(c, "quota"),
             "unavailable" => new RelayMessageUnavailable(c),
             "unknown" => new RelayMessageUnknown(c, "later-state"),
+            "host-uncertain" => new RelayMessageAtHost(c) { Uncertain = true },
+            "session-uncertain" => new RelayMessageAtSession(c) { Uncertain = true },
+            "expired-late" => new RelayMessageFailed(c, "expired") { Late = "delivered" },
             _ => new RelayMessageQueued(c with { Request = Guid.NewGuid() }),
         };
         using var outbox = Outbox();

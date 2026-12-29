@@ -24,7 +24,10 @@ public sealed class AuditIncompleteRetentionTests : LaunchFlowFixture
         var checkpoint = File.ReadAllBytes(head);
         var original = JsonNode.Parse(File.ReadAllText(head))!["root"]!.GetValue<string>();
         Assert.True(Writer().Append(entry with { Outcome = "ended", Gate = entry.Gate! with { Phase = "terminal" } }));
-        File.WriteAllBytes(head, checkpoint);
+        // A whole, chained line past a clean head heals (#7041 A1); a head that already stores the fault keeps it.
+        var stale = JsonNode.Parse(checkpoint)!;
+        stale["fault"] = "audit-incomplete";
+        File.WriteAllText(head, stale.ToJsonString());
         Assert.Contains("audit-incomplete", GateAuditProjection.Read(profile, run).IncompleteReasons);
         Assert.True(Writer().Append(AgentBridge.Host.Tests.AuditActiveRunRetentionTests.Seal(run)));   // sealed, so retention may take the day (an active run's is never taken, #2971)
         for (var day = 0; day <= AgentAuditLog.KeepDays; day++)

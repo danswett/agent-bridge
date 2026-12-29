@@ -75,6 +75,23 @@ public sealed class AttachmentStoreTests : IDisposable
     static IReadOnlyList<AttachmentRef> Refs(params AttachmentStart[] starts) => [.. starts.Select(s => new AttachmentRef { Id = s.Attachment })];
 
     [Fact]
+    public void Agents_hold_at_most_their_share_of_the_slots_so_a_persons_upload_still_fits()
+    {
+        using var s = new AttachmentStore(new AttachmentOptions { StagingRoot = Staging, Time = time, MaxHeld = 6, MaxHeldByAgents = 3, MaxHeldPerAgent = 2 }, sweep: false);
+        const string A = "agent:aaaa/s1", B = "agent:bbbb/s2";
+        s.Start(A, Start(Png(10)));
+        s.Start(A, Start(Png(10)));
+        Assert.Contains("2 attachments from this agent", Assert.Throws<InvalidOperationException>(() => s.Start(A, Start(Png(10)))).Message);
+        s.Start(B, Start(Png(10)));
+        Assert.Contains("3 attachments from agents", Assert.Throws<InvalidOperationException>(() => s.Start(B, Start(Png(10)))).Message);
+        // The person's device is not counted against agents and takes the rest.
+        s.Start(Phone, Start(Png(10)));
+        s.Start(Phone, Start(Png(10)));
+        s.Start(Phone, Start(Png(10)));
+        Assert.Equal(6, s.Count);
+    }
+
+    [Fact]
     public void A_file_arrives_chunk_by_chunk_in_order_and_is_complete_only_when_its_bytes_match_its_sha256()
     {
         var bytes = Png(AttachmentLimits.Bytes);
@@ -178,6 +195,64 @@ public sealed class AttachmentStoreTests : IDisposable
         }
     }
 
+    // #1015: a profile under a folder with a space (a user name like "Dan Swett") stages under
+    // the folder's 8.3 short name, which an @ mention carries; only a volume without short
+    // names still refuses, before anything is written.
+    [Fact]
+    public void A_staging_folder_with_a_space_stages_under_its_short_name_or_refuses_before_writing()
+    {
+        var spaced = Path.Combine(f.Root, "Dan Swett", "attachments");
+        using var s = new AttachmentStore(new AttachmentOptions { StagingRoot = spaced, Time = time }, sweep: false);
+        var bytes = Png(10);
+        var start = Start(bytes);
+        s.Start(Phone, start);
+        s.Chunk(Phone, Chunk(start, bytes, 0, bytes.Length));
+        var (claim, _) = s.Claim(Phone, Refs(start));
+
+        if (OperatingSystem.IsWindows() && ShortName(Path.Combine(f.Root, "Dan Swett")) is { } shortName && !shortName.Any(char.IsWhiteSpace))
+        {
+            var path = Assert.Single(s.Stage(claim!));
+            Assert.DoesNotContain(path, char.IsWhiteSpace);
+            // Only the spaced part is shortened: the sent views look for an "attachments" part.
+            Assert.Equal("attachments", Path.GetFileName(Path.GetDirectoryName(path)));
+            Assert.Equal(bytes, File.ReadAllBytes(path));
+            Assert.Single(Directory.GetFiles(spaced));
+            return;
+        }
+        var e = Assert.Throws<SpacedFolderException>(() => s.Stage(claim!));
+        Assert.Equal("the host's attachment folder has a space in its path, which an @ mention cannot carry", e.Message);
+        Assert.False(Directory.Exists(spaced) && Directory.EnumerateFiles(spaced).Any());
+    }
+
+    // The inbox's paths travel in JSON, not a typed @ mention, so it stages under the long name
+    // of a spaced folder, short names or not.
+    [Fact]
+    public void Inbox_staging_keeps_a_spaced_folder_by_its_long_name()
+    {
+        var spaced = Path.Combine(f.Root, "Dan Swett", "attachments");
+        using var s = new AttachmentStore(new AttachmentOptions { StagingRoot = spaced, Time = time }, sweep: false);
+        var bytes = Png(10);
+        var start = Start(bytes);
+        s.Start(Phone, start);
+        s.Chunk(Phone, Chunk(start, bytes, 0, bytes.Length));
+        var (claim, _) = s.Claim(Phone, Refs(start));
+
+        var path = Assert.Single(s.Stage(claim!, mentionable: false));
+        Assert.Equal(Path.GetFullPath(spaced), Path.GetDirectoryName(path));
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+    }
+
+    static string? ShortName(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var buffer = new char[1024];
+        var n = GetShortPathNameW(folder, buffer, buffer.Length);
+        return n > 0 && n < buffer.Length ? new string(buffer, 0, n) : null;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int GetShortPathNameW(string longPath, char[] shortPath, int length);
+
     [SupportedOSPlatform("windows")]
     static void AssertOnlyMe(string folder)
     {
@@ -232,6 +307,32 @@ public sealed class AttachmentStoreTests : IDisposable
         var (again, problem) = store.Claim(Phone, Refs(start));
         Assert.Null(problem);
         Assert.Equal(1, again!.Count);
+    }
+
+    // A signed message names each file's name, size and sha256; the held file under that id must be exactly it, or the claim takes nothing.
+    [Theory]
+    [InlineData("name")]
+    [InlineData("size")]
+    [InlineData("sha256")]
+    public void A_held_file_that_is_not_the_one_a_signed_message_names_is_never_claimed_for_it(string change)
+    {
+        var start = Upload(Png(10));
+        var other = Upload(Png(12));
+        var signed = new AttachmentFacts(start.Name, start.Size, start.Sha256);
+        var wrong = change switch
+        {
+            "name" => signed with { Name = "SCREENSHOT.png" },
+            "size" => signed with { Size = 11 },
+            _ => signed with { Sha256 = Attachments.Base64Url(new byte[32]) },
+        };
+
+        var (none, problem) = store.Claim(Phone, [new AttachmentRef { Id = other.Attachment }, new AttachmentRef { Id = start.Attachment, Signed = wrong }]);
+
+        Assert.Null(none);
+        Assert.Equal($"attachment {start.Attachment[..8]} is not the file the message names; send it again", problem);
+        var (claim, ok) = store.Claim(Phone, [new AttachmentRef { Id = other.Attachment }, new AttachmentRef { Id = start.Attachment, Signed = signed }]);
+        Assert.Null(ok);
+        Assert.Equal(2, claim!.Count);
     }
 
     [Fact]
@@ -497,6 +598,24 @@ public sealed class AttachmentStoreTests : IDisposable
         s.Start(Phone, unreachable);
         Assert.Equal("the host could not fetch the attachment from the blob store; send it again", (await WaitForFailureAsync(s, unreachable)).Message);
         Assert.DoesNotContain(unreachable.Blob!.Id, blobs.Forgotten);
+    }
+
+    // gpt review of D2: a sender seals afresh on every attempt, so a re-offer of what is held, from another blob, is the held file:
+    // fetched once, from the first blob. A start that differs in content is still refused.
+    [Fact]
+    public async Task A_file_offered_again_from_another_blob_is_the_one_held_and_fetched_once()
+    {
+        var blobs = new FakeBlobs();
+        using var s = WithBlobs(blobs);
+        var photo = Png(400_000);
+        var first = FromBlob(photo, blobs);
+        var again = first with { Blob = FromBlob(photo, blobs).Blob };
+
+        s.Start(Phone, first);
+        Assert.Equal(new AttachmentState(photo.Length, true), await FetchedAsync(s, again));
+        await UntilAsync(() => { lock (blobs.Forgotten) { return blobs.Forgotten.Count == 1; } }, "the blob to be deleted from the store");
+        Assert.Equal([first.Blob!.Id], blobs.Forgotten);
+        Assert.Throws<ArgumentException>(() => s.Start(Phone, again with { Sha256 = Attachments.Base64Url(SHA256.HashData(Png(400_001))) }));
     }
 
     [Theory]

@@ -45,9 +45,14 @@ internal sealed class HistoryContext(IReadOnlyDictionary<string, string?> listed
         public bool Working;
         public bool Said;
         public int Owed;
-        // Claude's notices this turn may still report for it (RunNoticed): one for a run that
-        // began in an earlier turn, or for the run its start began, and one for each message.
+        // Claude's notices this turn may still report for it (RunNoticed): one for the run its start
+        // began, and one for each message. A bound only once this turn saw it start (Begun): a run
+        // begun in an earlier turn may have had any number of messages there (#830).
         public int Allowed = 1;
+        public bool Begun;
+        // The Claude notices this turn reported for it, their <usage> aside: one fired again is the
+        // same run's, reported once (anthropics/claude-code#95742, #830).
+        public readonly HashSet<string> Notices = new(StringComparer.Ordinal);
     }
 
     public void TurnBegins()
@@ -245,7 +250,7 @@ internal sealed class HistoryContext(IReadOnlyDictionary<string, string?> listed
         // review of #292).
         if (listed.TryGetValue(agent, out var known) && known is not null) { name = known; }
         _main.Set(agent, name ?? _main.Get(agent));
-        if (RunOf(agent) is { } run) { (run.Working, run.Said, run.Owed, run.Allowed) = (true, false, 0, 1); }
+        if (RunOf(agent) is { } run) { (run.Working, run.Said, run.Owed, run.Allowed, run.Begun) = (true, false, 0, 1, true); }
         turn.Delegate(new DelegateEvent { Agent = agent, Event = DelegateEventKind.Started, Name = name, Kind = kind }, at);
     }
 
@@ -291,15 +296,26 @@ internal sealed class HistoryContext(IReadOnlyDictionary<string, string?> listed
     // run's report and outcome (found in review of #292). Claude also fires a run's notice again,
     // hours later (anthropics/claude-code#95742), which live takes once (BackgroundWork.AgentIdle):
     // reported, a stale "completed" would follow a run's "failed" and repeats would push other
-    // delegates' parts past the turn's cap. So a turn reports one notice for each run it can hold
-    // (Run.Allowed), counted from its own records, so it reads the same on every page. Live tells
-    // the runs apart by when each notice was queued (ClaudeParser.Delivered); a turn cannot, as
-    // the queue may be in an earlier one.
-    public void RunNoticed(TurnBuilder turn, string agent, SubagentOutcome outcome, DateTimeOffset at)
+    // delegates' parts past the turn's cap. So a turn reports each notice once, its <usage> aside,
+    // and no more than one for each run it can hold (Run.Allowed) when it saw the run start; a run
+    // begun in an earlier turn may have had any number of runs since, so there only the repeats are
+    // dropped (#830). Both are counted from the turn's own records, so it reads the same on every
+    // page. A notice fired again in a later turn is reported again there: a turn knows nothing of
+    // the ones before. Live tells the runs apart by when each notice was queued
+    // (ClaudeParser.Delivered); a turn cannot, as the queue may be in an earlier one.
+    public void RunNoticed(TurnBuilder turn, string agent, SubagentOutcome outcome, string notice, DateTimeOffset at)
     {
-        if (!_main.Contains(agent) || RunOf(agent) is not { } run || run.Allowed <= 0) { return; }
+        if (!_main.Contains(agent) || RunOf(agent) is not { } run || run.Begun && run.Allowed <= 0) { return; }
+        if (!run.Notices.Add(WithoutUsage(notice))) { return; }
         run.Allowed--;
         Report(turn, agent, run, outcome, at);
+    }
+
+    static string WithoutUsage(string notice)
+    {
+        var start = notice.IndexOf("<usage>", StringComparison.Ordinal);
+        var end = start < 0 ? -1 : notice.IndexOf("</usage>", start, StringComparison.Ordinal);
+        return end < 0 ? notice : string.Concat(notice.AsSpan(0, start), notice.AsSpan(end + "</usage>".Length));
     }
 
     void Report(TurnBuilder turn, string agent, Run run, SubagentOutcome outcome, DateTimeOffset at)
@@ -569,7 +585,7 @@ internal sealed class ClaudeHistory : HistoryDialect
                         {
                             if (ClaudeParser.Tag(said, "task-id") is { } task)
                             {
-                                context.RunNoticed(turn, task, ClaudeParser.Tag(said, "status") == "completed" ? SubagentOutcome.Done : SubagentOutcome.Failed, at);
+                                context.RunNoticed(turn, task, ClaudeParser.Tag(said, "status") == "completed" ? SubagentOutcome.Done : SubagentOutcome.Failed, said, at);
                             }
                             break;
                         }

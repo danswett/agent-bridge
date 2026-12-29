@@ -79,7 +79,7 @@ public sealed class CiMainPathTests
         var jobs = Jobs(Workflow);
         var shards = (YamlMappingNode)jobs["app-shards"];
         Assert.Equal(["app-pack", "plan"], Needs(shards));
-        Assert.Equal("!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'", shards["if"].ToString());
+        Assert.Equal("!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true' && github.event_name != 'workflow_dispatch'", shards["if"].ToString());
         Assert.Equal("true", shards["continue-on-error"].ToString());
         var matrix = (YamlMappingNode)shards["strategy"]["matrix"];
         Assert.Equal(["1", "2", "3"], ((YamlSequenceNode)matrix["shard"]).Children.Select(s => s.ToString()));
@@ -147,11 +147,107 @@ public sealed class CiMainPathTests
         Assert.Equal(["app", "app-installer", "app-pack", "plan"], Needs(app));
         Assert.Equal("always()", quality["if"].ToString());
         Assert.Equal("always()", app["if"].ToString());
-        Assert.Equal("${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}", quality["name"].ToString());
+        Assert.Equal(FastRingGateName, quality["name"].ToString());
         Assert.Equal(quality["steps"], app["steps"]);
         var publish = (YamlMappingNode)jobs["publish-gate"];
         Assert.Equal(["app-gate", "quality-gate"], Needs(publish));
         Assert.Contains("&& needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'", publish["if"].ToString());
+    }
+
+    internal const string FastRingGateName = "${{ (github.event.pull_request.draft || needs.plan.outputs.fast-ring == 'true') && 'quality-gate (fast ring)' || 'quality-gate' }}";
+
+    static YamlMappingNode Step(YamlMappingNode job, string name) =>
+        ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().Single(s => s.Children.TryGetValue("name", out var n) && n.ToString() == name);
+
+    // Test-after-review: a ready PR runs the fast ring until both review receipts are on its head, behind a switch, failing open.
+    [Fact]
+    public void A_ready_PR_runs_the_fast_ring_until_both_receipts_only_when_switched_on_and_fails_open()
+    {
+        var jobs = Jobs(Workflow);
+        var plan = (YamlMappingNode)jobs["plan"];
+        Assert.Equal("${{ (github.event.pull_request.draft || steps.receipts.outputs.awaiting == 'true') && 'true' || 'false' }}",
+            ((YamlMappingNode)plan["outputs"])["fast-ring"].ToString());
+        var receipts = Step(plan, "Review receipts on the head");
+        Assert.Equal("receipts", receipts["id"].ToString());
+        Assert.Equal("vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && env.LANDING_CANDIDATE != 'true'",
+            receipts["if"].ToString());
+        Assert.Equal("true", receipts["continue-on-error"].ToString());
+        var script = receipts["run"].ToString();
+        Assert.Contains("independent-review", script);
+        Assert.Contains("independent-review-2", script);
+        // Unreadable statuses run the full ring; only a read that finds fewer than both waits.
+        Assert.Matches(@"(?s)if ! n=\$\(gh api.*awaiting=false.*\[ ""\$n"" = ""2"" \].*awaiting=false.*else.*awaiting=true", script);
+        foreach (var id in new[] { "whole-ring", "select" })
+            Assert.Contains(((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>(),
+                s => s.Children.TryGetValue("id", out var i) && i.ToString() == id
+                    && ((YamlMappingNode)s["env"])["DRAFT"].ToString() == "${{ github.event.pull_request.draft || steps.receipts.outputs.awaiting == 'true' }}");
+        var product = (YamlMappingNode)jobs["product"];
+        Assert.Contains("needs.plan.outputs.fast-ring == 'true'", ((YamlMappingNode)product["env"])["TEST_FILTER"].ToString());
+        var partial = Step((YamlMappingNode)jobs["quality-gate"], "A draft's result is partial");
+        Assert.Equal("${{ needs.plan.outputs.fast-ring }}", ((YamlMappingNode)partial["env"])["FAST_RING"].ToString());
+        Assert.Contains("awaiting both review receipts; CI re-runs in full when the second lands", partial["run"].ToString());
+    }
+
+    // Landing train, slice T4 (docs/design/landing-train.md): the train's batch is tested as a pull request from landing/NAME.
+    // That pull request is known by its author and head branch together, both from the event, behind a variable that is unset
+    // until the train exists. It skips the receipt wait and the size cap and nothing else, and no script reads the event.
+    [Fact]
+    public void A_landing_trains_candidate_is_known_by_author_and_branch_and_skips_only_the_receipt_wait_and_the_size_cap()
+    {
+        var plan = (YamlMappingNode)Jobs(Workflow)["plan"];
+        var steps = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var env = (YamlMappingNode)plan["env"];
+        Assert.Equal(["LANDING_CANDIDATE"], env.Children.Keys.Select(k => k.ToString()));
+        Assert.Equal("${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN && github.event.pull_request.user.type == 'Bot'"
+            + " && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'landing/') }}", env["LANDING_CANDIDATE"].ToString());
+
+        var readers = steps.Where(s => s.Children.TryGetValue("if", out var i) && i.ToString().Contains("LANDING_CANDIDATE", StringComparison.Ordinal)).ToList();
+        Assert.Equal(["Review receipts on the head", "Merge rule's static rules (size cap, paired test)"], readers.Select(s => s["name"].ToString()));
+        Assert.All(readers, s => Assert.EndsWith(" && env.LANDING_CANDIDATE != 'true'", s["if"].ToString(), StringComparison.Ordinal));
+        // Nothing else in the workflow reads it or the variable: no script, job, gate or runner choice changes for a candidate.
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(Workflow, "LANDING_CANDIDATE").Count);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(Workflow, @"vars\.AB_LANDING_TRAIN_LOGIN").Count);
+        Assert.DoesNotContain("needs.plan.outputs.landing", Workflow, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CI_after_review_reruns_only_on_both_receipts_with_minimal_permissions()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci-after-review.yml"))));
+        var root = (YamlMappingNode)stream.Documents[0].RootNode;
+        var on = (YamlMappingNode)root["on"];
+        Assert.Equal(["status", "workflow_run"], on.Children.Keys.Select(k => k.ToString()));
+        // The CI run's own finish is the durable wakeup: a plan or cancel outlasting the status wakeup's wait is promoted then.
+        var finished = (YamlMappingNode)on["workflow_run"];
+        Assert.Equal(["CI"], ((YamlSequenceNode)finished["workflows"]).Children.Select(n => n.ToString()));
+        Assert.Equal(["completed"], ((YamlSequenceNode)finished["types"]).Children.Select(n => n.ToString()));
+        Assert.Empty((YamlMappingNode)root["permissions"]);
+        var job = (YamlMappingNode)((YamlMappingNode)root["jobs"])["rerun"];
+        Assert.Equal(["actions=write", "contents=read", "pull-requests=read", "statuses=read"],
+            ((YamlMappingNode)job["permissions"]).Children.Select(p => $"{p.Key}={p.Value}").Order(StringComparer.Ordinal));
+        var condition = job["if"].ToString();
+        foreach (var part in new[] { "vars.AB_CI_TEST_AFTER_REVIEW == 'true'", "github.event.state == 'success'",
+                     "github.event.context == 'independent-review'", "github.event.context == 'independent-review-2'",
+                     "github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'" })
+            Assert.Contains(part, condition);
+        Assert.Equal("false", ((YamlMappingNode)job["concurrency"])["cancel-in-progress"].ToString());
+        var script = string.Join('\n', ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>()
+            .Where(s => s.Children.ContainsKey("run")).Select(s => s["run"].ToString()));
+        Assert.DoesNotContain("${{", script);
+        var both = script.IndexOf("if [ \"$n\" != \"2\" ]", StringComparison.Ordinal);
+        var rerun = script.IndexOf("gh run rerun", StringComparison.Ordinal);
+        Assert.True(both >= 0 && both < rerun);
+        // A push while it waits (A to B) must not let A's cancel or re-run take CI's per-pull-request group from B:
+        // the pull request's head and the run's attempt are checked again just before each.
+        var cancel = script.IndexOf("gh run cancel", StringComparison.Ordinal);
+        var recheck = script.IndexOf("current ||", StringComparison.Ordinal);
+        Assert.True(recheck >= 0 && recheck < cancel);
+        var again = script.IndexOf("current ||", cancel, StringComparison.Ordinal);
+        Assert.True(again > cancel && again < rerun);
+        // A plan or cancel still going when the wait runs out ends the job cleanly: the run's finish decides.
+        Assert.Contains("the run's own finish will promote it", script);
+        Assert.Contains("/attempts/$attempt/jobs", script);
     }
 
     [Theory]

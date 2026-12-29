@@ -70,7 +70,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             var cause = new System.Runtime.CompilerServices.StrongBox<string?>();
             var attempted = time.GetTimestamp();
             var (receipt, sent) = await AttemptAsync(caller, input, pin, ct, cause);
-            Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            AgentPipeLaunch.Write(Log, string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} attempt={k} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} {(cause.Value is { } why ? "cause=" + why : "reason=" + (receipt.Reason ?? "none"))} ms={(long)time.GetElapsedTime(attempted).TotalMilliseconds}"));
             var refused = time.GetUtcNow();
             pin ??= sent;
@@ -90,13 +90,14 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         System.Runtime.CompilerServices.StrongBox<string?> cause)
     {
         // A refusal before anything is sent is the source host's own refused use: it is audited here with the same row and the same hourly limiter every other
-        // refused launch uses (LocalApi.AuditRefusal, the function the receiver audit of #4170 also writes through). If the row cannot be written, that is the refusal.
+        // refused launch uses (LocalApi.AuditRefusal, the function the receiver audit of #4170 also writes through). Owner (Dec 14): a row that cannot be written is
+        // logged and the refusal keeps its own reason; nothing was sent either way.
         (FleetLaunchReceipt, Pin?) Refuse(string reason)
         {
             if (audit is not null)
             {
                 try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-                catch (InvalidOperationException) { return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "audit-unavailable"), null); }
+                catch (InvalidOperationException) { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} refused {reason}; its refusal audit row was not written"); }
             }
             return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason), null);
         }
@@ -155,7 +156,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 }
             }
             if (unread is not null)
-            { Log?.Invoke($"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
+            { AgentPipeLaunch.Write(Log, $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }
@@ -214,11 +215,15 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // Owner, Dec 13 (Phase 1 is grantless): `fleet end --target` by the target's own launch record (FleetStopCommands decides what is sent).
     // Sealed and sent once like a launch, with the subject stated beside the envelope; no warm-up retry, the end being repeatable by request id.
     // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
-    // `stillChief` re-reads this host's Chief role: an attestation (ChiefOverride) is sealed only if the caller is still the Chief after signing.
+    // `stillChief` re-reads this host's Chief role (#10503): the Chief may send an end at any scope, only while it is still the Chief
+    // before signing and after, and its role withdrawn while the answer is awaited cancels it.
+    // `machine` re-reads this host's own off-switches (FleetStopCommands.MachineOff) with the lite kill; `admittedChief`: FleetStopCommands
+    // admitted the end for the Chief, so it is sent only as the Chief's, never downgraded to the caller's own standing.
     // `restrictionsOff` re-reads this host's agents.restrictions, as a local by-record end does (FleetStopCommands): with restrictions on
-    // (or unread, null) only a depth-0, non-adopted launch-scoped caller may send one, checked before signing and again before sending.
+    // (or unread, null) only a depth-0 launch-scoped caller may send one, checked before signing and again before sending; with them off it
+    // still needs read+reply+launch (adopted included), never read or read+reply (#10240).
     public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, Func<bool>? stillChief, CancellationToken ct,
-        Func<bool>? restrictionsOff = null)
+        Func<bool>? restrictionsOff = null, Func<bool>? machine = null, bool admittedChief = false)
     {
         bool Ungranted() => restrictionsOff?.Invoke() == true;
         FleetStopReceipt Done(string outcome, string? reason, string? session = null) => new(input.Request, input.Grant, 0, outcome, reason, session);
@@ -233,19 +238,25 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             }
             return Done("refused", reason);
         }
-        if (!On()) { return Refuse("kill-switch"); }
+        bool Open() => On() && machine?.Invoke() != false;
+        if (!Open()) { return Refuse("kill-switch"); }
+        // #10503: the Chief ends by record at whatever scope its launch gave it; stillChief re-reads the role before signing and after.
+        // Only an end admitted for the Chief is sent as one: a role set after admission never promotes it (no Chief audit row was written).
+        var chief = admittedChief && stillChief?.Invoke() == true;
+        if (admittedChief && !chief) { return Refuse("policy"); }
         var account = link.Account;
         var device = Resolve(input.Target);
         if (string.IsNullOrEmpty(account) || device is null) { return Refuse("target-offline"); }
-        if (device == link.Self || input.Grant != Guid.Empty) { return Refuse("policy"); }
+        if (device == link.Self || input.Grant != Guid.Empty || caller.Scope != AgentProtocol.ScopeReadReplyLaunch && !chief) { return Refuse("policy"); }
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
+        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted() || chief); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var signed = signer();
         // Making the key can wait on its file lock: a kill, a caller that lapsed or a Chief role withdrawn meanwhile signs and sends nothing.
-        if (!On()) { return Refuse("kill-switch"); }
+        if (!Open()) { return Refuse("kill-switch"); }
         if (signed is not { } sign || !credentials.IsLive(caller) || link.Account != account) { return Refuse("policy"); }
-        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted()); }
+        if (chief && stillChief?.Invoke() != true) { return Refuse("policy"); }
+        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted() || chief); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         if (input.ChiefOverride == true && stillChief?.Invoke() != true) { return Refuse("person-required"); }
         // The receiver ends only on its own device id, so the payload it verifies names that, never a node id.
@@ -261,9 +272,12 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 subject = FleetGrantLaunch.StatedSubject.Of(subject) }, ProtocolJson.Options);
         }
         catch (ArgumentException) { return Refuse("policy"); }
+        // Jz-6D: sealing signs with the key, which can wait too; a kill, an off-switch or a Chief role withdrawn meanwhile sends nothing.
+        if (!Open()) { return Refuse("kill-switch"); }
+        if (chief && stillChief?.Invoke() != true) { return Refuse("policy"); }
         // From here the end may have reached the peer: a kill, or a sealed Chief attestation whose role is withdrawn, while the relay opens or the answer
         // is awaited cancels it, reported unconfirmed.
-        Func<bool>? hold = input.ChiefOverride == true ? () => stillChief?.Invoke() == true : null;
+        Func<bool>? hold = chief || input.ChiefOverride == true ? () => stillChief?.Invoke() == true : null;
         try
         {
             var (reply, cancelled) = await RequestWatchedAsync(device, account, FleetRemoteEnd.Op, request, ct, hold);
@@ -308,7 +322,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         return (reply, flight.IsCancellationRequested || !Holds());
     }
 
-    static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
+    internal static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
     {
         if (r is null || r.Request != input.Request || r.Grant != input.Grant || r.Result is null || !Enum.IsDefined(r.Result.Outcome) || r.Generation < 0
             || r.Permissions is not (null or "ask" or "allowAll")) { return null; }
@@ -319,13 +333,18 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             session = id.ToString("D");
         }
         if (r.Registered && (r.Result.Outcome != LaunchOutcome.Started || session is null || r.Permissions is null)) { return null; }
-        var caps = r.Caps is { } c && c.Hourly is > 0 and <= 1000 && c.Daily is > 0 and <= 5000 && c.Live is > 0 and <= 100 ? c : null;
+        var caps = r.Caps;
+        // Sanitizing invalid caps or an unknown reason must never manufacture legacy registration proof.
+        if (caps is { } c && (c.Hourly is <= 0 or > 1000 || c.Daily is <= 0 or > 5000 || c.Live is <= 0 or > 100)) { return null; }
+        // Only a granted receipt needs the legacy marker; a grantless Started receipt never carries caps or a reason.
+        if (r.Registered && input.Grant != Guid.Empty && caps is null && r.Reason != "policy") { return null; }
         var usage = r.Usage is { } u && u.Hourly >= 0 && u.Daily >= 0 && u.Live >= 0 ? u : null;
         // A reason outside the fixed codes is never shown: an unknown one becomes the generic code, "unconfirmed" for an
-        // unconfirmed result and "policy" for any other.
+        // unconfirmed result and "policy" for any other. The result's text is dropped, but a Copilot account refusal's validated cause (#9088).
         var code = r.Reason is null ? null : FleetLaunchCommands.Reasons.Contains(r.Reason, StringComparer.Ordinal) ? r.Reason
             : r.Result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
-        return new(input.Request, input.Grant, r.Generation, new(r.Result.Outcome) { Session = session }, r.Permissions, r.Registered, usage, caps, code);
+        return new(input.Request, input.Grant, r.Generation, new(r.Result.Outcome, FleetLaunchCommands.Detail(code, r.Result.Reason)) { Session = session },
+            r.Permissions, r.Registered, usage, caps, code);
     }
 
     // A 32-hex device id, or the 29-character node id (agent_bridge_ + first 16 hex) resolved against present hosts only.

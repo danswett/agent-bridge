@@ -92,8 +92,19 @@ public sealed class HostRosterPinWriterTests : IDisposable
     [Fact]
     public void The_command_line_guard_knows_this_host_by_its_own_path_on_every_platform()
     {
-        var guard = RosterPinCommands.Guard(() => [], () => "/opt/agent-bridge/agent-bridge-host");
+        var guard = RosterPinCommands.Guard(() => [], () => "/opt/agent-bridge/agent-bridge-host", sessionOf: _ => 1, scheduler: () => null);
         Assert.Equal(CallerKind.HostCli, guard.Classify([new PeerProcess(1, null, "/opt/agent-bridge/agent-bridge-host")]).Kind);
+    }
+
+    // #8599: roster-pin set needs a person present like every HostCli op; a scheduled task is nobody (session 0 on a
+    // service-run CI agent is nobody too). Elsewhere there is no session to read and nothing changes.
+    [Fact]
+    public void The_command_line_guard_refuses_a_scheduled_task_on_Windows()
+    {
+        const string host = "/opt/agent-bridge/agent-bridge-host";
+        var guard = RosterPinCommands.Guard(() => [], () => host);
+        var caller = guard.Classify([new PeerProcess(Environment.ProcessId, null, host), new PeerProcess(25, null, @"C:\Windows\System32\taskhostw.exe")]);
+        Assert.Equal(OperatingSystem.IsWindows() ? CallerKind.Other : CallerKind.HostCli, caller.Kind);
     }
 
     [Fact]

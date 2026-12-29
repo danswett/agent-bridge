@@ -289,6 +289,21 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.DoesNotContain("Frames", FeedbackIssueSummary.Of(Record(crash[..crash.IndexOf(",\"Frames\"", StringComparison.Ordinal)] + "}}")).Header);
     }
 
+    // #8430: the longest list the summary accepts (20 frames of 400 characters) is shown whole, never cut by the note's limit.
+    [Fact]
+    public void The_longest_frame_list_the_app_sends_is_listed_whole()
+    {
+        var frames = Enumerable.Range(0, 20).Select(i => $"AgentBridge.App.F{i:D2}" + new string('x', 400 - 19)).ToArray();
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"0.1.14443","Stage":"crash","ExceptionType":"System.InvalidOperationException","Frames":FRAMES}}"""
+            .Replace("FRAMES", "[" + string.Join(",", frames.Select(f => $"\"{f}\"")) + "]");
+
+        var (_, header) = FeedbackIssueSummary.Of(Record(crash));
+
+        Assert.All(frames, f => Assert.Equal(400, f.Length));
+        Assert.Contains("\n\n```text\n" + string.Join("\n", frames) + "\n```\n\n", header);
+        Assert.DoesNotContain("…", header);
+    }
+
     // GitHub refuses a title over 256 characters; the longest fields the summary accepts would make one, so the method goes first.
     [Theory, InlineData(false), InlineData(true)]
     public void A_title_is_never_longer_than_GitHub_accepts(bool keepsMethod)
@@ -334,6 +349,8 @@ public sealed class FeedbackGitHubPrivateStoreTests
         { "a name that is not ours", """["System.IO.File.ReadAllText"]""" },
         { "a name with a space", """["AgentBridge.App.Run now"]""" },
         { "a backtick", """["AgentBridge.App.`Run"]""" },
+        { "a segment that is a number", """["AgentBridge.App.Run","AgentBridge.123"]""" },
+        { "a segment that starts with a digit", """["AgentBridge.App.Run","AgentBridge.App.9Run"]""" },
         { "a number", """["AgentBridge.App.Run",7]""" },
         { "not a list", "\"AgentBridge.App.Run\"" },
         { "an empty list", "[]" },

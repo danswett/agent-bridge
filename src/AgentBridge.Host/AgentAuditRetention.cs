@@ -55,7 +55,7 @@ public sealed partial class AgentAuditLog
 
     static bool Classified(JsonObject row) => Known(row) && (Optional(row) ||
         row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
-        name is "session.stop" or "session.answer" or "gate.start" or "gate.pause" or "gate.reset" or "gate.seal" or
+        name is "session.stop" or "session.answer" or "session.queue.action" or "gate.start" or "gate.pause" or "gate.reset" or "gate.seal" or
             "push" or "audit_write_failed" or "fleet.resume" or "fleet.limit.raise" or "fleet.launch.cap" or
             "scripts.admit" or "scripts.finished" or "scripts.add" or "scripts.revoke" or
             "scripts.grant-fleet" or "scripts.revoke-fleet" or
@@ -148,7 +148,8 @@ public sealed partial class AgentAuditLog
 
     void Compact(string folder, DateTimeOffset now, long required, bool grant)
     {
-        if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head ||
+        // The profile answer: compaction waits for both streams, as when one head carried both (#7041 A2).
+        if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head || Continuity(profile, true, log) != "none" ||
             VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return; }
         var emptyAdoption = head.Adopted && head.AdoptedGatedRows == 0 && head.AdoptedPrefix is { } adopted &&
             TryCountAdoptedRows(folder, false, adopted, out var count) && count == 0;

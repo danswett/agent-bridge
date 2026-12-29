@@ -53,6 +53,19 @@ public sealed class GitHubWorkflowDispatchTests
         await Assert.ThrowsAsync<ArgumentException>(() => dispatch.DispatchAsync(new("danswett/agent-bridge", "ci.yml")));
     }
 
+    // #7449 (#7510 P3): a grant whose shape is wrong once the token is in hand is a wrong grant, so the token is still revoked.
+    [Theory]
+    [InlineData("""{"token":"ghs_fixture","permissions":{"actions":1},"repositories":[{"full_name":"danswett/slipgates-feedback"}]}""")]
+    [InlineData("""{"token":"ghs_fixture","permissions":{"actions":"write"},"repositories":[1]}""")]
+    [InlineData("""{"token":"ghs_fixture","permissions":{"actions":"write"},"repositories":[{"full_name":7}]}""")]
+    public async Task A_malformed_grant_dispatches_nothing_and_still_revokes(string grant)
+    {
+        var api = new Fake { GrantBody = grant };
+        using var dispatch = Dispatch(api);
+        Assert.Contains("unexpected grant", (await Assert.ThrowsAsync<InvalidOperationException>(() => dispatch.DispatchAsync(GitHubWorkflowDispatch.Inbox))).Message);
+        Assert.Equal(["POST /app/installations/7/access_tokens", "DELETE /installation/token"], api.Calls.Select(c => c.Line));
+    }
+
     [Theory]
     [InlineData(1, true)]
     [InlineData(2, false)]
@@ -93,6 +106,7 @@ public sealed class GitHubWorkflowDispatchTests
         public string[] Repositories { get; init; } = ["danswett/slipgates-feedback"];
         public HttpStatusCode DispatchStatus { get; init; } = HttpStatusCode.NoContent;
         public int RevokeFailures { get; set; }
+        public string? GrantBody { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -103,7 +117,7 @@ public sealed class GitHubWorkflowDispatchTests
             {
                 "POST /app/installations/7/access_tokens" => new(HttpStatusCode.Created)
                 {
-                    Content = new StringContent(JsonSerializer.Serialize(new { token = "ghs_fixture", permissions = Permissions,
+                    Content = new StringContent(GrantBody ?? JsonSerializer.Serialize(new { token = "ghs_fixture", permissions = Permissions,
                         repositories = Repositories.Select(r => new { full_name = r }) }))
                 },
                 "DELETE /installation/token" => new(RevokeFailures-- > 0 ? HttpStatusCode.InternalServerError : HttpStatusCode.NoContent),

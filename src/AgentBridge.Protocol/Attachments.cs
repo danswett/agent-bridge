@@ -55,7 +55,13 @@ public sealed record AttachmentDiscarded(bool Discarded);
 public sealed record AttachmentRef
 {
     public required string Id { get; init; }
+    // Host-only, never on the wire: what a signed message from another agent says the file is. A held file
+    // that is not exactly it (a different upload under the same id) is never claimed for that message.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public AttachmentFacts? Signed { get; init; }
 }
+
+public sealed record AttachmentFacts(string Name, long Size, string Sha256);
 
 public sealed record ReplyAttachmentBinding
 {
@@ -137,4 +143,14 @@ public static class Attachments
         Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     public static bool IsId(string? id) => Guid.TryParseExact(id, "D", out _);
+
+    // Null when a reply's or an answer's (what) list of attachments can be claimed; otherwise why not.
+    public static string? RefsProblem(IReadOnlyList<AttachmentRef>? refs, string what)
+    {
+        refs ??= [];
+        if (refs.Count > AttachmentLimits.PerReply) { return $"a{(what == "answer" ? "n" : "")} {what} carries at most {AttachmentLimits.PerReply} attachments"; }
+        if (refs.Any(a => a is null || !IsId(a.Id))) { return "each attachment must be the UUID of one sent with attachment.start"; }
+        if (refs.Select(a => a.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != refs.Count) { return $"the same attachment is in the {what} twice"; }
+        return null;
+    }
 }

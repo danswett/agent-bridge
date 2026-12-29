@@ -11,6 +11,7 @@ public sealed class KeeperServeTests
     readonly List<string> steps = [];
     readonly Channel<string> events = Channel.CreateUnbounded<string>();
     readonly TaskCompletionSource<int> exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     int drains;
 
     sealed class Owner(List<string> steps, Action? disposing = null) : IDisposable
@@ -34,16 +35,49 @@ public sealed class KeeperServeTests
     bool endExits = true;
 
     Func<int, int>? runtimeExited;
+    Func<KeeperDrainHandle, KeeperDrainHandle> wrap = h => h;
 
     Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true, CancellationToken ct = default) => KeeperServe.RunAsync(
         ct => { lock (steps) { steps.Add("negotiate"); } return negotiation(ct); },
         () => session,
         exited.Task,
         (s, _) => { steps.Add($"name {s}"); return Task.FromResult(refused); },
-        s => { steps.Add($"drain {s}"); return drainable ? Drain() : null; },
+        s => { steps.Add($"drain {s}"); return drainable ? wrap(Drain()) : null; },
         events.Reader,
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
-        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited);
+        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween, closed.Task);
+
+    Func<CancellationToken, Task<bool>>? endIfBetween;
+
+    // #9148: the host's end-if-between is the keeper's to decide: a turn open (false) leaves the runtime and its drain running, and a later
+    // request that finds the session between turns ends it as keeper.end does. A keeper without the decision ignores the request.
+    [Fact]
+    public async Task End_if_between_ends_the_runtime_only_when_the_keeper_finds_no_turn_open()
+    {
+        var answers = new Queue<bool>([false, true]);
+        endIfBetween = _ => { lock (steps) { steps.Add("asked"); } return Task.FromResult(answers.Dequeue()); };
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
+        Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("asked"); } }, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => { events.Writer.TryWrite(KeeperServe.Wake); Thread.Sleep(20); return Volatile.Read(ref drains) >= 2; }, TimeSpan.FromSeconds(10)));
+        Assert.False(serving.IsCompleted);
+        Assert.DoesNotContain("end", steps);
+
+        await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["asked", "asked", "end", "dispose"], steps.Where(s => s is "asked" or "end" or "dispose"));
+    }
+
+    [Fact]
+    public async Task A_keeper_that_cannot_end_between_turns_ignores_the_request()
+    {
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
+        Assert.True(SpinWait.SpinUntil(() => { events.Writer.TryWrite(KeeperServe.Wake); Thread.Sleep(20); return Volatile.Read(ref drains) >= 2; }, TimeSpan.FromSeconds(10)));
+        Assert.False(serving.IsCompleted);
+        await events.Writer.WriteAsync(KeeperServe.End);
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
 
     // Self-review: the host's end is heard while a pass waits on the runtime (here the start's first drain never finishes).
     [Fact]
@@ -54,6 +88,21 @@ public sealed class KeeperServeTests
         await events.Writer.WriteAsync(KeeperServe.End);
 
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains("end", steps);
+        Assert.Equal("dispose", steps[^1]);
+    }
+
+    // #8600: the ACP transport closed under a live runtime (the adapter is dead, so a held prompt would wait forever): the keeper ends the
+    // runtime and exits with its own code, so the host resumes the session with a fresh keeper.
+    [Fact]
+    public async Task A_closed_transport_ends_the_runtime_and_the_keeper()
+    {
+        start = ct => Task.Delay(Timeout.Infinite, ct);
+        var serving = Serve();
+        Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("start"); } }, TimeSpan.FromSeconds(10)));
+        closed.TrySetResult();
+
+        Assert.Equal(KeeperServe.TransportClosed, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Contains("end", steps);
         Assert.Equal("dispose", steps[^1]);
     }
@@ -182,6 +231,63 @@ public sealed class KeeperServeTests
         { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
+    // keeper.attention (#7646 PR 2): the adapter's faults reach the host as fixed codes, never the agent's text, and recovery clears them.
+    [Fact]
+    public async Task Runtime_faults_are_raised_as_fixed_codes_and_recovery_clears_them()
+    {
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "fault:prompt-failed", null, null, null, null),
+            new(2, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(3, "fault:prompt-stalled", null, null, null, null),
+            new(4, "fault:something-else", null, null, null, null),
+            new(5, "recovered", null, null, null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
+        Assert.Equal(["acp-prompt-failed", "acp-prompt-stalled", null], raised);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // #8493: a silent turn (TurnSettle) raises acp-turn-silent, cleared by its next activity or its end, each only on change. One slot per
+    // session: a prompt fault outranks it, and its recovery shows the silence still held.
+    [Fact]
+    public async Task A_silent_turn_is_raised_below_a_prompt_fault_and_cleared_by_activity_or_the_turns_end()
+    {
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(2, "fault:turn-silent", null, "t1", null, null),
+            new(3, "turn-heard", null, "t1", null, null),
+            new(4, "turn-heard", null, "t1", null, null),
+            new(5, "fault:turn-silent", null, "t1", null, null),
+            new(6, "fault:prompt-stalled", null, null, null, null),
+            new(7, "turn-heard", null, "t1", null, null),
+            new(8, "fault:turn-silent", null, "t1", null, null),
+            new(9, "recovered", null, null, null, null),
+            new(10, "turn-end:end_turn", null, "t1", null, null),
+            new(11, "turn-end:end_turn", null, "t2", null, null),
+            new(12, "fault:turn-silent", null, "t3", null, null),
+            new(13, "prompt-error", null, "t3", null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
+        Assert.Equal(["acp-turn-silent", null, "acp-turn-silent", "acp-prompt-stalled", "acp-turn-silent", null, "acp-turn-silent", null], raised);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    [Fact]
+    public async Task A_silent_turn_and_its_activity_are_logged_under_fixed_codes()
+    {
+        var lines = new List<string>();
+        await KeeperServe.LogFaultsAsync(Events(
+            new(1, "fault:turn-silent", null, "t1", null, null),
+            new(2, "turn-heard", null, "t1", null, null)), lines.Add, default, _ => [(1, "frame")]);
+        Assert.Equal(["keeper: acp-turn-silent: the turn has shown no runtime activity (t1)", "keeper: acp-trace: frame",
+            "keeper: acp-turn-heard: the turn shows runtime activity again (t1)"], lines);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
     [Fact]
     public async Task The_hosts_end_ends_the_runtime()
     {
@@ -214,6 +320,25 @@ public sealed class KeeperServeTests
         Assert.Equal("end", steps[^1]);
         Assert.DoesNotContain("start", steps);
         Assert.Equal(0, drains);
+    }
+
+    // #9337: a loaded session's rearm may send, so it runs only once the name is committed and the drain is owned, and before the start.
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("session-owned", true)]
+    [InlineData(null, false)]
+    public async Task Rearm_runs_only_after_the_name_and_the_drain_are_taken(string? refused, bool drainable)
+    {
+        wrap = h => h.Before(_ => { lock (steps) { steps.Add("rearm"); } return Task.CompletedTask; });
+        var serving = Serve(refused: refused, drainable: drainable);
+        if (refused is null && drainable)
+        {
+            await WaitFor(() => { lock (steps) { return steps.Contains("start"); } });
+            lock (steps) { Assert.Equal(["negotiate", $"name {Session}", $"drain {Session}", "rearm", "start"], steps.Take(5)); }
+            exited.SetResult(0);
+        }
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+        if (refused is not null || !drainable) { Assert.DoesNotContain("rearm", steps); }
     }
 
     // Self-review (R5): cancelling a serving keeper ends its runtime and disposes the drain; it never waits on the runtime forever.
