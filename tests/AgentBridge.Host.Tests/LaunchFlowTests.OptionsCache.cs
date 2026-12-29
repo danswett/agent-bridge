@@ -24,13 +24,11 @@ public sealed partial class LaunchFlowTests
         locator.Finding = () => { Interlocked.Increment(ref finds); entered.TrySetResult(); gate.Wait(Patience); };
         var first = Task.Run(() => launcher.OptionsAsync());
         await entered.Task.WaitAsync(Patience);
-        // #10599 red: a busy runner's pool starts the Task.Run askers only after the first read is done.
-        var late = new TaskCompletionSource();
-        var others = Enumerable.Range(0, 3).Select(_ => Task.Run(async () => { await late.Task; return await launcher.OptionsAsync(); })).ToList();
-        await Task.Delay(200);
+        // #10599: asked from this thread, each asker joins the read in flight before its call returns (under versionGate, before any
+        // await), so how soon the pool would have started it no longer matters.
+        var others = Enumerable.Range(0, 3).Select(_ => launcher.OptionsAsync()).ToList();
+        Assert.All(others, t => Assert.False(t.IsCompleted));
         gate.Set();
-        await first.WaitAsync(Patience);
-        late.SetResult();
         var answers = await Task.WhenAll([first, .. others]).WaitAsync(Patience);
 
         Assert.Equal(perRead, finds);
