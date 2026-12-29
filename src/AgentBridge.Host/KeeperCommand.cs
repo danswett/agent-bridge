@@ -215,7 +215,9 @@ public static class KeeperCommand
     // #9593 review: a new session the keeper cannot hold is refused its naming (fail closed), and why is said in the host log.
     internal static async Task<string?> HoldNamedAsync(KeeperSessionHold keep, string session, Action<string> error, CancellationToken ct)
     {
-        return await keep.TakeAsync(session, ct);
+        if (await keep.TakeAsync(session, ct) is not { } why) { return null; }
+        error($"keeper: session {session} was not held: {Plain(why)}");
+        return why;
     }
 
     // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
