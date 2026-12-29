@@ -269,6 +269,19 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(acts);
     }
 
+    // #9661: the recorded root alias supervising the previous pair (one that outlived the cutoff) is not ended: that
+    // launcher's next restart goes to it, and none would be left to start the pair again.
+    [Fact]
+    public void The_root_alias_of_a_surviving_previous_pair_is_not_ended()
+    {
+        Pair(300, 301, Next.Slot.RelativePath, alias: 2);
+        Pair(100, 101, "current");
+        Recorded(HostLauncherContract.RootAliasRecord, 1, T);
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Equal(["end 2", "end 301", "end 300"], acts);
+    }
+
     sealed class Late : TimeProvider
     {
         int calls;

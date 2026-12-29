@@ -64,6 +64,11 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // And the profile's root alias by its own record, one in flight (yet to start its launcher) too (#9651 IFXbI); one
         // that cannot be read leaves the stop unproven.
         var (aliasKnown, recorded) = Recorded(HostLauncherContract.RootAliasRecord, "alias");
+        // Kept when it supervises the previous pair (one outliving the cutoff, #9661): ended, that launcher's next restart
+        // would go to no alias and leave no host.
+        var previous = record.Previous?.Slot.RelativePath ?? "current";
+        if (recorded is { } held && (install.In(previous) ?? []).Where(IsLauncher)
+            .Any(l => install.RootAliasAbove(l) is (true, { } a) && a.Id == held.Id && a.StartedAt?.UtcTicks == held.Started)) { recorded = null; }
         var doubt = !aliasKnown || above.Any(a => !a.Known);
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
             .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
