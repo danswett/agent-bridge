@@ -184,9 +184,9 @@ public sealed class SessionService
     SessionProcess Incarnation(AgentCredential caller) => Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, Ancestry);
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole && RunsAsLead(caller);
-    // This credential's own live process is a lead (#10503 S2: the Chief seat's holder must be one too)).
+    // This credential's own live process is a lead (#10503 S2: the Chief seat's holder must be one too), by its proven incarnation (Jz-6U).
     internal bool RunsAsLead(AgentCredential caller) => launcher is { } l
-        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+        && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
         && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
