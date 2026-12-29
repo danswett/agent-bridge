@@ -158,6 +158,7 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    [Trait("Category", "Process")]   // the junction is made by cmd.exe /c mklink /J, a real child process
     public void The_hosts_installation_root_agrees_with_the_apps_on_every_layout()
     {
         var current = Path.Combine(Root, "current");
