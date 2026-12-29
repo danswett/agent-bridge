@@ -234,6 +234,8 @@ public partial class App : Application
         // Usage kept between runs for the account (#172), beside them too.
         main = self = new MainViewModel(localMachine, new UsageViewModel(cache: new UsageCache(Path.Combine(appData, $"{options.Profile}-usage.json"))), settings, new SessionOrder(Path.Combine(appData, $"{options.Profile}-order.json")),
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
+        // The order-roaming keyring's epoch key, kept beside them (#759 W6), encrypted to the Windows user.
+        main.RoamingKept = new FileKeyValueStore(Path.Combine(appData, $"{options.Profile}-keyring"));
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
         settings.FleetFlags.Follow(main);
         settings.AgentSwitches.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Key, m.IsLocal, m.Host, !m.Offline && m.Host.State == LinkState.Connected));
@@ -383,16 +385,22 @@ public partial class App : Application
             return;
         }
 
-        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
+        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, () => { AppLog.Write("quit: chosen from the tray"); Quit(); },
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
         trayTip = tip => tray?.SetTip(tip);
         main.TrayTipChanged += trayTip;
-        // Due-time, not a fixed tick (#7700): every second while the window is on screen; off
-        // screen only when a toast is due, and not at all while none is.
+        // Due-time, not a fixed tick (#7700): on screen when the next job is due (main.NextDue), and each
+        // second while a start-up notice waits for the screen; off screen only when a toast is due.
         var tick = timer = new DispatcherTimer();
-        var due = new DueTimerPolicy(TimeProvider.System, () => main.NextDue, () => tick.IsEnabled,
+        var second = TimeSpan.FromSeconds(1);
+        TimeSpan? NextDue()
+        {
+            var next = main.NextDue;
+            return main.OnScreen && window.RecoveryWaiting && (next is null || next > second) ? second : next;
+        }
+        var due = new DueTimerPolicy(TimeProvider.System, NextDue, () => tick.IsEnabled,
             wait => { tick.Interval = wait; tick.Start(); }, tick.Stop);
         void Arm() => due.Arm(force: true);
         tick.Tick += UiCallbacks.TimerTicks((_, _) =>
@@ -408,11 +416,12 @@ public partial class App : Application
         });
         // Moved earlier only: off screen every session update says NextDue may have changed (Q24, #9888).
         main.DueChanged += () => due.Arm(force: false);
+        window.RecoveryWaits += () => due.Arm(force: false);
         // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
         dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
         // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
         tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
-        // Shown or hidden, the wait changes from a second to a toast's due time or back: armed afresh.
+        // Shown or hidden, the wait changes between the next job's due time and a toast's: armed afresh.
         window.OnScreenChanged += shown => { try { main.OnScreen = shown; } finally { Arm(); } };
         main.OnScreen = window.IsOpen;
         Arm();
@@ -483,6 +492,7 @@ public partial class App : Application
             });
             if (startup is not null) { _ = Task.Run(() => { olderBootstrap = startup.Older(installedHostw); ui.Post(appUpdate.Changed); }); }
             autoUpdater.StateChanged += () => ui.Post(appUpdate.Changed);
+            autoUpdater.TurnWaitChanged += () => ui.Post(appUpdate.Changed);
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
             // How the update went (#1167): where the window was open for it, it opens again and says
@@ -730,6 +740,8 @@ public partial class App : Application
     {
         if (quitting) { return; }
         quitting = true;
+        // #10449: a quit that cuts an install short says so, beside the trigger's own line (the tray's, an update's, a hand-over's).
+        if (autoUpdater?.State.Installing is { } since) { AppLog.Write($"quit with an update install under way since {since.ToLocalTime():HH:mm:ss}"); }
         timer?.Stop();
         dueResume?.Dispose();
         autoUpdater?.StopClock();

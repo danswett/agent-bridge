@@ -52,6 +52,25 @@ public class SourceTests
         Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).MailboxStuck);
     }
 
+    // #10391: the cap's flag is shown as soon as the host records it, not at the next transcript change.
+    [Fact]
+    public async Task A_compaction_cap_is_published_on_the_session_as_soon_as_it_is_recorded()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        CompactionCap cap = new(15, 15, "reached", f.Time.GetUtcNow());
+        source.CompactionCap = _ => cap;
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.CompactionCapChangedAsync(Id);
+        Assert.Equal(cap, source.Get(Id)!.CompactionCap);
+        Assert.Equal(cap, ((Session)Assert.Single(Drain(subscription)).Data).CompactionCap);
+        Assert.Null(source.GetForDelivery(Id)!.CompactionCap);
+    }
+
     [Theory]
     [InlineData("composer-unverified")]
     [InlineData("foreign-draft")]

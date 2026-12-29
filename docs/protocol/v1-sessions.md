@@ -110,6 +110,7 @@ with the wrong type):
 | `RestoreSession`, `RestoreRunSession` | `id` | |
 | `LaunchDefaults`, `LaunchedWith` | | `permissions` |
 | `LaunchRequest`, `LaunchedWith` | | `mcpProfiles` (whole) |
+| `LaunchRequest` | | `bypass` (whole) |
 | `LaunchedTransfer` | `from` | |
 | `TrustQuestion` | | `id`, `agent`, `kind`, `folder`, `root`, `rootNote`, `warning`, `answerable` |
 | `SignedCommand` ([v1-transfer.md](v1-transfer.md)) | | `body`, `by`, `mac` |
@@ -338,6 +339,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.progress` | `session.reply` and `session.answer` take `"progress": true`, and then report `received` and `typed` before their result, which carries `timings` ([Progress](#progress)). Offered with `sessions.reply` or `sessions.answer` |
 | `sessions.attach` | `attachment.start`, `attachment.chunk`, `attachment.discard`, and `attachments` on `session.reply` ([Attachments](#attachments)). Offered only with `sessions.reply`, by a host that can stage files for the agent. Without it a client offers no way to attach |
 | `sessions.attach.blob` | `attachment.start` takes a `blob`: files over 256 KiB, up to 100 MiB, through the relay's blob store ([Large files](#large-files-through-the-blob-store)). Offered with `sessions.attach` on a channel through a relay, while the host is connected to one that has a blob store. Without it a client keeps to 256 KiB |
+| `sessions.answer.attach` | `session.answer` takes `attachments` ([Files with an answer](#files-with-an-answer)). Offered with `sessions.answer` by a host with an attachment store |
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
@@ -400,7 +402,7 @@ owner's own message, so a client may label that sender verified; absent for ever
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
 at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
 recovered previews use the first 160 UTF-8 bytes of the saved normalized body.
-Urgent entries use delivery precedence, then queueable FIFO.
+Entries are listed in lane order: urgent entries by delivery precedence, then the queueable lane in its delivery order. This is the order a deliver action follows.
 At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
 pending count. Send optional `queueCursor` from `next` to continue; `truncated`
 means more entries follow. Cursors are opaque and bound to the session and pending
@@ -415,7 +417,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-No actions or push updates are offered.
+`session.queue.action` (`sessions.queue.discard`/`promote`/`deliver`, for the person in the app only) takes `{id, request, action, reason?}` and returns `{outcome: done|gone|refused|failed, reason?}`. `discard` removes one entry. `promote` moves one entry to the urgent lane. `deliver` promotes the named entry and every entry listed before it (the cutoff), in listed order. `done` means promoted, not delivered: delivery follows on the lane as usual. Agents get `refused`. No push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.
@@ -767,6 +769,7 @@ Answers a session's pending question. Request `data`:
 | `progress` | Optional, `true` from a client that saw `sessions.progress`: it hears the answer's progress before its result ([Progress](#progress)). Absent, nothing changes |
 | `confirm` | With `{ "decision": "approve" }` on a question with `escaped`, and nowhere else: the command the person's device signed when they pressed the confirmation ([Escaped approvals](#escaped-approvals)) |
 | `inputShown` | With `{ "decision": "approve" }` on a question with `input`: the lower-case hex SHA-256 of the UTF-8 bytes of `input` exactly as the host sent it (the JSON string decoded, with no Unicode normalisation, trimming or line-ending change). Approve on such a question without it (every client before this) is refused with `refused` and the reason "…which this app does not show: deny it, update the app, or answer at the machine", which the client shows on the question; with another digest, including upper-case hex, it is refused as changed, checked again before any key. Deny needs none, and so does a question without `input` (none was produced, or a restart lost it), whatever `inputShown` says. No client sends it yet: the App, PWA and CLI take it up in P9a. A client computes it as `QuestionInputs.Shown` does, which is tested against these vectors: `git push --force origin main` → `d20c97f7d0825f2f93cb4052cd7e62799a2f731d5cecc35b5e6e21910362d940`; `rm -rf ./café` with U+00E9 → `d965088457130f3543b16c2c4b5558399499ba6a1577ae4ca5d30afd0919d567`; the same with `e` + U+0301 → `cb8e8990ed5fd80898c0d79a0cf1c62d132dc1d61e1348cb8141f8711d0cc21d` |
+| `attachments` | Optional, only to a host offering `sessions.answer.attach`: files the person sent with this answer, as a reply's `attachments` ([Attachments](#attachments)), at most 10. See [Files with an answer](#files-with-an-answer) |
 | `whole` | Optional: the `digest` from [`session.question`](#sessionquestion) for a question listed `truncated`. When it matches the question as the agent asked it, the host checks the answer against that whole question instead of refusing it as truncated |
 
 A field's value, by type:
@@ -793,6 +796,22 @@ An empty array for a `required` `multi` is `refused` as needing an answer: a req
 choice, for every agent (owner decision, Nov 23). An optional `multi` may be empty, where its `minItems` allows it.
 `Answers.Check` in C# is the validation every host applies before typing anything.
 
+#### Files with an answer
+
+A host offering `sessions.answer.attach` takes `attachments` on a written answer, uploaded first as a reply's are. It checks the
+answer as above, then claims and stages the files exactly as a reply's, and appends one line per file, in order, after the
+person's words: a line break, then `Attached: <path>`, the staged file's full path. That text is what the host types, so the
+answer is checked again with the lines in it. Line breaks are typed as spaces, so in a one-line box the lines follow the words
+on one line. The words go in the question's one free-text place: `text` for a question with no fields, or the value of the
+form's only `text` field, a string when given. Words may be left out: files alone are named by their lines. Any other question (an approval, a form with no `text` field or
+with more than one) is `refused` with "files go only with a written answer, and this question has no one box to write in;
+send them with a reply", and its files stay held for a reply. A file another device sent, or one already sent, is `refused`
+as for a reply. Files are used up only by a `delivered`, `unconfirmed` or `queued` answer; any other outcome leaves them for another
+try. A repeat under the same `request` from the same device, for the same session, question and files types the same text and
+claims nothing again, waiting for the first when it is still going; anything else under that `request` is `refused`. An answer
+naming `whole` has its files checked against the whole question that digest names. A host from before this ignores `attachments` and types the answer without the files, so a client sends them
+only to a host that offers `sessions.answer.attach`, and a host without an attachment store refuses an answer that has them.
+
 Result: `{ "outcome": "<outcome>", "reason": "<text>", "stage": "<stage>", "code": "<code>" }`,
 with `reason` present for anything but `delivered`, `stage` only on `unconfirmed` (below),
 `code` only on a `refused` whose reason is one of the [answer reasons](#answer-reasons), or on a
@@ -805,7 +824,7 @@ with `reason` present for anything but `delivered`, `stage` only on `unconfirmed
 | `unconfirmed` | The host typed it, or may have done so before stopping, but could not confirm the agent recorded it. It never retries on its own; the client says to check the conversation | Yes or unknown |
 | `stale` | The session is no longer asking that question: answered at the machine or by another device, or gone | No |
 | `busy` | Another answer or a reply to this session is being delivered | No |
-| `refused` | The host will not type it: an invalid answer, a question the client should not answer remotely (`truncated` or `answerAtMachine`), a prompt the host has already typed an answer into once, an elevated or otherwise unreachable session, an agent or platform without delivery, or agent-ha-bridge active for this user | No |
+| `refused` | The host will not type it: an invalid answer, a question the client should not answer remotely (`truncated`, unless the answer's `whole` matches the whole question from [`session.question`](#sessionquestion), or `answerAtMachine`), a prompt the host has already typed an answer into once, an elevated or otherwise unreachable session, an agent or platform without delivery, or agent-ha-bridge active for this user | No |
 
 A client treats an outcome it doesn't know as `unconfirmed`, never as `delivered`. A question
 still visible after its prompt was claimed is listed `answerAtMachine`, not answerable remotely.
@@ -927,7 +946,7 @@ A Copilot permission prompt's `message` carries in full what it would allow: the
 the path or paths, the file and its diff (or, without one, its whole new contents; an edit
 showing neither is `answerAtMachine`), the URL, or the tool with its arguments, and the
 intention Copilot gave. One too large to send whole is `truncated`, and refused like any
-truncated question. The intention, and an MCP tool's title or a custom tool's description, are
+truncated question (but see [`session.question`](#sessionquestion)). The intention, and an MCP tool's title or a custom tool's description, are
 the agent's own words, sent as literal text (#212): every character that would start Markdown
 (code, emphasis, a link, an image or an address made a link, raw HTML, an entity, a table, a
 heading, quote, list or rule at a line's start) is backslash-escaped and a line's leading
@@ -1078,7 +1097,7 @@ A host takes it only:
   a Codex approval `<DecisionId>#<digest>`, never the bare `DecisionId`, #958), `request` the answer's own,
   `target.shown` equal to `escaped.shown` and to the digest of the message the host would send
   now, computed again, and a lifetime of at most 5 minutes;
-* while `escaped.approve` is `confirm`, and never for a `truncated` question.
+* while `escaped.approve` is `confirm`, and never for a `truncated` question, except that a question the listing cut to fit its budget is answered as the whole one when the answer's `whole` matches it ([`session.question`](#sessionquestion)): both checks, when the answer arrives and at its turn to type, are of that whole question.
 
 It checks all of this when the answer arrives and again once the answer's turn to type has come,
 so a device removed from the list, or a confirmation past its lifetime, meanwhile stops it before
@@ -1094,7 +1113,8 @@ missing or wrong is `refused` with the reason, nothing typed: an older client's 
 goes from it.
 
 A budget that has to cut the message keeps `escaped` with it: the marks still inside, `shown`
-of what is now sent, and the question `truncated`, which is never confirmed.
+of what is now sent, and the question `truncated`, which is never confirmed unless the answer's
+`whole` names the whole question fetched with [`session.question`](#sessionquestion).
 
 ### `session.reply`
 
@@ -1240,7 +1260,8 @@ accepting loss of outer ASCII spaces only; the foundation's host-only path requi
 Replay binds the original sender, session, signed wire request and person-pin generation, not
 per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
 foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
-are wired; PWA/app presentation follows separately.
+are wired; the Mac, iPhone and iPad app presents it (#865: the box, then a sheet naming what is deleted
+and sent, signed only when the shown box's digest is the host's); the PWA follows separately.
 
 A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
@@ -1787,6 +1808,7 @@ itself, once per launch, however often the question's `id` changes (it does when
 waiting for a folder-trust answer"), nothing the agent said and no folder, opening the machine's Needs you. It is not a new kind and not a planner: nothing
 sends a tap, and a question answered or gone before any device was sent it is forgotten without a notice. No other startup question is notified, and a launch that first asks in its last two minutes of being followed, or is past the [listed cap](v1-launch.md#left-waiting-at-a-question) before its notice went, gets none. It follows the device's own `notify` filters for the `question` kind.
 A device that filters a session's finished turns is still told when a question it was shown is no longer waiting: the host sends it the `resolved` notice, and drops a question not yet sent, when the turn ends.
+A session watch digest (the `question` kind, `needsYou` class) is filtered **per notice** (#10081): a session waiting at a prompt counts as that session's `question`; a session idle with work, missing, or finished counts as that session's `finished` turn; a host notice keeps the digest's own `question` check. Each device's digest is built from only the notices it wants, so two devices can get different digests from one pass; a device that wants none of them gets no digest, and one already queued is dropped. A queued digest is rebuilt against the same filters before it goes. A passive digest (#10326: only finished or idle-with-work notices, no host notice) goes as the `finished` kind in the `done` class, silent, at normal urgency, titled "N sessions finished/idle"; any prompt, missing or host notice keeps it `question`/`needsYou`.
 
 ### `push.unsubscribe`
 
@@ -1893,7 +1915,7 @@ it for either. The design record, with the open and answered questions, is draft
 | `manage.subscribe` | `{}` | `ManageState`, then a `manage.state` event with the `ManageState` whenever it changes |
 | `manage.restart` | `ManageCommand` | `ManageResult` |
 | `manage.hooks.repair` | `ManageCommand`; its body's `args` is `{ "agent": "copilot" \| "claude" \| "codex" \| "agency" }` | `ManageResult` |
-| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
+| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it), `chiefSession` (a session id to seat as the Chief, or `null` to clear the seat; [#10503](https://github.com/danswett/agent-bridge/issues/10503)) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
 | `manage.stop`, `manage.config.get`, `manage.config.set` | `ManageCommand` | `ManageResult`, always refused `needs-roster` until #55 |
 | `manage.haToken.set` | `ManageHaTokenRequest`: `{ "command", "secret" }` | The same; the request is refused before it is read, so the secret is never parsed |
 
@@ -1925,7 +1947,7 @@ person sets every host in one tap instead of editing each `config.json`, a clien
 `enabled` to `agents.enabled`, `launch` to `agents.launch.enabled`, `endWhenIdle` to
 `agents.endWhenIdle.enabled`, `allowAllLaunch` to `agents.inbound.local.launch.allowAllLaunch` (an absent
 launch grant is made as `{ "workspaces": "approved", "permissions": "ask", "allowAllLaunch": true }`;
-`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), and `rolesSha256` to `fleet.roles`: the whole role catalog
+`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), `chiefSession` to `chief-seat.json` beside `config.json` (the session's launch-recorded process this host seats as the Chief for `agents.chiefRole`, audited `manage.chief.seat` before anything is written; `null` clears it), and `rolesSha256` to `fleet.roles`: the whole role catalog
 travels beside the command as `data.roles`, JSON text of at most 48 KiB, and the signed `rolesSha256` (the SHA-256 of
 its UTF-8 bytes, 64 lowercase hex) binds it to the press. A catalog without the hash, the hash without a catalog, or a
 catalog that is not the one signed is `bad-args`; one that would not load as `fleet.roles` (`agent-bridge-host fleet roles`) is
@@ -2383,8 +2405,9 @@ is for disposable evaluation, not production service enrollment.
 | `restored` | object? | Set on a session its host restored, idle, after a reboot or a crash (#780), once its window has been seen ready (never on one that may be asking whether to trust its folder), for that run of the host and at most 24 hours: `at`, `cause`, `midTurn` (it went while working, and no prompt has arrived since the restore), `questionLost` (a question was waiting in it) and, with `midTurn` only, `continue`: the words a client offers to send as an ordinary `session.reply` when a person presses Continue, with no more trust than any reply; the host never sends that reply itself. Hosts set `restored` on each session they restore ([What went](#hello)); after a crash, it makes the session `needsYou` until the person acts on it, and after a reboot or a host restart it does not change the session's `class` ([Notification class](#notification-class-913)). `midTurn` and `continue` go once a prompt arrives after the restore. A question the interrupted run left waiting is not shown as `question` (`questionLost` says it went) |
 | `waitingOn` | string? | Status precedence rule 2: the id of the sub-agent whose question is `question`, while the session has none of its own. Absent otherwise |
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
-| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`, `doorbell-parked`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives while the composer cannot be read and ends at the first positive empty observation, busy or idle, without waiting for the backlog to drain (#6806). Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
-| `mailboxStuck` | object? | The host's mailbox hold standing past its stuck time (10 minutes, [doorbell-mailbox-delivery.md](../design/doorbell-mailbox-delivery.md)) while it holds this session's agent or system mail, untyped: `reason` (`reader-unproven`, `probe-unfit`, `mailbox-unfiled`; another is shown without words), `held` (that mail now, at least 1), `since` (the hold's start). Absent otherwise, and from a host without the mailbox. Clients show it as Details' "Mail stuck" row, not while the machine is away. Host-local: the fleet roster does not carry it |
+| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`, `doorbell-parked`, `doorbell-width`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. It also covers filed mailbox mail whose doorbell cannot ring yet, with `pendingCount` the unread mail; `doorbell-width` is an idle, empty box too narrow for the pointer (#10113). Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives while the composer cannot be read and ends at the first positive empty observation, busy or idle, without waiting for the backlog to drain (#6806). Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
+| `mailboxStuck` | object? | The host's mailbox hold standing past its stuck time (10 minutes, [doorbell-mailbox-delivery.md](../design/doorbell-mailbox-delivery.md)) while it holds this session's agent or system mail, untyped: `reason` (`reader-unproven`, `probe-unfit`, `mailbox-unfiled`, `doorbell-unrung`: filed mail whose doorbell a box that is not busy, but unreadable, holding text or too narrow for the pointer, has kept from ringing (#10113); another is shown without words), `held` (that mail now, at least 1), `since` (the hold's start). Absent otherwise, and from a host without the mailbox. Clients show it as Details' "Mail stuck" row, not while the machine is away. Host-local: the fleet roster does not carry it |
+| `compactionCap` | object? | **New (#10391).** The host saw this session's transcript reach its compaction cap (15) while the session was listed and not ending: `count` (the compactions counted now, at least `cap`), `cap`, `action` (the last step the host has done: `reached`, flagged; `told`, an agent-driven session was sent host mail to write its handover and stop (a session a person drives is never told); `alerted`, the sessions holding a role `agents.compactionCapAlert` lists were sent host mail about it, on this host or through the role's relay seat on another; `alert-unrouted`, no session anywhere holds one, and the host log says which roles; later hosts may add more, and another is shown without words), `at` (when it first saw the cap) and `told` (an agent-driven session only: `false` while the tell has not been taken, and the lead is alerted anyway, saying so; `true` once it is; absent otherwise). The tell is retried until it lands. Kept by the host across restarts, so it is never recorded or acted on twice; a session first seen past the cap while ending is not flagged. Absent otherwise, and from an older host. Host-local: the fleet roster does not carry it |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
 
@@ -2817,7 +2840,7 @@ What an agent is waiting for. The forms from all three agents map onto this one 
 | `input` | string? | **Sensitive.** For an `approval`, the call it would run, as the agent wrote it (a command line, a file edit), at most 8 KiB. Additive: absent on older hosts and on every question no host fills it for yet. Only the person on their own surfaces gets it: the app and the host CLI on the machine without an agent credential, and the person's own app, PWA or phone over the relay. Home Assistant, notifications and logs never do; the host strips it, and printing a question shows only its length. Agents, credentialed or untraced callers, another host or the fleet tools and agents on it, and a service device never get it. It is never written to disk (no session store, snapshot, journal, diagnostics, crash or feedback report, or debug dump), so after a restart it is absent: a client says the input is not available, and the approval still waits for the person. A client that cannot show all of it offers no Approve. A non-string `input` drops the question (strict). When the budget cuts `message` it drops `input` too and sets `truncated`; so does a client that reads one over 8 KiB |
 | `fields` | Field[] | In order. Empty for a plain message |
 | `askedAt` | time | |
-| `truncated` | bool? | The host had to cut `message` (and drop `input`) or drop `fields` to fit the budget. A client shows what it has and says to answer at the machine |
+| `truncated` | bool? | The host had to cut `message` (and drop `input`) or drop `fields` to fit the budget. A client shows what it has and says to answer at the machine, or, when the host offers `sessions.question`, fetches it whole with [`session.question`](#sessionquestion) and answers it naming its `digest` as `whole` |
 | `answerAtMachine` | bool? | No host can answer this prompt from another device: a Copilot permission request of a kind no host drives (or any, on a host without `sessions.approve`), a Claude permission prompt, a Codex approval seen only in its rollout or already typed into once, or a Copilot permission request listed while others wait that the host cannot tell from them on the session's screen ([Copilot permission prompts](#copilot-permission-prompts)). That last can clear under the same `id` once it can be told apart, so a client reads the flag afresh on every update rather than once per question. It still has its fields, so a client can say what it asks, but a client shows no controls for it, says to answer it at the machine ("Waiting on you · answer at the machine", ui.md §2.2), and a `session.answer` for it is `refused` |
 | `answerAtMachineReason` | string? | Optional, display-only reason, not an answering capability. `"shape"` accompanies `answerAtMachine: true` only for a Copilot `ask_user` with no fields after reading its schema, or with a present, non-null `choices` (the legacy format, including an empty list or blank string beside a valid schema). PWA and Windows cards then show "Answer at the machine · *machine*" followed by "This kind of question can only be answered at the machine.", both in Needs you's text colour and accessible reading order, without a live region. Absent, malformed or unknown reasons keep the client's existing single line; clients never infer a reason from fields. Read afresh on every update, even with the same question `id`. Row status, attention, HA wording, `otherUnavailable`, delivery refusals and answer guards are unchanged |
 | `escaped` | object? | An approval the host showed any character of as an escape: `shown`, `marks` and `approve` ([Escaped approvals](#escaped-approvals)). Approve on it takes the escaped-command confirmation; Deny does not. Neither goes when it is also `answerAtMachine`, as one listed while other Copilot permissions wait usually is ([Copilot permission prompts](#copilot-permission-prompts), #690). Absent when nothing was escaped |

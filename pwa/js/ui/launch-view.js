@@ -26,7 +26,7 @@ import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunc
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
-import { LINGER_READ_MS } from './receipt.js';
+import { LINGER_READ_MS, sayAlert } from './receipt.js';
 
 export const RESUMABLE_INCOMPLETE_NOTE = "Some sessions weren't checked in time. Reload choices to try again.";
 // Eng R5 (Dec 18): a host that could not read which sessions are running says so; any other reason reads as the deadline note.
@@ -256,6 +256,12 @@ export class LaunchPanel {
   // session with the first message still there, until the person picks again. A resume that started has left the list for that reason.
   #refusedResume = null;
   #resumeGone = false;
+  // Each failure said on the alert line, by its launch attempt or its press of Launch: shown again (another machine picked and back,
+  // a local error cleared), it is not said again. By machine, the key of its current launch said, kept until that launch is replaced;
+  // and the press whose complaint was said last.
+  #localSeq = 0;
+  #saidLocal = 0;
+  #saidLaunch = new Map();
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
@@ -295,7 +301,15 @@ export class LaunchPanel {
   #build() {
     const e = this.els = {};
     e.body = this.root.querySelector('.launch-body');
-    const field = (label, control, hint = null) => h('label', { class: 'launch-field' }, h('span', { class: 'launch-label' }, label), control, hint);
+    // A note at a control is its description, not part of its name (ui.md 6.15 rule 9): the label names the control alone.
+    const field = (label, control, hint = null) => {
+      control.id = `launch-field-${control.name}`;
+      if (hint) {
+        hint.id ||= `${control.id}-note`;
+        control.setAttribute('aria-describedby', hint.id);
+      }
+      return h('div', { class: 'launch-field' }, h('label', { class: 'launch-label', for: control.id }, label), control, hint);
+    };
     e.machine = h('select', { name: 'machine', class: 'text-input', onchange: () => this.pick(e.machine.value) });
     e.machineField = h('label', { class: 'launch-field launch-machine', hidden: true }, h('span', { class: 'launch-label' }, 'Machine'), e.machine);
     e.resume = h('select', { name: 'resume', onchange: () => this.#draw() });
@@ -319,7 +333,7 @@ export class LaunchPanel {
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by',
-      'aria-describedby': 'launch-fleet-name-error', oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
+      oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
     e.nameError = h('span', { class: 'note warn launch-name-error', id: 'launch-fleet-name-error', hidden: true });
     for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
     // A remembered choice no longer offered, said once at its control (ui.md 6.15 rule 4).
@@ -1245,6 +1259,7 @@ export class LaunchPanel {
     this.refresh();
   }
   #local(shown) {
+    this.#localSeq++;
     this.#localLine = shown;
     this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
   }
@@ -1471,6 +1486,19 @@ export class LaunchPanel {
     this.#jumpVisibility = null;
   }
 
+  #sayLocal(text) {
+    if (this.#saidLocal === this.#localSeq) { return; }
+    this.#saidLocal = this.#localSeq;
+    sayAlert(text);
+  }
+
+  #sayLaunch(entry, text) {
+    const key = `${entry?.request} ${entry?.attempts} ${entry?.state} ${entry?.outcome}`;
+    if (this.#saidLaunch.get(entry?.hostId) === key) { return; }
+    this.#saidLaunch.set(entry?.hostId, key);
+    sayAlert(text);
+  }
+
   #show(entry) {
     const e = this.els;
     // Its session, as the Open button below goes by.
@@ -1497,7 +1525,13 @@ export class LaunchPanel {
     this.root.dataset.launch = this.#localLine ? 'invalid' : !entry ? 'none' : entry.state !== 'done' ? entry.state : entry.outcome;
     // Said once: drawn again unchanged (each listing redraws it), a polite live region would say
     // it again.
+    // A failure or refusal stops the person: said assertively, on the page's alert line, and so not
+    // here too (9.1 A6; 6.15 rule 9). A refusal drawn as a warning is still a refusal.
+    const refused = !this.#localLine && entry?.state === 'done' && entry.outcome === 'refused';
+    const alert = !!shown.text && (shown.tone === 'bad' || refused);
+    e.status.setAttribute('aria-live', alert ? 'off' : 'polite');
     if (e.status.textContent !== shown.text) { e.status.textContent = shown.text; }
+    if (alert) { if (this.#localLine) { this.#sayLocal(shown.text); } else { this.#sayLaunch(entry, shown.text); } }
     e.status.className = `answer-status launch-status${shown.tone ? ` ${shown.tone}` : ''}`;
     this.root.setAttribute('aria-busy', launchPending(entry) ? 'true' : 'false');
     e.resend.hidden = entry?.state !== 'failed';
