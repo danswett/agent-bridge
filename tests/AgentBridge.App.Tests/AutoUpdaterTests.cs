@@ -6108,6 +6108,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(((bool?)false, true), (handedOverBefore, prefs.UpdateHandedOver));
     }
 
+    // #10449: while the host's stop waits for headless sessions to finish their turn, the Updating screen says so (from host.status),
+    // rather than looking hung for minutes; it is not the install's to say once the install is over.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Restart_to_update_says_while_the_hosts_stop_waits_for_turns()
+    {
+        windowOpen = true;
+        await StartAsync();
+        await auto.TickAsync();
+        var wait = new UpdateTurnWait(2, time.GetUtcNow().AddMinutes(10));
+        var seen = new List<UpdateTurnWait?>();
+        auto.TurnWaitChanged += () => seen.Add(auto.TurnWait);
+        host.StopsWhenAsked(_ =>
+        {
+            host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = wait }).GetAwaiter().GetResult();
+            SpinWait.SpinUntil(() => seen.Count > 0, TimeSpan.FromSeconds(5));
+        });
+        Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true)));
+
+        Assert.True(updater.Applied);
+        Assert.Equal(wait, seen[0]);
+        Assert.All(seen.Skip(1), Assert.Null);
+        var screen = AppUpdateViewModel.For(auto);
+        Assert.DoesNotContain("Waiting", screen.UpdatingBody, StringComparison.Ordinal);
+    }
+
     // Asked from another device (#51): the press stands in for the switch, for that release, and
     // waits for the same idle as an automatic update.
     const string Press = "3f2a1b4c-5d6e-4f70-8192-a3b4c5d6e7f8";

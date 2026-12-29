@@ -71,6 +71,8 @@ public sealed record AgentPolicy
     // agents.chiefRole (#6860): the coordinator role, set only by the person, whose sessions are the Chief; null means nobody is.
     // It moves to FleetRoleAccountPolicy.ChiefRole when the account store ships.
     public string? ChiefRole { get; init; }
+    // agents.compactionCapAlert (#10391): the roles whose sessions on this host are alerted when a session reaches the compaction cap; empty: none.
+    public IReadOnlyList<string> CompactionCapAlert { get; init; } = [];
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
     // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
     // The own-account boundary and the kill switches never depend on it. A bad value is the Phase-1 default "off", and is said (#6840).
@@ -243,6 +245,11 @@ public sealed record AgentPolicy
                 case "chiefRole":
                     if (p.Value.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(p.Value.GetString())) { policy = policy with { ChiefRole = p.Value.GetString() }; }
                     else { problems.Add("agents.chiefRole is one coordinator role name (letters, digits and hyphens, up to 64); nobody is the Chief"); }
+                    break;
+                case "compactionCapAlert":
+                    var alerted = Strings(p.Value, "agents.compactionCapAlert", problems);
+                    if (alerted is not null && alerted.All(LaunchProtocol.IsRole)) { policy = policy with { CompactionCapAlert = alerted }; }
+                    else if (alerted is not null) { problems.Add("agents.compactionCapAlert: a role is letters, digits and hyphens, up to 64; nobody is alerted"); }
                     break;
                 case "limits":
                     if (!Object(p.Value, "agents.limits", problems, out var limits)) { return Denied(problems); }

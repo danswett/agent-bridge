@@ -208,6 +208,20 @@ public sealed class McpToolsTests
         Assert.All(host.Calls, call => Assert.Equal("session.launch", call.Op));
     }
 
+    // #9088: a Copilot account refusal tells an MCP caller its validated cause beside the code; a token-shaped one is dropped.
+    [Theory]
+    [InlineData("COPILOT_GITHUB_TOKEN on Lab was rejected by GitHub (401): it is expired or revoked", true)]
+    [InlineData("COPILOT_GITHUB_TOKEN ghp_abc on Lab was rejected by GitHub (401)", false)]
+    public async Task A_copilot_account_refusal_shows_its_cause_as_detail(string cause, bool shown)
+    {
+        var host = new FakeHost { Answer = (op, d) => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)d!["request"]!), Guid.Empty, 0, new(LaunchOutcome.Refused, cause), null, false, null, null, "copilot-account"),
+            ProtocolJson.Options) };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), new JsonObject { ["agent"] = "copilot", ["workspace"] = "App" });
+        Assert.Equal(("refused", "copilot-account"), ((string?)answer["outcome"], (string?)answer["reason"]));
+        Assert.Equal(shown ? cause : null, (string?)answer["detail"]);
+    }
+
     [Theory]
     [InlineData("lost")]
     [InlineData("empty")]

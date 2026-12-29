@@ -21,6 +21,30 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
+    public void The_host_update_gate_counts_keepers_and_hosts_anywhere_under_the_installation_root()
+    {
+        Directory.CreateDirectory(Path.Combine(root, "current"));
+        File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+        var payload = Path.Combine(root, "slots", "0.1.2-a");
+        NativeHostProcesses.Observed keeper = new(8182, Path.Combine(root, "slots", "0.1.1-b", "agent-bridge-host.exe"),
+            "\"agent-bridge-host.exe\" keeper --resume s", DateTimeOffset.UnixEpoch);
+        NativeHostProcesses.Observed serving = new(8183, Path.Combine(root, "current", "agent-bridge-host.exe"),
+            "\"agent-bridge-host.exe\" serve --profile work", DateTimeOffset.UnixEpoch);
+        Assert.Contains("keeper (pid 8182)", HostUpdateGate.OtherHostsUnderRoot(payload, 1, [keeper], InstallRoot.For));
+        Assert.Contains("pid 8183", HostUpdateGate.OtherHostsUnderRoot(payload, 1, [serving], InstallRoot.For));
+        Assert.Null(HostUpdateGate.OtherHostsUnderRoot(payload, 1, [keeper with { Image = Path.Combine(root + "-other", "agent-bridge-host.exe") }], InstallRoot.For));
+    }
+
+    [Fact]
+    public void The_host_update_gate_blocks_when_the_installation_root_cannot_be_read()
+    {
+        var payload = Path.Combine(root, "slots", "0.1.2-a");
+        Assert.Contains("cannot be looked at", HostUpdateGate.OtherHostsUnderRoot(payload, 1, [], _ => throw new UnauthorizedAccessException("denied")));
+        // Laid out as an installation, but no Update.exe confirms the root: blocked, never scoped down to the payload.
+        Assert.Contains("cannot be looked at", HostUpdateGate.OtherHostsUnderRoot(payload, 1, [], InstallRoot.For));
+    }
+
+    [Fact]
     public async Task The_host_update_gate_exempts_only_readable_cli_clients()
     {
         NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),

@@ -100,6 +100,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, launcher.Launches);
     }
 
+    // #10434: each host caller is its own principal. One cached credential for every name made the second caller the review-sweeper.
+    [Fact]
+    public async Task Each_host_caller_name_is_its_own_live_principal_and_only_the_sweeper_may_launch()
+    {
+        var pipe = Open();
+        var sweeper = pipe.Credentials.HostCaller(ReviewClaimHostActions.Principal);
+        var cap = pipe.Credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
+        Assert.Same(cap, pipe.Credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply));
+        Assert.Equal("agent:machine/host:compaction-cap", pipe.Credentials.PrincipalOf(cap));
+        Assert.Equal("agent:machine/review-sweeper", pipe.Credentials.PrincipalOf(sweeper));
+        Assert.True(pipe.Credentials.IsLive(cap));
+        Assert.True(pipe.Credentials.IsLive(sweeper));
+        Assert.False(pipe.Credentials.IsLive(cap with { }));
+
+        Assert.Contains("needs read+reply+launch scope", (await Assert.ThrowsAsync<InvalidOperationException>(() => pipe.Launch.LaunchAsync(cap, Body()))).Message);
+        Assert.Equal(0, launcher.Launches);
+    }
+
     // #5650: the host's idle end finds the launch's provenance from the stored record id alone, as the launcher derived it.
     [Fact]
     public void A_stored_pipe_record_id_maps_to_the_launcher_id_and_no_other_record_does()
@@ -307,6 +325,37 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var terminal = Assert.IsType<AgentLaunchStatus>(await pipe.Handle(pipe.Channel, "launch.watch",
             JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) })));
         Assert.Equal("failed", terminal.State);
+    }
+
+    // #9062 B2d: a fleet launch's assignment (ids only, with its claim) is recorded with the launch, granted or not, for B2c to bind.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_fleet_launch_records_its_assignment_with_the_launch(bool granted)
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, grantOnly: true);
+        var assignment = new LaunchAssignment { Project = "agent-bridge", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [9672] };
+        var input = (granted ? GrantBody(grant) : Ungranted()).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with
+        { Claim = "agent-bridge#9062|builder", DisplayRole = "builder", Assignment = assignment };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal(assignment, Assert.Single(pipe.Launch.Requests!.All()).Assignment);
+    }
+
+    [Theory]
+    [InlineData(null, "danswett/agent-bridge", false, "assignment")]
+    [InlineData("agent-bridge#9062", "not a repo", false, "assignment")]
+    [InlineData("agent-bridge#9062", "danswett/agent-bridge", true, "resume")]
+    [InlineData("agent-bridge#9062", "danswett/agent-bridge", false, null)]
+    public void A_fleet_launch_takes_an_assignment_only_with_a_claim_and_ids_only(string? claim, string repository, bool resume, string? field)
+    {
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "next", resume ? "" : "App", "claude", Permissions: "ask", Claim: claim,
+            DisplayRole: "builder", Resume: resume ? "0b1c2d3e" : null,
+            Assignment: new LaunchAssignment { Project = "agent-bridge", Repository = repository, WorkItems = [9062] });
+        var json = JsonSerializer.SerializeToElement(input, ProtocolJson.Options);
+        if (field is null) { Assert.Equal(repository, FleetGrantLaunch.Parse(json).Assignment?.Repository); }
+        else { Assert.Equal(field, Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(json)).Field); }
+        Assert.False(JsonSerializer.SerializeToElement(input with { Assignment = null }, ProtocolJson.Options).TryGetProperty("assignment", out _));
     }
 
     // The seat role is never in the launch request's JSON: a fleet launch restores it from its parsed input, so it reaches the launcher.
@@ -1811,6 +1860,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal("policy", (await GrantedLaunch(pipe, GrantBody(grant))).Reason);
         Assert.Equal("policy", (await GrantedLaunch(pipe, GrantBody(grant))).Reason);
         Assert.Equal(0, launcher.Launches);
+    }
+
+    // #9088: an admitted grant's first Copilot account refusal keeps its cause for the CLI; a repeat is told the kept code only.
+    [Fact]
+    public async Task A_granted_copilot_account_refusal_keeps_its_cause_on_the_first_answer_only()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key);
+        const string why = "COPILOT_GITHUB_TOKEN on Lab was rejected by GitHub (401): it is expired or revoked";
+        launcher.Answer = new(LaunchOutcome.Refused, why) { Code = "copilot-account" };
+        var first = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal((LaunchOutcome.Refused, "copilot-account", why), (first.Result.Outcome, first.Reason, first.Result.Reason));
+        Assert.Equal(why, FleetLaunchCommands.Detail(first.Reason, first.Result.Reason));
+        var repeat = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal(("copilot-account", (string?)null), (repeat.Reason, repeat.Result.Reason));
     }
 
     [Fact]
