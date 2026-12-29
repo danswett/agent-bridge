@@ -182,7 +182,8 @@ public sealed partial class FleetStopTests
     public async Task A_headless_chief_is_the_chief_through_the_runtime_its_keeper_started(int parent, string expected)
     {
         ChiefRole("chief");
-        source.Binding = s => s == chiefSession ? new(100, started) : null;
+        var prior = source.Binding;
+        source.Binding = s => s == chiefSession ? new(100, started) : prior(s);
         var keeper = credentials.Check(credentials.Mint(chiefSession, "h" + Guid.NewGuid().ToString("N"), 50, started, AgentProtocol.ScopeReadReply, 0, []),
             new([new PeerProcess(50, started, "agent-bridge-host.exe")], true)).Accepted!;
         var receipt = await ChiefHandler(ancestry: _ => new([new(100, started, "copilot.exe"), new(parent, started, "agent-bridge-host.exe")], true))

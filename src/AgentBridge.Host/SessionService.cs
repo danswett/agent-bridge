@@ -179,12 +179,15 @@ public sealed class SessionService
     internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal Func<int, AgentBridge.Local.ProcessAncestry> Ancestry { get; init; } = AgentBridge.Local.ProcessChain.Read;
+    // #10503 (Jz-6U): a headless session's credential is rooted at its keeper, while its launch recorded the copilot --acp runtime the keeper
+    // started; that runtime is the session's process only when its own ancestry proves the keeper (#7509), else the credential's root.
+    SessionProcess Incarnation(AgentCredential caller) => Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, Ancestry);
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
-        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+        && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
-        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+        && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;

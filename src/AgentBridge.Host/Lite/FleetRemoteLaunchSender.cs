@@ -217,6 +217,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
     // `stillChief` re-reads this host's Chief role (#10503): the Chief may send an end at any scope, only while it is still the Chief
     // before signing and after, and its role withdrawn while the answer is awaited cancels it.
+    // `machine` re-reads this host's own off-switches (FleetStopCommands.MachineOff) with the lite kill; `admittedChief`: FleetStopCommands
+    // admitted the end for the Chief, so it is sent only as the Chief's, never downgraded to the caller's own standing.
     // `restrictionsOff` re-reads this host's agents.restrictions, as a local by-record end does (FleetStopCommands): with restrictions on
     // (or unread, null) only a depth-0 launch-scoped caller may send one, checked before signing and again before sending; with them off it
     // still needs read+reply+launch (adopted included), never read or read+reply (#10240).
@@ -236,9 +238,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             }
             return Done("refused", reason);
         }
-        if (!On()) { return Refuse("kill-switch"); }
+        bool Open() => On() && machine?.Invoke() != false;
+        if (!Open()) { return Refuse("kill-switch"); }
         // #10503: the Chief ends by record at whatever scope its launch gave it; stillChief re-reads the role before signing and after.
         var chief = stillChief?.Invoke() == true;
+        if (admittedChief && !chief) { return Refuse("policy"); }
         var account = link.Account;
         var device = Resolve(input.Target);
         if (string.IsNullOrEmpty(account) || device is null) { return Refuse("target-offline"); }
@@ -248,7 +252,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var signed = signer();
         // Making the key can wait on its file lock: a kill, a caller that lapsed or a Chief role withdrawn meanwhile signs and sends nothing.
-        if (!On()) { return Refuse("kill-switch"); }
+        if (!Open()) { return Refuse("kill-switch"); }
         if (signed is not { } sign || !credentials.IsLive(caller) || link.Account != account) { return Refuse("policy"); }
         if (chief && stillChief?.Invoke() != true) { return Refuse("policy"); }
         try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, Ungranted() || chief); }
@@ -267,6 +271,9 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 subject = FleetGrantLaunch.StatedSubject.Of(subject) }, ProtocolJson.Options);
         }
         catch (ArgumentException) { return Refuse("policy"); }
+        // Jz-6D: sealing signs with the key, which can wait too; a kill, an off-switch or a Chief role withdrawn meanwhile sends nothing.
+        if (!Open()) { return Refuse("kill-switch"); }
+        if (chief && stillChief?.Invoke() != true) { return Refuse("policy"); }
         // From here the end may have reached the peer: a kill, or a sealed Chief attestation whose role is withdrawn, while the relay opens or the answer
         // is awaited cancels it, reported unconfirmed.
         Func<bool>? hold = chief || input.ChiefOverride == true ? () => stillChief?.Invoke() == true : null;
