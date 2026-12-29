@@ -1265,6 +1265,48 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(2, spawning.Spawns);
     }
 
+    // #10373 review: a retry answered Busy (discovery held) while the resume stays suspended is not that answer's for good: once the hold
+    // clears, the next retry starts it.
+    [Fact]
+    public async Task A_retry_of_a_suspended_resume_answered_busy_starts_it_once_the_hold_clears()
+    {
+        Resumable(Session, app, "Ended headless");
+        var spawning = new SpawnFailsOnce(new Playing(f));
+        var holding = new Holding(source);
+        var launcher = Launcher(Config(), headless: spawning, headlessOn: () => true,
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")), discovery: holding);
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Headless = true, Permissions = LaunchProtocol.AllowAll };
+        Assert.Equal(LaunchOutcome.Failed, (await launcher.LaunchAuditedAsync(request, "phone", _ => _ => { }, () => null)).Outcome);
+
+        holding.Held = new DiscoveryHeld("an unrecognised copilot process", [AgentKind.Copilot]);
+        Assert.Equal(LaunchOutcome.Busy, (await launcher.ReconcileHeadlessAsync(request, "phone")!).Outcome);
+        holding.Held = null;
+
+        var retried = await launcher.ReconcileHeadlessAsync(request, "phone")!;
+        Assert.Equal((LaunchOutcome.Started, Session), (retried.Outcome, retried.Session));
+        Assert.Equal(2, spawning.Spawns);
+    }
+
+    sealed class Holding(ISessionSource inner) : ISessionSource
+    {
+        public DiscoveryHeld? Held { get; set; }
+        public SessionProcess? ProcessOf(string id) => inner.ProcessOf(id);
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public Session? GetForDelivery(string id) => inner.GetForDelivery(id);
+        public Session? GetForStop(string id) => inner.GetForStop(id);
+        public (Session Budgeted, Session Unbudgeted)? GetForms(string id) => inner.GetForms(id);
+        public SessionFiles? Files(string id) => inner.Files(id);
+        public string? OtherHolder(string id, ISet<SessionProcess> console) => inner.OtherHolder(id, console);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     sealed class SpawnFailsOnce(Playing inner) : IHeadlessLauncher
     {
         public int Spawns;
