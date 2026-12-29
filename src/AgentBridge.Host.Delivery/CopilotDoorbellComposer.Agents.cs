@@ -124,7 +124,8 @@ internal sealed partial class CopilotDoorbellComposer
     // fence's fresh proof. True: cleared and read empty twice; false: no key; null: unknown.
     bool? AgentClearOwn(string session, SessionProcess p, AgentKind agent, string text, Func<bool> fence, (int Pid, long StartedAt)? incarnation)
     {
-        if (incarnation is { } ring && (ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks)) { return false; }
+        // #8939: the ring's incarnation is journaled, so a restart's re-estimate of this process's start within StartSlack is still it.
+        if (incarnation is { } ring && !p.Is(ring.Pid, ring.StartedAt)) { return false; }
         // #8354 review: the complete, status-delimited parse AgentSubmit reads with, so a draft below a blank row is part of the box and
         // refuses; and the cursor proves where the ring's words end, held as a check at the keys: the spaces the trim hides up to it must be
         // the ring's own next characters (`[ab:inbox ` clears; a space typed after `run: a` refuses). The screen cannot show the input's

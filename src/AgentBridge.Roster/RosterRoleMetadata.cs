@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AgentBridge.Roster;
 
@@ -23,25 +24,76 @@ public static class RosterRoleMetadata
     // Every group this reader validates; fixtures pass it to exercise a group before the relay admits it.
     public static IReadOnlySet<string> Groups { get; } = Sources.Keys.ToHashSet(StringComparer.Ordinal);
 
-    // The groups the relay advertises and so admits (#4969 R2): any other refuses the record. Only the activation slice widens it.
-    public static IReadOnlySet<string> Advertised { get; } = new HashSet<string>(["displayRole"], StringComparer.Ordinal);
+    // The groups the relay advertises and so admits (#4969 R2h): every one validated here. Any other refuses the record at ingress.
+    public static IReadOnlySet<string> Advertised => Groups;
 
     // `named`: the row carries a top-level name, which a known name group describes.
-    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null) =>
-        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o));
+    // `retain`: a host keeps a publication carrying a group it does not know, and drops that group (Refs #8996); with no
+    // known group left the metadata is absent (null). `reencoded`: the value has been rewritten since the relay measured it
+    // (RelayRegistryCache), so its budget is the shortest encoding.
+    public static JsonElement? Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null, bool retain = false, bool reencoded = false) =>
+        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o), retain, reencoded);
+
+    static int Shortest(JsonElement e) => e.ValueKind switch
+    {
+        JsonValueKind.Object => 1 + e.EnumerateObject().Sum(p => Text(p.Name) + 2 + Shortest(p.Value)) + (e.EnumerateObject().Any() ? 0 : 1),
+        JsonValueKind.Array => 1 + e.EnumerateArray().Sum(v => Shortest(v) + 1) + (e.GetArrayLength() > 0 ? 0 : 1),
+        JsonValueKind.String => Text(e.GetString()!),
+        _ => e.GetRawText().Length,
+    };
+
+    static int Text(string s) => 2 + Encoding.UTF8.GetByteCount(s) + s.Sum(c => c is '"' or '\\' or '\b' or '\f' or '\n' or '\r' or '\t' ? 1 : c < ' ' ? 5 : 0);
+
+    // The launch (#4972 R4a) and assignment (R4b) groups, from the host's committed records; null with neither. A launch record is
+    // re-read for each publish, which revalidates it, so the observation carries the publish time; a bound record never changes,
+    // so its revision is fixed. Assignment names who wrote it and its store revision; no provider is observed yet, so it is unknown.
+    // R3b-2 (#4971): the name group from the host's name store, known at the store revision and claimed by whoever set it; a person's
+    // clear describes a row with no name.
+    public static JsonElement? Session((Guid Request, string LauncherKind)? launch, (string Source, long Revision)? assignment, string observedAt,
+        (string Source, long Revision, bool Cleared)? name = null)
+    {
+        if (launch is null && assignment is null && name is null) { return null; }
+        var o = new JsonArray();
+        var envelope = new JsonObject { ["o"] = o };
+        if (launch is { } l)
+        {
+            o.Add(new JsonArray(1, observedAt, "host-observed", "untrusted", "known"));
+            envelope["launch"] = new JsonArray(o.Count - 1, new JsonObject { ["requestId"] = l.Request.ToString("D"), ["launcherKind"] = l.LauncherKind });
+        }
+        if (assignment is { } a)
+        {
+            o.Add(new JsonArray(a.Revision, observedAt, a.Source, "untrusted", "unknown"));
+            envelope["assignment"] = new JsonArray(o.Count - 1, null);
+        }
+        if (name is { } n)
+        {
+            o.Add(new JsonArray(n.Revision, observedAt, n.Source + "-claim", "untrusted", "known"));
+            var payload = new JsonObject { ["source"] = n.Source };
+            if (n.Cleared) { payload["cleared"] = true; }
+            envelope["name"] = new JsonArray(o.Count - 1, payload);
+        }
+        if (o.Count == 0) { return null; }
+        using var doc = JsonDocument.Parse(envelope.ToJsonString());
+        return Read(doc.RootElement, named: name is { Cleared: false });
+    }
 
     // The shared envelope: `o` plus closed groups, each [index, value] using an observation from that group's sources.
     // `charged` is the key, its colon and the comma before it; `admitted` filters the groups this caller accepts.
-    internal static JsonElement Envelope(JsonElement value, string what, int charged, int budget, int maxObservations,
-        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload)
+    internal static JsonElement? Envelope(JsonElement value, string what, int charged, int budget, int maxObservations,
+        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload, bool retain = false, bool reencoded = false)
     {
         var raw = value.GetRawText();
-        if (Encoding.UTF8.GetByteCount(raw) + charged > budget) { throw new InvalidDataException($"{what} metadata exceeds its byte budget"); }
+        int size;
+        // A re-encoder may escape what the wire sent plain (`+` as \u002B); the shortest encoding never exceeds what the relay measured.
+        try { size = reencoded ? Shortest(value) : Encoding.UTF8.GetByteCount(raw); }
+        catch (InvalidOperationException) { throw new InvalidDataException($"invalid {what} metadata text"); }
+        if (size + charged > budget) { throw new InvalidDataException($"{what} metadata exceeds its byte budget"); }
         try
         {
             using var doc = StrictJson.Parse(Encoding.UTF8.GetBytes(raw), "metadata");
             var m = StrictJson.Object(doc.RootElement, "metadata");
-            StrictJson.Members(m, ["o", .. sources.Keys.Where(admitted)], ["o"], "metadata");
+            bool Foreign(string name) => retain && name != "o" && !sources.ContainsKey(name);
+            StrictJson.Members(m, ["o", .. sources.Keys.Where(admitted), .. m.EnumerateObject().Select(p => p.Name).Where(Foreign)], ["o"], "metadata");
             var observations = m.GetProperty("o");
             if (observations.ValueKind != JsonValueKind.Array || observations.GetArrayLength() < 1 || observations.GetArrayLength() > maxObservations)
             { throw new InvalidDataException("invalid metadata observations"); }
@@ -54,6 +106,7 @@ public static class RosterRoleMetadata
                     || StrictJson.Integer(group[0], g.Name) is not { } index || index >= used.Length)
                 { throw new InvalidDataException("invalid metadata group"); }
                 used[index] = true;
+                if (Foreign(g.Name)) { continue; }
                 var o = observations[index];
                 if (o.ValueKind != JsonValueKind.Array || o.GetArrayLength() != 5
                     || o[2].ValueKind != JsonValueKind.String || !sources[g.Name].Contains(o[2].GetString()))
@@ -68,7 +121,16 @@ public static class RosterRoleMetadata
             }
             foreach (var o in observations.EnumerateArray()) { Observation(o); }
             if (used.Contains(false)) { throw new InvalidDataException("unused metadata observation"); }
-            return value.Clone();
+            if (!m.EnumerateObject().Any(p => Foreign(p.Name))) { return value.Clone(); }
+            // Keep only the observations a known group uses, renumbered in their order, so the result reads again.
+            var kept = m.EnumerateObject().Where(p => p.Name != "o" && !Foreign(p.Name)).ToList();
+            if (kept.Count == 0) { return null; }
+            var at = kept.Select(p => p.Value[0].GetInt32()).Distinct().Order().Select((old, i) => (old, i)).ToDictionary(x => x.old, x => x.i);
+            var members = m.EnumerateObject().Where(p => !Foreign(p.Name)).Select(p => p.Name == "o"
+                ? "\"o\":[" + string.Join(",", at.Keys.Select(i => observations[i].GetRawText())) + "]"
+                : $"\"{p.Name}\":[{at[p.Value[0].GetInt32()]},{p.Value[1].GetRawText()}]");
+            using var known = JsonDocument.Parse("{" + string.Join(",", members) + "}");
+            return known.RootElement.Clone();
         }
         catch (RosterFormatException e) { throw new InvalidDataException($"invalid {what} metadata", e); }
     }
@@ -105,8 +167,13 @@ public static class RosterRoleMetadata
                 if (payload.TryGetProperty("roleId", out var id)) { RoleId.Parse(StrictJson.String(id, "roleId"), "roleId"); }
                 break;
             case "name":
-                StrictJson.Members(payload, ["source"], ["source"], group);
-                if (!named || StrictJson.String(payload.GetProperty("source"), "source") is not ("person" or "launcher" or "import"))
+                StrictJson.Members(payload, ["source", "cleared"], ["source"], group);
+                var source = StrictJson.String(payload.GetProperty("source"), "source");
+                // A clear is the person's own versioned tombstone over a row with no name (R3b, #4971).
+                var cleared = payload.TryGetProperty("cleared", out var c) && (c.ValueKind == JsonValueKind.True
+                    ? true : throw new InvalidDataException("cleared must be true"));
+                if (cleared ? named || source != "person" || o[2].GetString() != "person-claim"
+                    : !named || source is not ("person" or "launcher" or "import"))
                 { throw new InvalidDataException("invalid name metadata"); }
                 break;
             case "launch":

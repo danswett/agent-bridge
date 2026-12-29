@@ -56,7 +56,17 @@ internal static class SessionConsoleImage
                 }
                 held?.Dispose();
                 held = null;
-                var lease = SessionConsoleImage.Prepare(image, out var verified);
+                FileStream lease;
+                Held verified;
+                try { lease = SessionConsoleImage.Prepare(image, out verified); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // #6134: a package changed under unchanged stamps leaves a stale file list. Described
+                    // again once and tried once more; a second failure is the caller's.
+                    current = null;
+                    image = Get();
+                    lease = SessionConsoleImage.Prepare(image, out verified);
+                }
                 held = verified;
                 return new(image, lease);
             }
@@ -93,7 +103,7 @@ internal static class SessionConsoleImage
         try { return ConsoleStartup.Runtime(prepare ?? Prepare); }
         catch (SessionConsoleUnavailableException e)
         {
-            log($"{what} runtime copy unavailable ({e.InnerException?.Message ?? e.Message}); started from the installation, which blocks app updates while it runs");
+            log($"{what} runtime copy unavailable ({SessionConsoleUnavailableException.Detail(e.InnerException ?? e)}); started from the installation, which blocks app updates while it runs");
             return null;
         }
     }

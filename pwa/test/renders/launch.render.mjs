@@ -26,6 +26,8 @@ const offer = (page, changes) => page.evaluate((c) => {
   const h = window.agentBridgeDemo.host;
   h.launchOptions = { ...h.launchOptions, ...c };
 }, changes);
+// Resume and Headless sit in More options, closed by default (L11b).
+const openMore = (page) => panel(page).locator('details.launch-more').evaluate((el) => { el.open = true; });
 const launches = (page) => page.evaluate(() => window.agentBridgeDemo.host.launchLog.length);
 
 // The demo's first ask for this machine's choices has answered and been kept.
@@ -113,6 +115,7 @@ eachLook(test, 'Launch, no approved workspace', async ({ page, theme, width }) =
 // Resume: this machine's session, then one that ended on another, brought over as a copy.
 eachLook(test, 'Launch, resume and transfer', async ({ page, theme, width }) => {
   await openLaunch(page);
+  await openMore(page);
   await expect(field(page, 'resume').locator('option')).toHaveCount(4);
   await field(page, 'resume').selectOption(RESUMABLE);
   await expect(panel(page).locator('.launch-note')).toHaveText('A resumed session reopens in its own folder.');
@@ -127,6 +130,7 @@ eachLook(test, 'Launch, Headless offered', async ({ page, theme, width }) => {
   await offer(page, { headless: true });
   await go(page, 'launch');
   await field(page, 'workspace').selectOption('notes');
+  await openMore(page);
   await expect(field(page, 'headless')).toBeVisible();
   await take(page, 'headless', theme, width);
 });
@@ -169,7 +173,7 @@ eachLook(test, 'Launch, not confirmed, then confirmed late', async ({ page, them
   await field(page, 'agent').selectOption('codex');
   await field(page, 'prompt').fill('Add pagination.');
   await press(page);
-  await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+  await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
   await page.waitForTimeout(500);
   expect(await launches(page), 'an unconfirmed launch is never sent again').toBe(1);
   await take(page, 'unconfirmed', theme, width);
