@@ -35,4 +35,16 @@ public sealed class KeeperSessionHoldTests : IDisposable
         Assert.Equal(LaunchService.HoldRefused(id), await keep.TakeAsync(id, default));
         Assert.Null(await KeeperCommand.HoldResumeAsync(new KeeperSessionHold(home), null, lines.Add, default));
     }
+
+    // #9593 review: a new session the keeper cannot hold is refused its naming with why, said in the host log as a resume's is.
+    [Fact]
+    public async Task A_new_session_the_keeper_cannot_hold_is_refused_and_says_why()
+    {
+        using var moving = ResumableHold.Alone(home, id);
+        using var keep = new KeeperSessionHold(home, TimeSpan.FromMilliseconds(100));
+        var lines = new List<string>();
+
+        Assert.Equal(LaunchService.HoldRefused(id), await KeeperCommand.HoldNamedAsync(keep, id, lines.Add, default));
+        Assert.Equal($"keeper: session {id} was not held: {KeeperCommand.Plain(LaunchService.HoldRefused(id))}", Assert.Single(lines));
+    }
 }

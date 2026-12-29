@@ -146,7 +146,7 @@ public static class KeeperCommand
                     }
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
-                        async (session, c) => await keep.TakeAsync(session, c) ?? await link.NameAsync(async (over, c2) =>
+                        async (session, c) => await HoldNamedAsync(keep, session, error.WriteLine, c) ?? await link.NameAsync(async (over, c2) =>
                         {
                             var ack = await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2);
                             if (Refusal(ack, "committed") is { } refused) { return refused; }
@@ -210,6 +210,12 @@ public static class KeeperCommand
         if (resume is null || await keep.TakeAsync(resume, ct) is not { } why) { return null; }
         error($"{KeeperServe.ResumeFailedCode} keeper: session {resume} was not loaded: {Plain(why)}");
         return KeeperServe.ResumeFailed;
+    }
+
+    // #9593 review: a new session the keeper cannot hold is refused its naming (fail closed), and why is said in the host log.
+    internal static async Task<string?> HoldNamedAsync(KeeperSessionHold keep, string session, Action<string> error, CancellationToken ct)
+    {
+        return await keep.TakeAsync(session, ct);
     }
 
     // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
