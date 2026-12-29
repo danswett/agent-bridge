@@ -25,6 +25,9 @@ public interface ISessionLauncher
     bool Available { get; }
 
     Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default);
+    // #7697 H2: launch.options asked with ifVersion: null when what it would answer now is exactly what it answered at that version
+    // in this run, else the whole answer. A launcher that keeps no versions always answers in whole.
+    async Task<LaunchOptions?> OptionsSinceAsync(int version, CancellationToken cancellationToken = default) => await OptionsAsync(cancellationToken);
 
     Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default);
     // dispatch is asked again just before the process starts; a launcher with no start queue can only ask it now.
@@ -639,6 +642,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public async Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => (await OptionsResolvedAsync(cancellationToken)).Options;
 
+    // #7697 H2: null only when this read moved nothing and matched, byte for byte, the answer stamped with that version. A trust
+    // question is shaped per peer after this (SessionService.ForPeer), so an answer that carries one is always sent whole.
+    public async Task<LaunchOptions?> OptionsSinceAsync(int version, CancellationToken cancellationToken = default)
+    {
+        var read = await OptionsResolvedAsync(cancellationToken);
+        return read.Same && read.Options.Version == version && read.Options.Trust is null ? null : read.Options;
+    }
+
     public async Task<LaunchOptions> NewLaunchOptionsAsync(CancellationToken cancellationToken = default) =>
         (await ResolveAsync(cancellationToken, listResumable: false)).Options;
 
@@ -679,9 +690,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var resolved = scan is null
             ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
             : await FinishAsync(scan, CancellationToken.None, budget.Token);
-        var version = Compared(before, resolved.Options);
+        var (version, same) = Compared(before, resolved.Options);
         Hold(resolved, version, mark);
-        return resolved with { Options = resolved.Options with { Version = version } };
+        return resolved with { Options = resolved.Options with { Version = version }, Same = same };
     }
 
     // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept.
@@ -694,7 +705,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // What a read depends on that no event marks, cheap to take: where each agent is found, the workspaces configured, the
-    // resumable candidates (each store's list is kept until its watcher sees a change), and where git is and when it last changed.
+    // resumable candidates (each store's list is kept until its watcher sees a change) and where each one's folder resolves now,
+    // and where git is and when it last changed. #10163: and what leaves a candidate out that its event may not have told yet:
+    // the sessions discovery lists (its Changed comes after its list moves) and those a launch here started that still run.
     async Task<string> MarkAsync()
     {
         var mark = new System.Text.StringBuilder();
@@ -711,11 +724,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         if (Config.ResumeCount > 0)
         {
+            var folders = new HashSet<string>(StringComparer.Ordinal);
             // Round-trip times: a record's ToString drops the fraction of a second.
             foreach (var e in await CandidatesAsync(executables, CancellationToken.None))
             {
                 mark.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+                if (e.Folder is { } folder) { folders.Add(folder); }
             }
+            // A start folder (Folders.StartFolder) is approved only once it exists.
+            foreach (var folder in folders.Order(StringComparer.Ordinal)) { mark.Append("folder ").Append(folder).Append('|').Append(Folders.Physical(folder)).Append('\n'); }
+            foreach (var id in source.Snapshot().Select(s => s.Id).Order(StringComparer.OrdinalIgnoreCase)) { mark.Append("live ").Append(id).Append('\n'); }
+            List<string> running;
+            lock (pendingGate) { running = [.. launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)]; }
+            foreach (var id in running.Order(StringComparer.OrdinalIgnoreCase)) { mark.Append("running ").Append(id).Append('\n'); }
         }
         return mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString();
     }
@@ -791,16 +812,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return true;
     }
 
-    int Compared(int before, LaunchOptions answer)
+    // Same: nothing moved while this was read and it is exactly what was last answered at the version it is stamped with.
+    (int Version, bool Same) Compared(int before, LaunchOptions answer)
     {
         var content = System.Text.Json.JsonSerializer.Serialize(answer, ProtocolJson.Options);
         lock (versionGate)
         {
             // Moved while this was read: stamped as it was asked, so the notice of the move makes a client ask again.
-            if (optionsVersion != before) { return before; }
-            if (answered is not null && answered != content) { OptionsStale(); }
+            if (optionsVersion != before) { return (before, false); }
+            var same = answered == content;
+            if (answered is not null && !same) { OptionsStale(); }
             answered = content;
-            return optionsVersion;
+            return (optionsVersion, same);
         }
     }
 
@@ -881,7 +904,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 lock (versionGate) { before = optionsVersion; }
                 var mark = await MarkAsync();
                 var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
-                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options), mark); }
+                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options).Version, mark); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
             if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
@@ -966,7 +989,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // The options, with what a launch needs that a client is not sent: each launcher's
     // executable and each resumable session's entry.
-    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null, Scan? Scan = null);
+    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null, Scan? Scan = null)
+    {
+        public bool Same { get; init; }
+    }
 
     // logged: launch.options, the only call logged.
     // budget: expires the folder checks of launch.options; a launch has none.

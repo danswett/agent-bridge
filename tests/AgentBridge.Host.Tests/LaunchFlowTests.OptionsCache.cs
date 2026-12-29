@@ -254,14 +254,64 @@ public sealed partial class LaunchFlowTests
         Assert.NotEqual(before, (await launcher.OptionsAsync()).Version);
     }
 
+    // #10163: a held read also moves with discovery's own list (its Changed comes after it), a start folder coming, and a resume
+    // this host started that is still running.
+    [Fact]
+    public async Task While_watched_a_session_discovery_lists_before_it_tells_leaves_the_resumable_list()
+    {
+        const string other = "88888888-8888-4888-8888-888888888888";
+        Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        Live(other, 904);
+        var late = new LateSource(source);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        launcher.Watched(1);
+        Assert.Contains(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
+
+        late.Also = [source.Get(other)! with { Id = Newest }];
+
+        Assert.DoesNotContain(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
+    }
+
+    [Fact]
+    public async Task While_watched_a_session_in_a_start_folder_made_later_is_offered_on_the_next_ask()
+    {
+        var start = Path.Combine(app, Folders.StartFolder);
+        Resumable(Newest, start, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow));
+        launcher.Watched(1);
+        Assert.DoesNotContain(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
+
+        Directory.CreateDirectory(start);
+
+        Assert.Contains(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
+    }
+
+    [Fact]
+    public async Task While_watched_a_session_a_resume_here_still_runs_leaves_the_resumable_list()
+    {
+        starter.Registers = false;
+        Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(50));
+        launcher.Watched(1);
+        Assert.Contains(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
+
+        var resume = launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Newest, Prompt = "carry on", Permissions = "ask" }, "test");
+        await WaitAsync(() => Task.FromResult(starter.Pids.Count == 1));
+
+        Assert.DoesNotContain(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
+        await resume;
+    }
+
     // The fixture's source, its Changed held back until the test delivers one.
     sealed class LateSource(ISessionSource inner) : ISessionSource
     {
         public long Revision => inner.Revision;
         public event EventHandler<SessionChange>? Changed;
         public void Deliver(SessionChange change) => Changed?.Invoke(this, change);
-        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
-        public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot() => inner.RevisedSnapshot();
+        // Listed with no Changed told for them.
+        public volatile IReadOnlyList<Session> Also = [];
+        public IReadOnlyList<Session> Snapshot() => [.. inner.Snapshot(), .. Also];
+        public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot() { var (r, s) = inner.RevisedSnapshot(); return (r, [.. s, .. Also]); }
         public SessionList List(string? cursor = null) => inner.List(cursor);
         public Session? Get(string id) => inner.Get(id);
         public SessionSubscription Subscribe() => inner.Subscribe();

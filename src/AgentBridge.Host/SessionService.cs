@@ -451,7 +451,14 @@ public sealed class SessionService
             case Ops.PushList:
                 return new PushListResult([]);
             case LaunchProtocol.Options when launcher is not null:
-                var options = await launcher.OptionsAsync();
+                // #7697 H2: ifVersion only as a whole JSON number, and only the version last sent on this link: a restarted host numbers
+                // its answers from 1 again, so the same number from another link (or from before a restart) may name other content.
+                var sent = optionsSent.GetOrCreateValue(channel);
+                int? since = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("ifVersion", out var held) && held.ValueKind == JsonValueKind.Number
+                    && held.TryGetInt32(out var v) && v == Volatile.Read(ref sent.Value) ? v : null;
+                var options = since is { } ifVersion ? await launcher.OptionsSinceAsync(ifVersion) : await launcher.OptionsAsync();
+                if (options is null) { return new LaunchOptionsUnchanged { Version = since!.Value }; }
+                if (options.Version is { } version) { Volatile.Write(ref sent.Value, version); }
                 return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q))] };
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
@@ -1248,6 +1255,9 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     // answered at all, and this says whether by this device. Only a device a person approved at
     // the machine, through the relay; never this machine's pipe, which agents and the MCP server
     // reach. So a card never offers buttons that would only be refused.
+    // #7697 H2: the launch.options version each link was last sent (0: none yet; versions start at 1).
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<IProtocolChannel, System.Runtime.CompilerServices.StrongBox<int>> optionsSent = [];
+
     TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question)
     {
         if (!question.Answerable) { return question; }

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
@@ -166,6 +166,24 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             var now = await RequestAsync(ch, LaunchProtocol.Options, new { });
             return !now.TryGetProperty("busy", out _) && !now.TryGetProperty("trust", out _);
         });
+    }
+
+    // #7697 H2: a trust question is worded for the device that asks, so an answer that carries one is sent whole.
+    [Fact]
+    public async Task An_ask_while_a_folder_trust_question_waits_gets_the_whole_answer()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        starter.Registers = false;
+        screens.Rows = CodexAsks(Path.GetDirectoryName(app)!);
+        ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        await LaunchTrustAsync(ch, new { agent = "codex", workspace = "App", prompt = "go" });
+        var version = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("version").GetInt32();
+
+        var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = version });
+
+        Assert.Equal(version, again.GetProperty("version").GetInt32());
+        Assert.True(again.TryGetProperty("trust", out _));
     }
 
     [Theory]
