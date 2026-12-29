@@ -51,7 +51,7 @@ public sealed partial class LaunchViewModel : Observable
     // to 20 s each, and listing resumable sessions another 20 s.
     static readonly TimeSpan OptionsTimeout = TimeSpan.FromSeconds(90);
     // How long a machine has to answer for the sessions it hands on when what its link holds is not fresh: past it, it counts as
-    // one that did not answer, on the page's clock (MainViewModel.Time; Eng R7b, #7708).
+    // one that did not answer (SourcesIncompleteText), on the page's clock (MainViewModel.Time; Eng R7b, #7708).
     public static readonly TimeSpan SourcesDeadline = TimeSpan.FromSeconds(15);
 
     readonly MainViewModel main;
@@ -103,9 +103,13 @@ public sealed partial class LaunchViewModel : Observable
     // they have been asked yet, since a session picked from one before is kept until they answer.
     IReadOnlyList<TransferSource> sources = [];
     bool sourcesKnown;
-    // The machines that did not answer when last asked: a session picked from one stays picked.
+    // The machines not heard from in the last answer, by host id (a session picked on one stays picked), named on
+    // the page. Turned over by each notice from another machine's catalog, which asks again.
+    IReadOnlyList<(string HostId, string Name)> sourcesMissing = [];
+    // Those whose link was still coming up when asked (TransferSources.Pending): not said, and a session picked on one stays picked.
+    IReadOnlyList<(string HostId, string Name)> sourcesPending = [];
+    // The machines that did not answer when last asked (missing, pending or away): a session picked from one stays picked.
     HashSet<string> unanswered = [];
-    // Each notice from another machine's catalog, which asks again.
     int sourceNotices;
     // Discovery's bookkeeping: each run is numbered and only the latest one's answer is taken (an
     // answer from before an account switch never is); what it asked with (SourcesKey); and whether
@@ -181,6 +185,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         sources = [];
         sourcesKnown = false;
+        sourcesMissing = sourcesPending = [];
         unanswered = [];
         sourcesRun++;
         sourcesBusy = false;
@@ -202,7 +207,7 @@ public sealed partial class LaunchViewModel : Observable
     // The same but the notices, which only ever ask for another read: an answer is taken across them, or frequent ones starve it.
     string SourcesDeps(Machine m) =>
         $"{main.Fleet?.Account}|{main.Fleet?.State}|{(m.IsLocal ? watchedLoopback : m)?.Host.State}|{TakesTransfers(m)}|{main.Fleet?.Presence}" +
-        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}:{o.Host.Can(TransferProtocol.ServeCapability)}"))}" +
+        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}:{o.Host.Can(TransferProtocol.ServeCapability)}"))}|{string.Join(',', RosterOnly().Select(o => o.HostId))}" +
         $"|{watchedLoopback?.Host.State}:{watchedLoopback?.Host.Can(TransferProtocol.ServeCapability)}";
 
     // Another machine's catalog changed (a session ended there), or its events gapped: what it hands on is read again.
@@ -212,11 +217,17 @@ public sealed partial class LaunchViewModel : Observable
     void OnLoopbackNotice() => ui.Post(() => { if (machine?.IsLocal != true) { sourceNotices++; Rediscover(); } });
 
     // The machines a session may be brought to m from (#7708): every other machine of the account, and this one, through its loopback
-    // (as a transfer to this one goes), when m is another. One offline, or this one unlisted by the relay, goes in away.
+    // (as a transfer to this one goes), when m is another. One offline, or this one unlisted by the relay, goes in away: named, never unsaid.
+    // The relay's offline roster's machines with no connection kept (offline since before the app started, or gone Fleet.OfflineKeep):
+    // they cannot answer either, so they are named too, never left out quietly (Copilot review, #8837).
+    IEnumerable<(string HostId, string Name)> RosterOnly() =>
+        main.OfflineMachines.Where(o => o.Id != main.LocalMachineId && main.AllMachines.All(m => m.Key != o.Id)).Select(o => (o.Id, o.Name));
+
     List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m, List<(string HostId, string Name)> away)
     {
         List<(string, Machine)> list = [];
         foreach (var o in main.AllMachines.Where(o => !o.IsLocal && o != m)) { if (o.Offline) { away.Add((o.Key, o.Name)); } else { list.Add((o.Key, o)); } }
+        away.AddRange(RosterOnly());
         if (!m.IsLocal && main.LocalMachineId is { } id) { if (f.Presence.Split(',').Contains(id) && f.Loopback() is { } lb) { list.Add((id, lb)); } else { away.Add((id, main.Local.Name)); } }
         return list;
     }
@@ -375,8 +386,13 @@ public sealed partial class LaunchViewModel : Observable
             : ResumeIncompleteNotice;
     [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
     private static partial System.Text.RegularExpressions.Regex BareTypeName();
+    // The machines that did not answer: their sessions are not listed (#7708). One still being asked is not said.
+    public bool ShowSourcesIncomplete => ShowForm && sourcesMissing.Count > 0;
     // On the UI thread: no ask under way, and the last one was asked with everything as it is now (tests).
     internal bool SourcesSettled => !sourcesBusy && machine is { } m && sourcesAsked == SourcesKey(m);
+    public string SourcesIncompleteText => sourcesMissing.Select(s => s.Name).ToList() is { Count: > 0 } names
+        ? $"Sessions on {(names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}")} are not listed: {(names.Count == 1 ? "it" : "they")} did not answer. Reload choices to try again."
+        : "";
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
@@ -517,6 +533,8 @@ public sealed partial class LaunchViewModel : Observable
         localTrust = null;
         sources = [];
         sourcesKnown = false;
+        // The last target's silent machines are not this one's (Copilot review, #9499).
+        sourcesMissing = sourcesPending = [];
         sourcesAsked = null;
         error = null;
         SetProblem("");
@@ -678,7 +696,7 @@ public sealed partial class LaunchViewModel : Observable
                 sources = [.. so, .. sources.Where(s => so.All(x => x.HostId != s.HostId))];
                 if (options is not null) { Draw(); }
             });
-            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time, Partly, force); }
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time, Partly, force); got = got with { Missing = [.. away, .. got.Missing] }; }
         }
         ui.Post(() =>
         {
@@ -694,6 +712,8 @@ public sealed partial class LaunchViewModel : Observable
                 // A machine that did not answer this time keeps what it offered before, so a session picked from it stays picked (Copilot review, #9498).
                 HashSet<string> silent = [.. got.Missing.Concat(got.Pending).Concat(away).Select(s => s.Item1)];
                 sources = [.. got.Found, .. sources.Where(s => silent.Contains(s.HostId) && got.Found.All(x => x.HostId != s.HostId))];
+                sourcesMissing = got.Missing;
+                sourcesPending = got.Pending;
                 sourcesKnown = true;
                 unanswered = silent;
                 if (options is not null) { Draw(); }
@@ -843,7 +863,7 @@ public sealed partial class LaunchViewModel : Observable
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ProfileNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNamesOffText), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowSourcesIncomplete), nameof(SourcesIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNamesOffText), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);

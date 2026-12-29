@@ -394,16 +394,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // The workspace is isolated and a repository (#8449, #7183 CCR), so a refusal made after the worktree would leave one under wt.
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("nope")]
     [InlineData("claude-key")]
     public async Task A_Copilot_token_name_that_is_unknown_or_listed_for_another_agent_refuses_before_any_worktree_or_store_read(string name)
     {
+        Git(f.Root, "init", "-q", "-b", "main", app);
+        File.WriteAllText(Path.Combine(app, "README.md"), "hi\n");
+        Git(app, "add", ".");
+        Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one");
         var account = new FakeAccount(LaunchAccount.Allowed("unused"));
         var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/" + name] = "fake-pat" });
-        var worktrees = Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0;
+        var config = WithAccount("copilot", new(false, name), new AgentToken("claude-key", "claude", null)) with { Workspaces = [new("App", app, true)] };
 
-        var result = await Launcher(WithAccount("copilot", new(false, name), new AgentToken("claude-key", "claude", null)), account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+        var result = await Launcher(config, account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
 
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains($"token '{name}'", result.Reason);
@@ -411,7 +417,21 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(store.Reads);
         Assert.Empty(account.Named);
         Assert.Empty(starter.Specs);
-        Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
+        Assert.False(Directory.Exists(Path.Combine(f.Root, "wt")) && Directory.EnumerateFileSystemEntries(Path.Combine(f.Root, "wt")).Any());
+    }
+
+    // Q35 P1 on #9624: a token-shaped account name is never repeated in the refusal or written to host.log, only withheld.
+    [Theory]
+    [InlineData("ghp_0123456789abcdefghijklmnopqrstuvwxyzAB")]
+    [InlineData("sk-short1")]
+    public async Task A_token_shaped_account_name_is_withheld_from_the_refusal_and_the_host_log(string name)
+    {
+        var result = await Launcher(WithAccount("copilot", new(false, name)), account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
+        Assert.Equal((LaunchOutcome.Refused, "copilot-account"), (result.Outcome, result.Code));
+        Assert.Contains("(withheld: not a token name)", result.Reason);
+        Assert.DoesNotContain(name, result.Reason);
+        Assert.Contains(logged, l => l.Contains("reason=copilot-account cause=", StringComparison.Ordinal));
+        Assert.DoesNotContain(logged, l => l.Contains(name, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -615,6 +635,9 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains("no premium interactions", result.Reason);
         Assert.Empty(starter.Specs);
+        // #9088: its own code, not the fleet's catch-all policy, and the host log says the cause.
+        Assert.Equal("copilot-account", result.Code);
+        Assert.Contains(logged, l => l.Contains("reason=copilot-account cause=octo has no premium interactions left", StringComparison.Ordinal));
     }
 
     [Fact]

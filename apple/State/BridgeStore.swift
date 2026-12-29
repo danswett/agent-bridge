@@ -124,7 +124,17 @@ final class BridgeStore {
     }
 
     var canonicalHosts: [HostStore] {
-        let groups = Dictionary(grouping: hosts) { $0.hello?["machine"]?["id"]?.string ?? $0.id }
+        Self.canonical(hosts).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    static func machineID(of host: HostStore) -> String {
+        host.hello?["machine"]?["id"]?.string ?? host.id
+    }
+
+    /// One host per machine: the live one, then the local one. A Mac reaches itself both locally and
+    /// through the relay, as two HostStores with one machine ID.
+    static func canonical(_ hosts: [HostStore], machineOf: @MainActor (HostStore) -> String = BridgeStore.machineID(of:)) -> [HostStore] {
+        let groups = Dictionary(grouping: hosts) { machineOf($0) }
         return groups.values.compactMap { group in
             group.sorted {
                 if $0.isLive != $1.isLive {
@@ -135,7 +145,7 @@ final class BridgeStore {
                 }
                 return $0.id < $1.id
             }.first
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
     }
 
     func includesSelectedMachine(_ host: HostStore?) -> Bool {
@@ -737,8 +747,14 @@ final class BridgeStore {
         onOpenSession?()
     }
 
-    private func registerSessions(_ sessions: [BridgeSession], host: HostStore) {
-        let machineID = host.hello?["machine"]?["id"]?.string ?? host.id
+    /// peers and machineOf default to the store's hosts and their hello; tests pass their own.
+    func registerSessions(_ sessions: [BridgeSession], host: HostStore, among peers: [HostStore]? = nil,
+                          machineOf: @MainActor (HostStore) -> String = BridgeStore.machineID(of:))
+    {
+        // A Mac reaches itself locally and through the relay. Only the connection the list shows may
+        // forget rows: a lagging snapshot from the other one used to erase live pins and places.
+        guard Self.canonical(peers ?? hosts, machineOf: machineOf).contains(where: { $0 === host }) else { return }
+        let machineID = machineOf(host)
         // The host's whole synchronized list: rows it no longer has are forgotten, as in the PWA.
         order.synced(machine: machineID, liveIDs: Set(sessions.map(\.id)))
         orderRevision += 1
