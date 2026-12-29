@@ -38,6 +38,7 @@ import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
 import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow, signBypass } from './transfer.js';
 import { sendChief } from './ui/make-chief.js';
+import { pinnedIdsFor } from './push-filters.js';
 import { holdersFrom, SeatReader } from './role-seats.js';
 import { replyAccount } from './reply-state.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
