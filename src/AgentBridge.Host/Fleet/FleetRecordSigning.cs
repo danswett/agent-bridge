@@ -9,19 +9,25 @@ public static class FleetRecordSigning
 {
     public const string Context = "agent-bridge fleet registry v1";
 
-    public static byte[] CanonicalBytes(JsonElement record)
+    static readonly string[] Signature = ["sig"];
+    static readonly string[] Signatures = ["sig", RosterMetadataSignature.Member];
+
+    public static byte[] CanonicalBytes(JsonElement record) => CanonicalBytes(record, Signature);
+
+    // `skip` names the top-level members a signature leaves out: the signatures themselves.
+    static byte[] CanonicalBytes(JsonElement record, string[] skip)
     {
         if (record.ValueKind != JsonValueKind.Object) { throw new InvalidDataException("bad-record"); }
         return JsonSerializer.SerializeToUtf8Bytes(Sort(record, []), ProtocolJson.Options);
 
-        static JsonNode? Sort(JsonElement value, string?[] path)
+        JsonNode? Sort(JsonElement value, string?[] path)
         {
             if (value.ValueKind == JsonValueKind.Object)
             {
                 var members = value.EnumerateObject().ToArray();
                 if (members.Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != members.Length)
                 { throw new InvalidDataException("bad-record"); }
-                return new JsonObject(members.Where(p => path.Length != 0 || p.Name != "sig").OrderBy(p => p.Name, StringComparer.Ordinal)
+                return new JsonObject(members.Where(p => path.Length != 0 || !skip.Contains(p.Name)).OrderBy(p => p.Name, StringComparer.Ordinal)
                     .Select(p => KeyValuePair.Create(p.Name, Sort(p.Value, [.. path, p.Name]))));
             }
             return value.ValueKind switch
@@ -40,6 +46,24 @@ public static class FleetRecordSigning
 
     public static byte[] SignedBytes(JsonElement record) => Framing.F(Framing.Label(Context), CanonicalBytes(record));
 
+    // #8996: `sig` over a record carrying metadata covers its base; `msig` covers the whole record under its own context.
+    public const string MetadataContext = "agent-bridge fleet registry metadata v1";
+    public static byte[] BaseBytes(JsonElement record) => SignedBytes(RosterMetadataSignature.Base(record));
+    public static byte[] MetadataBytes(JsonElement record) => Framing.F(Framing.Label(MetadataContext), CanonicalBytes(record, Signatures));
+
+    // #9130: the launch group is the first producer (#8996), through SignExisting.
+    public static JsonElement SignWithMetadata(JsonElement record, Func<byte[], byte[]> signer)
+    {
+        if (!RosterMetadataSignature.Carries(record)) { return Sign(record, signer); }
+        var result = JsonNode.Parse(record.GetRawText())!.AsObject();
+        result["sig"] = Codec.Base64Url(P256.Normalize(signer(BaseBytes(record))));
+        result[RosterMetadataSignature.Member] = Codec.Base64Url(P256.Normalize(signer(MetadataBytes(record))));
+        return JsonSerializer.SerializeToElement(result, ProtocolJson.Options);
+    }
+
+    public static bool VerifyMetadata(JsonElement record, byte[] hostSign) =>
+        VerifyMember(record, RosterMetadataSignature.Member, hostSign, MetadataBytes);
+
     public static JsonElement Sign(JsonElement record, Func<byte[], byte[]> signer)
     {
         var result = JsonNode.Parse(record.GetRawText())!.AsObject();
@@ -51,19 +75,21 @@ public static class FleetRecordSigning
     {
         if (OperatingSystem.IsWindows())
         {
-            try { using var key = HostSignKey.OpenExisting(profile); return Sign(record, key.Sign); }
+            try { using var key = HostSignKey.OpenExisting(profile); return SignWithMetadata(record, key.Sign); }
             catch (InvalidDataException e) when (e.Message == "missing-key") { }
         }
         return JsonSerializer.Deserialize<JsonElement>(CanonicalBytes(record));
     }
 
     // Schema, roster authority, freshness and replay ordering belong to the reader.
-    public static bool Verify(JsonElement record, byte[] hostSign)
+    public static bool Verify(JsonElement record, byte[] hostSign) => VerifyMember(record, "sig", hostSign, SignedBytes);
+
+    static bool VerifyMember(JsonElement record, string member, byte[] hostSign, Func<JsonElement, byte[]> signed)
     {
         if (record.ValueKind != JsonValueKind.Object || !P256.IsPoint(hostSign)
-            || !record.TryGetProperty("sig", out var sig) || sig.ValueKind != JsonValueKind.String) { return false; }
+            || !record.TryGetProperty(member, out var sig) || sig.ValueKind != JsonValueKind.String) { return false; }
         if (!Codec.TryBase64Url(sig.GetString()!, out var der) || P256.ReadDer(der) is not { } rs || !P256.IsLowS(rs.S)) { return false; }
-        try { return P256.Verify(hostSign, SignedBytes(record), der); }
+        try { return P256.Verify(hostSign, signed(record), der); }
         catch (InvalidDataException) { return false; }
         catch (InvalidOperationException) { return false; }
     }

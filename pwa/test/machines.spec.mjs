@@ -162,6 +162,15 @@ test.describe('Fleet running sessions', () => {
     expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
   });
 
+  // An unsigned roster record is labelled unverified on the card (#9465, fleet-session-registry.md).
+  test('a Fleet card drawn from an unsigned roster record says Unverified', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    await expect(laptop.locator('.tile-running-toggle')).toBeVisible();
+    await expect(laptop.locator('.tile-unverified')).toHaveText('Unverified');
+  });
+
   // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card.
   test('a Fleet card reads its roster health band and moves its age on in place', async ({ page }) => {
     await openDemo(page);
@@ -1382,6 +1391,29 @@ test('rows kept for a machine that left stay listed but are not counted as live,
   await page.evaluate(() => window.agentBridgeDemo.setOnline('demo-laptop', true));
   await expect(page.locator('.session[data-stale]')).toHaveCount(0);
   await expect(page.locator('#session-count')).toHaveText('6 live on 2 machines');
+});
+
+// #2857: the list is the hosts' roster alone. With Home Assistant blocked, a session that ends
+// leaves at once and a machine gone silent keeps its rows, offline and not counted as live.
+test('with Home Assistant blocked, an ended session leaves the list at once and a silent machine\'s rows stay, offline', async ({ page }) => {
+  const asked = [];
+  await page.route(/\/api\/(states|websocket)|:8123\//, (route) => { asked.push(route.request().url()); return route.abort(); });
+  // page.route sees HTTP only; Home Assistant's live feed is a WebSocket.
+  await page.routeWebSocket(/\/api\/websocket|:8123\//, (ws) => { asked.push(ws.url()); ws.close(); });
+  await openDemo(page, { machines: 2 });
+  const ENDED = '6f1c2b7e-claude-example';
+  await expect(card(page, 'demo', ENDED)).toHaveCount(1);
+  await expect(page.locator('#session-count')).toHaveText('6 live on 2 machines');
+
+  await page.evaluate((id) => window.agentBridgeDemo.machines.demo.remove(id), ENDED);
+  await expect(card(page, 'demo', ENDED)).toHaveCount(0);
+  await expect(page.locator('#session-count')).toHaveText('5 live on 2 machines');
+
+  await page.evaluate(() => window.agentBridgeDemo.setOnline('demo-laptop', false));
+  await expect(card(page, LAPTOP, 'laptop-copilot-1')).toHaveAttribute('data-stale', 'offline');
+  await expect(page.locator('.session')).toHaveCount(5);
+  await expect(page.locator('#session-count')).toHaveText('3 live on 1 machine · 2 offline');
+  expect(asked).toEqual([]);
 });
 
 test.describe('a machine back from offline', () => {

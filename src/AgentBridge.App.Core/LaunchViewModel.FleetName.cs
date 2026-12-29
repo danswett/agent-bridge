@@ -17,9 +17,14 @@ public sealed partial class LaunchViewModel
     // Said under the box while its name can't be launched. The name is checked as typed: a space at either end is refused, not trimmed.
     public string FleetNameError => ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) && FleetNameProblem(fleetName) is { } p ? Sentence(p) : "";
 
+    public string FleetNamesOffText => options?.FleetNames == false && Resumed is null && Brought is null ? $"Fleet names are off on {Name}." : "";
+
     IReadOnlySet<string> TakenFleetNames()
     {
         var taken = new HashSet<string>(main.LiveFleetNames(), StringComparer.Ordinal);
+        // Once the roster lists a sent name it alone says, so the name is free again when that session leaves it. Every roster read calls this, so
+        // the prune happens however the box stands.
+        sentFleetNames.ExceptWith(taken);
         taken.UnionWith(sentFleetNames);
         return taken;
     }

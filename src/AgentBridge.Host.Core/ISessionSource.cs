@@ -18,6 +18,21 @@ public interface ISessionSource : IAsyncDisposable
     // All live sessions in list form (no history), most recently updated first.
     IReadOnlyList<Session> Snapshot();
 
+    // Snapshot() and the Revision it was taken at, read together: no change can commit between them.
+    // This default retries until Revision holds still across the snapshot; after a few tries it gives
+    // revision 0, which claims nothing, so a caller skips no change on it.
+    (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()
+    {
+        IReadOnlyList<Session> sessions = [];
+        for (var i = 0; i < 4; i++)
+        {
+            var before = Revision;
+            sessions = Snapshot();
+            if (Revision == before) { return (before, sessions); }
+        }
+        return (0, sessions);
+    }
+
     // One sessions.list page: { sessions, revision, next? }. Pass the previous page's
     // Next to continue; null for the first page.
     SessionList List(string? cursor = null);
@@ -53,6 +68,9 @@ public interface ISessionSource : IAsyncDisposable
     // (a field Fit trims): no Changed and no upsert, as no client would see anything new, but a
     // consumer of GetUnbudgeted has. Raised with the session's id.
     event EventHandler<string>? UnbudgetedChanged { add { } remove { } }
+
+    // Held began, ended or changed (#7697): what can be resumed follows it, and no session change marks it.
+    event Action? HeldChanged { add { } remove { } }
 
     // session.get { id, agent }: one of the session's sub-agents with its own response,
     // reasoning and tool history, within the session budget. Null when the session has gone
@@ -135,9 +153,26 @@ public interface ISessionSource : IAsyncDisposable
     string? OtherHolder(string id, ISet<SessionProcess> console) => "holders-unknown";
 }
 
-public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
+public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
+{
+    // Reads of one process's start differ by a rounding; a restarted Linux host re-estimates it up to about a second off (#8927).
+    // A pid reused by another process inside this window of the original's start is the residual risk ancestry auth accepts.
+    public static readonly TimeSpan StartSlack = TimeSpan.FromSeconds(1);
 
-public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
+    // Both starts must be DateTime ticks; a damaged journal's out-of-range value is never this process and must not overflow (#9654).
+    public static bool SameStart(long startedTicks, long otherTicks) => startedTicks is >= 0 and <= MaxTicks && otherTicks is >= 0 and <= MaxTicks
+        && Math.Abs(startedTicks - otherTicks) <= StartSlack.Ticks;
+
+    const long MaxTicks = 3155378975999999999; // DateTime.MaxValue.Ticks
+
+    // A stored incarnation (pid, start ticks) is this process: an equal pid and an equal start, or both starts known and within StartSlack.
+    public bool Is(int? pid, long? startedTicks) => pid == Id && (startedTicks == StartedAt?.UtcTicks
+        || StartedAt is { } started && startedTicks is { } ticks && SameStart(started.UtcTicks, ticks));
+}
+
+// LastEventAt: the transcript's last record of any kind, including model and hook records that show no activity.
+public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete,
+    DateTimeOffset? LastEventAt = null);
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }
