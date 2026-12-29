@@ -6,7 +6,8 @@ namespace AgentBridge.App.Core;
 // is told to end and the tracing level reset, and nothing waits for either. The final flush waits on the worker for the
 // reader to go quiet (up to 1s) and then, separately, for the level to be reset (up to 10s), so it drains everything the
 // reader handed on and "disarmed" means the level is off. A reset that throws, fails or times out ends in "not
-// confirmed" instead (CCR on #8530). A failed requested flush does not skip either wait (CCR on #8530). A cycle's flush
+// confirmed" instead (CCR on #8530); a reader that does not stop in time adds a note that the drain may be incomplete
+// (CCR on #8530). A failed requested flush does not skip either wait (CCR on #8530). A cycle's flush
 // summarizes the lines held when it asked (CCR on #8530), so newer lines cannot evict them before the worker runs.
 // Cycles flush at most once per flushEvery (Q17 on #8466); the rest stay in the trace for the next flush.
 public sealed class LayoutCycleCaptureSession
@@ -20,6 +21,7 @@ public sealed class LayoutCycleCaptureSession
     static readonly TimeSpan ReaderStopWait = TimeSpan.FromSeconds(1);
     static readonly TimeSpan ResetWait = TimeSpan.FromSeconds(10);
     const string Disarmed = "layout cycle trace: disarmed (#7529)";
+    const string ReaderNotConfirmed = "layout cycle trace: reader stop not confirmed; this drain may be incomplete (#7529)";
     const string NotConfirmed = "layout cycle trace: level reset not confirmed; tracing may still be on (#7529)";
 
     readonly LayoutCycleTrace trace;
@@ -173,11 +175,11 @@ public sealed class LayoutCycleCaptureSession
             try { write(requested); }
             catch (Exception error) { Log($"layout cycle trace flush failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
         }
-        await Wait(reader.Stopped, ReaderStopWait, "reader stop").ConfigureAwait(false);
+        var drained = await Wait(reader.Stopped, ReaderStopWait, "reader stop").ConfigureAwait(false);
         var off = await Wait(reset, ResetWait, "level reset").ConfigureAwait(false);
         var summary = trace.Drain();
         if (summary.Count > 0) { lastSummary = summary; }
-        write([.. summary, off ? Disarmed : NotConfirmed]);
+        write([.. summary, .. drained ? Array.Empty<string>() : [ReaderNotConfirmed], off ? Disarmed : NotConfirmed]);
     }
 
     // True only if the task finished successfully within the cap.

@@ -175,6 +175,7 @@ public sealed class LayoutCycleCaptureSessionTests
         rig.Time.Advance(TimeSpan.FromSeconds(1));
         await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
         var write = Assert.Single(rig.Writes);
+        Assert.Equal("layout cycle trace: reader stop not confirmed; this drain may be incomplete (#7529)", write[^2]);
         Assert.Equal("layout cycle trace: disarmed (#7529)", write[^1]);
     }
 
@@ -205,7 +206,9 @@ public sealed class LayoutCycleCaptureSessionTests
 
         rig.ResetDone.TrySetResult();
         await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal("layout cycle trace: disarmed (#7529)", Assert.Single(rig.Writes)[^1]);
+        var write = Assert.Single(rig.Writes);
+        Assert.DoesNotContain(write, l => l.Contains("reader stop not confirmed", StringComparison.Ordinal));
+        Assert.Equal("layout cycle trace: disarmed (#7529)", write[^1]);
     }
 
     // CCR on #8530 (L137): a late worker writes the lines of the cycle that asked, not what newer lines left of them.
