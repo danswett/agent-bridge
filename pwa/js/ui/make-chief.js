@@ -65,6 +65,12 @@ export class MakeChief {
   }
   #say(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
   #unsent(text, tone) { if (!this.#unknown) { this.#say(text, tone); } }
+  // r5090210004: a retry refused (a fresh request can be rate-limited before the seat is read) or failed at the host says nothing of
+  // an earlier lost press, so only a success clears its warning.
+  #refused(why, tone) {
+    if (this.#unknown) { this.#say(`Not confirmed: ${why}. The earlier press may have made this session Chief on ${this.machineName}; Make Chief again to check.`, 'warn'); }
+    else { this.#say(`Not made Chief on ${this.machineName}: ${why}.`, tone); }
+  }
   async press() {
     if (!this.pressable) { return; }
     const key = this.key() ?? null;
@@ -77,9 +83,8 @@ export class MakeChief {
       if (!this.#available) { this.#unsent('Not made Chief: the card changed while you confirmed; nothing was sent.', 'warn'); return; }
       this.#say(`Making Chief on ${this.machineName}...`, 'progress');
       const r = await this.make();
-      this.#unknown = false;
-      if (r?.outcome === 'done' || r?.outcome === 'unchanged') { this.#say(`Chief on ${this.machineName}.`, 'ok'); }
-      else { this.#say(`Not made Chief on ${this.machineName}: ${r?.detail ?? r?.reason ?? 'the machine refused'}.`, 'warn'); }
+      if (r?.outcome === 'done' || r?.outcome === 'unchanged') { this.#unknown = false; this.#say(`Chief on ${this.machineName}.`, 'ok'); }
+      else { this.#refused(r?.detail ?? r?.reason ?? 'the machine refused', 'warn'); }
     } catch (error) {
       const why = error?.reason ?? error?.message ?? 'the connection failed';
       // No answer came back (a timeout or a closed channel), so the machine may have seated it: never told as not made. A press
@@ -87,7 +92,7 @@ export class MakeChief {
       if (error?.fromHost === false) { this.#unknown = true; this.#say(`Not confirmed: ${why}; this session may now be Chief on ${this.machineName}. Make Chief again to check.`, 'warn'); }
       // A failure before anything was sent (signing, or the route gone stale meanwhile) leaves an earlier lost reply unknown (r5082037511).
       else if (error?.fromHost !== true && this.#unknown) { this.#say(`Not sent: ${why}. The earlier press may have made this session Chief on ${this.machineName}; Make Chief again to check.`, 'warn'); }
-      else { this.#unknown = false; this.#say(`Not made Chief on ${this.machineName}: ${why}.`, 'bad'); }
+      else { this.#refused(why, 'bad'); }
     } finally {
       this.#pending = false;
       this.#draw();

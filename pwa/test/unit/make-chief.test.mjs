@@ -73,8 +73,10 @@ test('a lost reply says the session may now be Chief, and a host refusal says no
   assert.equal(view.status.dataset.tone, 'warn');
   assert.equal(view.button.disabled, false);
   error = Object.assign(new Error('refused'), { fromHost: true });
-  await view.press();
-  assert.equal(view.status.textContent, 'Not made Chief on Test PC: refused.');
+  const fresh = new MakeChief({ machineName: 'Test PC', confirm: () => true, make: () => { throw error; } });
+  fresh.update({ offered: true });
+  await fresh.press();
+  assert.equal(fresh.status.textContent, 'Not made Chief on Test PC: refused.');
 });
 
 // r5081910570: after a lost reply, a retry that is cancelled, or that sends nothing because the card changed, keeps the warning: the
@@ -123,11 +125,31 @@ test('a retry that fails locally after a lost reply keeps the may-now-be-Chief w
   assert.match(view.status.textContent, /may have made this session Chief/);
   fail = () => Object.assign(new Error('refused'), { fromHost: true });
   await view.press();
-  assert.equal(view.status.textContent, 'Not made Chief on Test PC: refused.');
+  assert.equal(view.status.textContent, 'Not confirmed: refused. The earlier press may have made this session Chief on Test PC; Make Chief again to check.');
+  assert.equal(view.status.dataset.tone, 'warn');
   fail = () => new Error('signing failed');
   await view.press();
-  assert.equal(view.status.textContent, 'Not made Chief on Test PC: signing failed.');
+  assert.equal(view.status.textContent, 'Not sent: signing failed. The earlier press may have made this session Chief on Test PC; Make Chief again to check.');
   assert.equal(calls, 5);
+});
+
+// r5090210004: after a lost reply, a retry the machine refuses (a fresh request can be rate-limited before the seat is read) keeps
+// the warning; only a success clears it.
+test('a refused retry after a lost reply keeps the may-now-be-Chief warning until a success', async () => {
+  let answer = () => { throw Object.assign(new Error('no answer from the machine'), { fromHost: false }); };
+  const view = new MakeChief({ machineName: 'Test PC', confirm: () => true, make: () => answer() });
+  view.update({ offered: true });
+  await view.press();
+  answer = () => ({ outcome: 'refused', reason: 'rate-limited', detail: 'too many presses of Make Chief from this device just now; try again in 1 min' });
+  await view.press();
+  assert.equal(view.status.textContent, 'Not confirmed: too many presses of Make Chief from this device just now; try again in 1 min. The earlier press may have made this session Chief on Test PC; Make Chief again to check.');
+  assert.equal(view.status.dataset.tone, 'warn');
+  answer = () => ({ outcome: 'unchanged' });
+  await view.press();
+  assert.equal(view.status.textContent, 'Chief on Test PC.');
+  answer = () => ({ outcome: 'refused', reason: 'invalid-value' });
+  await view.press();
+  assert.equal(view.status.textContent, 'Not made Chief on Test PC: invalid-value.');
 });
 
 // r5080624013: the opener stays focusable while the sheet is open, so the sheet can give focus back to it.
