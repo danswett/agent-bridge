@@ -490,14 +490,19 @@ includes `At` and the stable code. A terminal drop remains `Dropped` in that int
 `targetEnded` consumes the existing drop reason from [queue-target-ended](https://github.com/danswett/agent-bridge/pull/5311);
 this slice does not copy or enable that PR's target-lifecycle wiring.
 Named refusal causes are `revokedAuthority`, `pendingPayloadUnavailable`, `noDispatcher`, `authorityChanged`,
-`laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, and `deliveryDropped` for
-other pre-handoff drops. `tooLargeToVerify` refuses, with nothing typed, a request whose framed text alone exceeds
+`laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, `discarded` (the receiving person
+discarded it from the queue), and `deliveryDropped` for other pre-handoff drops. `tooLargeToVerify` refuses, with nothing typed, a request whose framed text alone exceeds
 the target's visible composer: at send time from a fresh read of that composer, or, when that read was unreadable or the window
 shrank after it, once at the first delivery attempt (a same-UUID replay then reads it). It is never retried, and later requests drain.
 Invalid identities/UUID collisions never overwrite the admitted request.
 An authenticated admission refusal is final for that UUID even if its cause later clears; retrying the
 same UUID cannot renew authority, alter priority or enqueue it. A cold unavailable lane records nothing.
-Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
+Pending/queued/busy are interim. A headless (inbox-owned) target whose inbox takes no custody, because its store cannot be opened or
+refuses for now, answers `pending` with code `inbox-busy: <reason>` (#10507): as far as the inbox knows nothing is held, so a
+retry under a new request id is expected, though a store failure after admission (a sign-out racing it) can make that retry a
+duplicate (#10526). Any other `pending` is held, by the target's lane or mailbox or by the sending host's outbox (`held: ...`,
+`pending: host-updating`), and a retry under a new id would deliver a copy. A host before #10507 sends the bare reason.
+A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
 
 **Next sender-adapter slice, not emitted today:** keep the original request's credential, account and target past the 120-second record,

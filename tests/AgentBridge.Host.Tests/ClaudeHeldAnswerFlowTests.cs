@@ -19,6 +19,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
     readonly Fixture f = new();
     readonly ClaudeApprovalBroker broker = new(wait: TimeSpan.FromMinutes(5));
     readonly Typist typist = new();
+    readonly DeliveryGate gate = new();
     string? readOnly;
     bool person = true; Action? duringIntent, onReadOnly; // whether the relay classed the peer a person; what changes while the intent is written
     TestRelay relay = null!;
@@ -52,7 +53,10 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
     void Serve(long maxBytes = AgentAuditLog.MaxBytes)
     {
         var audit = new AgentAuditLog(Profile, maxBytes: maxBytes) { OpenAppendStream = (file, o) => { Interlocked.Exchange(ref duringIntent, null)?.Invoke(); return new(file, o); } };
-        var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: typist)
+        var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: new AnswerService(gate, source, f.Processes, new NoProbe(), new NoGuard(), typist, new AnswerOptions
+        {
+            CopilotHome = f.CopilotHome, PlatformSupported = true, AttemptLedgerPath = Path.Combine(f.Root, "profile", "answer-attempts.json"),
+        }, null))
         {
             ClaudeApprovals = broker,
             ReadOnlyNow = () => { onReadOnly?.Invoke(); return readOnly; },
@@ -78,9 +82,9 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         return await client.Hub.OpenAsync(host.Id);
     }
 
-    static async Task<(string Outcome, string? Reason)> AnswerAsync(SecureChannel ch, string question, string decision, string request)
+    static async Task<(string Outcome, string? Reason)> AnswerAsync(SecureChannel ch, string question, string decision, string request, string? whole = null)
     {
-        var response = await ch.RequestAsync(Ops.SessionAnswer, new { id = Id, question, request, fields = new { decision } });
+        var response = await ch.RequestAsync(Ops.SessionAnswer, new { id = Id, question, request, fields = new { decision }, whole });
         Assert.True(response.GetProperty("ok").GetBoolean(), response.GetRawText());
         var result = response.GetProperty("result");
         return (result.GetProperty("outcome").GetString()!, result.TryGetProperty("reason", out var r) ? r.GetString() : null);
@@ -93,7 +97,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         var (verdict, question) = await HoldAsync();
         var ch = await OpenAsync();
 
-        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", Guid.NewGuid().ToString()));
+        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", Guid.NewGuid().ToString(), QuestionProtocol.Digest(source.GetUnbudgeted(Id)!.Question!)));
 
         Assert.Equal("allow", await verdict);
         var rows = Rows();
@@ -102,11 +106,11 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         Assert.Equal(0, typist.Calls);
     }
 
-    async Task<string> StillHeldAfterAsync() // outcome|reason|gate rows|held, of an answer that must leave the prompt held
+    async Task<string> StillHeldAfterAsync(string? whole = null) // outcome|reason|gate rows|held, of an answer that must leave the prompt held
     {
         Serve();
         var (verdict, question) = await HoldAsync();
-        var (outcome, reason) = await AnswerAsync(await OpenAsync(), question, "approve", Guid.NewGuid().ToString());
+        var (outcome, reason) = await AnswerAsync(await OpenAsync(), question, "approve", Guid.NewGuid().ToString(), whole);
         return $"{outcome}|{reason}|{string.Join(',', Rows().Select(r => r.Gate!.Phase == "intent" ? "intent" : $"terminal:{r.Outcome}"))}|{!verdict.IsCompleted && broker.Held(Id) is not null && typist.Calls == 0}";
     }
 
@@ -125,10 +129,22 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_question_that_took_the_prompts_place_while_the_intent_is_written_is_stale_and_recorded()
+    public async Task A_session_that_ended_while_the_intent_is_written_is_stale_and_recorded()
     {
-        duringIntent = () => { Fixture.Append(f.ClaudeTranscript(Id), Claude.Assistant(3, "tool_use", Claude.ToolUse("ask1", "AskUserQuestion", System.Text.Json.Nodes.JsonNode.Parse("""{"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B"}]}]}""")!.AsObject()))); source.RefreshAsync().GetAwaiter().GetResult(); };
+        duringIntent = () => { f.Processes.Exit(AgentKind.Claude, 900); source.RefreshAsync().GetAwaiter().GetResult(); };
         Assert.Matches(@"^stale\|the session is no longer asking .*\|intent,terminal:refused\|True$", await StillHeldAfterAsync());
+    }
+
+    // #9634 review shapes: an answer naming another whole question (AnswerService.Whole), and one while a planned stop fences delivery.
+    [Fact]
+    public async Task An_answer_naming_another_whole_question_is_refused_and_the_prompt_still_held() =>
+        Assert.Equal($"refused|{AnswerService.WholeChanged}||True", await StillHeldAfterAsync(whole: new string('0', 43)));
+
+    [Fact]
+    public async Task An_answer_while_a_planned_stop_fences_delivery_is_busy_and_the_prompt_still_held()
+    {
+        using var fence = await gate.PrepareStopAsync(Patience);
+        Assert.Matches(@"^busy\|.*\|\|True$", await StillHeldAfterAsync());
     }
 
     [Fact]
@@ -173,17 +189,43 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         Assert.Equal(0, typist.Calls);
     }
 
-    // Plays AnswerService for an answer no prompt the host holds takes: a question it cannot find is stale.
-    sealed class Typist : ISessionAnswerer
+    // #9516 P2b (docs/host-answers.md step 3): a phone that resends the answer, under its UUID or a new one, gets the first outcome and
+    // nothing is settled or audited again; a different answer, or another device replaying the UUID, is a request of its own (stale here).
+    [Fact]
+    public async Task A_resent_answer_to_a_settled_held_prompt_gets_its_first_outcome_and_another_device_does_not()
+    {
+        Serve();
+        var (verdict, question) = await HoldAsync();
+        var ch = await OpenAsync();
+        var request = Guid.NewGuid().ToString();
+        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", request));
+        Assert.Equal("allow", await verdict);
+
+        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", request));
+        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", Guid.NewGuid().ToString()));
+        Assert.Equal(0, typist.Calls);
+        Assert.Equal(2, Rows().Count);
+
+        Assert.Equal("stale", (await AnswerAsync(ch, question, "deny", Guid.NewGuid().ToString())).Outcome);
+        var laptop = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "Laptop", "pwa");
+        await laptop.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
+        var other = await laptop.Hub.OpenAsync(host.Id);
+        Assert.Equal("stale", (await AnswerAsync(other, question, "approve", request)).Outcome);
+        Assert.Equal(0, typist.Calls);
+        Assert.Equal(2, Rows().Count);
+    }
+
+    // The console nothing may be typed into: an answer the host settles itself types nothing, and neither does a resend.
+    sealed class Typist : IConsoleInjector
     {
         public int Calls;
-        public bool Available => true;
-        public Task<AnswerResult> AnswerAsync(AnswerRequest request, CancellationToken cancellationToken = default, DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null)
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref Calls);
-            return Task.FromResult(new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question"));
+            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok"));
         }
-        public Task<AnswerResult> AnswerAuditedAsync(AnswerRequest request, Func<Guid, Session, Question, Action<AnswerOutcome>?> prepare, CancellationToken cancellationToken = default, DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null) =>
-            AnswerAsync(request, cancellationToken, watch, confirmed, sender);
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen([], null));
     }
+    sealed class NoProbe : IAgentHaBridgeProbe { public string? Active() => null; }
+    sealed class NoGuard : ITargetGuard { public string? Refuse(int processId) => null; }
 }

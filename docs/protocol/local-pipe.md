@@ -547,7 +547,7 @@ An authenticated agent or script connection never becomes a person, even after i
 revoked or expires and even if its process later classifies as the app or CLI.
 Agents, untraced callers and partial ancestry cannot authorize either. Adopt requires the host's
 discovered process id and start time, never a caller-supplied process. Scope defaults to `read`;
-the person may pick `read+reply`, never `read+reply+launch`. Host-launched sessions cannot be adopted.
+the person may pick `read+reply` or `read+reply+launch` (#10155: an adopted Chief launches and ends sessions; depth stays 0, and resume and `CaptureLocal` still refuse an adopted caller). Host-launched sessions cannot be adopted.
 The provenance check and adoption use the same captured process, even if discovery changes.
 The profile keeps their registered process ids and exact start times in `launch-provenance.json`,
 independently of credentials, so a surviving process remains ineligible after a host restart,
@@ -836,7 +836,12 @@ Pipe only. A script credential is refused, as it is for every op except `fleet.l
 ```
 
 **Who can read.** The named `session` and the caller's process ancestry must resolve to the same live
-session.
+session. A read without `session` (#6669) resolves the one live session in the caller's ancestry, and only when every
+process from the caller up to that session runs as the host's user at the host's integrity level; otherwise it is refused
+`ancestry-foreign` (a step differs), `ancestry-unreadable` (a step's user, level or start time, or the host's own token,
+could not be read, or no session matches) or `ancestry-ambiguous`. It only resolves: its reply is `{ "session": "<id>" }`, and it serves and pins
+nothing (#8847), so the page is served by the read by that id the CLI makes under the session's ingest lock. A replay
+(`page`) or commit without `session` is refused `request`.
 
 **Reading.** `inbox.read` without `page` serves the next page of unread messages, up to `through`.
 With `page` it replays that earlier page instead. Either way it commits nothing.
@@ -856,9 +861,9 @@ records, and the host's `read` (committed). Whether the model processed a body i
 
 **The reply.** Every reply is `{ text, page, through, more }`, or `{ page }` for a commit, or only
 `{ refused }`. A refusal reason is one of: `unavailable`, `request`, `session-mismatch`,
-`ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget` or `page`.
+`ancestry-unreadable`, `ancestry-ambiguous`, `ancestry-foreign`, `through`, `uncertain`, `pageBudget` or `page`.
 `request` means the data was malformed: a field other than `session`, `through` or `page`, a field
-that isn't a string, `through` sent with `page`, or a commit without a page. A commit for `last` is
+that isn't a string, `through` sent with `page`, a commit without a page, or a replay or commit without `session`. A commit for `last` is
 refused `page`. A refusal returns no messages and commits nothing. Its log line holds ids and the
 reason only, never a body or a sender.
 
@@ -873,18 +878,18 @@ with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pi
 
 #### The `inbox read` command
 
-`agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]`
+`agent-bridge-host inbox read [--session-id <id>] [--through m<N> | --page <token>|last] [--profile <name>]`
 sends `hello`, then `inbox.read`. Before printing, it records each new frame in its local ingest log
 (see below) and drops frames it already printed. It then prints the text to stdout, flushes stdout,
 and only then sends `inbox.commit` for the page it served. If the ingest log cannot be written, it
 prints nothing, commits nothing and exits 20. If printing fails, it commits nothing. A `--page`
-replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. It takes the full id or the 16-hex short id fleet tools print (its first 16 hex digits); the host binds either to the caller's own session, and the ingest log is keyed by the short id, so both forms share one log. `inbox show`, `spill`, `purge` and `ring` take either form too: a short id names the one session with mail it prefixes, and refuses `session-ambiguous` if two do. stderr carries
+replay is printed as it is, is not logged and commits nothing. `--session-id` is never taken from the environment. Without it (the compact doorbell pointer, #6669), the command first asks the host to resolve the caller's session, then reads again by that id, so the ingest log is still keyed and locked per session; a refusal adds a line naming `--session-id`. `--page` needs `--session-id`. It takes the full id or the 16-hex short id fleet tools print (its first 16 hex digits); the host binds either to the caller's own session, and the ingest log is keyed by the short id, so both forms share one log. `inbox show`, `spill`, `purge` and `ring` take either form too: a short id names the one session with mail it prefixes, and refuses `session-ambiguous` if two do. stderr carries
 fixed words only: never a body, a sender or host error text. Exit codes:
 
 | Code | Meaning |
 |---|---|
 | 0 | messages printed and committed (or a replay printed) |
-| 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
+| 2 | usage: `--page` without `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
 | 10 | no unread messages |
 | 11 | no unread messages, only expired counts |
 | 12 | no readable messages: only held ones the host could not verify (the page starts with `[ab:held=`) |
@@ -893,6 +898,7 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 29 | refused for a reason this command does not know |
 | 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
+| 32 | refused `ancestry-foreign`: a read without `--session-id` crossed another user or integrity level |
 
 ### `inbox.unread` and the `inbox wait` command (#9085)
 
@@ -985,7 +991,8 @@ completes again:
 { "id": 4, "op": "keeper.attention", "data": { "request": "<launch request id>", "code": "acp-prompt-failed" } }
 ```
 
-`code` is `acp-prompt-failed` or `acp-prompt-stalled`; leaving it out clears the attention. The host takes it only from the keeper that named
+`code` is `acp-prompt-failed`, `acp-prompt-stalled` or `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
+cleared by its next activity or its end; a prompt fault outranks it); leaving it out clears the attention. The host takes it only from the keeper that named
 the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
 in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
 `{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,
@@ -1104,7 +1111,9 @@ Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT
 server also derives tools from the accepted session principal and scope: `read`, `read+reply`
 and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `list_fleet_sessions`
 and `find_fleet_session`; only `read+reply+launch` additionally exposes `launch_agent_session`,
-`end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`.
+`end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`. Since
+#10155 `end_agent_session`, `resume_agent_session` and `wait_for_launch` are also listed for any
+scope granting `session.launch`; listing is not authorization (an under-scoped end is refused `policy`).
 `find_fleet_session` with `name` (and optionally `machine`, nothing else) is the
 `sessions find --name` lookup: every `fleet.list` page of one snapshot, exact native names,
 live current rows only, answering `found`, `ambiguous` or `notFound`; names never route.
@@ -1195,6 +1204,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `disk` | The profile's disk for fleet launches: `diskLow: ...` under 1 GiB free (the fleet grant and fleet launches are refused), `disk unknown` when free space cannot be read (launches still allowed), absent when fine (#2771). |
 | `senderCustody` | Cross-machine sends held in the sender outbox (#6809): `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine sends are refused` once full. Absent when empty, off Windows, and on older hosts |
 | `inboxStore` | An inbox store fault for input ownership (#7788): the signed-in account's store cannot open (its ownership is read read-only and inbox delivery is unavailable), or a store cannot be read at all (every console session refuses typing). Absent when every store reads, and on older hosts |
+| `updateTurnWait` | While an update's host stop waits for headless sessions to finish their turn (#10449): `{ busy, until }`, how many are still in one and when the wait ends. Pushed as it starts, as the count changes, and as it ends. The app's Updating screen says it ("Waiting up to h:mm for N sessions to finish a turn") instead of looking hung. Absent otherwise, and on older hosts |
 | `agentsConfig` | What is wrong with `config.json`'s `agents` section (#6840): `agents config has a problem: <each problem, naming its key>; run agent-bridge-host config show`, read afresh for each status. The app shows it on its host line. Absent when the section reads clean, and on older hosts |
 | `readOnly` | Why the host acts on nothing from other devices now (`delivery.readOnly`, or agent-ha-bridge running, G5); absent when it does. The app carries out no install a device asked for while it is set, and checks it again just before stopping the host |
 | `updateAsks` | Presses of Check and Install from the account's other devices waiting for the app (#51): `[{ request, kind: check \| install, by, at, now? }]`, `by` naming the device (`"pwa 1a2b3c4d"`). `now`, on an Install that is an Update now (#1159): `{ release, accept?, until }`, the release the person was shown, what they confirmed it may go over (`UpdateBusy`), and when the press's 15 minutes end. Absent when none. At most 8, each dropped once the app reports it taken or after ten minutes (an Update now's at `until`, if sooner). The pipe itself asks for no update: `update.*` is refused here, for the app included, which updates its own machine from Settings |

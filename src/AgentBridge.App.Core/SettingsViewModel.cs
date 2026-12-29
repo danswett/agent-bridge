@@ -148,6 +148,7 @@ public sealed partial class SettingsViewModel : Observable
         setupExpiry = null;
         trust.Changed -= Refresh;
         host.Changed -= Refresh;
+        if (roaming is { } r) { r.Changed -= RoamChanged; }
     }
     public string InstalledText => updater.InstalledVersion is { } v ? $"Installed version {v}" : "Not installed (a development copy): updates are off";
     HostStatus? Status => host.Status;
@@ -701,6 +702,7 @@ public sealed partial class SettingsViewModel : Observable
     }
     public bool Toasts { get => prefs().Toasts; set { if (value != Toasts) { Save(prefs() with { Toasts = value }); } } }
     public bool FinishedToasts { get => prefs().FinishedToasts; set { if (value != FinishedToasts) { Save(prefs() with { FinishedToasts = value }); } } }
+    public bool SyncOrder { get => prefs().SyncOrder; set { if (value != SyncOrder) { Save(prefs() with { SyncOrder = value }); } } }
     public bool Prereleases
     {
         get => prefs().Prereleases;
@@ -1285,7 +1287,7 @@ public sealed partial class SettingsViewModel : Observable
             {
                 UpdateStatus = "Restarting…";
                 updater.ApplyAndRestart(updateVersion!, AutoUpdater.HandedOver(prefs, savePrefs));
-            }, turnWait: HostStopRequest.PersonTurnWait);
+            }, turnWait: HostStopRequest.PersonTurnWait, overTurns: true);
         }
         // The automatic update got there first, and is installing (and recorded) it.
         catch (UpdateUnderWayException)
