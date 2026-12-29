@@ -58,6 +58,19 @@ public sealed partial class FleetStopTests
         Assert.Equal(text, File.ReadAllText(SeatFile));
     }
 
+    // Transfer only, one holder: once a seat exists for the role, a person-launched Chief is Chief only while the seat names it,
+    // and an unreadable seat makes no one Chief.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_seat_for_the_role_is_the_only_holder_even_over_a_person_launched_chief(bool readable)
+    {
+        ChiefRole("chief");
+        if (readable) { Seat(Guid.NewGuid().ToString()); } else { File.WriteAllText(SeatFile, "{not json"); }
+        var receipt = await ChiefHandler().HandleAsync(ChiefCaller(), EndBody());
+        Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+
     [Fact]
     public void The_seat_holds_one_session_and_refuses_what_it_cannot_name()
     {

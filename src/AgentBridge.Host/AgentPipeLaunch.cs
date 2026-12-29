@@ -88,6 +88,7 @@ public sealed class AgentPipeLaunch
     // S3 row 3b: the remote route's start-slot revalidation of its source (LaunchSlotChallenger.ProveAsync). Unset, a remote launch
     // starts on the admission attestation as before; rollout across a fleet of mixed versions is its own decision.
     internal Func<FleetLaunchContext, Func<string?>, CancellationToken, Task<SlotProof>>? RemoteSlotProof { get; set; }
+    internal Func<AgentCredential, bool>? IsChief { get; set; }
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);

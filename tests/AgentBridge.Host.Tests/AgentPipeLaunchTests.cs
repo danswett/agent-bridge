@@ -355,6 +355,36 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
     }
 
+    // #10503 S2 (owner ruling A): the Chief hands its seat to the Chief it launches, a fleet launch into the role agents.chiefRole names.
+    // Transfer only: the seat moves at bind, only if the launcher is still the Chief then, and is audited; nobody else's launch moves it.
+    [Theory]
+    [InlineData(true, true, "chief", true)]
+    [InlineData(false, false, "chief", false)]   // a non-Chief launching into the Chief role grants nothing
+    [InlineData(true, true, "builder", false)]   // the Chief launching another role keeps its seat
+    [InlineData(true, false, "chief", false)]    // revoked before the successor bound
+    public async Task The_chief_hands_its_seat_to_the_chief_it_launches_and_no_one_else_moves_it(bool chiefAtLaunch, bool chiefAtBind, string role, bool moves)
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(config))!;
+        root["agents"]!["chiefRole"] = "chief";
+        File.WriteAllText(config, root.ToJsonString());
+        using var key = P256KeyPair.Generate();
+        var (pipe, _, _) = Granted(key, grantOnly: true);
+        var holder = pipe.Credentials.Of(pipe.Channel)!.Session;
+        Assert.True(ChiefSeat.Write(folder, new(1, "chief", holder, DateTimeOffset.UtcNow, "person")));
+        var asked = 0;
+        pipe.Launch.IsChief = c => c.Session == holder && (++asked == 1 ? chiefAtLaunch : chiefAtBind);
+        var next = launcher.RegisteredSession = Guid.NewGuid().ToString();
+        var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { DisplayRole = "lead", SeatRole = role };
+
+        Assert.True((await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options))).Registered);
+
+        var seat = ChiefSeat.Read(folder).Seat!;
+        Assert.Equal(moves ? (next, $"handoff:{holder}") : (holder, "person"), (seat.Session, seat.From));
+        var rows = Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "*.jsonl").SelectMany(File.ReadAllLines).Where(l => l.Contains("fleet.chief.handoff")).ToList();
+        if (moves) { Assert.Contains(rows, l => l.Contains(next) && l.Contains("\"done\"")); } else { Assert.DoesNotContain(rows, l => l.Contains("\"done\"")); }
+    }
+
     [Fact]
     public async Task An_ungranted_headless_copilot_launch_reaches_the_launcher_as_headless()
     {
