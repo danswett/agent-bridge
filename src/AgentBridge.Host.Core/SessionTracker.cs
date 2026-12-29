@@ -15,6 +15,16 @@ internal sealed class SessionTracker
     readonly TimeProvider _time;
     readonly string? _hostId;
     (long? Bytes, string? Unavailable)? _transcriptSize;
+    // Q8's read of #8458 (P1-1): how far this tracker's last pass parsed the transcript, set only when that read succeeded and covered the
+    // whole file; null otherwise. A stat taken before a failed read is not a reading (KeeperTurnWatch.Current).
+    // Nor is one since the transcript was read anew (emptied or replaced: Q8 at dfb20a52) until its own events date the status (_undated).
+    // A new read epoch marks that reset even when the read then fails (Q17 at f04588e9), so a later unchanged pass stays undated.
+    internal long? TranscriptConsumed { get => _undated || _parser.Malformed ? null : field; private set; }
+    // The bytes just before TranscriptConsumed, so a same-size rewrite is not taken for that reading (KeeperTurnWatch.Current).
+    internal byte[]? TranscriptAnchor { get; private set; }
+    byte[]? _anchor;
+    bool _undated;
+    Guid _epoch;
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
@@ -163,6 +173,8 @@ internal sealed class SessionTracker
         TranscriptComplete = false;
         TranscriptDropped = false;
         TranscriptMissing = false;
+        TranscriptConsumed = null;
+        TranscriptAnchor = null;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
         // workspace, and for a working session the clock and its delegates' transcripts. Every pass
         // rebuilt and re-serialised every session, changed or not: about 35 MB/min of the host's
@@ -195,12 +207,29 @@ internal sealed class SessionTracker
             // the parser has moved though the read says it failed. A transcript that stays
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
+            var datedBefore = _state.StatusDated;
             var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
             _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
+            if (!TranscriptRead) { _anchor = null; }
             TranscriptComplete = _tail.Complete;
             TranscriptDropped = _tail.Dropped || _parser.Lost;
             TranscriptMissing = outcome is TailOutcome.Missing;
+            TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
+            TranscriptAnchor = !TranscriptRead || !TranscriptComplete ? null
+                : outcome == TailOutcome.Unchanged && _anchor is { } kept ? kept : _anchor = _tail.Anchor;
+            // An undated event that moved a dated status: its idle is no evidence until a dated one follows.
+            _undated |= _tail.Epoch != _epoch || datedBefore && !_state.StatusDated;
+            _epoch = _tail.Epoch;
+            // A replay that reset the parser and then failed: its default Idle is no evidence, and a running turn shown idle can be
+            // cancelled or ended (StuckTurnCancel, EndWhenIdle, fleet stop). The last build stands until a replay parses through,
+            // except that a busier status the partial parse or the hooks show (a running turn, a question) overrides it, and running
+            // background work it reached is shown. Kept as the last build, so a later replay failing before that evidence keeps it.
+            if (_tail.Replaying && _built is { } before)
+            {
+                FinishMainText();
+                return _built = Settle(Unfinished(before));
+            }
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
             // transcript; one can exist only once a delegate of the session's does.
@@ -362,6 +391,26 @@ internal sealed class SessionTracker
         catch (JsonException) { return null; }
     }
 
+    // A failed replay's partial parse laid over the last build: Build reads the effective status, the question and the hooks, but its
+    // record of the status shown stays the last build's, as the partial parse is no evidence of an Idle.
+    Session Unfinished(Session before)
+    {
+        var kept = (_lastStatus, _lastSince, _undated, _stall, TurnStatus);
+        var partial = Build();
+        (_lastStatus, _lastSince, _undated, _stall, TurnStatus) = kept;
+        static int Busy(SessionStatus s) => s switch { SessionStatus.Waiting => 2, SessionStatus.Working => 1, _ => 0 };
+        var last = Busy(partial.Status) > 0 && Busy(partial.Status) >= Busy(before.Status)
+            ? before with { Status = partial.Status, StatusSince = partial.StatusSince, Question = partial.Question, WaitingOn = partial.WaitingOn }
+            : before;
+        return partial.Activity.Background is null && partial.BackgroundUnaged is null ? last : last with
+        {
+            Activity = last.Activity with { Background = partial.Activity.Background },
+            BackgroundUnaged = partial.BackgroundUnaged,
+            Subagents = partial.Subagents,
+            SubagentsMore = partial.SubagentsMore,
+        };
+    }
+
     Session Build()
     {
         var d = Discovered;
@@ -491,6 +540,7 @@ internal sealed class SessionTracker
         }
         _lastStatus = effective;
         _lastSince = since;
+        if (_state.StatusDated && _state.EffectiveSince >= since) { _undated = false; }
 
         var ws = _workspace;
         var title = d.Agent switch

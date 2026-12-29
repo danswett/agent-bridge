@@ -731,7 +731,7 @@ async Task<int> ServeAsync(HostHandover handover)
     inboxDelivery.PersonWrote = headless.Wake;
     // FABLE step 9: a headless turn left open with mail held and nothing running is cancelled after 10 minutes (on unless stated false).
     var stuckTime = hostMeter.Time.For("StuckTurnCancelService");
-    _ = new StuckTurnCancelService(source.Snapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
+    _ = new StuckTurnCancelService(source.ReadSnapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
         () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.StuckTurnCancelOn: true }, inboxDelivery.Cancel,
         stuckTime, Log).RunAsync(new ChangeWake(source, stuckTime, StuckTurnCancelService.Poll, StuckTurnCancelService.Bound), stop.Token);
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
@@ -1709,6 +1709,14 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
+    // #8396: what became of the keepers the last host stopped over for an update, said once in the log and to the account's devices.
+    headless.TurnsAcrossUpdate = turns =>
+    {
+        string Named(UpdateTurn t) => fleetNames.Get(t.Session) ?? $"session {t.Session[..Math.Min(8, t.Session.Length)]}";
+        _ = push?.NotifyMachine("", machine.Name, "The host restarted for an update." + string.Concat(turns.Select(t => $" {Named(t.Turn)}: {t.What}.")),
+            silent: turns.All(t => t.Fate == KeeperFate.Same));
+    };
+    if (local is not null) { _ = Task.Run(async () => { try { await headless.ReportUpdateTurnsAsync(stop.Token); } catch (OperationCanceledException) { } }); }
     void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
         try { await headless.KeepersEndedAsync(ended, stop.Token); }
@@ -1720,7 +1728,7 @@ async Task<int> ServeAsync(HostHandover handover)
     suspendKeepers = async (held, ct) =>
     {
         if (await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct) is not { } suspension) { return null; }
-        var resume = new Released(() => ResumeAfter(suspension.Ended));
+        var resume = new Released(() => { headless.UpdateAbandoned(); ResumeAfter(suspension.Ended); });
         if (suspension.Complete) { return resume; }
         resume.Dispose();
         return null;
@@ -1997,6 +2005,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
         // Unreadable settings exclude: an agent's resume is held to the person's workspace exclusions (owner, Dec 15).
         AgentExcludedWorkspace = label => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.LaunchProblemsBlocking.Any() || s.Agents.ExcludedWorkspaces.Contains(label)),
+        AgentExcludedSession = id => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.Agents.Excludes(id)),
         AgentLaunchOn = () => HostSettings.CurrentLaunchAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
         AgentsOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.Enabled: true },
         InputOwnership = owners,

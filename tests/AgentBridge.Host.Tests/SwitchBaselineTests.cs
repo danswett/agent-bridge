@@ -77,6 +77,7 @@ public sealed class SwitchBaselineTests : IDisposable
     // The record read through a link, as the root or any folder above it, is not the installation's: refused, as
     // UpdateTransaction.Read refuses it (Copilot on #10556).
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData(false)]
     [InlineData(true)]
     public void A_pending_switch_reached_through_a_link_cannot_be_read(bool aboveTheRoot)

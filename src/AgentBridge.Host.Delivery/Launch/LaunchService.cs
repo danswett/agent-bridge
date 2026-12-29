@@ -454,7 +454,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumes between their request and their launch's end, counted per session and held by file for other host processes
-    // (ResumableHold): ResumableRetention leaves them alone.
+    // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
     // How long a resume waits out a move before it is refused (tests shorten it).
@@ -1536,6 +1536,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 ? HeadlessReplayAsync(key, named, peer, null, request.Workspace ?? "its folder")
                 : Task.FromResult(Refused("that launch request already resumed a different session; send a new request id"));
         }
+        // #10373 review: a keeper that could not be spawned, a refusal or a busy answer (discovery held) leaves the adopted resume suspended;
+        // a retry runs the live checks and its resume again rather than being answered with that remembered outcome.
+        if (keeper.ResumeOwned(key))
+        { requests.Retire(key, new LaunchOwner(peer, RequestBinding(request)), r => r.Outcome is LaunchOutcome.Failed or LaunchOutcome.Refused or LaunchOutcome.Busy); }
         return LaunchOnceAsync(request, peer, null, dispatch: dispatch, worker: worker, audited: true);
     }
 
