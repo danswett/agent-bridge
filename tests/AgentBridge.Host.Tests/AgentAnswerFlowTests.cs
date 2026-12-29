@@ -1325,6 +1325,8 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
     {
         public bool Hidden;
         public DiscoveryHeld? HeldNow;
+        // The process discovery bound, as it stands until its next pass.
+        public SessionProcess? Bound;
         public long Revision => inner.Revision;
         public event EventHandler<SessionChange>? Changed;
         public void Announce(SessionChangeKind kind, string id) => Changed?.Invoke(this, new SessionChange(kind, id, null, Revision));
@@ -1333,7 +1335,7 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
         public Session? Get(string id) => Hidden ? null : inner.Get(id);
         public Session? GetForDelivery(string id) => Hidden ? null : inner.GetForDelivery(id);
         public SessionFiles? Files(string id) => Hidden ? null : inner.Files(id);
-        public SessionProcess? ProcessOf(string id) => Hidden ? null : inner.ProcessOf(id);
+        public SessionProcess? ProcessOf(string id) => Hidden ? null : Bound ?? inner.ProcessOf(id);
         public DiscoveryHeld? Held => HeldNow;
         public SessionSubscription Subscribe() => inner.Subscribe();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);

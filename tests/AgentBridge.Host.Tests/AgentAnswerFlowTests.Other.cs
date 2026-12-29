@@ -175,18 +175,22 @@ public sealed partial class AgentAnswerFlowTests
     [Theory]
     [InlineData("restarted")]
     [InlineData("cut short")]
+    [InlineData("rebound")]
     public async Task A_form_stops_after_a_step_once_its_process_is_another_or_its_transcript_is_not_the_one_read(string how)
     {
+        // Rebound: the session now lists another pid, while ProcessOf still holds the first (discovery's next pass not yet run).
+        var seen = new Seen(source) { Bound = source.ProcessOf(ClaudeId) };
         injector.Screen = DatabaseStep();
         injector.OnInject = _ =>
         {
             injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth, Audit");
             if (injector.Plans.Count > 1) { return; }
             if (how == "restarted") { f.Processes.Run(AgentKind.Claude, 300, startedAt: Fixture.T0); }
+            else if (how == "rebound") { f.ClaudeRegistration(ClaudeId, 301, claude); f.Processes.Run(AgentKind.Claude, 301); source.RefreshAsync().GetAwaiter().GetResult(); }
             else { File.WriteAllText(claude, ""); }
         };
 
-        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+        var result = await Answerer(from: seen).AnswerAsync(Request(ClaudeId, "toolu_1", Written));
 
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Contains("finish it at the machine", result.Reason);
@@ -196,11 +200,13 @@ public sealed partial class AgentAnswerFlowTests
     // #9125 DELTA (Q35): the fence binds to what admission checked. The process is the session's bound one by its start,
     // not whatever now runs at that pid; the transcript is marked as Find read it, not as it is once the screen has been read.
     [Theory]
+    [InlineData("pid reused")]
     [InlineData("replaced after Find")]
     public async Task A_form_is_not_typed_past_what_admission_checked_when_its_pid_is_reused_or_its_transcript_replaced_after_it_was_read(string how)
     {
         injector.Screen = DatabaseStep();
         injector.OnInject = _ => injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth, Audit");
+        var seen = new Seen(source) { Bound = source.ProcessOf(ClaudeId) };
         if (how == "pid reused") { f.Processes.Run(AgentKind.Claude, 300, startedAt: Fixture.T0); }
         else
         {
@@ -212,7 +218,7 @@ public sealed partial class AgentAnswerFlowTests
             };
         }
 
-        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+        var result = await Answerer(from: seen).AnswerAsync(Request(ClaudeId, "toolu_1", Written));
 
         Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
         Assert.True(injector.Plans.Count <= 1, $"{injector.Plans.Count} steps typed: {result.Reason}");

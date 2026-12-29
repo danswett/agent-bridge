@@ -2031,9 +2031,10 @@ public sealed class AnswerService : ISessionAnswerer
                 {
                     if (await ReadShownAsync(pid) is not { Rows: { } rows } shown) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
                     if (ClaudeOther.Step(form, request, 0, rows, shown.CodePage).Problem is { } unseen) { return Refused(unseen); }
-                    // The fence between its steps holds this process, by its start, not just a Claude process of its pid (#9125 review, P1a).
-                    if (processes.GetAgentProcesses(AgentKind.Claude).FirstOrDefault(p => p.Id == pid)?.StartedAt is not { } began)
-                    { return Refused("the start of the session's process could not be read, so a form cannot be typed a step at a time; answer at the machine"); }
+                    // The fence between its steps holds the process the session is bound to, by the start discovery recorded,
+                    // and only while that is what runs at its pid (#9125 review, P1a; DELTA): not just a Claude process of its pid.
+                    if (source.ProcessOf(session.Id) is not { StartedAt: { } began } bound || bound.Id != pid || !Running(pid, began))
+                    { return Refused("the session's process could not be told from another given its id, so a form cannot be typed a step at a time; answer at the machine"); }
                     // And the transcript the call was found in, read on only while it is that file (#9125 review, P1b; JsonlMark).
                     (formRows, formPage, started, mark) = (rows, shown.CodePage, began, found);
                 }
@@ -2117,6 +2118,9 @@ public sealed class AnswerService : ISessionAnswerer
         }
     }
 
+    bool Running(int pid, DateTimeOffset started) =>
+        processes.GetAgentProcesses(AgentKind.Claude).Any(p => p.Id == pid && p.StartedAt is { } at && SessionProcess.SameStart(at.UtcTicks, started.UtcTicks));
+
     string? StillAsked(string sessionId, int pid, (string Transcript, string ToolUseId, long From, DateTimeOffset Started, JsonlMark Mark) call)
     {
         if (probe.Active() is { } active) { return active; }
@@ -2124,7 +2128,7 @@ public sealed class AnswerService : ISessionAnswerer
         if (!state.Readable) { return "the session's transcript could not be read, or was replaced or cut short"; }
         if (state.Answer is not null || state.Interrupted) { return "the question was answered or interrupted while the form was being typed"; }
         if (source.Get(sessionId) is not { } now || now.Question?.Id != call.ToolUseId) { return "the session is no longer asking that question"; }
-        if (now.ProcessId != pid || !processes.GetAgentProcesses(AgentKind.Claude).Any(p => p.Id == pid && p.StartedAt is { } at && SessionProcess.SameStart(at.UtcTicks, call.Started.UtcTicks))
+        if (now.ProcessId != pid || source.ProcessOf(sessionId) is not { } bound || !bound.Is(pid, call.Started.UtcTicks) || !Running(pid, call.Started)
             || guard.Refuse(pid) is not null)
         {
             return "the session's process changed while the form was being typed";
