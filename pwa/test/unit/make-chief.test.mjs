@@ -77,6 +77,36 @@ test('a lost reply says the session may now be Chief, and a host refusal says no
   assert.equal(view.status.textContent, 'Not made Chief on Test PC: refused.');
 });
 
+// r5081910570: after a lost reply, a retry that is cancelled, or that sends nothing because the card changed, keeps the warning: the
+// first press may still have seated the session. A press that gets an answer replaces it.
+test('a retry that sends nothing after a lost reply keeps the may-now-be-Chief warning', async () => {
+  const lost = 'Not confirmed: no answer from the machine; this session may now be Chief on Test PC. Make Chief again to check.';
+  let calls = 0;
+  let yes = true;
+  let change = () => {};
+  const view = new MakeChief({ machineName: 'Test PC', confirm: () => { change(view); return yes; },
+    make: () => { if (calls++ === 0) { throw Object.assign(new Error('no answer from the machine'), { fromHost: false }); } return { outcome: 'unchanged' }; } });
+  view.update({ offered: true });
+  await view.press();
+  assert.equal(view.status.textContent, lost);
+  yes = false;
+  await view.press();
+  assert.equal(view.status.textContent, lost);
+  assert.equal(view.status.dataset.tone, 'warn');
+  yes = true;
+  change = (v) => v.update({ offered: true, held: { updating: true } });
+  await view.press();
+  assert.equal(view.status.textContent, lost);
+  change = () => {};
+  view.update({ offered: true });
+  await view.press();
+  assert.equal(view.status.textContent, 'Chief on Test PC.');
+  yes = false;
+  await view.press();
+  assert.equal(view.status.textContent, 'Not made Chief.');
+  assert.equal(calls, 2);
+});
+
 // r5080624013: the opener stays focusable while the sheet is open, so the sheet can give focus back to it.
 test('the button stays focusable while its sheet is open and pressing it again then does nothing', async () => {
   let calls = 0;
