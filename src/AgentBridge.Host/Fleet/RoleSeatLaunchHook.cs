@@ -10,8 +10,9 @@ namespace AgentBridge.Host.Fleet;
 public sealed class RoleSeatLaunchHook
 {
     // The host seat client's claim (ROSTER's RoleSeatClient.ClaimAsync): role name, catalog kind, session id and a canonical v4
-    // activation id, answered with the store's error code (null when claimed) and the seat epoch.
-    public delegate Task<(string? Error, int Epoch)> Claim(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct);
+    // activation id, answered with the store's error code (null when claimed) and the seat epoch. retry: a retry of this activation's
+    // earlier claim, which the client fences so it never retakes a seat vacated since (r5092206176).
+    public delegate Task<(string? Error, int Epoch)> Claim(string roleName, string roleClass, string sessionId, string activationId, bool retry, CancellationToken ct);
     // The host seat client's end (RoleSeatClient.EndAsync): seat-end for the binding the relay holds for that session under that
     // activation, answered with the store's error code (null when ended; "stale" when the binding is gone or another activation's).
     public delegate Task<string?> End(string roleName, string sessionId, string activationId, CancellationToken ct);
@@ -141,11 +142,11 @@ public sealed class RoleSeatLaunchHook
         // with the same activation, which the client adopts if it did, and if it stays uncertain the exit is still watched, its end
         // fenced to this activation.
         var uncertain = false;
-        async Task<(string? Error, int Epoch)> Attempt()
+        async Task<(string? Error, int Epoch)> Attempt(bool retry)
         {
             // Signed in to another account or relay since: that relay holds none of this binding, so its answer says nothing of it.
             if (at != scope?.Invoke()) { return ("moved", 0); }
-            try { var c = await (restoring ? recover! : claim)(role, kind, session, activation, CancellationToken.None); uncertain |= c.Error is "unavailable" or "unknown"; return c; }
+            try { var c = await (restoring ? recover! : claim)(role, kind, session, activation, retry, CancellationToken.None); uncertain |= c.Error is "unavailable" or "unknown"; return c; }
             catch (Exception e) when (e is not OutOfMemoryException) { uncertain = true; return ($"unavailable: {e.GetType().Name}", 0); }
         }
         static bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
@@ -155,14 +156,14 @@ public sealed class RoleSeatLaunchHook
         bool Record(int epoch) => records!.Put(new(role, kind, session, activation, device!, epoch, bound!.Id, bound.StartedAt!.Value, at!));
         if (Persisting && (at is null || bound is not { StartedAt: not null } || !Record(0)))
         { log($"role seat: role={role} session={who} not claimed (its process could not be recorded); the session runs unseated"); return; }
-        var (error, epoch) = await Attempt();
+        var (error, epoch) = await Attempt(retry: false);
         for (var attempt = 1; Retried(error) && (attempt < Attempts || restoring); attempt++)
         {
             ct.ThrowIfCancellationRequested();
             await delay(RetryEvery);
             if (restoring && await ProbeAsync(bound!, role, who, ct))
             { log($"role seat: role={role} session={who} process ended while restoring"); await EndWhenExitedAsync(role, session, activation, who, bound, at); return; }
-            (error, epoch) = await Attempt();
+            (error, epoch) = await Attempt(retry: true);
         }
         log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
             : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");

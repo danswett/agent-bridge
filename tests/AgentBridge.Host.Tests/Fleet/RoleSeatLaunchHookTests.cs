@@ -25,12 +25,13 @@ public sealed class RoleSeatLaunchHookTests
     sealed class Seats
     {
         public readonly List<(string Role, string Class, string Session, string Activation)> Claims = [];
+        public readonly List<bool> Retries = [];
         public Func<(string? Error, int Epoch)> Answer = () => (null, 1);
-        public Task<(string? Error, int Epoch)> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct)
-        { lock (Claims) { Claims.Add((roleName, roleClass, sessionId, activationId)); } return Task.FromResult(Answer()); }
+        public Task<(string? Error, int Epoch)> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, bool retry, CancellationToken ct)
+        { lock (Claims) { Claims.Add((roleName, roleClass, sessionId, activationId)); Retries.Add(retry); } return Task.FromResult(Answer()); }
         public int Recovered;
-        public Task<(string? Error, int Epoch)> RecoverAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct)
-        { Interlocked.Increment(ref Recovered); return ClaimAsync(roleName, roleClass, sessionId, activationId, ct); }
+        public Task<(string? Error, int Epoch)> RecoverAsync(string roleName, string roleClass, string sessionId, string activationId, bool retry, CancellationToken ct)
+        { Interlocked.Increment(ref Recovered); return ClaimAsync(roleName, roleClass, sessionId, activationId, retry, ct); }
     }
 
     const string Session = "77777777-7777-4777-8777-777777777777";
@@ -64,7 +65,8 @@ public sealed class RoleSeatLaunchHookTests
         if (mode is "failed" or "follow-ended") { Assert.Empty(seats.Claims); return; }
         // An unavailable claim is retried (it may have committed), always with the one activation.
         var only = mode == "unavailable" ? seats.Claims[^1] : Assert.Single(seats.Claims);
-        if (mode == "unavailable") { Assert.Equal(12, seats.Claims.Count); Assert.Single(seats.Claims.Distinct()); }
+        // Only the first attempt is a fresh claim; each retry is fenced by the client (r5092206176).
+        if (mode == "unavailable") { Assert.Equal(12, seats.Claims.Count); Assert.Single(seats.Claims.Distinct()); Assert.Equal([false, .. Enumerable.Repeat(true, 11)], seats.Retries); }
         Assert.Equal(("lane-native", "builder", Session), (only.Role, only.Class, only.Session));
         // A canonical v4 activation id of its own, never the (possibly derived) launch key.
         Assert.True(Guid.TryParseExact(only.Activation, "D", out var activation) && activation.Version == 4 && activation != key);

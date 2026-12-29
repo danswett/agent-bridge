@@ -1491,12 +1491,12 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteMode, () => identity.Account?.AccountId, samePcPin.AccountGate,
         recentFleetActivity, displayRoster: liteRegistry);
     // Owner S54: a lead launch takes its role seat once its session registers; the claim never fails or delays the launch.
-    var seatHook = new AgentBridge.Host.Fleet.RoleSeatLaunchHook(launcher, async (role, kind, session, activation, ct) =>
-    { var c = await roleSeats.ClaimAsync(role, kind, session, activation, ct); return (c.Error, c.Epoch); }, Log,
+    var seatHook = new AgentBridge.Host.Fleet.RoleSeatLaunchHook(launcher, async (role, kind, session, activation, retry, ct) =>
+    { var c = await roleSeats.ClaimAsync(role, kind, session, activation, retry, ct); return (c.Error, c.Epoch); }, Log,
         end: roleSeats.EndAsync, processOf: id => AgentBridge.Host.Lite.LiteComposition.LiveProcess(source, id), processEnded: AgentBridge.Host.Lite.LiteComposition.ProcessGone,
         records: new AgentBridge.Host.Fleet.RoleSeatRecords(identity.Folder, Log), device: Wire.DeviceId(identity.Key.Public),
         scope: () => identity.Account?.AccountId is { } account && signedInRelay is { } relay ? $"{account} {relay}" : null,
-        recover: async (role, kind, session, activation, ct) => { var c = await roleSeats.RecoverAsync(role, kind, session, activation, ct); return (c.Error, c.Epoch); });
+        recover: async (role, kind, session, activation, _, ct) => { var c = await roleSeats.RecoverAsync(role, kind, session, activation, ct); return (c.Error, c.Epoch); });
     // #8601: the seats this host's launches held before a restart get their renewal and exit watch back.
     _ = seatHook.RestoreAsync(stop.Token);
     var namedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log);

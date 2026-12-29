@@ -34,6 +34,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     // Sessions whose end was asked for, by role and activation (null: every activation): never taken back automatically
     // afterwards, whatever a late renewal reply says. An older activation's end never stops a newer one's take-back.
     readonly ConcurrentDictionary<(string RoleId, string SessionId, string? ActivationId), byte> ended = new();
+    // The epoch each activation's last claim with no definite answer named: its launch-hook retry is fenced to it (r5092206176).
+    readonly ConcurrentDictionary<(string RoleId, string SessionId, string ActivationId), int> unconfirmed = new();
     // Claim and end of one role run one at a time, so an end waits for a claim in flight and then ends what it bound.
     readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new(StringComparer.Ordinal);
     readonly SemaphoreSlim inFlight = new(MaxInFlight, MaxInFlight);
@@ -59,13 +61,17 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
 
     public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
 
-    public async Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default)
+    public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) =>
+        ClaimAsync(roleName, roleClass, sessionId, activationId, retry: false, ct);
+
+    // retry: the launch hook's automatic retry of an earlier claim for this activation (see unconfirmed).
+    public async Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, bool retry, CancellationToken ct = default)
     {
         var roleId = RoleSeatId.For(roleName);
         var gate = Gate(roleId);
         await gate.WaitAsync(ct);
         // A deliberate claim (the launch hook): only the automatic take-back after a loss honours an earlier end.
-        try { ended.TryRemove((roleId, sessionId, null), out _); ended.TryRemove((roleId, sessionId, activationId), out _); return await ClaimLockedAsync(roleId, roleClass, sessionId, activationId, ct); }
+        try { ended.TryRemove((roleId, sessionId, null), out _); ended.TryRemove((roleId, sessionId, activationId), out _); return await ClaimLockedAsync(roleId, roleClass, sessionId, activationId, ct, retry: retry); }
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", roleId, 0); }
         finally { gate.Release(); }
     }
@@ -85,7 +91,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
 
     SemaphoreSlim Gate(string roleId) => gates.GetOrAdd(roleId, _ => new SemaphoreSlim(1, 1));
 
-    async Task<SeatClaim> ClaimLockedAsync(string roleId, string roleClass, string sessionId, string activationId, CancellationToken ct, bool recover = false)
+    async Task<SeatClaim> ClaimLockedAsync(string roleId, string roleClass, string sessionId, string activationId, CancellationToken ct, bool recover = false, bool retry = false)
     {
         var opened = await RequestAsync(id => new { t = "seat-open", id, roleId, roleClass }, ct);
         if (Error(opened) is { } refused) { return new(refused, roleId, 0); }
@@ -106,15 +112,23 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 var renewed = await RequestAsync(id => new { t = "seat-renew", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
                 if (Error(renewed) is { } foreign) { return new(foreign, roleId, 0); }
                 held[roleId] = new(roleId, sessionId, activationId, epoch, time.GetUtcNow(), RoleClass: roleClass);
+                unconfirmed.TryRemove((roleId, sessionId, activationId), out _);
                 return new(null, roleId, epoch);
             }
             // A recovery, or a take-back after a lost renewal (#9246), claims only its own pending binding (the relay refuses that once
             // quiesced or ended), at the epoch read: a seat a person or a kill vacated, or another session took, is never claimed afresh.
             if (recover && !(state == "quiescing" && own)) { return new("gone", roleId, 0); }
+            // r5092206176 (#9246): a claim with no definite answer may have committed; the launch hook's retry claims only at the epoch
+            // it named (or adopts it, above), never a seat a kill or a person vacated since.
+            var key = (roleId, sessionId, activationId);
+            if (retry && unconfirmed.TryGetValue(key, out var named) && named != epoch) { return new("stale", roleId, 0); }
+            unconfirmed[key] = epoch;
             var claimed = await RequestAsync(id => new { t = "seat-claim", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
+            if (Error(claimed) is not (null or "unavailable" or "unknown" or "stale")) { unconfirmed.TryRemove(key, out _); }
             if (Error(claimed) is not { } failed)
             {
                 var now = claimed!.Value.GetProperty("seat").GetProperty("holderEpoch").GetInt32();
+                unconfirmed.TryRemove(key, out _);
                 held[roleId] = new(roleId, sessionId, activationId, now, time.GetUtcNow(), RoleClass: roleClass);
                 return new(null, roleId, now);
             }
