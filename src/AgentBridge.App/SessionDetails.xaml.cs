@@ -34,6 +34,9 @@ public sealed partial class SessionDetails : UserControl
 
     void Changed()
     {
+        // A confirmation open for one session never converts the next one shown here.
+        confirming = null;
+        ToHeadlessConfirm?.Hide();
         if (IsLoaded) { ReceiptMarkView.Hushed(Bindings.Update); }
     }
 
@@ -91,5 +94,31 @@ public sealed partial class SessionDetails : UserControl
     void OnEnd(object sender, RoutedEventArgs e) => Card?.End?.Press();
     async void OnSaveFleetName(object sender, RoutedEventArgs e) { if (Card?.FleetName is { } name) { await name.SaveAsync(); } }
     async void OnShowWindow(object sender, RoutedEventArgs e) { if (Card?.Window is { } window) { await window.PressAsync(); } }
+    // The session the confirmation was opened for: Convert presses only that one, and only while it is still the one shown.
+    SessionHeadlessViewModel? confirming;
+    void OnToHeadlessOpening(object sender, object e) => confirming = Card?.Headless;
+    async void OnToHeadless(object sender, RoutedEventArgs e)
+    {
+        var headless = confirming;
+        confirming = null;
+        ToHeadlessConfirm.Hide();
+        if (headless is not null && ReferenceEquals(headless, Card?.Headless)) { await headless.PressAsync(); }
+    }
+    async void OnClearInput(object sender, RoutedEventArgs e) { if (Card?.ClearInput is { } clear) { await clear.PressAsync(words => ConfirmClearAsync(clear, words)); } }
+
+    // The PWA's confirm (#7484): the box may hold someone's typing, so the default is Cancel.
+    // If this control was rebound to another session meanwhile, no confirmation counts for the one that pressed.
+    async Task<bool> ConfirmClearAsync(ClearInputViewModel pressed, string words)
+    {
+        if (XamlRoot is null || !ReferenceEquals(Card?.ClearInput, pressed)) { return false; }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Clear the input box?", PrimaryButtonText = "Clear", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+            Content = new TextBlock { Text = words, TextWrapping = TextWrapping.Wrap },
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(dialog, "Person confirmation: clear the input box");
+        return await dialog.ShowAsync() == ContentDialogResult.Primary && ReferenceEquals(Card?.ClearInput, pressed);
+    }
+
     void OnResendEnd(object sender, RoutedEventArgs e) => Card?.End?.Resend();
 }

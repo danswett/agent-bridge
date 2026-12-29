@@ -110,9 +110,10 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     }
 
     // Who holds the role now, by the relay's store time; the holder's host is never shown (resolve it from the fleet registry).
-    public async Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default)
+    public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) => ReadIdAsync(RoleSeatId.For(roleName), ct);
+
+    public async Task<SeatHolder> ReadIdAsync(string roleId, CancellationToken ct = default)
     {
-        var roleId = RoleSeatId.For(roleName);
         var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
         if (Error(read) is { } refused) { return new(refused, roleId, null, 0); }
         try
@@ -153,13 +154,15 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     {
         var roleId = RoleSeatId.For(roleName);
         var gate = Gate(roleId);
+        // Marked before the wait, so a take-back already queued for the gate sees the end was asked for.
+        ended[(roleId, sessionId, activation)] = 0;
         await gate.WaitAsync(ct);
         try
         {
             var other = activation is not null && held.TryGetValue(roleId, out var h) && h.SessionId == sessionId && h.ActivationId != activation;
             if (!other)
             {
-                ended[(roleId, sessionId, activation)] = 0;
+                ended[(roleId, sessionId, activation)] = 0; // again: a claim queued ahead of this end clears it
                 if (held.TryGetValue(roleId, out var b) && b.SessionId == sessionId) { Change(b, current => current with { Ending = true }); }
             }
             var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);

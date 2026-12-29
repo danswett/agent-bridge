@@ -47,6 +47,7 @@ public sealed class RelayMessageCompositionTests : IDisposable
     {
         public readonly List<JsonElement> Sent = [];
         public bool Disposed;
+        public Func<Guid, string, object>? PutAnswer;
         public string AccountId => Account;
         public string DeviceId => device;
         public Task Completion { get; } = new TaskCompletionSource().Task;
@@ -57,7 +58,8 @@ public sealed class RelayMessageCompositionTests : IDisposable
             lock (Sent) { Sent.Add(frame); }
             var type = frame.GetProperty("t").GetString();
             object answer = type == "message-subscribe" ? new { t = "message-result", state = "subscribed" }
-                : new { t = "message-result", request = frame.GetProperty("request").GetGuid(), host = frame.GetProperty("host").GetString(), state = "queued" };
+                : PutAnswer?.Invoke(frame.GetProperty("request").GetGuid(), frame.GetProperty("host").GetString()!)
+                ?? new { t = "message-result", request = frame.GetProperty("request").GetGuid(), host = frame.GetProperty("host").GetString(), state = "queued" };
             _ = Task.Run(() => Raise(answer));
             return Task.CompletedTask;
         }
@@ -128,8 +130,11 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Directory.CreateDirectory(folder);
         await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts());
         Assert.NotNull(composed);
-        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, new Link(Self), null, key.Public);
+        var raw = new Link(Self);
+        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, raw, null, key.Public);
         Assert.Same(composed.Sender, lite.Relay);
+        // A receipt lookup goes straight over the raw link, as ForHost's does, never through custody.
+        Assert.Same(raw, lite.Probes);
         Assert.True(Directory.Exists(Path.Combine(folder, "relay-message-outbox")));
 
         var socket = new Socket(Self);
@@ -164,6 +169,31 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.Contains("message-ack", socket.Types());
         Assert.False(socket.Disposed);
         Assert.Equal(0, composed.RoutingHeld);
+    }
+
+    // #6894 P2c: the review-claim escalation's own route: the host's lite sender as Program composes it, checked by the real credential
+    // store. The host's review-sweeper caller puts as its own agent principal; a copy of it (all a pipe or relay caller could present) is
+    // refused before anything is put.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task The_host_review_sweeper_puts_through_the_composed_sender_and_a_copy_of_it_puts_nothing()
+    {
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts());
+        var credentials = new AgentCredentials(folder, Self);
+        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, new Link(Self), credentials, key.Public);
+        var socket = new Socket(Self);
+        await composed!.AttachAsync(socket, CancellationToken.None);
+        var host = credentials.HostCaller(ReviewClaimHostActions.Principal);
+        LiteSendInput Input() => new(Wire.DeviceId(target.Public), TargetSession, "A reader is needed.");
+        int Puts() { lock (socket.Sent) { return socket.Sent.Count(f => f.GetProperty("t").GetString() == "message-put"); } }
+
+        Assert.Equal(LiteKind.Queued, (await lite.SendAsync(host, Input(), CancellationToken.None)).Kind);
+        Assert.Equal(1, Puts());
+        Assert.Contains($"agent:{Self}/{ReviewClaimHostActions.Principal}", socket.Sent.Select(f => f.GetRawText()).Single(f => f.Contains("message-put")));
+
+        var copy = await lite.SendAsync(host with { }, Input(), CancellationToken.None);
+        Assert.Equal((LiteKind.Refused, AgentLiteSender.NoCredential), (copy.Kind, copy.Code));
+        Assert.Equal(1, Puts());
     }
 
     // R2b (#6866): a role send's seat goes on the put only to a relay that offers roleSendV1, and a retry of the same request re-puts
@@ -294,6 +324,36 @@ public sealed class RelayMessageCompositionTests : IDisposable
         again.Raise(Frame(request));
         await Until(() => again.Types().Contains("message-ack"));
         Assert.Equal(request, Assert.Single(handoff.Offers).Request);
+    }
+
+    // S9 (O3): the relay's uncertain and late reach the sender through the real connection and adapter, never read as safe to resend.
+    [Theory]
+    [InlineData("delivered-to-host", null, null, true, LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
+    [InlineData("failed", "expired", "delivered", false, LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
+    [InlineData("delivered-to-session", null, null, true, LiteKind.Delivered, null)]
+    [InlineData("failed", "expired", null, false, LiteKind.Refused, "expired")]
+    public async Task The_relays_uncertain_and_late_reach_the_sender(string state, string? reason, string? late, bool uncertain, LiteKind kind, string? code)
+    {
+        // The relay sender outbox requires Windows DPAPI.
+        if (!OperatingSystem.IsWindows()) { return; }
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts())!;
+        var socket = new Socket(Self)
+        {
+            PutAnswer = (request, host) =>
+            {
+                var answer = new Dictionary<string, object?> { ["t"] = "message-result", ["request"] = request, ["host"] = host, ["state"] = state };
+                if (reason is not null) { answer["reason"] = reason; }
+                if (late is not null) { answer["late"] = late; }
+                if (uncertain) { answer["uncertain"] = true; }
+                return answer;
+            },
+        };
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var put = Guid.NewGuid().ToString("D");
+        var sent = await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: put),
+            put, (_, _) => [1], () => true, () => true, CancellationToken.None);
+        Assert.Equal((kind, code), (sent.Kind, sent.Code));
     }
 
     // One host's signed-in relay socket joined in process to the relay's real message handlers: what the host's connection sends goes to

@@ -24,6 +24,8 @@ sealed class DiscoveredGithubSource(string repository, bool prereleases, Release
     // Whether a person asked for the check under way (#3441), set by the caller around Velopack's
     // check, which has no way to say so to GetReleases.
     public static readonly AsyncLocal<bool> Pressed = new();
+    // A newer pre-release the last list read held that this source, with pre-releases off, passed over (#8409).
+    public string? Skipped { get; private set; }
 
     public override Task<VelopackAssetFeed> GetReleaseFeed(IVelopackLogger logger, string? appId, string channel, Guid? stagingId = null, VelopackAsset? latestLocalRelease = null)
     {
@@ -34,8 +36,12 @@ sealed class DiscoveredGithubSource(string repository, bool prereleases, Release
     protected override async Task<GithubRelease[]> GetReleases(bool includePrereleases)
     {
         // Read through discovery, so a list this can't read is its failure, backed off, never kept.
-        var releases = await discovery.ReleasesAsync(ReleaseDiscovery.ReleasesUrl(RepoUri.ToString()),
-            json => JsonSerializer.Deserialize<GithubRelease?[]>(json) ?? [], CancellationToken.None, installed?.Invoke(), channel.Value, includePrereleases, Pressed.Value);
+        // Discovery may read lists it then refuses (a stale or rejected copy), so Skipped is only what it accepted.
+        var (releases, skipped) = await discovery.ReleasesAsync(ReleaseDiscovery.ReleasesUrl(RepoUri.ToString()),
+            json => (JsonSerializer.Deserialize<GithubRelease?[]>(json) ?? [],
+                includePrereleases || channel.Value is not { } named ? null : ReleaseDiscovery.SkippedPrerelease(json, named, installed?.Invoke())),
+            CancellationToken.None, installed?.Invoke(), channel.Value, includePrereleases, Pressed.Value);
+        Skipped = skipped;
         // As GithubSource orders and filters its own.
         return [.. releases.OfType<GithubRelease>().OrderByDescending(r => r.PublishedAt).Where(r => includePrereleases || !r.Prerelease)];
     }

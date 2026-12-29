@@ -21,16 +21,23 @@ public static class LayoutReset
     // A run that died after a layout cycle is reset whatever error ended it: a later crash replaces the recorded one, and
     // the cycle usually ends in a queued callback's 0x88000FA8 or a CoreMessaging fail-fast (HOME P0, Dec 14).
     // The marker keeps every nested exception's HResult in its description, not only the outer one's.
-    static bool EndedByLayoutCycle(PreviousRun previous) => previous.Unclean && !previous.ShutdownCompleted
-        && (previous.LayoutCycle || IsCycle(previous.CrashHResult)
-            || previous.Crash?.Contains($" 0x{LayoutCycle:X8}", StringComparison.Ordinal) == true
-            || previous.Crash?.Contains($" 0x{LayoutCycleDetected:X8}", StringComparison.Ordinal) == true);
+    static bool EndedByLayoutCycle(PreviousRun previous) => previous.Unclean && !previous.ShutdownCompleted && SawLayoutCycle(previous);
+
+    static bool SawLayoutCycle(PreviousRun previous) => previous.LayoutCycle || IsCycle(previous.CrashHResult)
+        || previous.Crash?.Contains($" 0x{LayoutCycle:X8}", StringComparison.Ordinal) == true
+        || previous.Crash?.Contains($" 0x{LayoutCycleDetected:X8}", StringComparison.Ordinal) == true;
+
+    // #8724, #8779: a run that survived a cycle and then quit cleanly saved the place and size it had, which may be what drove
+    // the cycle, so the next start drops only that (never the reading place or pane widths, never during the run). The run's
+    // record is kept by its clean quit only because it holds the cycle, and the start that reads it consumes it: once only.
+    static bool SurvivedLayoutCycle(PreviousRun previous) => previous.Unclean && previous.ShutdownCompleted && SawLayoutCycle(previous);
 
     public static IReadOnlyList<string> Apply(PreviousRun previous, string folder, string profile, Action<string> log)
     {
-        if (!EndedByLayoutCycle(previous)) { return []; }
+        var all = EndedByLayoutCycle(previous);
+        if (!all && !SurvivedLayoutCycle(previous)) { return []; }
         List<string> moved = [];
-        foreach (var name in Files)
+        foreach (var name in all ? Files : ["window"])
         {
             var file = Path.Combine(folder, $"{profile}-{name}.json");
             try
@@ -44,7 +51,9 @@ public static class LayoutReset
                 log($"layout reset: {name} state not set aside: {error.GetType().Name}");
             }
         }
-        log($"layout reset: the last run ended in a layout cycle; starting from default layout ({moved.Count} files set aside)");
+        log(all
+            ? $"layout reset: the last run ended in a layout cycle; starting from default layout ({moved.Count} files set aside)"
+            : $"layout reset: the last run survived a layout cycle; starting at the default place and size ({moved.Count} files set aside)");
         return moved;
     }
 }

@@ -118,15 +118,17 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null, string? configFolder = null,
+        Func<string?>? gitStamp = null, Action<string?>? folderCheck = null, Func<string, bool>? agentExcludedSession = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency), new LaunchServiceOptions
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
             AgentExcludedWorkspace = agentExcludedWorkspace,
+            AgentExcludedSession = agentExcludedSession,
             AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
             AgentsOn = agentsOn,
             Time = time ?? clock,
@@ -136,6 +138,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             CodexHome = homes?.Codex ?? f.CodexHome,
             Config = config,
             PlatformSupported = true,
+            TokenStore = tokenStore,
             RegistrationWait = wait ?? TimeSpan.FromSeconds(5),
             PollInterval = TimeSpan.FromMilliseconds(25),
             ScreenAfter = TimeSpan.Zero,
@@ -158,13 +161,17 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             AgentWorktreeCheck = agentWorktreeCheck,
             AgentWorktreeRefusalAudit = agentWorktreeRefusalAudit,
             FleetAdmission = () => new AgentBridge.Host.Delivery.Launch.FleetLimits(8, 6), // the host's defaults (#2770)
+            GitStamp = gitStamp,
+            BeforeFolderCheck = folderCheck is null ? null : (folder, _) => folderCheck(folder),
             InboxReadAtLaunch = inboxRead,
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
             Headless = headless,
             HeadlessOn = headlessOn,
+            HeadlessFormsOn = headlessFormsOn,
             InputOwnership = inputOwnership,
             CurrentWorkspaces = currentWorkspaces,
+            ConfigFolder = configFolder,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -209,7 +216,8 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
-        starter.BeforeStart = () =>
+        // The console's connection, which the real starter waits on before it takes the creation fence (SessionConsole.ExchangeAsync).
+        starter.Connecting = _ =>
         {
             Assert.True(Task.Run(() =>
             {
@@ -222,6 +230,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
         Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
         Assert.Single(starter.Specs);
+    }
+
+    // #9142 (#9968 CCR P1): a Claude start is fenced as a Copilot one is: discovery reading the launches still starting waits from the
+    // client's creation through its register, so it never sees the suspended Claude before the launch follows it.
+    [Fact]
+    public async Task Discovery_inside_a_claude_start_waits_for_its_register_and_then_sees_the_launch()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        Task<IReadOnlyList<PendingClaudeLaunch>>? read = null;
+        starter.BeforeStart = () =>
+        {
+            read = Task.Run(launcher.PendingClaudeLaunches);
+            Assert.False(read.Wait(TimeSpan.FromMilliseconds(200)));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Equal(starter.Pids[0], Assert.Single(await read!.WaitAsync(Patience)).ProcessId);
     }
 
     [Theory]
@@ -296,7 +323,293 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     sealed class FakeAccount(LaunchAccount answer) : ILaunchAccount
     {
         public readonly List<string?> Asked = [];
+        public readonly List<CopilotAuth> Auths = [];
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) { Asked.Add(expectedLogin); return Task.FromResult(answer); }
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CopilotAuth auth, CancellationToken cancellationToken) { Auths.Add(auth); return CheckAsync(expectedLogin, cancellationToken); }
+        public readonly List<(string Name, string Token, string? ExpectedLogin)> Named = [];
+        public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken)
+        { Named.Add((name, token, expectedLogin)); return Task.FromResult(answer.Refusal is null ? LaunchAccount.Allowed(token) : answer); }
+    }
+
+    sealed class FakeTokenStore(Dictionary<string, string> values) : AgentBridge.Host.Core.Usage.ICredentialStore
+    {
+        public readonly List<string> Reads = [];
+        public string? Read(string target) { Reads.Add(target); return values.GetValueOrDefault(target); }
+    }
+
+    LaunchConfig WithAccount(string agent, AgentAccount account, params AgentToken[] tokens) => Config(c => c with
+    {
+        CopilotAccount = "octo-pat",
+        Tokens = tokens,
+        Agents = new Dictionary<string, AgentConfig>(c.Agents) { [agent] = c.Agent(agent) with { Account = account } },
+    });
+
+    static LaunchRequest LaunchOf(string agent = "copilot") => new() { Request = Guid.NewGuid().ToString(), Agent = agent, Workspace = "App" };
+
+    [Fact]
+    public async Task A_Copilot_named_token_is_read_at_launch_checked_against_its_expected_login_and_handed_only_to_the_child()
+    {
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", "dswett")), account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        var environment = Assert.Single(starter.Specs).Environment!;
+        Assert.Equal("fake-work-pat", environment["COPILOT_GITHUB_TOKEN"]);
+        Assert.Equal([("work", "fake-work-pat", (string?)"dswett")], account.Named);
+        Assert.Empty(account.Asked);
+        Assert.Equal(["AgentBridge/agent-token/work"], store.Reads);
+        Assert.DoesNotContain(logged, l => l.Contains("fake-work-pat"));
+    }
+
+    [Fact]
+    public async Task A_Copilot_named_token_with_no_expected_login_is_checked_against_launch_copilotAccount_and_a_wrong_login_starts_nothing()
+    {
+        var account = new FakeAccount(LaunchAccount.Refuse("token 'work' belongs to danswett, not octo-pat"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null)), account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("belongs to danswett", result.Reason);
+        Assert.Equal([("work", "fake-work-pat", (string?)"octo-pat")], account.Named);
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class ThrowingAccount : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) => throw new InvalidOperationException();
+        public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken) => throw new InvalidOperationException();
+    }
+
+    [Fact]
+    public async Task A_named_token_check_that_throws_names_the_token_and_starts_nothing()
+    {
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null)), account: new ThrowingAccount(), tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.StartsWith("could not check the account for token 'work'", result.Reason);
+        Assert.DoesNotContain("fake-work-pat", result.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    // The workspace is isolated and a repository (#8449, #7183 CCR), so a refusal made after the worktree would leave one under wt.
+    [Theory]
+    [Trait("Category", "Process")]
+    [InlineData("nope")]
+    [InlineData("claude-key")]
+    public async Task A_Copilot_token_name_that_is_unknown_or_listed_for_another_agent_refuses_before_any_worktree_or_store_read(string name)
+    {
+        Git(f.Root, "init", "-q", "-b", "main", app);
+        File.WriteAllText(Path.Combine(app, "README.md"), "hi\n");
+        Git(app, "add", ".");
+        Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one");
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/" + name] = "fake-pat" });
+        var config = WithAccount("copilot", new(false, name), new AgentToken("claude-key", "claude", null)) with { Workspaces = [new("App", app, true)] };
+
+        var result = await Launcher(config, account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains($"token '{name}'", result.Reason);
+        Assert.Contains("not a token listed for copilot", result.Reason);
+        Assert.Empty(store.Reads);
+        Assert.Empty(account.Named);
+        Assert.Empty(starter.Specs);
+        Assert.False(Directory.Exists(Path.Combine(f.Root, "wt")) && Directory.EnumerateFileSystemEntries(Path.Combine(f.Root, "wt")).Any());
+    }
+
+    // Q35 P1 on #9624: a token-shaped account name is never repeated in the refusal or written to host.log, only withheld.
+    [Theory]
+    [InlineData("ghp_0123456789abcdefghijklmnopqrstuvwxyzAB")]
+    [InlineData("sk-short1")]
+    public async Task A_token_shaped_account_name_is_withheld_from_the_refusal_and_the_host_log(string name)
+    {
+        var result = await Launcher(WithAccount("copilot", new(false, name)), account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
+        Assert.Equal((LaunchOutcome.Refused, "copilot-account"), (result.Outcome, result.Code));
+        Assert.Contains("(withheld: not a token name)", result.Reason);
+        Assert.DoesNotContain(name, result.Reason);
+        Assert.Contains(logged, l => l.Contains("reason=copilot-account cause=", StringComparison.Ordinal));
+        Assert.DoesNotContain(logged, l => l.Contains(name, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_token_shaped_token_name_is_withheld_from_the_refusal_and_host_log()
+    {
+        var pasted = "ghp_" + new string('a', 18) + new string('1', 18);
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/" + pasted] = "fake-pat" });
+
+        var unknown = await Launcher(WithAccount("copilot", new(false, pasted)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+        var unsaved = await Launcher(WithAccount("copilot", new(false, pasted), new AgentToken(pasted, "copilot", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new FakeTokenStore([])).LaunchAsync(LaunchOf(), "phone");
+        var broken = await Launcher(WithAccount("copilot", new(false, pasted), new AgentToken(pasted, "copilot", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new ThrowingTokenStore()).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.All(new[] { unknown, unsaved, broken }, r => Assert.Equal(LaunchOutcome.Refused, r.Outcome));
+        Assert.All(new[] { unknown, unsaved, broken }, r => Assert.DoesNotContain(pasted, r.Reason));
+        Assert.DoesNotContain(logged, l => l.Contains(pasted));
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task A_Copilot_token_that_is_listed_but_not_saved_or_a_host_with_no_credential_store_refuses_and_starts_nothing()
+    {
+        var config = WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null));
+
+        var unsaved = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new FakeTokenStore([])).LaunchAsync(LaunchOf(), "phone");
+        var noStore = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Contains("missing or not a valid token", unsaved.Reason);
+        Assert.Contains("credential store", noStore.Reason);
+        Assert.Equal(LaunchOutcome.Refused, unsaved.Outcome);
+        Assert.Equal(LaunchOutcome.Refused, noStore.Outcome);
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class ThrowingTokenStore : AgentBridge.Host.Core.Usage.ICredentialStore
+    {
+        public string? Read(string target) => throw new InvalidOperationException("store broke near fake-leaked-pat");
+    }
+
+    [Fact]
+    public async Task A_token_store_that_throws_names_the_token_logs_no_value_and_starts_nothing()
+    {
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var worktrees = Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0;
+
+        var result = await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null)), account: account, tokenStore: new ThrowingTokenStore()).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.StartsWith("could not read token 'work'", result.Reason);
+        Assert.DoesNotContain("fake-leaked-pat", result.Reason);
+        Assert.DoesNotContain(logged, l => l.Contains("fake-leaked-pat"));
+        Assert.Contains(logged, l => l.Contains("reading token 'work' failed: InvalidOperationException"));
+        Assert.Empty(account.Named);
+        Assert.Empty(starter.Specs);
+        Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
+    }
+
+    [Fact]
+    public async Task A_Copilot_login_source_skips_the_check_and_clears_every_token_override_in_the_child()
+    {
+        var account = new FakeAccount(LaunchAccount.Refuse("should not be asked"));
+        await Launcher(WithAccount("copilot", AgentAccount.StoredLogin), account: account).LaunchAsync(LaunchOf(), "phone");
+        var environment = Assert.Single(starter.Specs).Environment!;
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
+        Assert.Empty(account.Asked);
+        Assert.Empty(account.Named);
+    }
+
+    [Fact]
+    public async Task A_token_source_on_an_agent_other_than_Copilot_refuses_in_this_release()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/claude-key"] = "fake-pat" });
+
+        var result = await Launcher(WithAccount("claude", new(false, "claude-key"), new AgentToken("claude-key", "claude", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: store).LaunchAsync(LaunchOf("claude"), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("only Copilot and Agency take a token", result.Reason);
+        Assert.Empty(store.Reads);
+        Assert.Empty(starter.Specs);
+    }
+
+    // Owner, Dec 13 13:42: Agency wraps the Copilot CLI, so it takes the same account sources as copilot.
+    [Theory]
+    [InlineData("agency")]
+    [InlineData("copilot")]
+    public async Task An_Agency_named_token_listed_for_either_Copilot_launcher_is_checked_like_copilots_and_handed_to_the_child(string listedFor)
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("agency", new(false, "work"), new AgentToken("work", listedFor, null)), account: account, tokenStore: store).LaunchAsync(LaunchOf("agency"), "phone");
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal("fake-work-pat", Assert.Single(starter.Specs).Environment!["COPILOT_GITHUB_TOKEN"]);
+        // With no expectedLogin, launch.copilotAccount ("octo-pat") applies to Agency as to copilot: a profile is not an account.
+        Assert.Equal([("work", "fake-work-pat", (string?)"octo-pat")], account.Named);
+        Assert.Empty(account.Asked);
+    }
+
+    [Fact]
+    public async Task An_Agency_named_token_with_the_wrong_login_refuses_and_starts_nothing()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        var account = new FakeAccount(LaunchAccount.Refuse("token 'work' belongs to danswett, not dswett"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("agency", new(false, "work"), new AgentToken("work", "agency", "dswett")), account: account, tokenStore: store).LaunchAsync(LaunchOf("agency"), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal([("work", "fake-work-pat", (string?)"dswett")], account.Named);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task An_Agency_login_source_clears_every_token_override_in_the_child()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        await Launcher(WithAccount("agency", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("agency"), "phone");
+        var environment = Assert.Single(starter.Specs).Environment!;
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
+    }
+
+    // An explicit login on Claude or Codex clears the variables each reads ahead of its stored login, so an inherited API key
+    // never bills instead; with no account set, nothing changes.
+    [Theory]
+    [InlineData("claude", true)]
+    [InlineData("claude", false)]
+    [InlineData("codex", true)]
+    [InlineData("codex", false)]
+    public async Task A_Claude_or_Codex_login_source_clears_its_api_key_overrides_in_the_child(string agent, bool explicitLogin)
+    {
+        locator.Installed[agent] = agent == "codex" ? @"C:\fake\codex.cmd" : @"C:\fake\claude.exe";
+        var config = explicitLogin ? WithAccount(agent, AgentAccount.StoredLogin) : Config();
+        await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf(agent) with { Prompt = "go" }, "phone");
+        var environment = Assert.Single(starter.Specs).Environment!;
+        var names = agent == "claude"
+            ? new[] { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY" }
+            : new[] { "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_AUDIENCE", "OPENAI_SPIFFE_ID" };
+        foreach (var name in names)
+        {
+            Assert.Equal(explicitLogin, environment.ContainsKey(name));
+            if (explicitLogin) { Assert.Null(environment[name]); }
+        }
+        // Q16 on #10114: a configured provider's env_key would bill ahead of the stored login, so Codex is held to its built-in one.
+        var args = string.Join(" ", starter.Specs[0].Arguments);
+        Assert.Equal(explicitLogin && agent == "codex", args.Contains("-c model_provider=openai", StringComparison.Ordinal));
+    }
+
+    // Copilot review on #10114: -c overrides apply in order and --oss outranks them, so a provider switch in extraArgs is refused.
+    [Theory]
+    [InlineData("-c|model_provider=team")]
+    [InlineData("--oss")]
+    [InlineData("--local-provider|ollama")]
+    public async Task A_Codex_login_source_refuses_extraArgs_that_switch_the_provider(string extras)
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig>(c.Agents) { ["codex"] = c.Agent("codex") with { Account = AgentAccount.StoredLogin, ExtraArgs = extras.Split('|') } } });
+        var result = await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("codex") with { Prompt = "go" }, "phone");
+        Assert.Equal((LaunchOutcome.Refused, true), (result.Outcome, result.Reason?.Contains("provider") == true));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Q23 on #10114: Claude reads settings.json env and apiKeyHelper ahead of its stored login, so a login launch refuses them.
+    [Theory]
+    [InlineData("""{"env":{"ANTHROPIC_API_KEY":"x"}}""")]
+    [InlineData("""{"apiKeyHelper":"x"}""")]
+    [InlineData("{not json")]
+    public async Task A_Claude_login_source_refuses_settings_that_bill_ahead_of_it(string settings)
+    {
+        Directory.CreateDirectory(f.ClaudeHome);
+        File.WriteAllText(Path.Combine(f.ClaudeHome, "settings.json"), settings);
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var result = await Launcher(WithAccount("claude", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("claude") with { Prompt = "go" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(starter.Specs);
     }
 
     [Fact]
@@ -304,13 +617,14 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         var account = new FakeAccount(LaunchAccount.Allowed("fake-pat-1518"));
 
-        await Launcher(Config(c => c with { CopilotAccount = "octo-pat" }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
+        await Launcher(Config(c => c with { CopilotAccount = "octo-pat", CopilotAuth = CopilotAuth.Cli }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
 
         var environment = Assert.Single(starter.Specs).Environment!;
         Assert.Equal("fake-pat-1518", environment["COPILOT_GITHUB_TOKEN"]);
         Assert.DoesNotContain("GH_TOKEN", environment.Keys);
         Assert.DoesNotContain("GITHUB_TOKEN", environment.Keys);
         Assert.Equal(["octo-pat"], account.Asked);
+        Assert.Equal([CopilotAuth.Cli], account.Auths);
     }
 
     [Fact]
@@ -322,6 +636,9 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains("no premium interactions", result.Reason);
         Assert.Empty(starter.Specs);
+        // #9088: its own code, not the fleet's catch-all policy, and the host log says the cause.
+        Assert.Equal("copilot-account", result.Code);
+        Assert.Contains(logged, l => l.Contains("reason=copilot-account cause=octo has no premium interactions left", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1402,7 +1719,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
 
         public async Task TickAsync()
         {
-            Assert.True(await polls.WaitAsync(Patience), "the launch never armed its next poll");
+            Assert.True(await polls.WaitAsync(TimeSpan.FromSeconds(60)), "the launch never armed its next poll");
             time.Advance(TimeSpan.FromSeconds(5));
         }
     }
@@ -1495,9 +1812,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         starter.Registers = false;
         starter.ExitsAtOnce = true;
+        // Its window went with it: there is nothing to quote.
+        screens.Unreadable = pid => starter.Pids.Contains(pid);
         var ch = await OpenAsync();
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal(("failed", "Copilot in App closed before it started; start it at the machine to see why"), Pair(o));
+    }
+
+    [Fact]
+    public async Task A_launch_whose_agent_exits_with_an_error_on_screen_says_what_its_window_last_showed()
+    {
+        starter.Registers = false;
+        starter.ExitsAtOnce = true;
+        screens.Rows = ["", "error: unknown option '--bogus'", "", "Run 'copilot --help' for usage.", "", ""];
+        var ch = await OpenAsync();
+        var o = await LaunchAsync(ch, new { prompt = "go" });
+        Assert.Equal(("failed", "Copilot in App closed before it started; its window last showed: error: unknown option '--bogus' | Run 'copilot --help' for usage."), Pair(o));
     }
 
     [Fact]
@@ -1547,6 +1877,84 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
         Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
         Assert.Single(starter.Specs);
+    }
+
+    // #8616, since main's #8176: a session another profile's host archived after this one listed it is moved back and started in its own
+    // folder, never on one that has gone.
+    [Fact]
+    public async Task A_resume_of_a_session_archived_since_it_was_listed_is_restored_and_started()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575760";
+        Resumable(Id, app, "Moved meanwhile");
+        var launcher = Launcher(Config());
+        Assert.Contains((await launcher.OptionsAsync()).Resumable, e => e.Id == Id);
+        var archive = Directory.CreateDirectory(Path.Combine(f.CopilotHome, "session-state-archive")).FullName;
+        Directory.Move(Path.Combine(f.CopilotHome, "session-state", Id), Path.Combine(archive, Id));
+
+        var started = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" }, "phone");
+
+        Assert.Equal((LaunchOutcome.Started, Id), (started.Outcome, started.Session));
+        Assert.Equal((app, Id), (starter.Specs[0].WorkingDirectory, starter.Specs[0].Arguments[1]));
+        Assert.True(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", Id)));
+        Assert.False(Directory.Exists(Path.Combine(archive, Id)));
+    }
+
+    // #8678 review (fail closed): a resume of a session retention is archiving, whose hold cannot be taken, is refused with why and nothing starts.
+    [Fact]
+    public async Task A_resume_whose_hold_cannot_be_taken_is_refused_and_nothing_starts()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575761";
+        Resumable(Id, app, "Being archived");
+        var launcher = Launcher(Config());
+        launcher.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(f.CopilotHome, Id))
+        {
+            var refused = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" }, "phone");
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.HoldRefused(Id)), (refused.Outcome, refused.Reason));
+        }
+        Assert.Empty(starter.Specs);
+        Assert.False(launcher.LaunchHolds(Id));
+    }
+
+    // #9067 (owner u74 C1): an agent's ungranted launch starts in an existing folder named by full path, outside every listed workspace;
+    // a name that is neither listed nor an existing folder is refused "workspace-unknown"; one inside an agent-excluded workspace stays "scope".
+    [Fact]
+    public async Task An_agents_ungranted_launch_starts_in_an_unlisted_folder_by_path_and_refuses_an_unknown_name()
+    {
+        var excluded = false;
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => excluded);
+        LaunchRequest New(string workspace) => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = workspace, Permissions = "ask", Prompt = "go" };
+        var started = await launcher.LaunchWorkerAuditedAsync(New(elsewhere), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, started.Outcome);
+        Assert.Equal(elsewhere, starter.Specs[0].WorkingDirectory);
+        foreach (var unknown in new[] { "nowhere", Path.Combine(elsewhere, "missing") })
+        {
+            var refused = await launcher.LaunchWorkerAuditedAsync(New(unknown), "agent:worker", _ => _ => { }, () => null);
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.WorkspaceUnknownCode), (refused.Outcome, refused.Code));
+        }
+        excluded = true;
+        var inside = Directory.CreateDirectory(Path.Combine(app, "sub")).FullName;
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(inside), "agent:worker", _ => _ => { }, () => null)));
+        Assert.Single(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
+    }
+
+    // #9075 review: a folder by path is held to every workspace holding it (a nested one listed after its parent too), now and at dispatch.
+    [Fact]
+    public async Task An_agents_launch_by_path_is_refused_scope_for_any_excluded_workspace_holding_it_now_and_at_dispatch()
+    {
+        var nested = Directory.CreateDirectory(Path.Combine(app, "nested")).FullName;
+        var inside = Directory.CreateDirectory(Path.Combine(nested, "sub")).FullName;
+        var excluded = new HashSet<string> { "Nested" };
+        var launcher = Launcher(Config(c => c with { Workspaces = [.. c.Workspaces, new("Nested", nested, false)] }), agentExcludedWorkspace: excluded.Contains);
+        LaunchRequest New() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = inside, Permissions = "ask", Prompt = "go" };
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { }, () => null)));
+        excluded.Clear();
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { },
+            () => { excluded.Add("App"); return null; })));
+        Assert.Empty(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
     }
 
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
@@ -1613,19 +2021,123 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
     {
         // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
-        const string Id = "56565656-5656-4565-8565-565656565656";
+        // Chief S54 (Dec 18, owner P1): said in plain words, naming the session so the form can open it, and not offered under Resume.
+        const string Id = "5a5a5a5a-5a5a-4a5a-8a5a-5a5a5a5a5a5a";
+        Live(Id, 5656);
+        Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test");
+        var launcher = Launcher(Config(), inputOwnership: new OwnedByInbox(Id));
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"), launcher: launcher).HandleAsync;
+        var ch = await OpenAsync();
+
+        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Equal(["11111111-1111-4111-8111-111111111111"], options.GetProperty("resumable").EnumerateArray().Select(r => r.GetProperty("id").GetString()));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", LaunchService.StillHeadlessReason, IInputOwnership.ConsoleRetired, Id), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
+        // #8484 review: a resume id is matched without regard to case, so an uppercase one finds the keeper too.
+        var upper = await LaunchAsync(ch, new { resume = Id.ToUpperInvariant(), prompt = "carry on" });
+        Assert.Equal(("refused", IInputOwnership.ConsoleRetired, Id), (upper.Outcome_, upper.Code, upper.Session));
+        Assert.Empty(starter.Specs);
+        // Copilot review (#8484): the session named is one to open, not one these launches registered, so launch.status never reports it registered.
+        var statuses = launcher.LaunchStatuses();
+        Assert.NotEmpty(statuses);
+        Assert.All(statuses, s => Assert.Equal(("refused", (string?)null), (s.Outcome, s.Session)));
+    }
+
+    // #8484 review: while discovery is held, whether the keeper's session still runs cannot be told, so the resume waits as any held one does.
+    [Fact]
+    public async Task An_inbox_owned_session_waits_while_discovery_is_held()
+    {
+        const string Id = "59595959-5959-4595-8595-595959595959";
+        Live(Id, 5959);
+        await source.RefreshAsync();
+        var held = new HeldSource(source, new DiscoveryHeld("an unrecognised copilot process", [AgentKind.Copilot]));
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id), discovery: held)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var waited = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("busy", (string?)null), (waited.Outcome_, waited.Session));
+        Assert.StartsWith("Held: session discovery is waiting on an unrecognised copilot process", waited.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class HeldSource(ISessionSource inner, DiscoveryHeld held) : ISessionSource
+    {
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public DiscoveryHeld? Held => held;
+    }
+
+    // Copilot review (#8484): a keeper suspended or not restarted leaves its ownership row; still no console, but no Open to a session that is not there.
+    [Fact]
+    public async Task An_inbox_owned_session_with_no_live_keeper_is_refused_without_an_open_target()
+    {
+        const string Id = "58585858-5858-4585-8585-585858585858";
         Resumable(Id, app, "Ship the release");
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
             launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
         var ch = await OpenAsync();
 
-        Assert.Equal(("refused", IInputOwnership.ConsoleRetired), Pair(await LaunchAsync(ch, new { resume = Id, prompt = "carry on" })));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", LaunchService.HeadlessUnavailableReason, (string?)null, (string?)null), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
         Assert.Empty(starter.Specs);
     }
 
     sealed class OwnedByInbox(string id) : IInputOwnership
     {
         public bool InboxOwns(string sessionId) => sessionId == id;
+    }
+
+    sealed class AskedOwnership : IInputOwnership
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Asked = new();
+        public bool InboxOwns(string sessionId) { Asked.Enqueue(sessionId); return false; }
+    }
+
+    // #8484 review: a resume by id reads the ownership of the session it names only, so another's stuck read cannot hold it unbounded.
+    [Fact]
+    public async Task A_resume_reads_the_ownership_of_the_session_it_names_only()
+    {
+        const string Id = "56565656-5656-4565-8565-565656565656";
+        Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test", DateTimeOffset.UtcNow.AddMinutes(-1));
+        Resumable(Id, app, "Ship the release", DateTimeOffset.UtcNow.AddHours(-1));
+        var ownership = new AskedOwnership();
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"), launcher: Launcher(Config(), inputOwnership: ownership)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var o = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+
+        Assert.Equal(("started", Id), (o.Outcome_, o.Session));
+        Assert.NotEmpty(ownership.Asked);
+        Assert.All(ownership.Asked, id => Assert.Equal(Id, id));
+    }
+
+    // Eng R5 (Dec 18): an unreadable ownership store fails closed and says so, instead of a quietly short Resume list.
+    // Q13 P1: through the real gate over a store that throws, so unreadable never passes for owned ("still running headless").
+    [Fact]
+    public async Task An_unreadable_ownership_store_says_running_sessions_could_not_be_checked()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575757";
+        Resumable(Id, app, "Ship the release");
+        var throwing = new InboxInputOwnership(() => throw new IOException("locked"), _ => { });
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: throwing)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Empty(options.GetProperty("resumable").EnumerateArray());
+        var incomplete = options.GetProperty("resumableIncomplete");
+        Assert.Equal((1, "unreadable: IOException"), (incomplete.GetProperty("omitted").GetInt32(), incomplete.GetProperty("reason").GetString()));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", "Can't check running sessions: IOException", (string?)null, (string?)null), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
+        Assert.Empty(starter.Specs);
     }
 
     [Fact]
@@ -2020,6 +2532,17 @@ public abstract partial class LaunchFlowFixture
             Assert.Fail($"the host never logged \"{fragment}\"; it logged: {string.Join(" | ", logged)}");
         }
     }
+
+    // A folder-trust answer given straight to FolderTrustAnswers, bounded as one through the relay is. Time stands still here, so a
+    // confirmation that never sees its session waits for ever: that hung the test host until the 5-minute watchdog killed it, with
+    // no word of what the launch had done (#9331, #10426).
+    private protected async Task<TrustAnswerResult> AnswerTrustAsync(FolderTrustAnswers answers, string peer, object request, TimeSpan? backstop = null)
+    {
+        var bound = backstop ?? LogBackstop;
+        try { return await answers.AnswerAsync(peer, JsonSerializer.SerializeToElement(request, ProtocolJson.Options)).WaitAsync(bound); }
+        catch (TimeoutException) { throw new Xunit.Sdk.XunitException($"the folder-trust answer did not return within {bound.TotalSeconds:0.#} s; the host logged: {string.Join(" | ", logged)}"); }
+    }
+
     private protected static async Task WaitAsync(Func<Task<bool>> done)
     {
         var until = DateTime.UtcNow + Patience;
@@ -2246,8 +2769,9 @@ public abstract partial class LaunchFlowFixture
             }
             var args = spec.Arguments.ToList();
             var id = args[args.IndexOf("--session-id") + 1];
-            f.CopilotSession(id, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", DateTimeOffset.UtcNow);
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(id, pid, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", started);
         }
     }
 }

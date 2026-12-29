@@ -38,11 +38,14 @@ export function queueSummary(s) {
   if (!Number.isSafeInteger(q?.pendingCount) || q.pendingCount <= 0) { return null; }
   const age = Number.isFinite(q.oldestAgeSeconds) && q.oldestAgeSeconds >= 0
     ? `, oldest ${durationSeconds(Math.floor(q.oldestAgeSeconds))}` : '';
-  return `${q.pendingCount} queued${age}`;
+  return `${q.pendingCount} waiting to be typed${age}`;
 }
 
-const laneParkingAdvice = (s) => `(${s.queueDeferral.laneError}); clear the input box at the machine`;
-const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: lane-parked ${laneParkingAdvice(s)}`;
+// A doorbell park has no draft to clear: it waits for the session to take its notification.
+const ringHeld = (s) => s.queueDeferral.reason === 'doorbell-parked';
+const laneParkingAdvice = (s) => ringHeld(s) ? 'held until the session takes its notification'
+  : `(${s.queueDeferral.laneError}); clear the input box at the machine`;
+const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: ${ringHeld(s) ? '' : 'lane-parked '}${laneParkingAdvice(s)}`;
 
 export function statusWithoutQueue(s, words) {
   const queue = queueSummary(s);

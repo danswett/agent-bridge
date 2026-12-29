@@ -261,4 +261,13 @@ public sealed class DeliveryQuietTests
         using var next = gate.TryEnterDelivery();
         Assert.NotNull(next);
     }
+    // #8982: a free typing slot is never refused, even when the caller's wait budget has already run out; only a queued wait honours it.
+    [Fact]
+    public async Task A_free_typing_slot_is_taken_even_with_a_spent_budget()
+    {
+        var gate = new DeliveryGate();
+        await gate.WaitToTypeAsync(new CancellationToken(canceled: true));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => gate.WaitToTypeAsync(new CancellationToken(canceled: true)));
+        gate.DoneTyping();
+    }
 }

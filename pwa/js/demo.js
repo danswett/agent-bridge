@@ -43,8 +43,8 @@ import { USAGE } from './usage.js';
 import { UPDATE } from './update.js';
 import { SIGN_IN_DEVICES } from './signin-devices.js';
 import { DIAGNOSTICS } from './diagnostics.js';
-import { LAUNCH, TRUST, checkLaunch, flattenPrompt, trustAction } from './launch.js';
-import { TRANSFER, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { BYPASS, LAUNCH, TRUST, checkLaunch, flattenPrompt, trustAction } from './launch.js';
+import { TRANSFER, signBypass, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { ESCAPED_CAPABILITY } from './escaped.js';
 import { P256KeyPair } from './noise-p256.js';
 import { deviceIdOf } from './identity.js';
@@ -53,6 +53,7 @@ import { blobIdOf, fromBase64url, openBlob, storedSize, toBase64url } from './bl
 import { SIGN_IN } from './auth-state.js';
 import { HISTORY, checkHistoryRequest } from './history.js';
 import { INBOX } from './inbox.js';
+import { sessionStatus } from './status.js';
 
 const BLOB_FILE_MAX = 100 * 1024 * 1024;
 
@@ -84,6 +85,7 @@ export class DemoConnection {
 
   constructor(hosts, { known = null } = {}) {
     this.hosts = new Map(hosts.map((h) => [h.machine.id, h]));
+    for (const h of hosts) { h.changed = () => this.emit('registry'); }
     this.presence = hosts.map((h) => ({ id: h.machine.id, name: h.machine.name, kind: 'host' }));
     this.known = known;
   }
@@ -109,6 +111,22 @@ export class DemoConnection {
     t.peerName = host.machine.name;
     return t;
   }
+
+  // The relay's registry as the Fleet page reads it (#7658): each online machine's roster record,
+  // made from its DemoHost when asked. A test sets host.load to a band ({ value, state, measuredAt }).
+  registry = {
+    snapshot: () => this.presence.map(({ id, name }) => {
+      const host = this.hosts.get(id);
+      const at = new Date().toISOString();
+      const sessions = [...host.sessions.values()].map((s) => ({
+        id: s.id, node: id, name: s.displayTitle || s.title, since: s.statusSince ?? at,
+        state: s.status === 'errored' ? 'errored' : sessionStatus(s).tone === 'needs' ? 'awaitingAnswer' : ['working', 'ending'].includes(s.status) ? s.status : 'idle',
+        ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), ...(s.context ? { contextTier: s.context } : {}),
+      }));
+      const health = host.load ? { load: { ...host.load, observedAt: at } } : {};
+      return { id, name, online: true, live: true, lastSeen: at, verified: false, record: { sessions, health } };
+    }),
+  };
 
   // A machine leaves presence (its channels end with it) or comes back.
   setOnline(id, online) {
@@ -180,6 +198,8 @@ export class DemoHost {
   remote = { hostId: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', machineName: 'Studio PC', resumable: demoRemoteResumable() };
   // How long Studio PC takes to say what it offers, for a test of a slow machine.
   remoteDelayMs = 0;
+  // How long the machines in remoteSilent take to be given up on, after Studio PC has answered.
+  remoteSilentDelayMs = 0;
   // launch.trust.answer: outcomes by request, every request as received, and the next outcomes.
   trustAnswers = new Map();
   trustLog = [];
@@ -490,7 +510,11 @@ export class DemoHost {
   scriptReplies(outcomes) { this.#replyScript.push(...outcomes); }
 
   // What became of the replies it queued, as its journal then answers a repeat of one.
-  settleQueued(result) { for (const d of this.replies.values()) { const was = d.result; d.result = was.then((r) => r.outcome === 'queued' ? result : r); } }
+  // A queued reply keeps the mode it was queued under (#6850).
+  settleQueued(result) {
+    const settled = (r) => (r.mode && ['delivered', 'queued', 'unconfirmed'].includes(result.outcome) ? { ...result, mode: r.mode } : result);
+    for (const d of this.replies.values()) { const was = d.result; d.result = was.then((r) => r.outcome === 'queued' ? settled(r) : r); }
+  }
 
   scriptStops(outcomes) { this.#stopScript.push(...outcomes); }
 
@@ -600,6 +624,18 @@ export class DemoHost {
     result.then((r) => { if (!scripted?.drop) { reply(r); } });
   }
 
+  // #1008: as a host checks a Bypass Permissions yes: taken only where launch.options offers it, signed for this launch and these words.
+  #bypassRefusal(data) {
+    if (!data.bypass) { return null; }
+    if (!this.launchOptions.bypass) { return 'Bypass Permissions is confirmed from a device only while launch.remoteFolderTrust is on; answer at the machine'; }
+    let body = null;
+    try { body = JSON.parse(fromUtf8.decode(fromBase64url(data.bypass.body ?? ''))); } catch { body = null; }
+    if (body?.action !== BYPASS.action) { return `the command is for ${body?.action ?? 'nothing'}, not ${BYPASS.action}`; }
+    if (body.request !== data.request || body.target?.session !== data.request) { return 'the command is for another launch'; }
+    if (body.target?.shown !== BYPASS.shown) { return 'the command is not for the Bypass Permissions warning this machine shows'; }
+    return body.to === this.machine.id ? null : 'the command is for another machine to act on';
+  }
+
   // As a host decides: what it does not offer is refused, in its words; otherwise the session
   // starts in the workspace (or the resumed session's folder) and is upserted.
   #decideLaunch(data, scripted) {
@@ -613,7 +649,7 @@ export class DemoHost {
       };
       return { outcome: scripted.outcome, reason: scripted.reason ?? reasons[scripted.outcome] ?? 'from a newer host', ...(scripted.session ? { session: scripted.session } : {}), ...(scripted.trust ? { trust: this.askTrust(scripted.trust) } : {}), ...(scripted.outcome === 'unconfirmed' ? this.#launchedFor(data) : {}) };
     }
-    const problem = checkLaunch(data);
+    const problem = checkLaunch(data) ?? this.#bypassRefusal(data);
     if (problem) { return { outcome: 'refused', reason: problem }; }
     if (data.transfer) { return this.#decideTransfer(data); }
     const resume = data.resume ? o.resumable.find((r) => r.id === data.resume) : null;
@@ -834,10 +870,12 @@ export class DemoHost {
       files.push(f);
     }
     const { outcome } = scripted;
+    // A host that can queue says how the reply went: as sent, or steer when the person left it unsaid (#6850).
+    const mode = this.capabilities.includes('sessions.reply.queue') ? { mode: data.mode === 'queue' ? 'queue' : 'steer' } : {};
     if (outcome === 'stale') { return { outcome, reason: scripted.reason ?? 'the session has ended' }; }
     if (outcome === 'busy') { return { outcome, reason: scripted.reason ?? 'another answer or reply to this session is being delivered' }; }
     if (outcome === 'refused') { return { outcome, reason: scripted.reason ?? 'the session is running elevated' }; }
-    if (outcome === 'queued') { return { outcome }; }
+    if (outcome === 'queued') { return { outcome, ...mode }; }
     // Typed: the session has a new message from you, and works on it. Files lead as the host
     // types them, @ and the path it staged them at.
     for (const f of files) { f.used = true; }
@@ -847,7 +885,8 @@ export class DemoHost {
     this.typedReplies.push({ id: s.id, request: data.request, said, files: files.map(({ name, type, size }) => ({ name, type, size })) });
     this.upsert({ ...s, status: 'working', statusSince: now(), updatedAt: now(), activity: { ...s.activity, userMessage: said } });
     this.onReplied?.(s.id, said);
-    if (outcome === 'delivered') { return { outcome }; }
+    // A scripted stage stands for an agent that queued the reply itself: it says the stage, no mode.
+    if (outcome === 'delivered') { return scripted.stage ? { outcome, stage: scripted.stage } : { outcome, ...mode }; }
     return { outcome, reason: scripted.reason ?? (outcome === 'unconfirmed' ? 'the session did not record the reply within 60 seconds' : 'from a newer host') };
   }
 
@@ -1003,12 +1042,14 @@ export class DemoHost {
     this.sessions.set(s.id, s);
     this.revision++;
     this.#broadcast('session.upsert', withoutHistory(s));
+    this.changed?.();
   }
 
   remove(id) {
     this.sessions.delete(id);
     this.revision++;
     this.#broadcast('session.remove', { id });
+    this.changed?.();
   }
 
   // What holds discovery ({ reason, agents }), or null once nothing does, as discovery.changed.
@@ -1301,13 +1342,14 @@ export async function demoTrust(host, client) {
   host.key ??= await P256KeyPair.generate();
   const deviceId = await deviceIdOf(me.public);
   const machinePublic = host.key.public;
+  // The demo machine's id is not its key's: the body names it as the host would read it.
+  const named = (command) => {
+    const body = JSON.parse(fromUtf8.decode(fromBase64url(command.body)));
+    return { ...command, body: toBase64url(new TextEncoder().encode(JSON.stringify({ ...body, target: { ...body.target, machine: host.machine.id }, to: host.machine.id }))) };
+  };
   return {
-    sign: async (question, choice) => {
-      const command = await signTrust({ key: me, deviceId, machinePublic, question, choice });
-      // The demo machine's id is not its key's: the body names it as the host would read it.
-      const body = JSON.parse(fromUtf8.decode(fromBase64url(command.body)));
-      return { ...command, body: toBase64url(new TextEncoder().encode(JSON.stringify({ ...body, target: { ...body.target, machine: host.machine.id }, to: host.machine.id }))) };
-    },
+    sign: async (question, choice) => named(await signTrust({ key: me, deviceId, machinePublic, question, choice })),
+    signBypass: async (request) => named(await signBypass({ key: me, deviceId, machinePublic, request })),
     answer: (data) => { const c = client(); return c ? c.answerTrust(data) : Promise.reject(new Error('not connected')); },
   };
 }
@@ -1377,9 +1419,24 @@ export async function demoTransfers(host, targetId) {
   const studio = await P256KeyPair.generate();
   const deviceId = await deviceIdOf(me.public);
   return {
-    remotes: async () => {
-      await new Promise((r) => { setTimeout(r, host.remoteDelayMs); });
-      return [{ hostId: host.remote.hostId, machineName: host.remote.machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) }];
+    // As main.js: only, one machine's again; onUpdate, each answer as it comes (collectRemote).
+    remotes: async ({ only = null, onUpdate } = {}) => {
+      const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+      const mine = (list) => list.filter((m) => !only || m.hostId === only);
+      await wait(host.remoteDelayMs);
+      // Tests name machines in host.remoteSilent that did not answer, as collectRemote reports them: Studio PC among them too.
+      const silent = host.remoteSilent ?? [];
+      const { hostId, machineName } = host.remote;
+      const answered = mine([silent.includes(machineName) ? { hostId, machineName, failed: true }
+        : { hostId, machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) }]);
+      const quiet = mine(silent.map((name, i) => ({ hostId: `silent-${i}`, machineName: name, failed: true })).filter((m) => m.machineName !== machineName));
+      if (host.remoteSilentDelayMs && quiet.length) {
+        onUpdate?.(answered, quiet.map((m) => m.hostId));
+        await wait(host.remoteSilentDelayMs);
+      }
+      const all = [...answered, ...quiet];
+      onUpdate?.(all, []);
+      return all;
     },
     sign: (remote, session) => signTransfer({ key: me, deviceId, machinePublic: remote.key, session, to: targetId }),
   };

@@ -61,10 +61,11 @@ public sealed partial class HostManagerTests
         host.Start();
         processes.OnStart = () => host.Start();
 
-        var (restarted, notRestarted) = await m.DeactivateSlotsAsync(() => null);
+        var (restarted, notRestarted, ownStayed) = await m.DeactivateSlotsAsync(() => null);
 
         Assert.Equal(1, restarted);
         Assert.Empty(notRestarted);
+        Assert.False(ownStayed);
         Assert.False(SlotActivation.IsOn(root));
         Assert.False(File.Exists(Path.Combine(root, "active-slot.json")));
         Assert.Equal(5, new SlotPointer(root).HighWater());

@@ -35,6 +35,9 @@ public sealed class HookIntakeOptions
     // ended session's registration was gone before it was read, and read as a death.
     public Func<bool> KeepEndings { get; init; } = () => false;
 
+    // Told (agent, session, pid) just before an ended registration is deleted, so the session watch keeps that clean exit (#6584).
+    public Action<AgentKind, string, int>? EndedPruned { get; init; }
+
     // A Claude registration whose process has gone is deleted once it is this old; a Codex one
     // with no process recorded likewise. ($script:ClaudeSessionStaleMinutes, CodexSessionStaleMinutes.)
     public TimeSpan StaleAfter { get; init; } = TimeSpan.FromMinutes(240);
@@ -425,35 +428,75 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
 
     // #742: the hook's own failures (SpoolContract.RecordFailure), journaled as HookFailed with the hook's release and
     // exception type only, which the journal keeps only from its closed sets. Every note is removed, fit or not; a link,
-    // an oversized or a malformed one is never read as a note. Only the note slots are touched, never through a linked
-    // folder. Left alone with no journal to keep them in.
+    // an oversized, a malformed or an expired one is never read as a note. Only the note slots and their claims are
+    // touched, never through a linked folder. Left alone with no journal to keep them in.
+    // A note is first renamed to its claim, and the claim removed before it is journaled: a pass stopped after the
+    // rename hands the claim over next time, and one whose removal failed leaves it unjournaled, so none is journaled
+    // twice (one stopped between removal and journaling is lost instead). A claim is read through a handle no other may
+    // share, here or in another process, and removed while that handle is still held: a second pass finds it held or
+    // gone, never readable after the first has read it.
     void ConsumeHookFailures()
     {
         if (_options.Journal is not { } journal) { return; }
         var folder = SpoolContract.FailureDirectory(_options.RuntimeRoot);
         try { if ((File.GetAttributes(folder) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { return; } }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        static bool Present(string path) => File.Exists(path) || new FileInfo(path).LinkTarget is not null;
         for (var slot = 0; slot < SpoolContract.MaxFailures; slot++)
         {
             var note = SpoolContract.FailureSlot(folder, slot);
+            var claim = SpoolContract.FailureClaim(folder, slot);
             try
             {
-                if (!File.Exists(note) && new FileInfo(note).LinkTarget is null) { continue; }
-                if ((File.GetAttributes(note) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
-                {
-                    using var stream = new FileStream(note, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
-                    var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
-                    if (SpoolContract.ParseFailure(bytes.AsSpan(0, read)) is { } failure)
-                    {
-                        journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
-                            exception: new JournalException(failure.Type, [])));
-                    }
-                }
-                File.Delete(note);
+                if (Present(claim)) { HandOver(journal, claim); }
+                if (!Present(note)) { continue; }
+                File.Move(note, claim, overwrite: false);
+                HandOver(journal, claim);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    void HandOver(IDiagnosticsJournal journal, string claim)
+    {
+        (string? Version, string Type)? failure = null;
+        var expired = false;
+        if ((File.GetAttributes(claim) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
+        {
+            // Windows needs the delete shared to remove the claim while it is held; elsewhere only FileShare.None takes
+            // the exclusive lock, and removing a name never waits on a handle.
+            using var stream = new FileStream(claim, FileMode.Open, FileAccess.Read, OperatingSystem.IsWindows() ? FileShare.Delete : FileShare.None);
+            var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
+            var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+            failure = SpoolContract.ParseFailure(bytes.AsSpan(0, read));
+            expired = SpoolContract.FailureExpired(File.GetLastWriteTimeUtc(stream.SafeFileHandle), _time.GetUtcNow());
+            File.Delete(claim);
+        }
+        else { File.Delete(claim); }
+        if (expired) { _log("dropped an expired hook failure note"); }
+        else if (failure is { } f)
+        {
+            var draft = JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: f.Version,
+                exception: new JournalException(f.Type, []));
+            if (FirstHookFailure(JournalContract.Fit(draft) ?? draft)) { journal.Record(draft); }
+        }
+    }
+
+    // #7449: a hook that fails on every event would fill the journal with the same HookFailed. Each
+    // failure, by the release and type the journal keeps, is journaled once a window; its repeats
+    // are dropped (the entry has no count to carry them in). Kept in memory, for a few at most.
+    internal static readonly TimeSpan HookFailureWindow = TimeSpan.FromMinutes(10);
+    internal const int MaxHookFailureKeys = 64;
+    readonly Dictionary<string, DateTimeOffset> _hookFailures = new(StringComparer.Ordinal);
+
+    bool FirstHookFailure(JournalEntry fit)
+    {
+        var now = _time.GetUtcNow();
+        var key = $"{fit.Version}|{fit.Exception?.Type}";
+        if (_hookFailures.TryGetValue(key, out var since) && now - since < HookFailureWindow && now >= since) { return false; }
+        _hookFailures[key] = now;
+        if (_hookFailures.Count > MaxHookFailureKeys) { _hookFailures.Remove(_hookFailures.MinBy(p => p.Value).Key); }
+        return true;
     }
 
     void StandBack(string why, bool daemon = true)
@@ -904,8 +947,44 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
                 if (!running && (ended || pid > 0 || stale))
                 {
                     if (!Ours()) { return; }
+                    if (ended && pid > 0)
+                    {
+                        try { _options.EndedPruned?.Invoke(AgentKind.Codex, Json.Str(doc.RootElement, "SessionId")!, pid); }
+                        catch (Exception e) { _log($"hook intake: ended-prune notice failed ({e.GetType().Name})"); }
+                    }
                     Delete(file);
                 }
+            }
+        }
+        RemovePartials(now);
+    }
+
+    // #7449: a hook killed between writing a .json.tmp and renaming it leaves the partial, which nothing reads or
+    // removes. Once older than any write takes, it is deleted: only that name, never a link or through a linked folder.
+    internal static readonly TimeSpan PartialMaxAge = TimeSpan.FromHours(1);
+
+    void RemovePartials(DateTimeOffset now)
+    {
+        foreach (var folder in new[] { _spool, SpoolContract.FailureDirectory(_options.RuntimeRoot) })
+        {
+            string[] partials;
+            try
+            {
+                if ((File.GetAttributes(folder) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { continue; }
+                partials = Directory.GetFiles(folder, "*.json.tmp");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+            foreach (var partial in partials)
+            {
+                try
+                {
+                    var info = new FileInfo(partial);
+                    if (!partial.EndsWith(".json.tmp", StringComparison.Ordinal) || (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) { continue; }
+                    if (now.UtcDateTime - info.LastWriteTimeUtc < PartialMaxAge) { continue; }
+                    if (!Ours()) { return; }
+                    File.Delete(partial);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
     }
