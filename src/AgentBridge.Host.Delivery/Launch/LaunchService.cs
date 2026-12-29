@@ -687,7 +687,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         bool watched;
         lock (versionGate) { (watched, h) = (watching, watching && held is { } x && x.Version == before ? x : null); }
         var moves = resumable.Moves;
-        var (mark, stored) = watched ? await MarkAsync() : (null, null);
+        var (mark, stored) = watched ? await MarkWithinAsync(budget.Token) : (null, null);
         var scan = h is { } k && k.Mark == mark && await OwnersUnmovedAsync(k.Scan, budget.Token) ? k.Scan : null;
         if (scan is not null) { scan = await ProfilesRereadAsync(scan); }
         var resolved = scan is null
@@ -707,6 +707,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             if (resolved.Omitted is null && resolved.Scan is { } scan && mark is not null && watching && version == optionsVersion) { held = (version, scan, mark); }
         }
+    }
+
+    // r5085251555: the mark's reads (a workspace or candidate folder on a dead share, git's stamp) can block, so the mark is taken off
+    // the caller within the read's budget. One not taken in time, or asked while a stuck one still runs, is no mark: the read is
+    // made in full and not held, and no second mark is started beside a stuck one.
+    Task<(string Mark, string Stored)>? marking;
+
+    async Task<(string? Mark, string? Stored)> MarkWithinAsync(CancellationToken budget)
+    {
+        Task<(string Mark, string Stored)> task;
+        lock (versionGate)
+        {
+            if (marking is { IsCompleted: false }) { return (null, null); }
+            task = marking = Task.Run(MarkAsync, CancellationToken.None);
+        }
+        _ = task.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        try { return await task.WaitAsync(budget); }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested) { return (null, null); }
     }
 
     // What a read depends on that no event marks, cheap to take: where each agent is found, the workspaces configured, the
@@ -918,7 +936,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 int before;
                 lock (versionGate) { before = optionsVersion; }
                 var moves = resumable.Moves;
-                var (mark, stored) = await MarkAsync();
+                var (mark, stored) = await MarkWithinAsync(budget.Token);
                 var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
                 if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options).Version, resumable.Moves == moves && resolved.Scan?.Stored == stored ? mark : null); }
             }

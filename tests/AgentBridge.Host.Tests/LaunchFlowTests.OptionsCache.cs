@@ -322,6 +322,33 @@ public sealed partial class LaunchFlowTests
         Assert.Contains("model-after", (await launcher.OptionsAsync()).Agents.Single(a => a.Id == "copilot").Models);
     }
 
+    // r5085251555: the mark's own reads (a folder on a dead share, git's stamp) block on the asker's budget like the rest of the
+    // read, and a mark not taken in time is a changed one: the read is not held.
+    [Fact]
+    public async Task While_watched_a_mark_that_does_not_finish_within_the_budget_is_not_waited_for()
+    {
+        Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        using var stuck = new ManualResetEventSlim(false);
+        using var entered = new SemaphoreSlim(0);
+        var block = false;
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var launcher = Launcher(Config(), time: time, gitStamp: () => { if (Volatile.Read(ref block)) { entered.Release(); stuck.Wait(); } return "git"; });
+        launcher.Watched(1);
+        await launcher.OptionsAsync();
+        Volatile.Write(ref block, true);
+        try
+        {
+            var ask = launcher.OptionsAsync();
+            Assert.True(await entered.WaitAsync(TimeSpan.FromSeconds(10)));
+            time.Advance(TimeSpan.FromSeconds(60));
+
+            Assert.NotNull(await ask.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally { Volatile.Write(ref block, false); stuck.Set(); }
+
+        Assert.Contains(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
+    }
+
     // The fixture's source, its Changed held back until the test delivers one.
     sealed class LateSource(ISessionSource inner) : ISessionSource
     {
