@@ -715,6 +715,26 @@ public sealed class ManageFlowTests : IAsyncLifetime
         Assert.Equal(broken == "unreadable" ? "{not json" : null, File.Exists(Path.Combine(folder, ChiefSeat.FileName)) ? File.ReadAllText(Path.Combine(folder, ChiefSeat.FileName)) : null);
     }
 
+    // Q37 P3: a seat press whose config.json write then fails audits that outcome after its attempted row, and seats no one.
+    [Fact]
+    public async Task A_chief_seat_press_whose_config_write_fails_audits_the_failure()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        WriteConfig(new { limits = LaunchLimits, chiefRole = "chief" });
+        var (phone, ch) = await OpenAsync();
+        File.SetAttributes(Config, FileAttributes.ReadOnly);
+        try
+        {
+            var session = Guid.NewGuid().ToString();
+            var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { allowAllLaunch = true, chiefSession = session }));
+
+            Assert.Equal(ManageOutcome.Failed, result.Outcome);
+            Assert.Equal([(session, "attempted"), (session, "failed")], seatRows.Select(r => (r.Row.Target, r.Row.Outcome)));
+            Assert.False(File.Exists(Path.Combine(folder, ChiefSeat.FileName)));
+        }
+        finally { File.SetAttributes(Config, FileAttributes.Normal); }
+    }
+
     [Theory]
     [InlineData(null, "{\"chiefSession\":\"SESSION\"}", ManageReason.InvalidValue)]   // no chief role to seat
     [InlineData("chief", "{\"chiefSession\":\"not-a-session\"}", ManageReason.InvalidValue)]
