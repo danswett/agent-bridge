@@ -175,6 +175,26 @@ test('what the machine supports is kept from hello, and forgotten when another m
   assert.deepEqual(hosts.capabilities, []);
 });
 
+// #8195 review: signing out waits on roaming's relay requests, and nothing may be sent to a machine meanwhile.
+test('a closed host session routes nothing and opens no channel, whatever is chosen or comes online after', async () => {
+  const connection = fakeConnection([{ id: 'a', kind: 'host' }]);
+  const hosts = new HostSession({ connection, store: new SessionsStore(), storage: null, makeClient: (ch) => Object.assign(fakeClient(ch), { synced: true }) });
+  hosts.select('a');
+  await flush();
+  connection.opens[0].resolve();
+  await flush();
+  await flush();
+  assert.notEqual(hosts.route('a'), null);
+  hosts.close();
+  assert.equal(hosts.route('a'), null);
+  hosts.select('a');
+  hosts.visit('a');
+  connection.emit('presence');
+  await flush();
+  assert.equal(connection.opens.length, 1, 'no new channel');
+  assert.equal(hosts.route('a'), null);
+});
+
 test('the machine being viewed is asked for its hello again, and a change in what it offers or why it is read-only is heard', async () => {
   const connection = fakeConnection([{ id: 'a', kind: 'host' }]);
   let said = { protocol: 1, machine: { name: 'a' }, capabilities: ['sessions.read', 'sessions.answer'] };

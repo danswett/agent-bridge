@@ -41,14 +41,14 @@ function timers() {
 const settle = () => new Promise((r) => { setTimeout(r, 0); });
 const where = { records: {}, identity: { deviceId: 'd' }, account: '12345' };
 
-function device(relay, { on = true, ready = () => 'ready', storage = new MemoryStorage(), account = 'alice' } = {}) {
+function device(relay, { on = true, ready = () => 'ready', storage = new MemoryStorage(), account = 'alice', owner } = {}) {
   if (on) { storage.setItem(`agent-bridge.order-roam:${JSON.stringify(account)}`, 'on'); }
   const order = new SessionOrder({ storage, account, now: () => Date.UTC(2026, 11, 16) });
   order.arrange(list);
   const d = { order, quiet: true, draws: 0, lines: [], starts: 0, stops: [], timers: timers(), events: new EventTarget(), enabled: [] };
   d.view = () => order.arrange(list).sessions.map((e) => e.session.id);
   d.roaming = new OrderRoaming({
-    order, kv: {}, storage, timers: d.timers, clock: { now: () => 0 }, events: d.events, onEnabled: (on) => d.enabled.push(on),
+    order, account: owner, kv: {}, storage, timers: d.timers, clock: { now: () => 0 }, events: d.events, onEnabled: (on) => d.enabled.push(on),
     quiet: () => d.quiet, redraw: () => { d.draws += 1; }, onStatus: (line) => d.lines.push(line),
     start: async ({ order: store, clock, account }) => {
       d.starts += 1;
@@ -60,6 +60,28 @@ function device(relay, { on = true, ready = () => 'ready', storage = new MemoryS
   });
   return d;
 }
+
+test('a relay of another account, or an order of another, is refused before anything roams (#8195 review)', async () => {
+  for (const [orderAccount, relayAccount] of [['202', '101'], ['202', '202'], ['101', '202']]) {
+    const relay = server();
+    const storage = new MemoryStorage();
+    // The connection was made for account 101: only its order and switch, on its relay, roam.
+    const d = device(relay, { storage, account: orderAccount, owner: '101' });
+    await d.roaming.connected({ ...where, account: relayAccount });
+    d.order.place(key('c'), key('a'));
+    d.timers.flush();
+    await d.roaming.tick();
+    await settle();
+    assert.equal(d.starts, 0, `no start for order ${orderAccount} on relay ${relayAccount}`);
+    assert.equal(relay.gets, 0);
+    assert.equal(relay.version, 0, 'nothing uploaded');
+    assert.equal(storage.getItem(`agent-bridge.order-roam-relay:${JSON.stringify(orderAccount)}`), null, 'no relay binding kept');
+    assert.equal(d.roaming.line, 'Not fully synced');
+  }
+  const same = device(server(), { account: '12345', owner: '12345' });
+  await same.roaming.connected(where);
+  assert.equal(same.starts, 1, 'its own order on its own relay still roams');
+});
 
 test('roaming is off until switched on: connecting reads and writes nothing', async () => {
   const relay = server();
@@ -208,6 +230,96 @@ test('each account has its own order and switch: another signing in here uploads
   assert.equal(again.roaming.enabled, true, 'its own switch, still on');
   assert.deepEqual(again.order.groups.map((g) => g.name).sort(), ['Legacy', 'Private']);
   assert.equal(again.order.groupFor(key('b')), secret);
+});
+
+// #8195 review: a sign-in to another account without a reload has its own switch, and the old roaming must not drive it.
+test('a window signed out of one account ignores that account\'s switch changing elsewhere (#8195 review)', async () => {
+  const d = device(server());
+  await d.roaming.connected(where);
+  await d.roaming.signedOut();
+  d.events.dispatchEvent(Object.assign(new Event('storage'), { key: `agent-bridge.order-roam:${JSON.stringify('alice')}`, newValue: 'off' }));
+  await settle();
+  assert.deepEqual(d.enabled, [], 'the Settings switch, now another account\'s, is left as it is');
+  assert.equal(d.stops.length, 1, 'only the sign-out forgot anything');
+});
+
+// #8195 review: main.js awaits signedOut() before it stops the connection, so a reconnect can land meanwhile.
+test('a connection that comes back after sign-out neither remembers the account nor roams again (#8195 review)', async () => {
+  const storage = new MemoryStorage();
+  const d = device(server(), { storage });
+  await d.roaming.connected(where);
+  await d.roaming.signedOut();
+  const seen = [...storage.map.keys()].filter((k) => k.includes('order-roam-relay'));
+  await d.roaming.connected(where);
+  await d.roaming.tick();
+  assert.equal(d.starts, 1, 'only the start before sign-out');
+  assert.deepEqual([...storage.map.keys()].filter((k) => k.includes('order-roam-relay')), seen, 'the relay association stays deleted');
+});
+
+// #8195 review: an order kept before roaming is only in the pinned and order lists, with no row
+// registers. main stores it with group registers already, so their presence says nothing.
+test('pins and an order kept from before roaming are sent, and lose to any edit another device made (#8195 review)', async () => {
+  const relay = server();
+  const first = device(relay, { storage: new MemoryStorage() });
+  first.order.setPinned(key('a'), true);
+  await first.roaming.connected(where);
+  const storage = new MemoryStorage();
+  const kept = { pinned: [key('c')], order: [key('b'), key('a')], groupRecords: { rows: {}, membership: {}, groups: {} } };
+  storage.setItem('account:"alice":agent-bridge.app.order', JSON.stringify(kept));
+  const d = device(relay, { storage });
+  await d.roaming.connected(where);
+  const text = new TextDecoder().decode(relay.body);
+  for (const id of ['a', 'b', 'c']) { assert.match(text, new RegExp(`\\\\n${id}"`), `row ${id} roams`); }
+  assert.deepEqual([...d.order.pinnedKeys].sort(), [key('a'), key('c')], 'the other device\'s pin of a beats the kept order');
+  const other = device(relay, { storage: new MemoryStorage() });
+  await other.roaming.connected(where);
+  assert.deepEqual([...other.order.pinnedKeys].sort(), [key('a'), key('c')], 'another device draws the kept pin too');
+});
+
+// #8195 review: two windows signing in to two accounts can both read the order kept before accounts.
+test('two windows adopting the order kept before accounts at once: only the first to claim it keeps or roams it (#8195 review)', async () => {
+  const storage = new MemoryStorage();
+  new SessionOrder({ storage }).createGroup('Legacy');
+  const bare = storage.getItem('agent-bridge.app.order');
+  // Bob's window read it before Alice's removed it.
+  const late = Object.assign(Object.create(storage), { getItem: (k) => (k === 'agent-bridge.app.order' ? bare : storage.getItem(k)) });
+  const a = device(server(), { storage, account: 'alice' });
+  const relay = server();
+  const b = device(relay, { storage: late, account: 'bob' });
+  await b.roaming.connected(where);
+  assert.deepEqual([await a.order.adoption, await b.order.adoption], [true, false]);
+  assert.deepEqual(a.order.groups.map((g) => g.name), ['Legacy']);
+  assert.deepEqual(b.order.groups, [], 'the second window gives it up');
+  b.order.createGroup('Mine');
+  b.timers.flush();
+  await settle();
+  assert.doesNotMatch(new TextDecoder().decode(relay.body), /Legacy/);
+  assert.deepEqual(new SessionOrder({ storage, account: 'alice' }).groups.map((g) => g.name), ['Legacy'], 'the winner keeps it after a reload');
+});
+
+// #8195 review: a claim that could not be written leaves whose order it is unknown, so it never roams.
+test('an order adopted from before accounts whose claim could not be kept roams nothing (#8195 review)', async () => {
+  const storage = new MemoryStorage();
+  new SessionOrder({ storage }).createGroup('Legacy');
+  const full = Object.assign(Object.create(storage), { setItem: (k, v) => { if (k.endsWith('.claimed')) { throw new Error('quota'); } storage.setItem(k, v); } });
+  const relay = server();
+  const d = device(relay, { storage: full, account: 'bob' });
+  await d.roaming.connected(where);
+  assert.equal(await d.order.adoption, false);
+  assert.notEqual(d.roaming.state, 'synced');
+  assert.doesNotMatch(new TextDecoder().decode(relay.body ?? new Uint8Array()), /Legacy/);
+});
+
+test('two windows of one account adopting the order kept before accounts at once both keep it (#8195 review)', async () => {
+  const storage = new MemoryStorage();
+  new SessionOrder({ storage }).createGroup('Legacy');
+  const bare = storage.getItem('agent-bridge.app.order');
+  const own = 'account:"alice":agent-bridge.app.order';
+  const late = Object.assign(Object.create(storage), { getItem: (k) => (k === own ? null : k === 'agent-bridge.app.order' ? bare : storage.getItem(k)) });
+  const one = new SessionOrder({ storage, account: 'alice' }), two = new SessionOrder({ storage: late, account: 'alice' });
+  assert.deepEqual([await one.adoption, await two.adoption], [true, true]);
+  assert.deepEqual(two.groups.map((g) => g.name), ['Legacy']);
+  assert.deepEqual(new SessionOrder({ storage, account: 'alice' }).groups.map((g) => g.name), ['Legacy'], 'nothing wrote it away');
 });
 
 test('an order kept under no account never roams', async () => {

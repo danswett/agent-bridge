@@ -193,6 +193,13 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     static ReplyResult Map(Receipt receipt) => receipt switch
     {
         { Reconciling: true } r => new(AnswerOutcome.Unconfirmed, r.Reason),
+        // #10374 (Eng R8): a final receipt is never queued (its body is gone; the sender would wait for good). It is delivered only with
+        // evidence the model got the text: a steer whose turn ran on to its own end, or a turn its own idle settled (it ran as its own
+        // turn). Settled without that evidence (turn-settled, runtime-gone, steer-unconfirmed) is stale, with the reason, so the sender
+        // sends it again: a duplicate beats a loss.
+        { State: ProviderAdmitted, Reconciling: false, Reason: Receipt.SteerSettled } => new(AnswerOutcome.Delivered),
+        { State: ProviderAdmitted, Reason: Receipt.SteerUnconfirmed } r => new(AnswerOutcome.Stale, r.Reason),
+        { State: ProviderAdmitted or RuntimeIngested, Reason: Receipt.TurnSettled or Receipt.RuntimeGone } r => new(AnswerOutcome.Stale, r.Reason),
         { State: RuntimeIngested or Applied or Processed or AnswerResolved } => new(AnswerOutcome.Delivered),
         { State: ProviderAdmitted } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "provider-admitted"),
         { State: Queued } r => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + (r.Reason ?? "queued")),

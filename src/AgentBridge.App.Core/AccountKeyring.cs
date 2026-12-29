@@ -26,7 +26,17 @@ public interface IKeyValueStore
     object Scope => this;
 }
 
-public sealed record AccountKeyringIdentity(string DeviceId, ECDiffieHellman Key);
+// The device key as its public point and raw ECDH (P256KeyPair.Dh), so a key the TPM keeps serves as well.
+public sealed record AccountKeyringIdentity(string DeviceId, byte[] Point, Func<byte[], byte[]> Agree)
+{
+    public AccountKeyringIdentity(string deviceId, ECDiffieHellman key) : this(deviceId, PointOf(key), peer => AccountKey.Agree(key, peer)) { }
+    // A key it cannot read (another curve, or disposed) has no point, so its pulls are Unavailable("identity").
+    static byte[] PointOf(ECDiffieHellman key)
+    {
+        try { return AccountKey.PublicPoint(key); }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return []; }
+    }
+}
 public sealed record AccountEpochKey(byte[] EpochKey, string Epoch);
 public enum AccountKeyringState { Ready, Waiting, Unavailable }
 public sealed record AccountKeyringPull(AccountKeyringState State, AccountEpochKey? Key = null, string? Reason = null);
@@ -94,7 +104,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
             or System.Text.Json.JsonException or DecoderFallbackException or OrderRecordException) { return null; }
     }
 
-    byte[] Point => AccountKey.PublicPoint(identity.Key);
+    byte[] Point => identity.Point;
     string Me => identity.DeviceId;
     static AccountKeyringPull Unavailable(string reason) => new(AccountKeyringState.Unavailable, Reason: reason);
     AccountKeyWrapContext Context(P1Manifest m, string recipient, string add, string hash) =>
@@ -146,7 +156,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         try
         {
             if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity");
-            CryptographicOperations.ZeroMemory(identity.Key.DeriveRawSecretAgreement(identity.Key.PublicKey));
+            CryptographicOperations.ZeroMemory(identity.Agree(Point));
         }
         catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return Unavailable("identity"); }
         var (gate, leave) = Enter(store.Scope, account);
@@ -196,6 +206,9 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     // The epoch whose own wrap this instance has seen in place; a later pull repairs a missing one (§4).
     string? selfWrapped;
 
+    // Until this device's own wrap is confirmed, its kept key may be the account's only copy.
+    public string? SelfWrapped => selfWrapped;
+
     Task Keep(string epoch, byte[] epochKey, bool staged = false) =>
         store.PutAsync(StoreKey(account), [.. Convert.FromHexString(epoch), .. epochKey, .. (staged ? new byte[] { 1 } : [])]);
 
@@ -222,7 +235,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         {
             try
             {
-                if (AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash),
+                if (AccountKey.UnwrapEpochKey(Point, identity.Agree, Context(m, Me, AddHash(Point), hash),
                     wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment")).AsSpan().SequenceEqual(epochKey)) return true;
             }
             catch (Exception e) when (e is AccountKeyException or CryptographicException) { }
@@ -238,7 +251,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         if (wrap.Body?.Length != 163) return (null, null);
         try
         {
-            var epochKey = AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash),
+            var epochKey = AccountKey.UnwrapEpochKey(Point, identity.Agree, Context(m, Me, AddHash(Point), hash),
                 wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment"));
             await Keep(m.Epoch, epochKey);
             return (new(epochKey, m.Epoch), null);

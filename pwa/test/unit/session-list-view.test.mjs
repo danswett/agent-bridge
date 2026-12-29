@@ -171,6 +171,59 @@ test('the Fleet card draws CPU and Memory from the bridge load record, and none 
   assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
 });
 
+test('Sessions keeps its order and switch for the account its connection was made for, not one another window signs in to (#8195 review)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  class Inert { watch() {} }
+  class Said { before() {} after() {} }
+  class InertView { said = new Said(); }
+  const storage = new Map();
+  const store = { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) };
+  // Signed in to A here; another window then signs in to B, and the one account store says B.
+  const A = { accountId: '101', login: 'a', token: 'token-A' };
+  const B = { accountId: '202', login: 'b', token: 'token-B' };
+  const Page = vm.runInNewContext(`${pageSource}\nSessionsPage`, {
+    accountStore: { load: () => B }, replyAccount: (a) => String(a?.accountId ?? a?.login ?? ''), SessionOrder,
+    RowMenu: Inert, LoadFeed: Inert, AppBadge: Inert, AnswerService: Inert, TurnClock: Inert, ReplyService: Inert,
+    StopService: Inert, LaunchService: Inert, LaunchOptionsCache: Inert, LaunchPanel: Inert, keepAnswers() {}, whileVisible() {},
+    SessionListView: InertView, NeedsYouLane: Inert, HistoryStore: Inert, h: () => new Said(), watchLane() {},
+  }, { filename: 'sessions-page.js' });
+  const page = new Page({
+    $: (id) => id === 'needs-you' ? new Said() : null,
+    hosts: { route() {}, onChange: () => () => {}, onOpen() {}, sessions: { onChange: () => () => {} } },
+    connection: { account: A }, storage: store,
+  });
+  assert.equal(page.order.account, '101');
+});
+
+test('a page cleared at sign-out draws no machines again while the relay finishes roaming (#8195 review)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  class Inert { watch() {} }
+  class Said { before() {} after() {} remove() {} }
+  class InertView { said = new Said(); stopRecent() {} }
+  let drawn = 0;
+  const Page = vm.runInNewContext(`${pageSource}\nSessionsPage`, {
+    accountStore: { load: () => null }, replyAccount: () => '', SessionOrder,
+    RowMenu: Inert, LoadFeed: Inert, AppBadge: Inert, AnswerService: Inert, TurnClock: Inert, ReplyService: Inert,
+    StopService: Inert, LaunchService: Inert, LaunchOptionsCache: Inert, LaunchPanel: Inert, keepAnswers() {}, whileVisible() {},
+    SessionListView: InertView, NeedsYouLane: Inert, HistoryStore: Inert, h: () => new Said(), watchLane() {},
+    renderMachines: () => { drawn++; return 1; }, renderMachineTabs() {}, rosterCard: () => null, forgetMachineHealth() {},
+  }, { filename: 'sessions-page.js' });
+  const page = new Page({
+    $: (id) => id === 'needs-you' ? new Said() : null,
+    hosts: { route() {}, onChange: () => () => {}, onOpen() {}, sessions: { onChange: () => () => {} }, staleOf: () => null, link: () => null, away: () => [] },
+    connection: { presence: [{ id: 'a' }], registry: { snapshot: () => [] } },
+    storage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  page.$ = () => ({});
+  page.drawMachines();
+  assert.equal(drawn, 1, 'a signed-in page draws its machines');
+  try { page.clear(); } catch { /* only the retirement matters here, not the inert DOM's teardown */ }
+  page.drawMachines();
+  assert.equal(drawn, 1, 'a presence or registry change after sign-out draws nothing');
+});
+
 test('Fleet draws again when a live roster band goes stale with no frame to say so (#8913)', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');

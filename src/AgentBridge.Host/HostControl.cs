@@ -82,6 +82,7 @@ public sealed class HostControlOptions
     public Func<string?> PathWarning { get; init; } = () => null;
     public Func<string?> SenderCustody { get; init; } = () => null;
     public Func<string?> InboxStore { get; init; } = () => null;
+    public Func<UpdateTurnWait?> UpdateTurnWait { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -253,6 +254,7 @@ public sealed class HostControl
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
             InboxStore = options.InboxStore(),
+            UpdateTurnWait = options.UpdateTurnWait(),
             AgentsConfig = loaded.AgentsProblems.Count == 0 ? null
                 : $"agents config has a problem: {string.Join("; ", loaded.AgentsProblems)}; run agent-bridge-host config show",
             DevBox = options.DevBox(),
@@ -387,7 +389,6 @@ public sealed class HostControl
                         log("not stopping for the update: the app that asked went before deliveries here finished");
                         throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                     }
-                    catch (TurnsBusyException e) { throw new InvalidOperationException(e.Message); }
                     if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
                     if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
                     {

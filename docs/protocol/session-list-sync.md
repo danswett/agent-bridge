@@ -5,8 +5,7 @@ match on all their devices, and a role's successor session takes its predecessor
 This page is the hand-off contract; it points at the normative specs rather than restating
 them. The PWA (`pwa/js/order-roam*.js`, `session-order.js`, and `role-seats.js` for role
 continuity) is the reference implementation; Windows `SessionOrder.cs` keeps the local order
-that roaming builds on. Still in review, not in this tree: Windows roaming `OrderRoaming.cs`
-(#8200 and the PRs stacked on it).
+that roaming builds on, and `OrderRoaming.cs` (#8200, landed by #8227) roams it.
 
 **Change control.** The #759 owner owns this protocol. A client lane does not change a record
 kind, id, field, limit or merge rule on its own: propose the change on #759 first, and it
@@ -29,7 +28,8 @@ writer, counter and predecessor, and sizes, versions, times and traffic patterns
 | `order` | `p1` | yes | [order-records.md §2-§6](order-records.md) |
 
 `p1` is the Phase 1 id for Your order: it ties the record to the Phase 1 key. At the Phase 2
-cutover (account-key.md §6) clients move to the Phase 2 epoch and order-records.md's own ids.
+cutover (account-key.md §6) clients move to the Phase 2 epoch, and Your order's id becomes
+`yours` (order-records.md §1).
 The `marker` record is specified but not yet synced; read markers stay on the device.
 
 ## 2. Keying and sealing
@@ -41,7 +41,11 @@ The `marker` record is specified but not yet synced; read markers stay on the de
   record limit 65,536 bytes). Reject per §6.
 - The key, the counters and the merge state stay in the client's protected local store
   (Keychain or equivalent on Apple; never logs, never a host channel). Turning sync off
-  deletes this device's key copy and keeps its local order.
+  deletes this device's key copy and keeps its local order, with one exception: if this
+  device's first manifest may have committed but its own wrap was never published (or the reply
+  could not be reconciled), its copy may be the account key's only one. Keep it as a durable
+  recovery hold so a later start can finish publishing; otherwise every start waits forever on
+  a manifest that already exists (`stopOrderRoam` in `order-roam.js`; `order-roam-seal.test.mjs`).
 
 ## 3. The order plaintext and groups
 
@@ -72,8 +76,11 @@ A successor session with the same role ID takes its predecessor's place, pin and
   `{t:'seat-read', id}`; the `seat-result` reply has `seats[]` with `roleId`, `roleClass`,
   `state`, `holderEpoch` and `binding {state, holderSessionId, activationId, expiresAt}`
   ([roster-seats-phase1.md](../design/roster-seats-phase1.md)). Ignore a binding that is not
-  `active`, a holder that is not a valid UUID, a session said to hold two roles, and a role
-  said to be held by two sessions (each such session keeps its own row).
+  `active`, a holder that is not a valid UUID, a session said to hold two roles, a role
+  said to be held by two sessions, and a holder session ID listed on more than one host (each
+  such session keeps its own row). If the ambiguity appears after a session adopted a role, the
+  session gets its own place, pin and group back (`#unadopt` in `session-order.js`;
+  `role-order.test.mjs`).
 - **Adoption.** The first time a session is seen holding a role: if the role has no row yet,
   the session's own row (place, pin, group) becomes the role's row; either way the session's
   own row is then tombstoned (written to `x`, never just deleted locally, so an older copy from
@@ -91,13 +98,15 @@ A successor session with the same role ID takes its predecessor's place, pin and
 
 ## 5. Per-account scope and consent
 
-- The order slot and the opt-in are per account. Switching from account A to B never shows,
-  merges or uploads A's order, groups or session ids under B.
-- The Settings switch "Sync order, pins and groups across your devices" is off by default
-  and edits only the signed-in account's choice. It is disabled when signed out.
+- The order slot is per account. Switching from account A to B never shows, merges or uploads
+  A's order, groups or session ids under B.
+- The opt-in is off by default. The PWA keeps it per account: its Settings switch "Sync order,
+  pins and groups across your devices" edits only the signed-in account's choice and is hidden
+  when signed out. Windows keeps one `SyncOrder` preference for the app, which applies to
+  whichever account is signed in.
 - Order data from before per-account scoping is never uploaded as is: the PWA adopts it once
-  for the first account; Windows keeps it as a local-only order. A legacy unscoped "sync on"
-  counts for no account.
+  for the first account; Windows keeps it as a local-only order. The PWA's legacy unscoped
+  "sync on" counts for no account; Windows' `SyncOrder` is already app-wide, as above.
 - Storage names (PWA): switch `localStorage` `agent-bridge.order-roam:` + JSON(account);
   keyring `order-roam.keyring.<account>`; floors `order-roam.floors.<account>`. Other clients
   choose their own local names but keep the same scope.
@@ -118,6 +127,6 @@ across a reconnect or reload, and is drawn as one batch.
   form, limits, refusals) and [`vectors/account-key.json`](vectors/account-key.json). Every
   client must pass both.
 - Reference tests: PWA `order-roam-seal`, `record-seal`, `marker-record`, `account-keyring`
-  and `session-order`; `role-order` and `order-roam` exercise `role-seats.js`. Pending with
-  their PRs: the PWA `role-seats` unit test (#8188) and Windows `OrderRoamingTests` (#8200).
+  and `session-order`; `role-order` and `order-roam` exercise `role-seats.js`. Windows:
+  `OrderRoamingTests`. `role-seats` has no unit test of its own (#8188 closed unmerged).
 - A new client adds a test that A-to-B account switching uploads nothing of A's under B.

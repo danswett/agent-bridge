@@ -812,6 +812,54 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
     }
 
+    // #10374: a keeper restart (an update) ends the runtime that admitted a prompt, and that turn with it. Its replacement never admitted the
+    // prompt, so the receipt stayed live for good, and an update's hold counted the session in a turn on every try.
+    [Theory]
+    [InlineData(S.ProviderAdmitted)]
+    [InlineData(S.RuntimeIngested)]
+    public async Task A_turn_whose_runtime_ended_is_final_and_no_longer_holds_an_update(S state)
+    {
+        var (session, request, nonce) = (Guid.NewGuid().ToString("D"), Guid.NewGuid(), Guid.NewGuid());
+        using var host = Store();
+        Assert.Null(host.BeginLaunch(request, nonce));
+        Assert.Null(host.Register(request, nonce, "keeper"));
+        Assert.Null(host.NameSession(request, "keeper", session));
+        var id = Admit(host, E(session));
+        var drain = Drain(Store(), session, live)!;
+        await drain.StartAsync();
+        live.Progress[id] = state;
+        await drain.DrainAsync();
+        await drain.DrainAsync();
+        Assert.Equal((state, false), host.Outcome(id)!.Value.Receipt is var open ? (open.State, open.IsTerminal) : default); // the live turn stays open
+        Assert.NotEmpty(host.SuspendIdle([(request, "keeper")]).Busy);
+        drain.Dispose();
+
+        using var again = Drain(Store(), session, new LiveRuntime())!;
+        await again.StartAsync();
+        await again.DrainAsync();
+        Assert.Equal(new Receipt(state, false, Receipt.RuntimeGone), host.Outcome(id)!.Value.Receipt);
+        Assert.Empty(host.SuspendIdle([(request, "keeper")]).Busy);
+    }
+
+    // #10374: a turn that failed before its input was ingested stayed provider-admitted and live for good, the same deaf hold.
+    [Fact]
+    public async Task A_turn_that_ended_before_ingestion_is_final_and_no_longer_holds_an_update()
+    {
+        var (session, request, nonce) = (Guid.NewGuid().ToString("D"), Guid.NewGuid(), Guid.NewGuid());
+        using var host = Store();
+        Assert.Null(host.BeginLaunch(request, nonce));
+        Assert.Null(host.Register(request, nonce, "keeper"));
+        Assert.Null(host.NameSession(request, "keeper", session));
+        var id = Admit(host, E(session));
+        using var drain = Drain(Store(), session, live)!;
+        await drain.StartAsync();
+        (live.Progress[id], live.Reasons[id]) = (S.ProviderAdmitted, Receipt.TurnSettled);
+        await drain.DrainAsync();
+        await drain.DrainAsync();
+        Assert.Equal(new Receipt(S.ProviderAdmitted, false, Receipt.TurnSettled), host.Outcome(id)!.Value.Receipt);
+        Assert.Empty(host.SuspendIdle([(request, "keeper")]).Busy);
+    }
+
     // Self-review: the runtime's terminal evidence is asked again until the receipt holds it; a pass whose persist failed (store backpressure)
     // must find it once more, never fall back to admission for good.
     [Fact]

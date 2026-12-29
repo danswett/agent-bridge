@@ -17,15 +17,17 @@
 // Storage that can't be read or written (a blocked or full localStorage) falls back to Most
 // recent, as the issue asks: an order that can't be kept would be lost at the next reload.
 import { byActivity } from './sessions-store.js';
-import { groupOf, mergeOrder, nextCounter } from './order-merge.js';
+import { compareRegisters, groupOf, mergeOrder, nextCounter } from './order-merge.js';
 import { sessionStatus } from './status.js';
-import { validateGroupName } from './groups.js';
+import { roamableGroupName, validateGroupName } from './groups.js';
 import { ROLE_HOST, roleKey } from './role-seats.js';
 import { arrangeRows, keyBetween, spread } from './order-rows.js';
 import { OrderRecordError, parseOrder, toMergeForm } from './order-record.js';
 import { fitOrder } from './order-writer.js';
 
 const KEY = 'agent-bridge.app.order';
+// Which adoption of the bare order won: the first account's to claim it.
+const CLAIM = `${KEY}.claimed`;
 export const SORTS = Object.freeze(['yours', 'recent', 'machine']);
 export const SORT_LABELS = Object.freeze({ yours: 'Your order', recent: 'Most recent', machine: 'Machine' });
 // Group 1 of the Sort menu before sync exists (session-order-roaming.md §2 rule 1): only this, named for what it is. The option's visible words stay short; its accessible name says where.
@@ -42,6 +44,8 @@ export const orderKey = (hostId, id) => `${hostId ?? ''}\n${id}`;
 const keyOf = (e) => orderKey(e.hostId, e.session.id);
 // Whether a list or register entry is a session's order key. An empty or omitted host still makes one.
 const isOrderKey = (k) => typeof k === 'string' && k.includes('\n');
+// The same write: two copies of one device can spend one counter on different values (#9562 review).
+const sameRegister = (a, b) => (a && b ? compareRegisters(a, b) === 0 : a === b);
 
 const newer = byActivity;
 
@@ -74,8 +78,13 @@ function read(raw) {
     adopted: adoptedFrom(v?.adopted),
     // A synced record written but not yet drawn (order-sync.js write, before releaseBatch).
     staged: v?.staged && typeof v.staged === 'object' ? mergeOrder(v.staged) : null,
+    // Stored by a build without row seeding (main's state has groupRecords but no row registers):
+    // its pins and order are keyed once when roaming starts. This build always writes the flag.
+    seedRows: v?.seedRows === true || (!!v && typeof v === 'object' && !('seedRows' in v)),
     // Rows this device saw end: their registers stay shared, but a batch does not list them again.
     endedRows: [...new Set(strings(v?.endedRows))],
+    // An adoption of the bare order not yet claimed (SessionOrder's constructor).
+    bareClaim: typeof v?.bareClaim === 'string' ? v.bareClaim : null,
   };
 }
 
@@ -114,25 +123,59 @@ export class SessionOrder {
 
   // account: whose order this is. Each account keeps its own (session-order-roaming.md §7), so
   // another account signed in here never draws or roams it. The order kept before that, under
-  // the bare key, is adopted once by the first account to sign in, then removed.
+  // the bare key, is adopted once by the first account to sign in, then removed. Two windows
+  // signing in to two accounts can both read it before either removes it, so each adoption is
+  // tagged and only the first to claim it keeps it (#8195 review): `adoption` settles to whether
+  // this order kept what it adopted, and nothing roams before it settles.
   constructor({ storage = globalThis.localStorage, now = () => Date.now(), account = null } = {}) {
     this.storage = storage;
     this.now = now;
     this.account = account || null;
     this.key = this.account ? `account:${JSON.stringify(this.account)}:${KEY}` : KEY;
-    let raw = null;
+    let raw = null, adopted = false;
     try {
       if (!storage) { throw new Error('no storage'); }
       raw = storage.getItem(this.key);
-      if (raw === null && this.key !== KEY && (raw = storage.getItem(KEY)) !== null) {
-        storage.setItem(this.key, raw);
-        storage.removeItem(KEY);
-      }
+      adopted = raw === null && this.key !== KEY && (raw = storage.getItem(KEY)) !== null;
     } catch { this.#usable = false; }
     this.#state = read(raw);
     // A record staged before a reload stays staged: the next sync engine sees staged() and draws
     // it once the list is quiet (#8195 review), so a reload never moves rows under the reader.
+    if (adopted) {
+      this.#state.bareClaim = globalThis.crypto.randomUUID();
+      try { if (this.#write()) { storage.removeItem(KEY); } } catch { /* removed by the next adoption */ }
+    }
     this.#told = JSON.stringify(this.pinnedKeys);
+    this.adoption = this.#state.bareClaim ? this.#claimBare().catch(() => false) : Promise.resolve(true);
+  }
+
+  async #claimBare() {
+    const claim = () => {
+      const mine = this.#state.bareClaim;
+      if (!mine) { return true; }
+      let held;
+      try {
+        try { held = JSON.parse(this.storage.getItem(CLAIM)); } catch { held = null; }
+        if (typeof held?.nonce !== 'string') {
+          held = { account: this.account, nonce: mine };
+          this.storage.setItem(CLAIM, JSON.stringify(held));
+        }
+      } catch { return false; }
+      if (held.nonce === mine) {
+        this.#state.bareClaim = null;
+      } else if (held.account === this.account) {
+        // Another window of this account won: the copy kept is the same order, perhaps edited since.
+        let stored = null;
+        try { stored = this.storage.getItem(this.key); } catch { /* keep this window's */ }
+        this.#state = { ...(stored === null ? this.#state : read(stored)), bareClaim: null };
+      } else {
+        this.#state = { ...read(null), groupDeviceTag: this.#state.groupDeviceTag };
+      }
+      this.#save(false);
+      return held.account === this.account;
+    };
+    const locks = globalThis.navigator?.locks;
+    return locks?.request ? locks.request(CLAIM, claim) : claim();
   }
 
   // Whether the order can be kept on this device. When it can't, the list is Most recent.
@@ -241,12 +284,18 @@ export class SessionOrder {
   // list whose keys disagree with that order, or have no room left, is re-keyed whole.
   #project(key) {
     const s = this.#state;
-    const list = (s.pinned.includes(key) ? s.pinned : s.order).filter(isOrderKey);
+    const all = this.#all();
+    const pinned = s.pinned.includes(key);
+    // #9562 review: a row a staged register moves to the other list is the batch's to draw there;
+    // keying it here would rewrite that register with this list's pin.
+    const elsewhere = (k) => {
+      const r = all.rows[k];
+      return k !== key && r && !r.tombstone && (r.value?.pinned === true) !== pinned && !sameRegister(r, s.groupRecords.rows[k]);
+    };
+    const list = (pinned ? s.pinned : s.order).filter((k) => isOrderKey(k) && !elsewhere(k));
     if (!list.includes(key)) { return; }
     // The person placed it again, so it is theirs to draw, not a row this device saw end.
     s.endedRows = s.endedRows.filter((k) => k !== key);
-    const all = this.#all();
-    const pinned = s.pinned.includes(key);
     const keys = list.map((k) => {
       const r = all.rows[k];
       return k !== key && r && !r.tombstone && (r.value?.pinned === true) === pinned ? String(r.value?.key) : null;
@@ -323,7 +372,7 @@ export class SessionOrder {
       if (groupOf(s.groupRecords, k) === null) { continue; }
       // A staged membership newer than the drawn one is not this listing's to expire: the batch draws it.
       const drawn = s.groupRecords.membership[k];
-      const newer = all[k] && (all[k].counter !== drawn.counter || all[k].deviceTag !== drawn.deviceTag);
+      const newer = all[k] && !sameRegister(all[k], drawn);
       // A role's group is a stable preference: it outlasts a vacancy (session-order-roaming.md §13).
       if (!newer && !k.startsWith(`${ROLE_HOST}\n`) && Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
         this.#writeGroup('membership', k, null);
@@ -670,13 +719,31 @@ export class SessionOrder {
   // a local edit made while a record is staged survives the batch. staged() says one waits to draw.
   syncStore({ nowDay = () => Math.floor(this.now() / 86400000) } = {}) {
     const s = this.#state;
+    // #8195 review: an order adopted from before accounts whose claim was never kept (its marker
+    // or its lock failed) is not known to be this account's, so it does not roam until a reload claims it.
+    if (s.bareClaim) { throw new OrderRecordError('unavailable'); }
+    // #8195 review: pins and an order kept from before row registers are only in these lists, so
+    // such a state's lists with no register yet are keyed once, at counter 0: any register a
+    // device wrote wins. A state stored since never is: its placements stay local.
+    if (s.seedRows) {
+      for (const [pinned, list] of [[true, s.pinned], [false, s.order]]) {
+        const rows = list.filter(isOrderKey);
+        if (!rows.length || rows.some((k) => this.#all().rows[k])) { continue; }
+        s.groupDeviceTag ??= globalThis.crypto.randomUUID().replaceAll('-', '');
+        spread(rows.length).forEach((key, i) => { s.groupRecords.rows[rows[i]] = { value: { key, pinned }, counter: 0, deviceTag: s.groupDeviceTag }; });
+      }
+      s.seedRows = false;
+      this.#save(false);
+    }
     const kept = () => { if (!this.#usable) { throw new OrderRecordError('unavailable'); } };
     return Object.freeze({
       read: () => {
         kept();
         const all = this.#all();
         const pick = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => isOrderKey(k)));
-        const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups: all.groups }, { nowDay: nowDay() });
+        // A name kept before names were checked for what a record refuses stays on this device until renamed.
+        const groups = Object.fromEntries(Object.entries(all.groups).filter(([, g]) => g.tombstone || roamableGroupName(g.value)));
+        const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups }, { nowDay: nowDay() });
         if (fit.text === null) { throw new OrderRecordError(fit.reason); }
         // A record that left registered rows out is not this device's whole order: not synced.
         if (!fit.fullySynced) { throw new OrderRecordError('limit'); }
@@ -702,7 +769,7 @@ export class SessionOrder {
         this.#draw(remote);
         // A membership another device wrote is kept from now, not from when the one it replaced was listed.
         for (const [k, r] of Object.entries(s.groupRecords.membership)) {
-          if (before[k]?.counter === r.counter && before[k]?.deviceTag === r.deviceTag) { continue; }
+          if (sameRegister(before[k], r)) { continue; }
           if (this.groupFor(k) === null) { delete s.groupListed[k]; } else { s.groupListed[k] = this.now(); }
         }
         // A batch a reload would lose is not drawn: the list stays as it was, staged included.

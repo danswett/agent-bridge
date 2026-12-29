@@ -100,6 +100,23 @@ test('a seat-read a newer one has overtaken is dropped, so an older answer never
   assert.deepEqual(applied, [['new']]);
 });
 
+// #8195 review: sign-out keeps the relay up for roaming, so a stopped reader reads and applies nothing.
+test('a stopped seat reader asks for no seats again and applies none still on their way', async () => {
+  const clock = new Clock();
+  const replies = [];
+  const applied = [];
+  const reader = new SeatReader({ read: () => { const d = deferred(); replies.push(d); return d.promise; }, apply: (s) => applied.push(s), timers: clock, now: () => clock.now });
+  reader.soon();
+  await clock.advance(1000);
+  reader.later();
+  reader.stop();
+  replies[0].resolve(['mine']);
+  reader.soon();
+  await clock.advance(60_000);
+  assert.equal(replies.length, 1);
+  assert.deepEqual(applied, []);
+});
+
 test('a seat claimed after the first read is picked up when a session already seen changes, at most once a gap', async () => {
   const clock = new Clock();
   let reads = 0;
