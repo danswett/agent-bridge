@@ -1007,7 +1007,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // proving the input was processed, and an error proves nothing beyond what was seen.
             if (stop is "error") { turn.Op.Now.Settled = true; }
             // A malformed answer's turn settled before any turn content keeps its state: nothing proves the runtime took the input.
-            else if (stop is IdleUnanswered && turn.Op.Now.State < RuntimeIngested) { turn.Op.Now.Settled = true; }
+            else if (turn.Op.IdleSettled && turn.Op.Now.State < RuntimeIngested) { turn.Op.Now.Settled = true; }
             else if (stop is not null) { turn.Op.Now = turn.Op.Now with { State = stop is "cancelled" or IdleUnanswered ? RuntimeIngested : Processed, Settled = true }; }
             if (stop is not null) { ended[turn.Id] = stop; }
             foreach (var steered in turn.Steered) { (steered.Now.Settled, steered.SteerConfirmed) = (true, stop is not (null or "cancelled" or "error")); }
