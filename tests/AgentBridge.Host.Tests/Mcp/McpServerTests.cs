@@ -315,11 +315,12 @@ public sealed class McpServerTests
                 Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","effort":"low"}"""),
                 Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"tester"}"""),
                 Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""),
-                Call(4, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"sre"}"""));
+                Call(4, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"sre"}"""),
+                Call(5, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"sre","machine":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"""));
             Assert.Contains("role reviewer launches with effort high, not low", (string?)replies[0]["result"]!["content"]![0]!["text"]);
             Assert.Contains("not in the role catalog", (string?)replies[1]["result"]!["content"]![0]!["text"]);
             var launches = conn.Ops.Select((op, i) => (op, i)).Where(x => x.op == "session.launch").Select(x => conn.Data[x.i]).ToList();
-            Assert.Equal(2, launches.Count);
+            Assert.Equal(3, launches.Count);
             var sent = launches[0]!;
             Assert.Equal(("gpt-6.1-sol", "high", "long_context", "reviewer"),
                 ((string?)sent["model"], (string?)sent["effort"], (string?)sent["context"], (string?)sent["displayRole"]));
@@ -327,8 +328,10 @@ public sealed class McpServerTests
             // Owner S54: only a lead class takes its role seat.
             Assert.Null(sent["seatRole"]);
             Assert.Equal(("sre", "lead"), ((string?)launches[1]!["seatRole"], (string?)launches[1]!["displayRole"]));
+            // On this host only: a pinned machine may predate seatRole.
+            Assert.Equal(("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null), ((string?)launches[2]!["target"], (string?)launches[2]!["seatRole"]));
             // A refused role never connects: opening the connection itself sends hello and registers the inbox reader.
-            Assert.Equal(2, connects);
+            Assert.Equal(3, connects);
         }
         finally { Directory.Delete(folder, true); }
     }
