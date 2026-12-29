@@ -80,19 +80,29 @@ static partial class CiCluster
 
     static string Stamp(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture);
 
-    internal static string Summary(string repository, int hours, IReadOnlyList<CiClusterFinding> clusters, IReadOnlyList<string> incomplete, int maxBytes = 0)
+    // Under Actions' 1 MiB per-step summary limit, so a large cluster set can't make the upload fail.
+    const int SummaryMaxBytes = 900_000;
+
+    internal static string Summary(string repository, int hours, IReadOnlyList<CiClusterFinding> clusters, IReadOnlyList<string> incomplete, int maxBytes = SummaryMaxBytes)
     {
         var text = new StringBuilder($"### CI clusters (last {hours} h, armed pull requests)\n\n");
         if (clusters.Count == 0) text.Append("No test failed on two or more armed pull requests.\n");
         else text.Append("| Test | Class | PRs | Main evidence | First seen |\n|---|---|---|---|---|\n");
+        var tail = (incomplete.Count > 0 ? $"\n**Coverage incomplete:** {CiClusterTrx.Cell(string.Join("; ", incomplete))}.\n" : "") + "\n";
+        static string Omitted(int n) => $"\n{n} more clusters not shown; the job log lists every one.\n";
+        var budget = maxBytes - Encoding.UTF8.GetByteCount(text.ToString()) - Encoding.UTF8.GetByteCount(tail) - Encoding.UTF8.GetByteCount(Omitted(clusters.Count));
+        var shown = 0;
         foreach (var c in clusters)
         {
             var prs = string.Join(", ", c.Failures.Select(f => f.Pr).Distinct().Select(n => $"[#{n}](https://github.com/{repository}/pull/{n})"));
             var main = c.MainRun is { } run ? $"[run {run}](https://github.com/{repository}/actions/runs/{run})" : "none";
-            text.Append(CultureInfo.InvariantCulture, $"| {CiClusterTrx.Cell(c.Test)} | {c.Class} | {prs} | {main} | {Stamp(c.FirstSeen)} |\n");
+            var row = string.Create(CultureInfo.InvariantCulture, $"| {CiClusterTrx.Cell(c.Test)} | {c.Class} | {prs} | {main} | {Stamp(c.FirstSeen)} |\n");
+            if ((budget -= Encoding.UTF8.GetByteCount(row)) < 0) break;
+            text.Append(row);
+            shown++;
         }
-        if (incomplete.Count > 0) text.Append(CultureInfo.InvariantCulture, $"\n**Coverage incomplete:** {CiClusterTrx.Cell(string.Join("; ", incomplete))}.\n");
-        return text.Append('\n').ToString();
+        if (shown < clusters.Count) text.Append(Omitted(clusters.Count - shown));
+        return text.Append(tail).ToString();
     }
 
     static string Json(string repository, int hours, DateTimeOffset at, IReadOnlyList<CiClusterFinding> clusters, CiClusterSession s) =>
