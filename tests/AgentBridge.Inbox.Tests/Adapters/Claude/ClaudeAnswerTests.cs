@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Inbox.Adapters.Claude;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Keeper;
 using Xunit;
 using static ClaudeClientTests;
 using static ClaudeQuestionTests;
@@ -171,5 +172,25 @@ public sealed class ClaudeAnswerTests
         Assert.Equal((Outcome.Refused, true, "claude:write-failed", (S?)null), Brief(await adapter.SendAsync(Answer(Guid.NewGuid(), "{}"), default).WaitAsync(Within)));
         Assert.Equal<string>(["question-unknown"], await Kinds(1));
         Assert.True(await claude.Silent() && claude.Written.Count == 2);
+    }
+
+    // #9963 review (Q35 R2): an answer write that fails takes the adapter down and clears Unshown, saying only question-unknown (no unknown,
+    // no turn's end). The keeper re-reads on it, so claude-request-unshown clears rather than staying raised at a count of 0.
+    [Fact]
+    public async Task An_answer_whose_write_fails_clears_the_unshown_attention_its_adapter_going_down_zeroed()
+    {
+        var (_, question) = await Asked(Ask(Colour));
+        var (raised, stop) = (new List<string?>(), new CancellationTokenSource());
+        var keeper = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, stop.Token), (code, _) => { lock (raised) { raised.Add(code); } return Task.CompletedTask; }, stop.Token,
+            async ct => (await adapter.NegotiateAsync(ct)).Snapshot.Unshown);
+        async Task Until(int n) { for (var i = 0; i < 200 && raised.Count < n; i++) { await Task.Delay(10); } }
+        claude.Say(Ask("""[{"question":"Which colour?","options":"Red"}]""", request: "malformed"));
+        await Until(1);
+        claude.FailWrites = true;
+        Assert.Equal(Outcome.Unknown, (await Send(question, """{"Which colour?":"Blue"}""")).Outcome);
+        await Until(2);
+        stop.Cancel();
+        await keeper.WaitAsync(Within);
+        Assert.Equal(["claude-request-unshown", null], raised);
     }
 }

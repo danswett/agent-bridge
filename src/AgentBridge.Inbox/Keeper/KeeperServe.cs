@@ -191,13 +191,15 @@ public static class KeeperServe
     // acp-prompt-stalled), and cleared (null) once it recovers. #8493: a silent turn (TurnSettle) is raised as acp-turn-silent, below a prompt
     // fault in the one slot, and cleared by the turn's next activity or its end; it is sent only when what the slot shows changes.
     // S2b: unshown, when given, reads the adapter's Unshown count (requests it could not open as questions). It is re-read on
-    // request-unopened, request-closed, question (a retry opened one), the turn's end and the adapter going down (unknown), and while above zero raises claude-request-unshown below both of those.
+    // request-unopened, request-closed, question (a retry opened one), the turn's end and the adapter going down (unknown, or a failed answer or cancel write: question-unknown,
+    // cancel-requested), and while above zero raises claude-request-unshown below both of those.
     public static async Task RaiseFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Func<string?, CancellationToken, Task> raise, CancellationToken ct,
         Func<CancellationToken, Task<int>>? unshown = null)
     {
         string? prompt = null, sent = null;
         var silent = false;
         var waiting = 0;
+        static bool ReRead(string kind) => kind is "request-closed" or "question" or "unknown" or "question-unknown" or "cancel-requested" || kind.StartsWith("request-unopened:", StringComparison.Ordinal);
         string? Shown() => prompt ?? (silent ? "acp-turn-silent" : waiting > 0 ? "claude-request-unshown" : null);
         try
         {
@@ -208,9 +210,9 @@ public static class KeeperServe
                 else if (e.Kind == "recovered") { prompt = null; always = true; }
                 else if (e.Kind == "fault:turn-silent") { silent = true; always = false; }
                 else if (e.Kind is "turn-heard" or "prompt-error" || e.Kind.StartsWith("turn-end:", StringComparison.Ordinal)) { silent = false; always = false; }
-                else if (unshown is null || !(e.Kind is "request-closed" or "question" or "unknown" || e.Kind.StartsWith("request-unopened:", StringComparison.Ordinal))) { continue; }
+                else if (unshown is null || !ReRead(e.Kind)) { continue; }
                 else { always = false; }
-                if (unshown is not null && (e.Kind is "request-closed" or "question" or "unknown" || e.Kind.StartsWith("request-unopened:", StringComparison.Ordinal) || e.Kind.StartsWith("turn-end:", StringComparison.Ordinal))) { waiting = await unshown(ct); }
+                if (unshown is not null && (ReRead(e.Kind) || e.Kind.StartsWith("turn-end:", StringComparison.Ordinal))) { waiting = await unshown(ct); }
                 var shown = Shown();
                 if (!always && shown == sent) { continue; }
                 sent = shown;
