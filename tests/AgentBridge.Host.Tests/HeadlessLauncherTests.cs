@@ -853,10 +853,9 @@ public sealed partial class HeadlessLauncherTests : IDisposable
 
     // #10271 review (P1): a retried resume whose keeper ends before loading is not given up: the row stays suspended (its nonce turned
     // over), the spawn settings are kept, no error is raised, and the failure comes back with RetryPrefix for the next pass.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_retried_resume_whose_keeper_ends_stays_suspended()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         var failed = new List<(string, string)>();
         var lines = new List<string>();
@@ -876,10 +875,9 @@ public sealed partial class HeadlessLauncherTests : IDisposable
 
     // #10271 review (P1): a retried resume whose still-loading keeper cannot be ended leaves its row as it is and is not retried, so no
     // second keeper loads the same session beside the live one.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_retried_resume_whose_keeper_cannot_be_ended_is_left_as_it_is()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         var failed = new List<(string, string)>();
         Guid? nonce = null;
@@ -901,13 +899,12 @@ public sealed partial class HeadlessLauncherTests : IDisposable
 
     // #10271 review (P1): ending a keeper only starts its termination, and a keeper that cannot be read is not known to be gone, so a
     // retried resume is held (row as it is, no retry) until the keeper is proven exited; once it is, the resume is retried.
-    [Theory]
+    [WindowsTheory]
     [InlineData(true, false, false)]
     [InlineData(false, false, false)]
     [InlineData(true, true, true)]
     public async Task A_retried_resume_is_held_until_its_keeper_is_proven_exited(bool running, bool exits, bool retried)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         Guid? nonce = null;
         var ended = false;
@@ -925,10 +922,9 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     }
 
     // #10271 review r5082180867: a loading recovery run while a retried resume's registered keeper exits does not fail the row the retry still owns.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_retried_resume_keeps_its_row_from_recovery_while_its_keeper_exits()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         Guid nonce = default;
         var ended = false;
@@ -947,10 +943,9 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     }
 
     // #10271 review: a new resume clears the previous attempt's abandoned mark, so its commit is not refused as given up.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_new_resume_clears_the_earlier_abandoned_mark()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         var spawns = 0;
         var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
@@ -1498,7 +1493,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     // #10271 P1 at cfe2eb4b and 50b25f16 (Q36): a replacement connection that has not reported yet is not between turns, however many
     // reconnects follow, whenever the replaced ones close, and when one closes before the next registers; the first one's open turn was the
     // evidence. A report on the latest decides.
-    [Theory]
+    [WindowsTheory]
     [InlineData(2, false, false)]
     [InlineData(3, false, false)]
     [InlineData(4, false, false)]
@@ -1511,7 +1506,6 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     [InlineData(2, false, false, true, true)]
     public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports(int registrations, bool closeReplaced, bool reportsIdle, bool closeFirst = false, bool replay = false)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
         var (key, _, _) = await Named(headless);
         var keepers = Enumerable.Range(0, registrations).Select(_ => new KeeperChannelsTests.Chan()).ToList();
@@ -2279,4 +2273,6 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Empty(spawned);
         if (why == "off") { Assert.False(Directory.Exists(root)); }
     }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute { public WindowsTheoryAttribute() { if (!OperatingSystem.IsWindows()) { Skip = "headless keepers run only on Windows"; } } }
 }
