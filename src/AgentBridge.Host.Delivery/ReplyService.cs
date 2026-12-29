@@ -309,8 +309,13 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
         }
         // Across a conversion to headless (§7.6): a retry of a request the console path remembers or recorded gets that outcome below,
         // never a second delivery through the inbox; only one it never saw goes to the inbox.
+        // #8104 review: a caller whose authority lapsed (a lane send that saw the session console-owned at its last check) is not handed over:
+        // the inbox takes a sender-less reply for a person's, and so urgent. It is stale and retried, then routed to the inbox as itself.
         if (inboxOwned && !requests.Knows(request.ClaimGeneration ?? key, scope) && Historical() is null)
-        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        {
+            if (request.StillCurrent?.Invoke() == false) { return new(AnswerOutcome.Stale, "the reply authorization changed before inbox handoff") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }; }
+            return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired);
+        }
         // A remembered or recorded outcome is disclosed only under a clear authorization that still holds, inbox-owned or not.
         if (inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         DeliveryTimeline? timeline = null;

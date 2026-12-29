@@ -186,6 +186,116 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b], runtime.Order);
     }
 
+    // #8104 review: a launch's first prompt is urgent, so it leaves the ordered pass; normal mail admitted after it (a reply sent right after
+    // the launch) must still not overtake it while it waits for a retry.
+    [Fact]
+    public async Task Normal_mail_does_not_overtake_earlier_urgent_mail_waiting_for_a_retry()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E()));
+        runtime.RefuseOnce.Add(a);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 1);
+        await Task.Delay(100);
+        Assert.Equal([a], runtime.Order);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 3);
+        Assert.Equal([a, a, b], runtime.Order);
+    }
+
+    // #8104 review (r5043140624): an urgent sweep that sends one message resumes only the ordered pass. Re-sweeping urgent mail there spent a
+    // transiently refused message's retries in one wake and held it for good before its condition could clear.
+    [Fact]
+    public async Task One_wake_tries_refused_urgent_mail_once_after_earlier_urgent_mail_is_sent()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E(cls: MessageClass.Urgent)));
+        runtime.Refuse.Add(b);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(b) >= 1);
+        await Task.Delay(300);
+        Assert.Equal((1, 1), (runtime.Sends(a), runtime.Sends(b)));
+        Assert.StartsWith("no-effect 1/", host.Outcome(b)!.Value.Receipt.Reason);
+        runtime.Refuse.Remove(b);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(b) >= 2);
+        await WaitUntil(() => host.Outcome(b)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
+    // #8104 review (r5083764198): a wake while the ordered pass waits on a held prompt sweeps urgent mail once; the pass it lets go on
+    // does not sweep it again in the same wake.
+    [Fact]
+    public async Task A_wake_during_a_held_pass_tries_refused_urgent_mail_once()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var urgent = Admit(host, E(schedule: Schedule.NextTurn, cls: MessageClass.Urgent));
+        runtime.Refuse.Add(urgent);
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() => runtime.Sends(urgent) >= 1);
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+        Assert.Equal(1, runtime.Sends(urgent));
+    }
+
+    // #8104 review (r5083764233): urgent mail sent in a wake lets the ordered pass go on, but refused normal mail is still tried once per
+    // wake, whichever was admitted first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task One_wake_tries_refused_normal_mail_once_beside_sent_urgent_mail(bool urgentFirst)
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var first = Admit(host, urgentFirst ? E(cls: MessageClass.Urgent) : E());
+        var second = Admit(host, urgentFirst ? E() : E(cls: MessageClass.Urgent));
+        var (urgent, normal) = urgentFirst ? (first, second) : (second, first);
+        runtime.Refuse.Add(normal);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(normal) >= 1 && runtime.Sends(urgent) >= 1);
+        await Task.Delay(300);
+        Assert.Equal((1, 1), (runtime.Sends(urgent), runtime.Sends(normal)));
+        runtime.Refuse.Remove(normal);
+        await drain.DrainAsync();
+        await WaitUntil(() => host.Outcome(normal)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
+    // #8104 review (r5084437509): urgent mail sent in a wake resumes the ordered pass, but a refused answer is still tried once per wake,
+    // so a transient refusal does not spend its retries in one wake.
+    [Fact]
+    public async Task One_wake_tries_a_refused_answer_once_beside_sent_urgent_mail()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var q = Guid.NewGuid();
+        runtime.Query = true;
+        runtime.Open.Add(q);
+        var answer = Admit(host, Answer(q));
+        runtime.Refuse.Add(answer);
+        var urgent = Admit(host, E(cls: MessageClass.Urgent));
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(urgent) >= 1 && runtime.Answered.Count >= 1);
+        await Task.Delay(300);
+        Assert.Equal(1, runtime.Answered.Count(id => id == answer));
+        Assert.StartsWith("no-effect 1/", host.Outcome(answer)!.Value.Receipt.Reason);
+        runtime.Refuse.Remove(answer);
+        await drain.DrainAsync();
+        await WaitUntil(() => host.Outcome(answer)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
     {
@@ -1131,6 +1241,7 @@ public sealed class KeeperDrainTests : IDisposable
         public readonly List<Guid> Order = [];
         public TaskCompletionSource<AdapterResult>? Hold;
         public readonly HashSet<Guid> RefuseOnce = [];
+        public readonly HashSet<Guid> Refuse = [];
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int FailNegotiations;
         public bool Query;
@@ -1147,7 +1258,7 @@ public sealed class KeeperDrainTests : IDisposable
         {
             lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }
             Started.TrySetResult();
-            if (RefuseOnce.Remove(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
+            if (Refuse.Contains(e.Fields.OperationId) || RefuseOnce.Remove(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
             var held = Hold;
             if (held is not null) { Hold = null; return held.Task; }
             return Task.FromResult(new AdapterResult(Outcome.Admitted, "native"));
@@ -1167,6 +1278,7 @@ public sealed class KeeperDrainTests : IDisposable
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
         {
             lock (sends) { Answered.Add(e.Fields.OperationId); }
+            if (Refuse.Contains(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
             return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
         }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
