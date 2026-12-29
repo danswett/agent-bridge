@@ -35,7 +35,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
         FleetEndBatchResult Missing(string session) => new(session, "unproved", "unrecorded-result");
         try
         {
-            var (denied, generation, _) = standing(caller, input.Grant);
+            var (denied, generation, chief) = standing(caller, input.Grant);
             if (denied is not null) { return Refused(denied); }
             var digest = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
             { input, caller.Id, caller.Session, caller.RootPid, caller.RootStartUtc, generation })));
@@ -83,7 +83,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 using var slot = await dispatch;
                 if (recording.IsCancellationRequested) { return Missing(session); }
                 FleetStopReceipt receipt;
-                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target, input.ChiefOverride)); }
+                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target, input.ChiefOverride == true || chief ? true : null)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
                     audit.Say("fleet end batch session outcome unproved: single-end failure");
