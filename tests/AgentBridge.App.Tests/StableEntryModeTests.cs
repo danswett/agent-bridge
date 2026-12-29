@@ -33,6 +33,43 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(17, code);
     }
 
+    // #9651 IFXbI: the root hostw holds its profile's root-alias record from before its slot launcher starts until it ends,
+    // so recovery sees it in flight; the app's entry (AgentBridge.exe) is no root alias and holds none.
+    [Theory]
+    [InlineData("agent-bridge-hostw.exe", true)]
+    [InlineData("AgentBridge.exe", false)]
+    public async Task Only_the_root_hostw_holds_its_record_while_its_slot_launcher_runs(string image, bool holds)
+    {
+        LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        List<string> seen = [];
+        var code = await StableEntryMode.RunAsync(Path.Combine(Root, image), ["serve"], _ =>
+        {
+            seen.Add("run");
+            return Task.FromResult(0);
+        }, hold: () => { seen.Add("hold"); return new Released(() => seen.Add("release")); });
+        Assert.Equal(0, code);
+        Assert.Equal(holds ? ["hold", "run", "release"] : ["run"], seen);
+    }
+
+    // #9661: a root hostw whose record cannot be held (another alias holds it) starts no slot launcher: an unrecorded
+    // alias in flight would outlive a recovery that ended the recorded one.
+    [Fact]
+    public async Task A_root_hostw_whose_record_cannot_be_held_starts_nothing()
+    {
+        LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var ran = false;
+        var code = await StableEntryMode.RunGuardedAsync(Path.Combine(Root, "agent-bridge-hostw.exe"), ["serve"], _ => { },
+            _ => { ran = true; return Task.FromResult(0); }, hold: () => null);
+        Assert.False(ran);
+        Assert.Equal(1, code);
+    }
+
+    sealed class Released(Action release) : IDisposable { public void Dispose() => release(); }
+
     [Fact]
     public async Task Root_bootstrap_without_a_pointer_starts_the_legacy_copy()
     {

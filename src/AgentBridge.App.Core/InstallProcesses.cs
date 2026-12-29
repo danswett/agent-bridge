@@ -47,8 +47,9 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         finally { foreach (var p in found) { p.Dispose(); } }
     }
 
-    // The one pair running from this folder (root-relative, as a slot's RelativePath), or null.
-    public UpdateTransaction.Pair? PairIn(string relativeFolder)
+    // The one pair running from this folder (root-relative, as a slot's RelativePath), or null. Given a launcher (a profile's,
+    // by its record: #9651 IFXbZ), only the pair under that exact process (pid and start) counts.
+    public UpdateTransaction.Pair? PairIn(string relativeFolder, (int Pid, long Started)? under = null)
     {
         var folder = Path.GetFullPath(Path.Combine(root, relativeFolder));
         UpdateTransaction.Pair? found = null;
@@ -70,6 +71,7 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
                 doubt = true;
                 continue;
             }
+            if (under is { } only && (launcher.Id != only.Pid || launcherStarted.UtcTicks != only.Started)) { continue; }
             if (found is not null) { return null; }
             found = new(host.Id, hostStarted.UtcTicks, launcher.Id, launcherStarted.UtcTicks);
         }

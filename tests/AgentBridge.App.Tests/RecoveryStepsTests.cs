@@ -114,6 +114,37 @@ public sealed partial class SlotPreparationTests
         Assert.Equal((old, (long?)3), Active());
     }
 
+    // #9651 IHO-c: a failures journal another process holds open leaves the charge pending, never thrown: before the
+    // deadline the step is retried; past it the transaction still becomes failed recovery, and the retried recovery charges.
+    [Fact]
+    public void A_journal_held_open_neither_loses_the_charge_nor_blocks_terminal_failure()
+    {
+        FailedSwitch();
+        var hosts = new Hosts();
+        var actions = hosts.Actions with { Account = new ObserverRecovery(Root, Root, "work", new InstallProcesses(Root, () => [], _ => [])).Actions.Account };
+        string Run()
+        {
+            using var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+            return new UpdateReconciler(Root, recoveryTime).ContinueRecovery(held, actions);
+        }
+        var journal = Path.Combine(Root, ObserverRecovery.FailuresFile);
+        using (new FileStream(journal, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Equal("accounting-failed", Run());
+            Assert.Equal(3, RecoveryRecord.RecoverySteps);
+            recoveryTime.Advance(WriterIntent.UpdateBudget);
+            Assert.Equal("failed-recovery", Run());
+        }
+        File.Delete(journal);
+        Assert.Equal((UpdateTransaction.Phase.FailedRecovery, 3), (RecoveryRecord.Phase, RecoveryRecord.RecoverySteps));
+
+        using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
+        { Assert.Equal("recovering", new UpdateReconciler(Root, recoveryTime).RetryRecovery(held, TimeSpan.FromSeconds(20))); }
+        Assert.Equal("recovered", Run());
+        var charged = Assert.Single(System.Text.Json.JsonSerializer.Deserialize<ObserverRecovery.Journal>(File.ReadAllBytes(journal))!.Failures);
+        Assert.Equal(2, charged.Generation);
+    }
+
     [Fact]
     public void Past_the_inherited_deadline_recovery_becomes_terminal_failure_keeping_its_steps()
     {

@@ -243,8 +243,14 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         var deadline = UpdateTransaction.Deadline(record);
         string Fail()
         {
-            // Account once (keyed by generation, so a replay is a no-op), then persist terminal failure.
-            if (!accounted && !record.Interrupted) { actions.Account(record); }
+            // Account once (keyed by generation, so a replay is a no-op), then persist terminal failure. A journal that
+            // cannot be had leaves the charge pending (its step undone, for the retried recovery), never the terminal state
+            // unwritten (#9651 IHO-c).
+            if (!accounted && !record.Interrupted)
+            {
+                try { actions.Account(record); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
             transactions.Advance(held, record, record with { Phase = UpdateTransaction.Phase.FailedRecovery, Reason = "recovery-deadline-passed" });
             return "failed-recovery";
         }
@@ -291,7 +297,15 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
                         else { done = true; }
                         break;
                     case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
-                    default: if (!record.Interrupted) { actions.Account(record); } accounted = done = true; break;
+                    default:
+                        try
+                        {
+                            if (!record.Interrupted) { actions.Account(record); }
+                            accounted = done = true;
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                        { done = false; pending = "accounting-failed"; }
+                        break;
                 }
             }
             catch when (time.GetUtcNow() >= deadline)

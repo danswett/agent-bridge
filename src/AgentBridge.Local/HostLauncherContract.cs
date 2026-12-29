@@ -66,6 +66,13 @@ static class HostLauncherContract
     // it with every share mode, and a pid since reused is told apart by its start time (#420).
     public const string LauncherRecord = "launcher.pid";
 
+    // The same record, held by the root alias (root\agent-bridge-hostw serve) for this profile from before it starts its
+    // slot launcher: an alias in flight is the profile's, never another's (#9651 IFXbI, IFXbZ).
+    public const string RootAliasRecord = "root-alias.pid";
+
+    // The one serving host's lock in the profile's folder, held for its life (HostLock).
+    public const string HostLockFile = "host.lock";
+
     public static string FormatLauncher(int pid, DateTime startedUtc) =>
         string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{pid} {startedUtc.Ticks}");
 
