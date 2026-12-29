@@ -158,6 +158,26 @@ test('a machine is not asked again within the minute, and is afterwards', async 
   assert.deepEqual(connection.opened, ['a', 'a']);
 });
 
+// Sign-out keeps the relay up while order roaming finishes (#8195 review): a look queued before,
+// or a presence change meanwhile, must not open a channel to the signed-out account's machines.
+test('after sign-out clears it, no look already queued or asked for later opens a channel to a machine', async () => {
+  const { connection, fleet } = fleetWith({
+    a: { machine: { hostVersion: '0.1.0' }, capabilities: [] },
+    b: { machine: { hostVersion: '0.1.0' }, capabilities: [] },
+  });
+  fleet.probe();
+  await new Promise((r) => { setImmediate(r); });
+  fleet.clear();
+  await fleet.idle();
+  connection.emit('presence');
+  connection.emit('ready');
+  fleet.probe();
+  await fleet.idle();
+  assert.deepEqual(connection.opened, ['a'], 'only the look already opening when it was cleared');
+  await assert.rejects(fleet.call('b', 'update.check', {}));
+  assert.deepEqual(connection.opened, ['a'], 'a press after sign-out opens nothing either');
+});
+
 test('a machine that does not answer is not asked again in a hot loop, and its channel is closed', async () => {
   const { connection, fleet } = fleetWith({ a: { fail: true } });
   fleet.probe();

@@ -91,6 +91,7 @@ export class HostSession {
   #openListeners = new Set();
   #eventListeners = new Set();
   #links = new Map();
+  #closed = false;
   #opening = 0;
   // A notification's machine, shown with every other, until presence says whether it is online.
   #linked = null;
@@ -180,6 +181,7 @@ export class HostSession {
   // sent on the strength of a question or session it showed before. The one gate: the services
   // take nothing new for a machine it gives no route to (SessionsPage, accepts).
   route(hostId) {
+    if (this.#closed) { return null; }
     const link = this.#links.get(hostId);
     return link?.phase === 'open' && link.client && !link.stale ? { client: link.client, hostId } : null;
   }
@@ -318,6 +320,14 @@ export class HostSession {
     this.#emit();
   }
 
+  // Signing out: forgotten, and nothing is routed or opened again. The page signing out keeps
+  // its relay a while for roaming's last requests (#8195 review), and no machine may be reached
+  // meanwhile, whatever is chosen or comes online.
+  close() {
+    this.#closed = true;
+    this.forget();
+  }
+
   // A machine forgotten (#50), here or from another device: its last list goes at once, rather
   // than staying on screen offline for a machine the account no longer has. One online now is
   // left alone: the relay forgets only a machine that is gone (roster.md, `online`), so it is
@@ -410,7 +420,7 @@ export class HostSession {
   // Links for the machines shown, and none for any other. A machine that left presence stays,
   // offline and stale, with its last list, whether it is the one chosen or one of every machine.
   #reconcile() {
-    const want = this.shownIds();
+    const want = this.#closed ? [] : this.shownIds();
     for (const id of [...this.#links.keys()]) { if (!want.includes(id)) { this.#drop(id); } }
     for (const id of want) {
       if (this.#links.has(id)) { continue; }

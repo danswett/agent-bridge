@@ -290,7 +290,8 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   // is read again once the mark read returns: a stop in this window may have finished during it.
   const sync = await exclusive(floors, account, async () => (await overtaken() || generation(account) !== began ? null
     : createOrderSync({ transport: orderTransport(publish), sealer, order, clock }))).catch(() => null);
-  return sync ? { state: 'ready', reason: null, sync } : stopped;
+  // serve(): another keyring pass, which wraps the key to devices that asked since.
+  return sync ? { state: 'ready', reason: null, sync, serve: () => keyring().pull() } : stopped;
 }
 
 // Turning roaming off forgets this device's key and floors but its counter reservation, so off and

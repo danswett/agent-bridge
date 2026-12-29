@@ -36,6 +36,9 @@ export class FleetStatus {
   #epochs = new Map();
   // Advanced by clear(): one sign-in's looks from another's.
   #generation = 0;
+  // Set by clear(): the relay may stay up a while after sign-out (order roaming's last requests,
+  // #8195 review), and nothing may open a channel to a machine for the account meanwhile.
+  #retired = false;
   #queue = Promise.resolve();
   #queued = new Set();
   // Each machine shown: the client its usage is followed on, and when it was last asked for its
@@ -175,6 +178,7 @@ export class FleetStatus {
   // of the machine's static key, as that channel's handshake proved it (null where it has none),
   // for a press signed for that machine (Update now): made once the channel is open.
   async call(id, op, data) {
+    if (this.#retired) { throw new Error('signed out'); }
     this.#calls += 1;
     const made = async (channel) => (typeof data === 'function' ? data(channel?.hs?.remoteStatic ? new Uint8Array(channel.hs.remoteStatic) : null) : data);
     try {
@@ -271,6 +275,7 @@ export class FleetStatus {
 
   // Everything tied to the signed-in account goes with it.
   clear() {
+    this.#retired = true;
     this.#generation++;
     this.#started = false;
     this.#stopTimer();
@@ -354,7 +359,7 @@ export class FleetStatus {
   // Looks at every online machine not shown that has not been looked at for a minute. One at
   // a time: a phone opening the app should not start a handshake with every machine at once.
   probe() {
-    if (!this.connection.ready || this.doc?.visibilityState === 'hidden') { return; }
+    if (this.#retired || !this.connection.ready || this.doc?.visibilityState === 'hidden') { return; }
     // Each machine shown is asked again on its own channel: it may have become read-only, or
     // stopped being. One that says when (hello.changed) is asked only now and then, in case it
     // was missed; one that doesn't, every refreshEveryMs.
@@ -379,7 +384,7 @@ export class FleetStatus {
   }
 
   async #probeOne(id) {
-    if (!this.connection.ready || this.#followed(id) || !this.connection.presence.some((d) => d.id === id)) { return; }
+    if (this.#retired || !this.connection.ready || this.#followed(id) || !this.connection.presence.some((d) => d.id === id)) { return; }
     let channel = null;
     let client = null;
     const epoch = this.#epochs.get(id) ?? 0;
