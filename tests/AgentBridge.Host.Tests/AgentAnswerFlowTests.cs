@@ -1372,12 +1372,13 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
         public InjectionResult Result = new(InjectionStatus.Typed, "ok");
         // The session's screen as the CLI draws it; null for a host that cannot read it.
         public IReadOnlyList<string>? Screen;
+        public ConsoleCodePage? CodePage;
         public int Reads;
 
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
             Reads++;
-            return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "this host cannot read the session's screen" : null));
+            return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "this host cannot read the session's screen" : null) { CodePage = CodePage });
         }
 
         // As the worker types: the plan's Proceed once, then its Final before each send, counting the sends that went.

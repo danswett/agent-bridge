@@ -137,12 +137,15 @@ public static partial class ClaudeOther
         // table of which characters are Ambiguous (#8063). A code page not known keeps OneCell alone: the read-back, which
         // every send is held to, still stops a wrong submit there, and refusing every accent after a failed read would cost
         // the common case for a rare one.
-        if (screen.CodePage is { EastAsian: true } && !words.All(c => c is >= ' ' and <= '~'))
-        { return (null, $"\"{field.Name}\": Claude's console is in an East Asian code page, so only plain ASCII can be checked on its screen; answer at the machine"); }
+        if (NotOneCell(field, words, screen.CodePage) is { } wide) { return (null, wide); }
         if (field.Multi && screen.SubmitRow < 0) { return (null, Unseen); }
         var sends = field.Multi ? MultiSends(field, ticked, words, screen, Submit) : ChoiceSends(field, words, screen);
         return (Recorded(field, ticked, words, new KeyPlan(sends)), null);
     }
+
+    static string? NotOneCell(ClaudeField field, string? words, ConsoleCodePage? codePage) =>
+        codePage is { EastAsian: true } && words is not null && !words.All(c => c is >= ' ' and <= '~')
+            ? $"\"{field.Name}\": Claude's console is in an East Asian code page, so only plain ASCII can be checked on its screen; answer at the machine" : null;
 
     static List<KeySend> ChoiceSends(ClaudeField field, string words, ClaudeOtherScreen screen)
     {
@@ -235,7 +238,7 @@ public static partial class ClaudeOther
     // "Submit answers" selected (walk B, B4b): the review's Enter is the form's own submit, so it is held like the rest.
     const string NotAnswered = "Not answered";
 
-    public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows)
+    public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows, ConsoleCodePage? codePage = null)
     {
         if (step < 0 || step > form.Fields.Count) { return (null, $"Claude's form has no step {step.ToString(CultureInfo.InvariantCulture)}; answer at the machine"); }
         var (plan, refused) = Form(form, answer);
@@ -244,6 +247,8 @@ public static partial class ClaudeOther
         // so its Enter could submit a selection changed at the machine (#9125 review, P2): such a form is refused before any key.
         if (plan.Ambiguous is { Count: > 0 } ambiguous)
         { return (null, $"\"{ambiguous.Order(StringComparer.Ordinal).First()}\": its choices could read the same joined together on Claude's review; answer at the machine"); }
+        // As Plan (#8063), for the words of every question, so a form is refused before any key (#9125 review, P2).
+        if (form.Fields.Select(f => NotOneCell(f, Part(f, answer).Words, codePage)).FirstOrDefault(p => p is not null) is { } wide) { return (null, wide); }
         if (step == form.Fields.Count) { return Review(form, plan, rows); }
         var field = form.Fields[step];
         var (screen, problem) = Read(rows, field, inForm: true);

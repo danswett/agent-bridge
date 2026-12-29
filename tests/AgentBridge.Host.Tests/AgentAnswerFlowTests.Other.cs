@@ -170,6 +170,22 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Single(injector.Plans);
     }
 
+    // #8063 for a form (#9125 review, P2): in an East Asian code page only plain ASCII is one cell for certain, so words of
+    // any of its questions that are not are refused before any key, as for a question asked by itself.
+    [Fact]
+    public async Task A_form_with_words_that_are_not_plain_ASCII_in_an_East_Asian_code_page_is_refused_with_nothing_typed()
+    {
+        injector.Screen = DatabaseStep();
+        injector.CodePage = new(932, 2);
+        var accented = new Dictionary<string, object> { ["Which database?"] = "PostgreSQL", ["Which features?"] = new object[] { "Auth", new { other = "Audité" } } };
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", accented));
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Contains("East Asian code page", result.Reason);
+        Assert.Empty(injector.Plans);
+    }
+
     [Fact]
     public async Task A_form_with_words_is_refused_with_nothing_typed_when_its_first_question_is_not_on_the_screen()
     {

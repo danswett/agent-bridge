@@ -837,7 +837,8 @@ order, committed with its own Enter:
   the read-back stops an answer drawn wider than typed. For one question asked by itself, the
   Enter that finishes a review screen (next) is never sent for words of your own: this prompt
   submits directly, so that Enter, bound to no screen, would have nothing of the answer to
-  finish; words not recorded in time are unconfirmed.* **Words of your own in a list of several options** (#42; one question only). As captured
+  finish; words not recorded in time are unconfirmed.
+* **Words of your own in a list of several options** (#42; one question only). As captured
   from Claude Code 2.1.351: each option is "n. [ ] label", then "Type something else" in a
   box of its own, then an unnumbered "Submit", and the footer reads "space to toggle". The
   host types only into that list as read, nothing ticked and the first option selected, and

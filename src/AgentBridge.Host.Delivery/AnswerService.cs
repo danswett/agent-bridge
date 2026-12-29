@@ -2019,6 +2019,7 @@ public sealed class AnswerService : ISessionAnswerer
             ClaudePlan? planned;
             string? problem;
             IReadOnlyList<string>? formRows = null;
+            ConsoleCodePage? formPage = null;
             if (ClaudeOther.Asked(form, request) && form.Fields.Count > 1)
             {
                 // A form of several questions with words of the person's own (#42 part b): only its first step can be
@@ -2026,9 +2027,9 @@ public sealed class AnswerService : ISessionAnswerer
                 (planned, problem) = ClaudeOther.Form(form, request);
                 if (planned is not null)
                 {
-                    if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
-                    if (ClaudeOther.Step(form, request, 0, rows).Problem is { } unseen) { return Refused(unseen); }
-                    formRows = rows;
+                    if (await ReadShownAsync(pid) is not { Rows: { } rows } shown) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                    if (ClaudeOther.Step(form, request, 0, rows, shown.CodePage).Problem is { } unseen) { return Refused(unseen); }
+                    (formRows, formPage) = (rows, shown.CodePage);
                 }
             }
             else if (ClaudeOther.Asked(form, request))
@@ -2045,7 +2046,7 @@ public sealed class AnswerService : ISessionAnswerer
             (plan, from) = (planned, call.ScannedTo);
 
             if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
-            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(session.Id, pid, form, request, formRows, (transcript, question.Id, from), timeline);
+            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(session.Id, pid, form, request, formRows, formPage, (transcript, question.Id, from), timeline);
         }
         finally { gate.DoneTyping(); }
 
@@ -2066,7 +2067,7 @@ public sealed class AnswerService : ISessionAnswerer
 
     // A form's steps, each planned from the screen once the step before it has changed it and it reads the same twice
     // running. Anything that does not hold after the first step stops the typing there, as part of the answer typed.
-    async Task<InjectionResult> ClaudeFormAsync(string sessionId, int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows,
+    async Task<InjectionResult> ClaudeFormAsync(string sessionId, int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows, ConsoleCodePage? codePage,
         (string Transcript, string ToolUseId, long From) call, DeliveryTimeline timeline)
     {
         InjectionResult typed = new(InjectionStatus.NothingTyped, "");
@@ -2078,7 +2079,7 @@ public sealed class AnswerService : ISessionAnswerer
                 if (shown is null) { return Unfinished(why!); }
                 rows = shown;
             }
-            var (keys, problem) = ClaudeOther.Step(form, request, step, rows);
+            var (keys, problem) = ClaudeOther.Step(form, request, step, rows, codePage);
             if (keys is null) { return step == 0 ? new(InjectionStatus.NothingTyped, problem!) : Unfinished(problem!); }
             // The admission checks held for the first step only: a later step, the review's Enter included, is typed only while
             // the same call is still asked and unanswered, by the same process, with agent-ha-bridge not running (#9125 review, P1).
