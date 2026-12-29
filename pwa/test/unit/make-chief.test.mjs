@@ -7,7 +7,7 @@ import { holdOf } from '../../js/ui/hold.js';
 // #10503 S2: Make Chief sends the person's press only once they confirm Eng R8's exact words.
 const source = readFileSync(new URL('../../js/ui/make-chief.js', import.meta.url), 'utf8')
   .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
-const { MakeChief, CHIEF_PROMPT } = vm.runInNewContext(`${source}\n({ MakeChief, CHIEF_PROMPT })`, {
+const { MakeChief, CHIEF_PROMPT, sendChief } = vm.runInNewContext(`${source}\n({ MakeChief, CHIEF_PROMPT, sendChief: typeof sendChief === 'function' ? sendChief : undefined })`, {
   holdOf, AbortController, openSheet: () => { throw new Error('no sheet in unit tests'); },
   h: (_tag, props) => ({ ...props, dataset: {}, textContent: '', disabled: false, attributes: {},
     setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; } }),
@@ -88,4 +88,24 @@ test('the button stays focusable while its sheet is open and pressing it again t
   assert.deepEqual(seen, [false, 'true']);
   assert.equal(calls, 1);
   assert.equal(view.button.attributes['aria-disabled'], undefined);
+});
+
+// r5081519394 (P1): the press is sent only on the machine's route as it stood before signing; a session list gone stale (or the
+// channel replaced) while signCommand() is pending sends nothing.
+test('a route that goes stale or changes while the press is being signed sends nothing', async () => {
+  const sent = [];
+  const client = { request: (op, data) => { sent.push([op, data]); return { outcome: 'done' }; } };
+  for (const after of [null, { client: { request: () => { throw new Error('sent on the new channel'); } } }]) {
+    let route = { client };
+    let signed;
+    const signing = new Promise((resolve) => { signed = resolve; });
+    const send = sendChief({ route: () => route, key: () => [1, 2, 3], sign: () => signing, op: 'manage.agents.set' });
+    route = after;
+    signed('signed');
+    await assert.rejects(send, /nothing was sent/);
+  }
+  assert.equal(sent.length, 0);
+  await assert.rejects(sendChief({ route: () => null, key: () => [1], sign: () => 'signed', op: 'manage.agents.set' }), /nothing was sent/);
+  assert.deepEqual(await sendChief({ route: () => ({ client }), key: () => [1], sign: (k) => { assert.deepEqual([...k], [1]); return 'signed'; }, op: 'manage.agents.set' }), { outcome: 'done' });
+  assert.equal(JSON.stringify(sent), JSON.stringify([['manage.agents.set', { command: 'signed' }]]));
 });
