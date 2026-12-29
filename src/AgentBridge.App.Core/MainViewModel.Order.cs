@@ -163,6 +163,8 @@ public sealed partial class MainViewModel
             var row = focusedRow;
             Raise();
             Refold();
+            // The ended rows' clocks count only while shown (SweepChange): the timer is re-armed for them.
+            Due();
             // The focused row folds away with its group: the group's header takes focus.
             if (row is not null && byId.ContainsValue(row) && !Sessions.Contains(row) && Order.Groups.GroupOf(KeyOf(row)) is { } id) { FocusHeader(id, ""); }
         }
@@ -306,6 +308,7 @@ public sealed partial class MainViewModel
         {
             releasing = false;
             if (Order.Sort == SessionSort.Recent && !Held) { Rearrange(); }
+            roaming?.Release();
         });
     }
 
@@ -340,6 +343,7 @@ public sealed partial class MainViewModel
         recent ??= new RecentBatch(Time);
         var a = recent.Arrange(Arranged(), sort, Held, fresh: chosen);
         recentDue = recent.Wait is { } wait ? Time.GetUtcNow() + wait : null;
+        if (recentDue is not null) { Due(); }
         var (want, waiting) = Sectioned(a);
         if (want.Count > 0 || Groups.Count > 0) { WantsNewFocus = false; }
         if (rowFocus is { } target && !want.Contains(target)) { ClearRowFocus(); }

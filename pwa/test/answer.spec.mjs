@@ -630,7 +630,7 @@ test.describe('outcomes', () => {
 
   test('an outcome this app doesn\'t know reads as unconfirmed', async ({ page }) => {
     await openDemo(page);
-    await script(page, { outcome: 'queued', reason: 'a newer host' });
+    await script(page, { outcome: 'deferred', reason: 'a newer host' });
     const q = await ask(page, choice());
     await q.locator('.choice[data-value="pg"]').click();
     await expect(card(page, CODEX).locator('.answer-receipt')).toHaveText('Your answer: Sent, but not confirmed. Check the conversation. (a newer host)');

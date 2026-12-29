@@ -64,20 +64,49 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
 
     // #8527: whether the box shows, character for character, the start of the first `typed` characters of these words (the
     // most the sends so far put there), under the same wrap rules as HoldsExactly; a box whose spacing differs does not.
-    internal bool BeginsExactly(AgentKind agent, string words, int typed) => Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)]) > 0;
+    // #8840: rows are read with their padding trimmed, so a space typed after the words reads as none. For Claude only the
+    // console's cursor proves where the box ends: just past the last row's words, plus at most the spaces the host typed next.
+    // #8962 review: that is the caret, not the input's end (a person's space stepped back over hides past it), so a withdrawal
+    // erases only up to the caret and checks the input's end before crediting the box as empty.
+    internal bool BeginsExactly(AgentKind agent, string words, int typed, ScreenCell? cursor)
+    {
+        var mine = words[..Math.Clamp(typed, 0, words.Length)];
+        if (Consumed(agent, mine, takeback: true) is not (var at and > 0)) { return false; }
+        if (agent != AgentKind.Claude) { return true; }
+        var last = Rows[^2];
+        var drawn = Cells(last.Text[Math.Min(2, last.Text.Length)..]);
+        var spaces = mine.Length - at - mine.AsSpan(at).TrimStart(' ').Length;
+        return drawn >= 0 && cursor is { } c && c.Row == last.Row && c.Column >= 2 + drawn && c.Column <= 2 + drawn + spaces;
+    }
 
     // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not.
-    int Consumed(AgentKind agent, string words)
+    int Consumed(AgentKind agent, string words, bool takeback = false)
     {
         var at = 0;
         var previous = "";
         foreach (var (row, i) in (agent == AgentKind.Claude ? Rows.Skip(1).SkipLast(1) : Rows).Select((r, i) => (r.Text, i)))
         {
             if (agent == AgentKind.Claude && (row.Length < 2 || (i == 0 ? row[1] is not (' ' or '\u00A0') : !row.StartsWith("  ", StringComparison.Ordinal)))) { return -1; }
-            var line = i == 0 || agent == AgentKind.Claude ? row[Math.Min(2, row.Length)..] : row;
-            line = agent == AgentKind.Claude ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
-            if (i > 0 && agent == AgentKind.Claude)
+            // #8808: Codex's rows carry no width to prove a wrap by, and a person's Enter looks the same; a takeback refuses any
+            // second row, and a handoff's readback steps over only ASCII spaces and newlines at one.
+            if (i > 0 && agent == AgentKind.Codex && takeback) { return -1; }
+            var line = agent == AgentKind.Codex && i > 0 ? row.Trim(' ') : row[Math.Min(2, row.Length)..].TrimEnd(' ');
+            if (i > 0 && agent == AgentKind.Codex) { while (at < words.Length && words[at] is ' ' or '\n') { at++; } }
+            else if (i > 0)
             {
+                // #8504: Code wraps with wrap-ansi's trim:false; spaces fill a row, and only the overflow of a full row opens
+                // the next, drawn. Read the row above out to full width (its trailing spaces are not told from padding),
+                // then this row's leading spaces as typed.
+                if (line.StartsWith(' '))
+                {
+                    var pad = Rows[^1].Text.Length - 4 - Cells(previous);
+                    if (pad < 0 || Cells(previous) < 0 || Cells(words) < 0 || at + pad > words.Length || !words.AsSpan(at, pad).Trim(' ').IsEmpty) { return -1; }
+                    at += pad;
+                    if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return -1; }
+                    at += line.Length;
+                    previous = line;
+                    continue;
+                }
                 var rest = words[at..];
                 var gap = rest.StartsWith(' ') ? 1 : 0;
                 // Past a space, the whole next word must not have fit; cut without one, its next character.
@@ -86,7 +115,6 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
                 if (columns <= 0 || used < 0 || next < 0 || used > columns || used + gap + next <= columns || Cells(words) < 0) { return -1; }
                 at += gap;
             }
-            else { while (i > 0 && at < words.Length && char.IsWhiteSpace(words[at])) { at++; } }
             if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return -1; }
             at += line.Length;
             previous = line;
@@ -132,7 +160,9 @@ public static class ClaudeComposer
     const string QueuedHint = "Press up to edit queued messages";
     internal static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
 
-    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null)
+    // `anyWords` reads a dialog phrase inside the box as typed words whatever they are, so a box is found only to be shown
+    // not to hold someone's words; it never proves a box safe to type or press into.
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null, bool anyWords = false)
     {
         var bottom = rows.Count - 1;
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
@@ -156,7 +186,7 @@ public static class ClaudeComposer
                 : content.Length == 0 || content == QueuedHint || IsPlaceholder(content) ? box with { Content = "", Empty = true, Caret = at }
                 : box;
         }
-        var proven = reserved is not null && box.Holds(reserved);
+        var proven = anyWords || (reserved is not null && box.Holds(reserved));
         for (var r = top; r < rows.Count; r++)
         {
             if (proven && r > top && r < bottom) { continue; }

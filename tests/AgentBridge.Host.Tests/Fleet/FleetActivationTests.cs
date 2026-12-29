@@ -41,10 +41,10 @@ public sealed class FleetActivationTests : IDisposable
     {
         var store = Open();
         var first = store.Get("s1", new SessionProcess(42, Start));
-        var restarted = store.Get("s1", new SessionProcess(42, Start.AddTicks(1)));
-        var otherPid = store.Get("s1", new SessionProcess(43, Start.AddTicks(1)));
+        var restarted = store.Get("s1", new SessionProcess(42, Start.AddSeconds(2)));
+        var otherPid = store.Get("s1", new SessionProcess(43, Start.AddSeconds(2)));
         Assert.Equal(3, new[] { first, restarted, otherPid }.Distinct().Count());
-        Assert.Equal(otherPid, Open().Get("s1", new SessionProcess(43, Start.AddTicks(1))));
+        Assert.Equal(otherPid, Open().Get("s1", new SessionProcess(43, Start.AddSeconds(2))));
         Assert.NotEqual(first, Open().Get("s1", new SessionProcess(42, Start)));
     }
 

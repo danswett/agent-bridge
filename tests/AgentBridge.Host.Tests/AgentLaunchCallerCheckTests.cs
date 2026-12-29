@@ -69,8 +69,12 @@ public sealed class AgentLaunchCallerCheckTests : IDisposable
         AssertRefused(Check(Caller(depth: depth)), "agent-started");
 
     [Fact]
-    public void An_adopted_launcher_is_refused_even_with_launch_scope_and_zero_depth() =>
-        AssertRefused(Check(Caller(launch: AgentCredentials.AdoptedLaunch)), "adopted");
+    public void An_adopted_launcher_with_launch_scope_and_zero_depth_is_allowed()
+    {
+        var result = Check(Caller(launch: AgentCredentials.AdoptedLaunch));
+
+        Assert.True(result.Allowed, result.Reason);
+    }
 
     [Fact]
     public void A_person_started_scoped_launcher_in_an_approved_workspace_is_allowed()

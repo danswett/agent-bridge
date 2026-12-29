@@ -72,21 +72,23 @@ public sealed class ClaudeQuestionTests
         Assert.Equal((open.Single(id => id != toppings.Id), null), (Assert.Single(await Open()), adapter.Question(toppings.Id)));
         Assert.Equal(("question-closed", toppings.Id), (await Events(5, 1))[0]);
     }
+    // Each row leads with its own short name: xunit cuts long strings to 50 characters, and rows sharing a display name can't be retried (#9655).
     [Theory]
-    [InlineData("""[]""")]
-    [InlineData("""{"question":"Which colour?"}""")]
-    [InlineData("""[{"question":"","options":[]}]""")]
-    [InlineData("""[{"header":"Colour","options":[]}]""")]
-    [InlineData("""[{"question":"Same?","options":[]},{"question":"Same?","options":[]}]""")]
-    [InlineData("""[{"question":"Which colour?","options":"Red"}]""")]
-    [InlineData("""[{"question":"Which colour?"}]""")]
-    [InlineData("""[{"question":"Which colour?","options":[{"label":"Red"},{"description":"no label"}]}]""")]
-    [InlineData("""[{"question":"Which colour?","options":[{"label":""}]}]""")]
-    [InlineData("""[{"question":"Which colour?","options":[{"label":"Red"}],"multiSelect":"yes"}]""")]
-    [InlineData("""[{"question":"Which toppings?","options":[],"multiSelect":true}]""")]
-    [InlineData("""[{"question":"Which colour?","options":[{"label":"Red"}]},7]""")]
-    public async Task A_request_that_cannot_be_shown_whole_opens_nothing_and_is_left_unanswered(string questions)
+    [InlineData("none", """[]""")]
+    [InlineData("not-a-list", """{"question":"Which colour?"}""")]
+    [InlineData("empty-text", """[{"question":"","options":[]}]""")]
+    [InlineData("no-text", """[{"header":"Colour","options":[]}]""")]
+    [InlineData("same-text", """[{"question":"Same?","options":[]},{"question":"Same?","options":[]}]""")]
+    [InlineData("options-not-a-list", """[{"question":"Which colour?","options":"Red"}]""")]
+    [InlineData("no-options", """[{"question":"Which colour?"}]""")]
+    [InlineData("option-without-label", """[{"question":"Which colour?","options":[{"label":"Red"},{"description":"no label"}]}]""")]
+    [InlineData("empty-label", """[{"question":"Which colour?","options":[{"label":""}]}]""")]
+    [InlineData("multi-select-not-bool", """[{"question":"Which colour?","options":[{"label":"Red"}],"multiSelect":"yes"}]""")]
+    [InlineData("multi-select-no-options", """[{"question":"Which toppings?","options":[],"multiSelect":true}]""")]
+    [InlineData("not-an-object", """[{"question":"Which colour?","options":[{"label":"Red"}]},7]""")]
+    public async Task A_request_that_cannot_be_shown_whole_opens_nothing_and_is_left_unanswered(string why, string questions)
     {
+        _ = why;
         await InATurn();
         claude.Say(Ask(questions));
         Assert.Empty(await Open());

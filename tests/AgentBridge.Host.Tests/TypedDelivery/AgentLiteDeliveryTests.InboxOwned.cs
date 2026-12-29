@@ -27,10 +27,10 @@ public sealed partial class AgentLiteDeliveryTests
 
     static LiteDeliver InboxDeliver(Fixture f, List<(ReplyRequest Mail, string? Peer)> routed, AnswerOutcome says = AnswerOutcome.Delivered,
         LaneComposition? lane = null, Func<bool>? fence = null, InboxOwned? owners = null, IReplyTargetGate? gate = null, SessionDrivers? drivers = null,
-        Action<ReplyRequest>? taken = null) =>
+        Action<ReplyRequest>? taken = null, Func<string, string?>? bell = null) =>
         new([gate ?? new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => fence ?? (() => true), () => f.Account)
         {
-            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers,
+            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers, DoorbellFor = bell, Receiver = new(new string('a', 32), "profile"),
             InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); taken?.Invoke(mail); return Task.FromResult(new ReplyResult(says, "why")); },
         };
 
@@ -239,6 +239,57 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Empty(routed);
     }
 
+    // #8536 (review): a delivery records the doorbell of the session it used. A node-addressed send, typed or through the lane (and its
+    // replay), records its canonical session's; inbox mail records none, since the inbox, not a doorbell, takes it.
+    // #8562 review: the reason is the one read as the message was routed: a reader that proves itself while the keys wait leaves it.
+    [Theory]
+    [InlineData("typed")]
+    [InlineData("lane")]
+    [InlineData("inbox")]
+    public async Task A_node_addressed_delivery_records_its_canonical_sessions_doorbell_when_routed_and_inbox_mail_none(string path)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = path == "lane" ? Composition(f) : null;
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var proven = false;
+        f.OnWait = _ => proven = true;
+        var deliver = InboxDeliver(f, routed, lane: lane, owners: new InboxOwned(path == "inbox" ? Target : "someone-else"),
+            bell: s => s == Target && !proven ? LiteDoorbell.Unproven : null);
+        var envelope = Envelope("hi", target: "agent_bridge_aaaaaaaaaaaaaaaa");
+
+        var result = await deliver.DeliverAsync(envelope, "hi", default);
+
+        Assert.NotEqual(LiteKind.Refused, result.Outcome);
+        Assert.Equal(path == "inbox" ? null : LiteDoorbell.Unproven, result.Doorbell);
+        if (path == "typed") { Assert.True(proven); }
+        if (path == "lane") { Assert.Equal(LiteDoorbell.Unproven, (await ((ILiteReplayQuery)deliver).QueryAsync(envelope, "hi", default)).Doorbell); }
+    }
+
+    // #8562 review: a same-ID replay routes nothing, so it reports the reason read when the message was routed, not the reader's proof now.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_replay_reports_the_doorbell_read_when_it_was_routed_whatever_the_reader_proves_since(bool provenFirst)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var proven = provenFirst;
+        var deliver = InboxDeliver(f, [], lane: lane, owners: new InboxOwned("someone-else"),
+            bell: s => s == Target && !proven ? LiteDoorbell.Unproven : null);
+        var envelope = Envelope("hi", target: "agent_bridge_aaaaaaaaaaaaaaaa");
+        var routed = provenFirst ? null : LiteDoorbell.Unproven;
+
+        var first = await deliver.DeliverAsync(envelope, "hi", default);
+        proven = !provenFirst;
+        var again = await deliver.DeliverAsync(envelope, "hi", default);
+        var queried = await ((ILiteReplayQuery)deliver).QueryAsync(envelope, "hi", default);
+
+        Assert.NotEqual(LiteKind.Refused, first.Outcome);
+        Assert.Equal(routed, first.Doorbell);
+        Assert.Equal(routed, again.Doorbell);
+        Assert.Equal(routed, queried.Doorbell);
+    }
+
     [Fact]
     public async Task A_session_the_gate_does_not_name_keeps_the_typed_path()
     {
@@ -251,5 +302,68 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Empty(routed);
         Assert.True(result.Typed);
         Assert.Single(f.Typed);
+    }
+
+    // Steering contract §2: an agent's urgent to an inbox-owned session is granted or not exactly as the typed lane decides it, before the
+    // append. Granted is an urgent append; no capability is normal mail; a missing reason or no lane is refused, as typed; normal stays normal.
+    // A retry is the same append (the inbox knows a retry by everything its sender set), never a second decision.
+    [Theory]
+    [InlineData("granted", true, null)]
+    [InlineData("no-capability", false, null)]
+    [InlineData("missing-reason", null, "priorityRefused")]
+    [InlineData("no-lane", null, "urgent-unavailable")]
+    [InlineData("normal", false, null)]
+    public async Task An_agents_urgent_inbox_mail_is_urgent_only_when_the_typed_lane_would_grant_it(string how, bool? urgent, string? refused)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = how == "no-lane" ? null : Composition(f);
+        if (how == "granted")
+        {
+            Assert.IsType<PriorityCapability>(lane!.ChangePriority("priority.issue", System.Text.Json.JsonSerializer.SerializeToElement(
+                new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }), () => "acct", new(new string('a', 32), "profile"), () => true));
+        }
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = InboxDeliver(f, routed, lane: lane);
+        var envelope = how == "normal" ? Envelope("hi") : Envelope("hi") with
+            { RequestedPriority = "urgent", PriorityReason = how == "missing-reason" ? null : "stop stale work" };
+
+        var result = await deliver.DeliverAsync(envelope, "hi", default);
+        await deliver.DeliverAsync(envelope, "hi", default);
+
+        if (refused is not null)
+        {
+            Assert.Equal((false, refused), (result.Typed, result.Code));
+            Assert.Empty(routed);
+            return;
+        }
+        Assert.Equal(2, routed.Count);
+        Assert.All(routed, r => Assert.Equal(urgent, r.Mail.Urgent));
+        Assert.Empty(f.Typed);
+        // #8104 review: a demotion reports why, as the typed lane's does; nothing else says demoted.
+        if (how == "no-capability") { Assert.StartsWith("Priority demoted to normal: no-capability.", result.Code); }
+        else { Assert.DoesNotContain("demoted", result.Code ?? ""); }
+    }
+
+    // A retry reuses the first decision only while its grant is current: revoked since, the retry is a recorded demotion to normal mail.
+    [Fact]
+    public async Task A_retry_after_the_urgent_grant_is_revoked_is_normal_mail()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var receiver = new AgentBridge.Host.Fleet.Grants.GrantAudience(new string('a', 32), "profile");
+        var cap = Assert.IsType<PriorityCapability>(lane.ChangePriority("priority.issue", System.Text.Json.JsonSerializer.SerializeToElement(
+            new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }), () => "acct", receiver, () => true));
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = InboxDeliver(f, routed, lane: lane);
+        var envelope = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "stop stale work" };
+
+        var granted = await deliver.DeliverAsync(envelope, "hi", default);
+        lane.ChangePriority("priority.revoke", System.Text.Json.JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "acct", receiver, () => true);
+        var lapsed = await deliver.DeliverAsync(envelope, "hi", default);
+        await deliver.DeliverAsync(envelope, "hi", default);
+
+        Assert.Equal([true, false, false], routed.Select(r => r.Mail.Urgent));
+        Assert.DoesNotContain("demoted", granted.Code ?? "");
+        Assert.StartsWith("Priority demoted to normal: grant-lapsed.", lapsed.Code);
     }
 }

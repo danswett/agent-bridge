@@ -64,6 +64,17 @@ public class LaunchBriefTests
         }
     }
 
+    [Fact]
+    public void The_role_and_provider_allowlists_cannot_be_changed_by_a_caller()
+    {
+        foreach (var labels in new[] { LaunchBrief.Roles, LaunchBrief.Providers })
+        {
+            Assert.IsNotType<string[]>(labels);
+            var list = Assert.IsAssignableFrom<IList<string>>(labels);
+            Assert.Throws<NotSupportedException>(() => list[0] = labels[0]);
+        }
+    }
+
     [Theory]
     [InlineData("admin", "github", "role")]
     [InlineData("Builder", "github", "role")]
@@ -144,5 +155,17 @@ public class LaunchBriefTests
         var (received, problem) = LaunchBrief.Receive(emptied, "builder", "github", sent.Digest);
         Assert.Null(received);
         Assert.Equal("the assignment is empty", problem);
+    }
+
+    // #8359 read: a bound prompt is composed exactly once, so a second assignment heading after the first is refused,
+    // as Compose refuses an assignment holding one.
+    [Fact]
+    public void A_received_prompt_holding_a_second_composition_is_refused()
+    {
+        var sent = Composed("builder", "github");
+        var twice = sent.Prompt + "\n\n" + LaunchBrief.AssignmentHeading + "\nanother task";
+        var (received, problem) = LaunchBrief.Receive(twice, "builder", "github", sent.Digest);
+        Assert.Null(received);
+        Assert.Equal("the prompt holds more than one composed launch brief", problem);
     }
 }
