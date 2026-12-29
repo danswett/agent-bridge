@@ -100,6 +100,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, launcher.Launches);
     }
 
+    // #10434: each host caller is its own principal. One cached credential for every name made the second caller the review-sweeper.
+    [Fact]
+    public async Task Each_host_caller_name_is_its_own_live_principal_and_only_the_sweeper_may_launch()
+    {
+        var pipe = Open();
+        var sweeper = pipe.Credentials.HostCaller(ReviewClaimHostActions.Principal);
+        var cap = pipe.Credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
+        Assert.Same(cap, pipe.Credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply));
+        Assert.Equal("agent:machine/host:compaction-cap", pipe.Credentials.PrincipalOf(cap));
+        Assert.Equal("agent:machine/review-sweeper", pipe.Credentials.PrincipalOf(sweeper));
+        Assert.True(pipe.Credentials.IsLive(cap));
+        Assert.True(pipe.Credentials.IsLive(sweeper));
+        Assert.False(pipe.Credentials.IsLive(cap with { }));
+
+        Assert.Contains("needs read+reply+launch scope", (await Assert.ThrowsAsync<InvalidOperationException>(() => pipe.Launch.LaunchAsync(cap, Body()))).Message);
+        Assert.Equal(0, launcher.Launches);
+    }
+
     // #5650: the host's idle end finds the launch's provenance from the stored record id alone, as the launcher derived it.
     [Fact]
     public void A_stored_pipe_record_id_maps_to_the_launcher_id_and_no_other_record_does()
@@ -393,6 +411,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var seat = ChiefSeat.Read(folder).Seat!;
         Assert.Equal(moves ? (next, $"handoff:{holder}", 200, SuccessorStarted) : (holder, "person", 100, seat.Started), (seat.Session, seat.From, seat.Pid, seat.Started));
         if (moves) { Assert.Contains(HandoffRows(), l => l.Contains(next) && l.Contains("\"done\"")); } else { Assert.DoesNotContain(HandoffRows(), l => l.Contains("\"done\"")); }
+    }
+
+    // Q37 (r5081523497's root): the handoff seats only a successor that could then hold the seat, through the host's own SeatableProcess:
+    // a one-shot successor is refused and the holder kept, so the Chief is never evicted for a seat nobody holds.
+    [Theory]
+    [InlineData(SessionRoles.OneShot, false)]
+    [InlineData(null, true)]
+    public async Task A_one_shot_successor_is_not_handed_the_seat_and_the_holder_keeps_it(string? sessionRole, bool moves)
+    {
+        var (pipe, holder, next, body) = SeatedChiefLaunching();
+        pipe.Launch.IsChief = c => c.Session == holder;
+        var source = new FleetPublisherTests.Source { Binding = s => s == next ? new(200, SuccessorStarted) : null };
+        launcher.RecordedSessionRole = (_, _) => sessionRole;
+        pipe.Launch.SeatProcess = new SessionService(source, new("machine", "Test", "windows", "0.1.0"), launcher: launcher).SeatableProcess;
+
+        Assert.True((await GrantedLaunch(pipe, body)).Registered);
+
+        Assert.Equal(moves ? next : holder, ChiefSeat.Read(folder).Seat!.Session);
     }
 
     // Q37 M4: the handoff's audit row is written before the seat moves, and a handoff whose row cannot be written does not move it.
@@ -3243,6 +3279,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public string? RegisteredSession, ObservedSession;
         public bool LateRegistration;
         public Func<IDisposable>? TerminalFailure;
+        // #10503 S2 (Q37): the session role a launch record gives the seat eligibility, when a test records one.
+        public Func<string, SessionProcess?, string?>? RecordedSessionRole;
+        public bool LaunchedSession(string session, SessionProcess? process) => RecordedSessionRole is not null && process is not null;
+        public string? SessionRoleOf(string session, SessionProcess? process) => RecordedSessionRole?.Invoke(session, process);
         public Action? RegisterPending, StopFollowingPending;
         public event Action<Guid, string>? RequestRegistered;
         public event Action<Guid, string?>? RequestFollowingEnded;

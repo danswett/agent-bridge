@@ -25,9 +25,11 @@ public sealed partial class FleetStopTests
     // as FleetGrantLaunch sends none, no session role either (r5080630975) unless the agent asked for one-shot. bound is its process.
     FleetStopCommands ChiefHandler(string? asked = "chief", string? by = null, List<string>? logs = null,
         Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, Func<int, ProcessAncestry>? ancestry = null,
-        string? sessionRole = null, SessionProcess? bound = null)
+        string? sessionRole = null, SessionProcess? bound = null, bool pendingElsewhere = false)
     {
         var record = new LaunchProvenance(ChiefProvenance, _ => { });
+        // Another headless launch whose keeper has not named its session yet (r5082045160).
+        if (pendingElsewhere) { record.Preparing(Guid.NewGuid(), "", "fleet", headless: true); }
         var request = Guid.NewGuid();
         record.Preparing(request, chiefSession, null, record.RoleFor(asked, by), depth: by is null ? 0 : 1,
             sessionRole: by is null ? null : sessionRole, agentOrigin: by is not null);

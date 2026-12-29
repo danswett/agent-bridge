@@ -486,6 +486,26 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Contains(logged, line => line.Contains("was not held", StringComparison.Ordinal));
     }
 
+    // #9860 review: a refused or failed launch's hold is let go when the launcher says so (ReleaseFirstPrompt), not after HeldFor, so it
+    // stops taking a place under MaxHeld and the store's room; the launcher can tell whether a launch is held (FirstPromptHeld).
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_released_first_prompt_frees_its_place_at_once_and_is_never_delivered()
+    {
+        var d = StoreLimits.Default;
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = d with { Payload = 2 * d.Payload, Metadata = 2 * d.Metadata, Db = 2 * d.Db } };
+        using var delivery = Open(inbox, "s1");
+        var launches = Enumerable.Range(0, HostInboxDelivery.MaxHeld).Select(_ => Guid.NewGuid()).ToList();
+        Assert.All(launches, launch => Assert.True(delivery.Hold(launch, "go", "phone")));
+        Assert.False(delivery.Hold(Guid.NewGuid(), "go", "phone"));
+        Assert.True(delivery.IsHeld(launches[0]));
+
+        delivery.Release(launches[0]);
+        Assert.False(delivery.IsHeld(launches[0]));
+        Assert.True(delivery.Hold(Guid.NewGuid(), "go", "phone"));
+        Assert.Null(await delivery.DeliverFirstPromptAsync(launches[0], "s1", default));
+        delivery.Release(Guid.NewGuid()); // nothing held: no effect
+    }
+
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_reply_is_appended_and_wakes_the_keeper_and_signed_out_read_only_or_not_inbox_owned_it_takes_no_custody()
     {

@@ -118,6 +118,52 @@ public sealed partial class FleetStopTests
         Assert.Equal(expected, receipt.Reason ?? receipt.Outcome);
     }
 
+    // r5081523497: a Make Chief press seats only a session that could then be the Chief, by the seat holder's own check: a one-shot
+    // launch is refused and the holder kept, never evicted for a seat nobody can hold.
+    [Theory]
+    [InlineData(SessionRoles.OneShot, false)]
+    [InlineData(null, true)]
+    public void A_make_chief_press_seats_only_a_session_that_could_then_be_the_chief(string? sessionRole, bool seated)
+    {
+        ChiefRole("chief", restrictions: false);
+        var holder = Guid.NewGuid().ToString();
+        Seat(holder);
+        var record = new LaunchProvenance(ChiefProvenance, _ => { });
+        var request = Guid.NewGuid();
+        record.Preparing(request, chiefSession, null, record.RoleFor("chief", $"agent:{Device}/{Guid.NewGuid()}"), depth: 1, sessionRole: sessionRole, agentOrigin: true);
+        record.Bound(request, chiefSession, new(100, started));
+        var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
+            new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ChiefProvenance });
+        var sessions = new SessionService(source, new(Device, "fixture", "windows", "1"), stops: stops, launcher: launcher);
+        source.Binding = s => s == chiefSession ? new(100, started) : null;
+
+        var (outcome, _, _) = ManageAgents.Apply(Folder, new(null, null, null, null, false, null, ChiefSessionNamed: true, ChiefSession: chiefSession),
+            new(sessions.SeatableProcess, (_, _) => true));
+
+        Assert.Equal((seated ? ManageOutcome.Done : ManageOutcome.Refused, seated ? chiefSession : holder), (outcome, ChiefSeat.Read(Folder).Seat!.Session));
+    }
+
+    // r5082045160: the seat reads role evidence from its bound incarnation's own record, so another launch whose keeper has not yet
+    // named its session neither unseats the Chief nor stops a press (or a handoff) seating a session that could be the Chief.
+    [Fact]
+    public async Task An_unrelated_unfinished_launch_neither_unseats_the_chief_nor_blocks_a_press()
+    {
+        ChiefRole("chief", restrictions: false);
+        Seat(chiefSession);
+        var receipt = await ChiefHandler(asked: "chief", by: $"agent:{Device}/{Guid.NewGuid()}", pendingElsewhere: true).HandleAsync(ChiefCaller(depth: 1), EndBody());
+        Assert.Equal("ended", receipt.Reason ?? receipt.Outcome);
+
+        var holder = Guid.NewGuid().ToString();
+        Seat(holder);
+        var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
+            new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ChiefProvenance });
+        var sessions = new SessionService(source, new(Device, "fixture", "windows", "1"), stops: stops, launcher: launcher);
+        source.Binding = s => s == chiefSession ? new(100, started) : null;
+        var (outcome, _, _) = ManageAgents.Apply(Folder, new(null, null, null, null, false, null, ChiefSessionNamed: true, ChiefSession: chiefSession),
+            new(sessions.SeatableProcess, (_, _) => true));
+        Assert.Equal((ManageOutcome.Done, chiefSession), (outcome, ChiefSeat.Read(Folder).Seat!.Session));
+    }
+
     // Q37: the seat binds the incarnation it was given. An agent's resume of an ended seated Chief, even one recorded as a lead, is a new
     // incarnation: not the Chief until a person's press (or the Chief's handoff) seats it.
     [Theory]
