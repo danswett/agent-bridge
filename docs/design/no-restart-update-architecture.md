@@ -34,7 +34,7 @@ The target removes the remaining session waits, not the schedule.
 Locked files block `current` replacement (DiagTrack's `mscordaccore.dll`, #3343; Restart Manager's
 10/20/40/60-minute wait is only a fallback); install needs the app (S5); host restart is not session-safe.
 Consoles outlive the host; instance ids hash machine/session/pid/process start (agent-principals.md:156, :321).
-`RestoreRecorder` reloads settings (agent-resume.md:74), but VM4 lost its lists about 19:35 PT Dec 8
+`RestoreRecorder` reloads settings (agent-resume.md:74), but one machine lost its lists about 19:35 PT Dec 8
 and its machine `lastSeen` froze for 85 minutes (#6362, #6308; docs/protocol/roster.md:55-64).
 
 **On main, disabled or unwired (#2869):** `SlotPayloadRules`, `SlotPreparation`, `HostwBundle`,
@@ -157,6 +157,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    non-replay latch; composer equality never authorizes Enter or draft deletion.
    **Baseline.** Quiesce registry writes; persist an immutable transaction baseline: each live
    session/instance id and console pid/start time, bound to its durable queue, then release the lock.
+   U4b's old host writes it on a switch's `host.restart` (`SwitchBaseline`), before it leaves: every
+   session with its process, or nothing (discovery held, a process unknown) and the host stays.
    Baseline mutations revalidate transaction identity/phase/deadline under it. Later registrations/
    discoveries are durably queued, not refused, until health commit AND registry-writer handoff,
    one serialized boundary. The new host replays before health; replay completion alone never
@@ -445,6 +447,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.FeedbackInbox` | cloud worker | no | no | A separate worker outside the machine package (docs/feedback-inbox.md). |
 | `AgentBridge.FeedbackDispatch` | cloud function | no | no | An Azure Function outside the machine package that dispatches the feedback workflows (docs/feedback-inbox.md). |
 | `AgentBridge.ScriptRun` | library | no | no | Only tests reference it today. It gets a real row when a shipped exe loads it. |
+| `AgentBridge.Blueprint` | library | no | no | The fleet launch brief pack and composer (docs/design/shared-launch-brief.md, T1). Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Inbox` | library | no | no | The Copilot ACP inbox adapter (#6432). Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Relay` | cloud service | no | no | An Azure Container Apps revision swap with staging, prod and smoke rollback (docs/relay-deploy.md). Hosts reconnect. |
 | `pwa` | web assets | no | no | Pages. The new service worker fills its cache whole, then the app offers Reload (pwa/sw.js). |
@@ -498,7 +501,7 @@ app-closed to U7, host-start to U5; every other hit gets an eliminating slice, n
 **S1** ([#6364](https://github.com/danswett/agent-bridge/issues/6364)): post read-only two-VM check/download/install/
 restart/re-adopt timings before S4/U4-U6. Measure host stop-to-serving, restore and relay connect
 (`VersionSkewHeal` is the closest sample); set U4/U5 budgets from this.
-Investigate VM4's 19:35 PT Dec 8 list loss before U10; cover its cause in restored-session health.
+Investigate the 19:35 PT Dec 8 list loss before U10; cover its cause in restored-session health.
 U10 needs every census failure class mapped to a fix slice; it does not defer S0/S1.
 
 ## 9. Open questions

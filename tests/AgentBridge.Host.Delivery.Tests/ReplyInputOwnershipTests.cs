@@ -110,6 +110,26 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         Assert.Equal(0, injector.Calls);
     }
 
+    // #8104 review (r5083764121): a reply whose caller's authority lapsed (a lane send that found the session inbox-owned only after its
+    // last check) is not handed to the inbox, which takes a sender-less reply for a person's and so urgent.
+    [Fact]
+    public async Task An_inbox_owned_sessions_reply_no_longer_current_is_not_handed_to_the_inbox()
+    {
+        var session = Guid.NewGuid().ToString();
+        f.CopilotSession(session, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var routed = new List<ReplyRequest>();
+        var replies = new ReplyService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), new Untouched(),
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = new Owners(session),
+                InboxReply = (r, _, _) => { routed.Add(r); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); } });
+        var request = new ReplyRequest { Id = session, Request = Guid.NewGuid().ToString(), Text = "hello", StillCurrent = () => false };
+
+        Assert.Equal(AnswerOutcome.Stale, (await replies.ReplyAsync(request, "phone")).Outcome);
+        Assert.Empty(routed);
+    }
+
     sealed class Converted : IInputOwnership { public bool Inbox; public bool InboxOwns(string sessionId) => Inbox; }
 
     // A session that converts to headless after the reply is checked, before its delivery runs, is never typed into (#8082 review).
@@ -214,8 +234,6 @@ public sealed class ReplyInputOwnershipTests : IDisposable
     [InlineData("untraced:local-3", "deny", AnswerService.AnswerRequiresPerson)]
     [InlineData(AnswerService.HomeAssistantSender, "approve", AnswerService.HomeAssistantRefused)]
     [InlineData(AnswerService.HomeAssistantSender, "deny", AnswerService.HomeAssistantRefused)]
-    [InlineData("phone", "approve", "inbox:answer-unsupported")]
-    [InlineData("phone", "deny", "inbox:answer-unsupported")]
     public async Task An_inbox_owned_sessions_approval_is_refused_before_the_route_and_one_from_an_unnamed_caller_as_no_person(string? sender, string decision, string reason)
     {
         var session = Guid.NewGuid().ToString();
@@ -245,6 +263,60 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         Assert.Equal(0, routed);
         Assert.Equal(0, prepared);
         Assert.Equal(0, injector.Calls);
+    }
+
+    // N7c1 (#9730): a person's approval of an inbox-owned Copilot session goes to the inbox route, audited, unless answering is blocked
+    // (platform, or the read-only probe) or remote approval is off: each fails closed, nothing prepared nor routed.
+    [Theory]
+    [InlineData("approve", "routed", null)]
+    [InlineData("deny", "routed", null)]
+    [InlineData("approve", "unsupported-platform", "not supported on this platform")]
+    [InlineData("deny", "unsupported-platform", "not supported on this platform")]
+    [InlineData("approve", "remote-approval-off", "inbox:approval-off")]
+    [InlineData("deny", "remote-approval-off", "inbox:approval-off")]
+    [InlineData("approve", "no-tool-call", "inbox:approval-unaddressable")]
+    [InlineData("deny", "no-tool-call", "inbox:approval-unaddressable")]
+    public async Task An_inbox_owned_sessions_approval_from_a_person_goes_to_the_route_only_when_remote_approval_is_on(string decision, string how, string? reason)
+    {
+        var session = Guid.NewGuid().ToString();
+        Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2),
+            Copilot.ToolStart("c1", "powershell", new { command = "Get-Date" }, 3), Copilot.Permission("r1", how == "no-tool-call" ? "" : "c1", Copilot.Prompts["commands"], 4));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var question = source.Get(session)!.Question!;
+        Assert.Equal(how == "no-tool-call" ? null : "c1", question.ToolCall is "" ? null : question.ToolCall);
+        // The tool call is the host's alone: never serialized, so a question or answer that crossed the wire (or a restart) carries none.
+        var wire = System.Text.Json.JsonSerializer.Deserialize<Question>(System.Text.Json.JsonSerializer.Serialize(question))!;
+        Assert.Null(wire.ToolCall);
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<AnswerRequest>("""{"Id":"s","Question":"q","Request":"r","ToolCall":"c1","toolCall":"c1"}""")!.ToolCall);
+        var routed = new List<AnswerRequest>();
+        var prepared = 0;
+        var injector = new Untouched();
+        var answers = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = how != "unsupported-platform", CopilotRemoteApproval = how != "remote-approval-off",
+                InputOwnership = new Owners(session),
+                InboxAnswer = (r, _, _) => { routed.Add(r); return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); } });
+        var request = new AnswerRequest
+        {
+            Id = session, Question = question.Id, Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { ["decision"] = System.Text.Json.JsonSerializer.SerializeToElement(decision) },
+        };
+
+        var result = await answers.AnswerAuditedAsync(request, (_, _, _) => { prepared++; return _ => { }; }, sender: "phone");
+
+        Assert.Equal(0, injector.Calls);
+        if (reason is null)
+        {
+            Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+            Assert.Equal(request with { ToolCall = "c1" }, Assert.Single(routed));
+            Assert.Equal(1, prepared);
+            return;
+        }
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Contains(reason, result.Reason);
+        Assert.Empty(routed);
+        Assert.Equal(0, prepared);
     }
 
     [Fact]

@@ -126,7 +126,7 @@ public sealed partial class LaunchViewModel
         startedLate = l.Request;
         if (l.Question is { } q && askedBy.TryGetValue(l.Machine.Key, out var by) && SameQuestion(by.Question, q)) { askedBy.Remove(l.Machine.Key); }
         if (e.Payload is LaunchRequest sent) { WentWith(sent.Prompt, sent.FleetName); }
-        if (shown && machine == l.Machine) { main.Open(l.Machine.Key, l.Session, untilItArrives: true); }
+        if (shown && machine == l.Machine) { main.Open(l.Machine.Key, l.Session, untilItArrives: true, focus: true); }
         Show();
     }
 

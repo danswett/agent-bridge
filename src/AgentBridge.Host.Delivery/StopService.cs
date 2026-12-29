@@ -158,6 +158,13 @@ public sealed partial class StopService : ISessionStopper
     // Whether this host's launch record shows an agent started the session (LaunchService.IsAgentLaunched). Set once the launcher exists.
     public Func<string, bool>? AgentLaunched { get; set; }
 
+    // Whether the session has no console input box a person can see (#10242): this host launched it with a hidden console, or a
+    // keeper runs it headless. Set once the launcher exists.
+    public Func<string, bool>? Headless { get; set; }
+
+    // Told the exact process (pid, start) of every session this host ended, whoever asked, so the watch can tell a host end from a vanish (#6584).
+    public Action<string, int, DateTimeOffset>? SessionEnded { get; set; }
+
     public Task<StopResult> StopAsync(StopRequest request, CancellationToken cancellationToken = default)
         => StopAuditedAsync(request, null, cancellationToken);
 
@@ -258,6 +265,8 @@ public sealed partial class StopService : ISessionStopper
         // really is again if it is still there.
         if (result.Outcome == StopOutcome.Ended)
         {
+            try { SessionEnded?.Invoke(session.Id, processId, startedAt); }
+            catch (Exception e) { log($"end of {Short(session.Id)}: telling the watch failed ({e.GetType().Name})"); }
             try { await source.RefreshAsync(); }
             catch (Exception) { }
         }
@@ -407,8 +416,8 @@ public sealed partial class StopService : ISessionStopper
                     // agentEnd (an agent's fleet end its rule allowed, owner Dec 15): any session is ended so, not only one an agent launched.
                     StopResult? Occupied()
                     {
-                        if (!agentEnd && AgentLaunched?.Invoke(session.Id) != true) { return Void(); }
-                        log($"{Short(session.Id)} (pid {pid}) has an occupied or unverified input box and was started by an agent, so /exit is not typed");
+                        if (!agentEnd && AgentLaunched?.Invoke(session.Id) != true && Headless?.Invoke(session.Id) != true) { return Void(); }
+                        log($"{Short(session.Id)} (pid {pid}) has an occupied or unverified input box and was started by an agent or runs headless, so /exit is not typed");
                         return null;
                     }
                     var untyped = false;
