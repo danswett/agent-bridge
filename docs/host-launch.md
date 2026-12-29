@@ -85,8 +85,8 @@ agent session from another device, the way agent-ha-bridge's launch card does. A
 another machine is a launch too: [host-transfer.md](host-transfer.md). Home Assistant cards no
 longer launch, and they are no host launch route: the native connector is retired (#7684, it never
 starts), so a Home Assistant card's status comes only from a machine still running the legacy
-agent-ha-bridge daemon (HA retirement H3, #7686). The launch settings
-draw on are the profile's `config.json` ([host-config.md](host-config.md)). The code is
+agent-ha-bridge daemon (HA retirement H3, #7686). Launches draw their
+settings from the profile's `config.json` ([host-config.md](host-config.md)). The code is
 `src/AgentBridge.Host.Delivery/Launch/`.
 
 A launch sets no Home Assistant address in the agent's environment, and `homeAssistant` settings
