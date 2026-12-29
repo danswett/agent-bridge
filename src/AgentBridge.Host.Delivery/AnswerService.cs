@@ -2007,7 +2007,7 @@ public sealed class AnswerService : ISessionAnswerer
         {
             if (probe.Active() is { } active) { return Refused(active); }
             if (source.Get(session.Id)?.Question?.Id != question.Id) { return Stale("the session is no longer asking that question"); }
-            var call = ClaudeTranscript.Find(transcript, question.Id);
+            var call = ClaudeTranscript.Find(transcript, question.Id, out var found);
             if (!call.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (call.Input is not { } input) { return Stale("the session's transcript no longer shows that question"); }
             if (call.Answer is not null || call.Interrupted) { return Stale("the question has already been answered"); }
@@ -2035,7 +2035,7 @@ public sealed class AnswerService : ISessionAnswerer
                     if (processes.GetAgentProcesses(AgentKind.Claude).FirstOrDefault(p => p.Id == pid)?.StartedAt is not { } began)
                     { return Refused("the start of the session's process could not be read, so a form cannot be typed a step at a time; answer at the machine"); }
                     // And the transcript the call was found in, read on only while it is that file (#9125 review, P1b; JsonlMark).
-                    (formRows, formPage, started, mark) = (rows, shown.CodePage, began, JsonlMark.Of(transcript, call.ScannedTo));
+                    (formRows, formPage, started, mark) = (rows, shown.CodePage, began, found);
                 }
             }
             else if (ClaudeOther.Asked(form, request))

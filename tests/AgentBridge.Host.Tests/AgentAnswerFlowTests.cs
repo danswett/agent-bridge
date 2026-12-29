@@ -1374,10 +1374,12 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
         public IReadOnlyList<string>? Screen;
         public ConsoleCodePage? CodePage;
         public int Reads;
+        public Action? OnRead;
 
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
             Reads++;
+            OnRead?.Invoke();
             return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "this host cannot read the session's screen" : null) { CodePage = CodePage });
         }
 

@@ -193,6 +193,32 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Single(injector.Plans);
     }
 
+    // #9125 DELTA (Q35): the fence binds to what admission checked. The process is the session's bound one by its start,
+    // not whatever now runs at that pid; the transcript is marked as Find read it, not as it is once the screen has been read.
+    [Theory]
+    [InlineData("replaced after Find")]
+    public async Task A_form_is_not_typed_past_what_admission_checked_when_its_pid_is_reused_or_its_transcript_replaced_after_it_was_read(string how)
+    {
+        injector.Screen = DatabaseStep();
+        injector.OnInject = _ => injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth, Audit");
+        if (how == "pid reused") { f.Processes.Run(AgentKind.Claude, 300, startedAt: Fixture.T0); }
+        else
+        {
+            injector.OnRead = () =>
+            {
+                if (injector.Reads != 1) { return; }
+                var length = (int)new FileInfo(claude).Length;
+                File.WriteAllText(claude, new string('x', length - 1) + "\n");
+            };
+        }
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.True(injector.Plans.Count <= 1, $"{injector.Plans.Count} steps typed: {result.Reason}");
+        if (how == "pid reused") { Assert.Empty(injector.Plans); }
+    }
+
     // #8063 for a form (#9125 review, P2): in an East Asian code page only plain ASCII is one cell for certain, so words of
     // any of its questions that are not are refused before any key, as for a question asked by itself.
     [Fact]
