@@ -203,6 +203,26 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["session c1: its transcript was not read"], Written!.Unresolved);
     }
 
+    // A search that found none before the report began proves nothing now: the report searches afresh, so a transcript written
+    // since, inside the search cache's time, is read rather than taken as missing (Q35 R1 on #10559).
+    [Fact]
+    public async Task A_transcript_written_since_a_cached_search_is_read_by_the_report()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.Combine(f.ClaudeHome, "projects"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+        Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+        File.WriteAllText(f.ClaudeTranscript("c1"), "{ not json\n");
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: a transcript record was dropped"], Written!.Unresolved);
+    }
+
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
