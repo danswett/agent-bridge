@@ -23,15 +23,17 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     internal Func<string?, bool>? IsRemote { get; init; }
     internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
     // #10503: the Chief is a live session credential whose own session a person's launch recorded in the role this host's agents.chiefRole
-    // names, running as that launch's lead. Only a person sets chiefRole, and an agent's launch records no role, so no agent grants it.
-    // An unreadable setting or record is no Chief.
+    // names, or that holds the Chief seat for that role (S2: a person's Make Chief press, or its predecessor's handoff), running as a lead.
+    // Only a person sets chiefRole or seats a Chief, and an agent's launch records no role, so no agent grants it to itself.
+    // An unreadable setting, record or seat is no Chief.
     internal bool Chief(AgentCredential caller)
     {
         try
         {
             if (caller.Kind != "session" || !credentials.IsLive(caller)) { return false; }
             var (settings, problem) = HostSettings.Load(folder);
-            return problem is null && !settings.SectionProblems.Any() && settings.Agents.ChiefRole is { Length: > 0 } role && sessions.IsChief(caller, role);
+            return problem is null && !settings.SectionProblems.Any() && settings.Agents.ChiefRole is { Length: > 0 } role
+                && (sessions.IsChief(caller, role) || ChiefSeat.Holds(folder, caller.Session, role) && sessions.RunsAsLead(caller));
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return false; }
     }

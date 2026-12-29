@@ -179,7 +179,9 @@ public sealed class SessionService
     internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
-    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
+    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole && RunsAsLead(caller);
+    // This credential's own live process is a lead (#10503 S2: the Chief seat's holder must be one too).
+    internal bool RunsAsLead(AgentCredential caller) => launcher is { } l
         && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
