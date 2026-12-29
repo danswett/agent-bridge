@@ -1553,7 +1553,8 @@ async Task<int> ServeAsync(HostHandover handover)
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log)
                 { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null },
-                    () => fleetStop!.Chief(caller), CancellationToken.None, () => HostSettings.RestrictionsOff(identity.Folder)) };
+                    () => fleetStop!.Chief(caller), CancellationToken.None, () => HostSettings.RestrictionsOff(identity.Folder),
+                    () => fleetStop!.MachineOff() is null, input.ChiefOverride == true) };
             // #10503 S2: the Chief's launch into agents.chiefRole hands it the Chief seat at bind.
             grantPipe.IsChief = fleetStop.Chief;
             // Serve fleet.end from another host of this account, gated by the same lite kill as remote launch.
