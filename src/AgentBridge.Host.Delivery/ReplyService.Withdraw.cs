@@ -148,9 +148,9 @@ public sealed partial class ReplyService
     // `Typed` characters of these words the sends put there (or ever did); TranscriptAdvanced when the transcript moved past
     // the handoff's boundary before a press or before an empty box could be credited to one; "composer-unverified" when it
     // cannot be shown either way. Codex ignores control characters sent as characters (only real key events edit its box), so
-    // its Ctrl+U is the real key (SubmitKey.Clear, #8504); its footer's "? for shortcuts" shows only while nothing at all is
-    // typed, so a person's space past the cursor keeps it hidden and an empty Codex box needs no end-of-line look. #10593 review
-    // (Q40): that footer is not probed, so an empty Codex box is credited only while its row is the placeholder it showed before.
+    // its Ctrl+U is the real key (SubmitKey.Clear, #8504). Its footer's "? for shortcuts" is taken to show only while nothing is
+    // typed, but that is not probed live, so an empty Codex box is credited only while its row is still the placeholder it
+    // showed before the sends (#10593 review, Q40, Q37); words of a person's or ours under that footer stay unverified.
     async Task<string?> WithdrawAsync(Taking t)
     {
         long? emptySince = null;

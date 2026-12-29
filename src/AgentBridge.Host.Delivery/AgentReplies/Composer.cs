@@ -229,7 +229,8 @@ public static class ClaudeComposer
 // Codex 0.165: the input row starts with '›' (U+203A) at the left edge, any wrapped lines
 // follow it, then a blank row, the status line and the footer. An empty box shows one of
 // several placeholders ("Ask Codex to do anything"), so whether it is empty is read from the
-// footer instead: "? for shortcuts" shows only while nothing is typed, idle or working.
+// footer instead: "? for shortcuts" is taken to show only while nothing is typed, idle or working
+// (not probed live; WithdrawAsync also requires the placeholder before it credits an empty box).
 //
 //   › Ask Codex to do anything
 //
