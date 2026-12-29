@@ -684,6 +684,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         (int Version, Scan Scan, string Mark)? h;
         bool watched;
         lock (versionGate) { (watched, h) = (watching, watching && held is { } x && x.Version == before ? x : null); }
+        var moves = resumable.Moves;
         var mark = watched ? await MarkAsync() : null;
         var scan = h is { } k && k.Mark == mark && await OwnersUnmovedAsync(k.Scan, budget.Token) ? k.Scan : null;
         if (scan is not null) { scan = await ProfilesRereadAsync(scan); }
@@ -691,11 +692,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
             : await FinishAsync(scan, CancellationToken.None, budget.Token);
         var (version, same) = Compared(before, resolved.Options);
-        Hold(resolved, version, mark);
+        Hold(resolved, version, resumable.Moves == moves ? mark : null);
         return resolved with { Options = resolved.Options with { Version = version }, Same = same };
     }
 
-    // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept.
+    // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept, nor
+    // one the resumable store moved under after its mark (#10068.5), which may have passed a session over that the mark listed.
     void Hold(Resolved resolved, int version, string? mark)
     {
         lock (versionGate)
@@ -902,9 +904,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
                 int before;
                 lock (versionGate) { before = optionsVersion; }
+                var moves = resumable.Moves;
                 var mark = await MarkAsync();
                 var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
-                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options).Version, mark); }
+                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options).Version, resumable.Moves == moves ? mark : null); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
             if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }

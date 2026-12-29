@@ -178,7 +178,9 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         ServeTrust(Trusting());
         var ch = await OpenAsync();
         await LaunchTrustAsync(ch, new { agent = "codex", workspace = "App", prompt = "go" });
-        var version = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("version").GetInt32();
+        // Asked until two answers running carry one version, so the next read is the same as the one answered (not a moved one).
+        var version = 0;
+        await WaitAsync(async () => version == (version = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("version").GetInt32()));
 
         var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = version });
 
