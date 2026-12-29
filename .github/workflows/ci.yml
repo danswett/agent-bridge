@@ -811,7 +811,7 @@ jobs:
         if: steps.pool-credentials.outputs.available == 'true'
         continue-on-error: true
         timeout-minutes: 1
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY != '' && vars.AB_CI_RUNNER_POOL_APP_ID || '6005029' }}
           private-key: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
@@ -2404,7 +2404,7 @@ jobs:
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes render --snapshot out/app/notes.snapshot.json --commit $env:TESTED --out out/app/notes.md; if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Sign in to Azure (OIDC, no secret)
         if: env.APP_SIGNING == 'true'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.APP_SIGNING_CLIENT_ID }}
           tenant-id: ${{ vars.APP_SIGNING_TENANT_ID }}
