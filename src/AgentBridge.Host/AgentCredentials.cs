@@ -706,12 +706,17 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
 
     // #6894 P2b: this host's own caller (review-sweeper): agent:<machine>/<name>, depth 0, the launch scope. Made here and held only in
     // memory: it has no token, is never written to the file and never crosses the pipe or relay, so only this instance is live.
-    AgentCredential? host;
-    public AgentCredential HostCaller(string name)
+    // #10434: one per name. A single cached caller answered every name as the first one asked.
+    readonly Dictionary<string, AgentCredential> hosts = new(StringComparer.Ordinal);
+    public AgentCredential HostCaller(string name, string scope = AgentProtocol.ScopeReadReplyLaunch)
     {
         lock (gate)
         {
-            return host ??= new AgentCredential($"host-{name}", name, "host", Environment.ProcessId, default, AgentProtocol.ScopeReadReplyLaunch, 0, [],
+            if (hosts.TryGetValue(name, out var made))
+            {
+                return made.Scope == scope ? made : throw new InvalidOperationException($"host caller {name} was made with scope {made.Scope}");
+            }
+            return hosts[name] = new AgentCredential($"host-{name}", name, "host", Environment.ProcessId, default, scope, 0, [],
                 time.GetUtcNow(), DateTimeOffset.MaxValue);
         }
     }
@@ -741,7 +746,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         lock (gate)
         {
             // P2b: the host caller is live as this very instance only; an equal copy (what a pipe or relay caller could present) is not.
-            if (host is not null && ReferenceEquals(credential, host)) { return problem is null; }
+            if (hosts.TryGetValue(credential.Session, out var host) && ReferenceEquals(credential, host)) { return problem is null; }
             if (problem is not null || !records.Any(r => r.Credential.Id == credential.Id && r.Credential.ExpiresAt > now)) { return false; }
         }
         return credential.Kind == "script" || rootAlive(credential.RootPid, credential.RootStartUtc);
