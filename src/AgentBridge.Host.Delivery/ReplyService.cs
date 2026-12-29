@@ -1047,6 +1047,23 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             || live.ProcessId != pid || process is not { StartedAt: { } started } || source.ProcessOf(session.Id) != process
             || !processes.IsRunning(agent, pid, started) || stillCurrent!() == false
             ? changedReason : null;
+        async Task<(ConsoleScreen, IReadOnlyList<string>, Composer)?> EndOfLineEmptyAsync(Composer box, IReadOnlyList<string> rows, ScreenCell? cursor)
+        {
+            var first = new ScreenCell(2, box.Rows[1].Row);
+            var pinned = box.ForHandoff(agent, rows, requireIdle);
+            if (cursor != first || pinned.Checks!.Any(c => !c.Passes(rows, cursor))) { return null; }
+            // Copilot review (#8962): a fenced request's look is held to its fence too; an unfenced one only to the target guard.
+            string? Look() => stillCurrent is null ? guard.Refuse(pid) : Fence();
+            try
+            {
+                var keys = new KeyPlan([new KeySend("\u0005", false, 0, 0, pinned.Rows, pinned.Checks!.Append(ScreenRowCheck.Cursor(first)).ToArray())]) { Proceed = Look, Final = Look };
+                if ((await ResumeKeysAsync(pid, keys)).Status != InjectionStatus.Typed) { return null; }
+                var seen = await injector.ReadScreenAsync(pid);
+                return seen.Rows is { } after && Find(agent, after, cursor: seen.Cursor) is { Empty: true } shown && seen.Cursor == new ScreenCell(2, shown.Rows[1].Row)
+                    ? (seen, after, shown) : null;
+            }
+            catch (Exception e) { log($"could not look past the cursor of {name} {Short(session.Id)}: {e.GetType().Name}"); return null; }
+        }
         // #8504: a handoff stopped part way: says which check failed, takes the typed words back out under the fence and
         // screen checks they were typed under, and when it did, hands the lane a resume that offers the send again
         // (bounded per session); words it could not take out are marked.
@@ -1145,6 +1162,14 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             if (boundNow is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
             if (Marked(session.Id, pid, agent, boundNow))
             {
+                // Copilot review (#8962): trimmed rows hide a person's space past the cursor, so a marked Claude box that reads
+                // empty is believed only once Ctrl+E, held to its first cell, leaves the cursor there. Marked is true only for
+                // this process's own mark (#8623), so no pid check is needed here.
+                if (box.Empty && agent == AgentKind.Claude)
+                {
+                    if (await EndOfLineEmptyAsync(box, rows, screen.Cursor) is { } looked) { (screen, rows, box) = looked; }
+                    else { box = box with { Empty = false }; }
+                }
                 if (box.Empty) { Unmark(session.Id); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
