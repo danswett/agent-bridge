@@ -716,10 +716,9 @@ public sealed class ManageFlowTests : IAsyncLifetime
     }
 
     // Q37 P3: a seat press whose config.json write then fails audits that outcome after its attempted row, and seats no one.
-    [Fact]
+    [WindowsFact("a read-only file blocks a replace only on Windows")]
     public async Task A_chief_seat_press_whose_config_write_fails_audits_the_failure()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         WriteConfig(new { limits = LaunchLimits, chiefRole = "chief" });
         var (phone, ch) = await OpenAsync();
         File.SetAttributes(Config, FileAttributes.ReadOnly);
