@@ -850,7 +850,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var why = Gone(waiting) ? "its keeper ended without loading the session"
                 : clock() >= until ? $"it was not loaded within {ResumeWait.TotalSeconds:0} s" : null;
             // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure.
-            if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
+            // r5082180867: the claim holds pending until Failed's nonce-fenced resuspend, so a loading recovery never fails a row this attempt owns.
+            if (why is not null && Abandon(start.Key, waiting) && pending.TryGetValue(start.Key, out var mine) && ReferenceEquals(mine, waiting))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
                 // A keeper not proven exited may still load (termination is async; unreadable is unknown): a retry would start a second load,
@@ -864,11 +865,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         if (!Gone(waiting))
                         {
                             log($"launch {start.Key.ToString("D")[..8]}: its still loading keeper is not proven ended; its row is left as it is");
+                            pending.TryRemove(new(start.Key, waiting));
                             return why + "; its keeper could not be ended";
                         }
                     }
                 }
-                return Failed(why, nonce);
+                try { return Failed(why, nonce); } finally { pending.TryRemove(new(start.Key, waiting)); }
             }
         }
         return null;
