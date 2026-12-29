@@ -3319,7 +3319,8 @@ public sealed class CardTests : IAsyncLifetime
             host.Start();
             await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
             card.Update(Make.Session(question: listed));
-            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2, "the refetch");
+            // At least: the refused refetch may be asked once more on the same connection (#10581).
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count >= 2, "the refetch");
             Assert.True(card.HasDraft);
 
             card.Update(Make.Session(question: Make.Choice() with { Id = "other" }));

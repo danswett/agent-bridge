@@ -101,6 +101,7 @@ public sealed partial class SessionCardViewModel : Observable
     string? wholeDigest;
     string? wholeWhy;
     long wholeAskedOn = -1;
+    long wholeRetriedOn = -1;
     // The connection the whole or its failure came on: another one may be another host process.
     long wholeOn = -1;
     // What became of the last ask for the whole, for a test's timeout to say (#10581).
@@ -669,8 +670,11 @@ public sealed partial class SessionCardViewModel : Observable
         try { result = await host.ReadAsync<QuestionResult>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
+            // An ask that failed is not an answer: the next change asks again, once a connection, rather than only on the
+            // next connection; a host that keeps failing it is not asked at every change (#10581).
             (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
             {
+                if (ReferenceEquals(wholeListed, listed) && wholeAskedOn == on && wholeRetriedOn != on) { wholeRetriedOn = on; wholeAskedOn = -1; }
                 WholeFetch = $"failed on {on}: {e.GetType().Name}: {e.Message}";
             });
             return;
