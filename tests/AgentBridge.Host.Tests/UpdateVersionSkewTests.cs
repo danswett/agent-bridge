@@ -26,7 +26,7 @@ public sealed class UpdateVersionSkewTests
 
         updates.Report(app, report);
 
-        Assert.Equal(report.State, updates.State());
+        Assert.Equal(report.State, updates.State() with { Status = null });
     }
 
     [Theory]
@@ -73,7 +73,7 @@ public sealed class UpdateVersionSkewTests
 
         updates.Report(app, converged);
 
-        Assert.Equal(converged.State, updates.State());
+        Assert.Equal(converged.State, updates.State() with { Status = null });
     }
 
     [Theory]
@@ -87,7 +87,7 @@ public sealed class UpdateVersionSkewTests
 
         updates.Report(app, report);
 
-        Assert.Equal(report.State, updates.State());
+        Assert.Equal(report.State, updates.State() with { Status = null });
     }
 
     [Theory]
@@ -108,7 +108,7 @@ public sealed class UpdateVersionSkewTests
 
         updates.Report(app, report);
 
-        Assert.Equal(report.State, updates.State());
+        Assert.Equal(report.State, updates.State() with { Status = null });
     }
 
     static UpdateReport Report(string version, UpdateOutcome outcome) => new(new UpdateState

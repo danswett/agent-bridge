@@ -10,6 +10,19 @@ struct HostTransport: Sendable {
     let peerKey: Data?
 }
 
+/// A terminal unconfirmed reply: the length and SHA-256 of its exact UTF-8 text, never
+/// the text itself, so a relaunch can warn before a repeat and show the outcome.
+struct UnconfirmedReply: Codable, Equatable {
+    let count: Int
+    let digest: String
+    let reason: String?
+    let at: Double
+
+    static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct MutationAttempt {
     let operation: BridgeOperation
     let hostInstance: String
@@ -21,8 +34,7 @@ struct MutationAttempt {
     var result: JSONValue?
     var error: String?
     var retryDeadline: ContinuousClock.Instant {
-        let limit: Duration = operation.op == "launch.trust.answer" ? .seconds(4 * 60) : operation.data["transfer"] == nil ? .seconds(9 * 60) : .seconds(20 * 60)
-        return firstSentAt.advanced(by: limit)
+        firstSentAt.advanced(by: BridgeMutationRetry.limit(op: operation.op, data: operation.data))
     }
 
     var canRetry: Bool {
@@ -110,19 +122,50 @@ final class HostStore: Identifiable {
     @ObservationIgnored private var cleanedReplyRequests: [String: UUID] = [:]
 
     /// Answers and notification presses replace the session receipt. Keep the repeat
-    /// warning with the composer without retaining a second copy of its text.
-    @ObservationIgnored private var unconfirmedPrefixes: [String: (count: Int, digest: SHA256.Digest)] = [:]
+    /// warning with the composer without retaining a second copy of its text. An
+    /// unconfirmed reply is terminal (#5800): its mark survives a relaunch and is never
+    /// resent; only a later delivered or queued reply to that session clears it.
+    private(set) var unconfirmedReplies: [String: UnconfirmedReply] = [:]
+    @ObservationIgnored private let replyMarks: UserDefaults?
+    private static let markLimit = 64
 
-    func repeatsUnconfirmedReply(_ text: String, sessionID: String) -> Bool {
-        guard let prefix = unconfirmedPrefixes[sessionID], text.utf8.count >= prefix.count else { return false }
-        return SHA256.hash(data: Data(text.utf8.prefix(prefix.count))) == prefix.digest
+    private var marksKey: String {
+        "bridge.unconfirmedReplies.\(id)"
     }
 
-    init(id: String, name: String, isLocal: Bool, provider: @escaping @Sendable () async throws -> HostTransport) {
+    func repeatsUnconfirmedReply(_ text: String, sessionID: String) -> Bool {
+        guard let prefix = unconfirmedReplies[sessionID], text.utf8.count >= prefix.count else { return false }
+        return UnconfirmedReply.digest(Data(text.utf8.prefix(prefix.count))) == prefix.digest
+    }
+
+    init(id: String, name: String, isLocal: Bool, replyMarks: UserDefaults? = nil,
+         provider: @escaping @Sendable () async throws -> HostTransport)
+    {
         self.id = id
         self.name = name
         self.isLocal = isLocal
+        self.replyMarks = replyMarks
         self.provider = provider
+        if let data = replyMarks?.data(forKey: marksKey),
+           let saved = try? JSONDecoder().decode([String: UnconfirmedReply].self, from: data)
+        {
+            unconfirmedReplies = saved
+        }
+    }
+
+    private func markUnconfirmed(_ sessionID: String, _ mark: UnconfirmedReply?) {
+        unconfirmedReplies[sessionID] = mark
+        while unconfirmedReplies.count > Self.markLimit,
+              let oldest = unconfirmedReplies.min(by: { $0.value.at < $1.value.at })?.key
+        {
+            unconfirmedReplies[oldest] = nil
+        }
+        guard let replyMarks else { return }
+        if unconfirmedReplies.isEmpty {
+            replyMarks.removeObject(forKey: marksKey)
+        } else if let data = try? JSONEncoder().encode(unconfirmedReplies) {
+            replyMarks.set(data, forKey: marksKey)
+        }
     }
 
     var capabilities: Set<String> {
@@ -192,7 +235,7 @@ final class HostStore: Identifiable {
               attempt.hostInstance == instance, isLive, readOnlyReason == nil else { return }
         attempts[slot]?.isSending = true
         attempts[slot]?.error = nil
-        await deliver(slot)
+        await deliver(slot, isRetry: true)
     }
 
     func clearAttempt(_ slot: String, matching receipt: MutationAttempt) -> Bool {
@@ -213,38 +256,47 @@ final class HostStore: Identifiable {
         attempts["launch"]?.error = nil
     }
 
-    private func deliver(_ slot: String) async {
+    private func deliver(_ slot: String, isRetry: Bool = false) async {
         guard let attempt = attempts[slot] else { return }
         do {
             let timeout: Duration = attempt.operation.data["transfer"] != nil ? BridgeTransfer.timeout : .seconds(120)
             let result = try await call(attempt.operation.op, data: attempt.operation.data,
                                         timeout: timeout, onlyTo: attempt.hostInstance)
-            attempts[slot]?.result = result
-            if attempt.consumesReplyDraft {
-                cleanReplyDraft(attempt, result: result)
+            guard BridgeMutationRetry.settles(op: attempt.operation.op, data: attempt.operation.data, result: result, isRetry: isRetry) else {
+                attempts[slot]?.error = "The clear's signature lapsed before delivery was confirmed. Check the session before trying again."
+                attempts[slot]?.isSending = false
+                return
             }
+            attempts[slot]?.result = result
+            settleReply(attempt, result: result)
             onMutationResult?(attempt.operation, result)
         } catch { attempts[slot]?.error = "Delivery was not confirmed. Check the session before trying again." }
         attempts[slot]?.isSending = false
     }
 
-    private func cleanReplyDraft(_ attempt: MutationAttempt, result: JSONValue) {
+    /// Every reply receipt updates the repeat warning, a notification reply's too (#8944);
+    /// only the composer's own reply clears its draft and attachments.
+    private func settleReply(_ attempt: MutationAttempt, result: JSONValue) {
         let operation = attempt.operation
         guard operation.op == "session.reply", let outcome = result["outcome"]?.string,
               ["delivered", "queued", "unconfirmed"].contains(outcome),
               let request = operation.requestID,
               operation.data["request"]?.string.flatMap(UUID.init(uuidString:)) == request,
               let sessionID = operation.data["id"]?.string else { return }
-        let files = attempt.submittedFiles
-        attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
+        if attempt.consumesReplyDraft {
+            let files = attempt.submittedFiles
+            attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
+        }
         guard let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
         if outcome == "unconfirmed" {
             if !sent.isEmpty {
-                unconfirmedPrefixes[sessionID] = (sent.utf8.count, SHA256.hash(data: Data(sent.utf8)))
+                markUnconfirmed(sessionID, UnconfirmedReply(count: sent.utf8.count, digest: UnconfirmedReply.digest(Data(sent.utf8)),
+                                                            reason: result["reason"]?.string, at: Date().timeIntervalSince1970))
             }
             return
         }
-        if !sent.isEmpty { unconfirmedPrefixes[sessionID] = nil }
+        if !sent.isEmpty, unconfirmedReplies[sessionID] != nil { markUnconfirmed(sessionID, nil) }
+        guard attempt.consumesReplyDraft else { return }
         cleanedReplyRequests[sessionID] = request
         // Keep everything appended while this request was pending. Compare the exact wire
         // prefix; Swift's canonically equivalent String comparison is too broad here.
@@ -357,7 +409,7 @@ final class HostStore: Identifiable {
     }
 
     private func run(generation token: UUID) async {
-        var delay = 1
+        var backoff = ReconnectBackoff(cap: ReconnectBackoff.hostCap)
         while !Task.isCancelled, token == generation {
             var opened: HostTransport?
             do {
@@ -437,7 +489,7 @@ final class HostStore: Identifiable {
                         snapshotTimer?.cancel()
                         isConnecting = false
                         isLive = true
-                        delay = 1
+                        backoff.reset()
                         let previous = sessions
                         let latest = state.orderedSessions
                         if previous != latest {
@@ -471,8 +523,7 @@ final class HostStore: Identifiable {
                 status = Task.isCancelled ? "Disconnected" : BridgeShownError.reconnectingStatus(for: error)
                 connectionID = UUID()
             }
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            delay = min(delay * 2, 15)
+            do { try await Task.sleep(for: backoff.next()) } catch { return }
         }
     }
 

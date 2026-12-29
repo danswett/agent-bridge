@@ -4,12 +4,10 @@ using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Host;
 using Xunit;
 
-// Owner, Dec 18: an update restarts the host over a headless session's running turn. On Dec 18 a machine whose sessions were all headless
-// and working could not update all day: the host's stop was refused whenever any keeper's session was in a turn, and one always was.
+// Owner, Dec 18: a machine whose headless sessions were always in a turn could not update all day: the host's stop was always refused.
 public sealed partial class HeadlessLauncherTests
 {
-    // A named session whose keeper is connected; with a turn: an operation claimed for dispatch (what SuspendAll called busy), and the
-    // keeper's report of it.
+    // A named session whose keeper is connected; with a turn: an operation claimed for dispatch, and the keeper's report of it.
     async Task<(Guid Key, Guid Nonce, string Session, Guid? Op, KeeperChannelsTests.Chan Channel)> Connected(HeadlessLauncher headless, string? turn)
     {
         var (key, nonce, launching) = await Begin(headless);
@@ -35,85 +33,236 @@ public sealed partial class HeadlessLauncherTests
     void StillTheKeepersClaim(Guid op) =>
         Assert.Equal((ReceiptState.Queued, true, InboxHost.Dispatching), (Store()!.Outcome(op)!.Value.Receipt.State, Store()!.Outcome(op)!.Value.Receipt.Reconciling, Store()!.Outcome(op)!.Value.Receipt.Reason));
 
+    // #9043, unattended (Chief, Dec 15; #9049): a turn refuses the stop, all or none; nothing is suspended or ended, the receipt untouched.
     [Fact]
-    public async Task An_update_leaves_keepers_running_in_a_turn_or_not_refuses_nothing_and_keeps_which_turns_were_open()
+    public async Task An_unattended_update_refuses_while_a_session_is_in_a_turn_and_touches_no_keeper()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var lines = new List<string>();
         var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
             (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add) { KeeperCheck = TimeSpan.FromMilliseconds(10) });
-        // Where the keepers run is looked at: these run from the runtime copy, outside the installation.
-        headless.InPackage = _ => false;
+        headless.InPackage = _ => true;
         var working = await Connected(headless, "t7");
         var idle = await Connected(headless, null);
 
-        var suspension = await headless.SuspendForUpdateAsync();
+        var busy = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
 
-        Assert.NotNull(suspension);
-        Assert.Equal((0, true), (suspension.Ended.Count, suspension.Complete));
+        Assert.Equal(1, busy.Busy);
         Assert.Empty(working.Channel.Sent);
         Assert.Empty(idle.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(working.Key)!.Registered, Store()!.Launch(idle.Key)!.Registered));
         Assert.Empty(headless.Suspended());
         StillTheKeepersClaim(working.Op!.Value);
-        // Each keeper is kept with the process it is; only the one in a turn has a turn.
-        var kept = JsonSerializer.Deserialize<List<UpdateTurn>>(File.ReadAllText(Path.Combine(root, UpdateTurns.FileName)))!;
-        Assert.Equal(new[] { (working.Key, working.Session, "t7", Store()!.Launch(working.Key)!.Keeper), (idle.Key, idle.Session, null, Store()!.Launch(idle.Key)!.Keeper) }.OrderBy(t => t.Key),
-            kept.Select(t => (t.Request, t.Session, t.Turn, t.Keeper)).OrderBy(t => t.Request));
-        Assert.Contains(lines, l => l.StartsWith("leaving 2 headless keeper(s) running across the update, 1 session(s) in a turn", StringComparison.Ordinal) && l.Contains(working.Session[..8], StringComparison.Ordinal));
-        Assert.DoesNotContain(lines, l => l.Contains("not stopping", StringComparison.Ordinal));
-
-        // The stop given back: the host stays, so there is nothing for a next host to say.
-        headless.UpdateAbandoned();
-        Assert.False(File.Exists(Path.Combine(root, UpdateTurns.FileName)));
+        Assert.Contains(lines, l => l.StartsWith("not stopping for the update yet: headless session", StringComparison.Ordinal));
     }
 
-    // The one keeper an update cannot leave: it runs from the installation (the runtime copy was not available when it started), so the
-    // update would end it, and a registered row whose keeper is gone is resumed by nothing. It is suspended and asked to end though it is in
-    // a turn, so the new host resumes its session; the turn's receipt is left as it is. One whose program cannot be read is treated so too.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_keeper_that_runs_from_the_installation_is_suspended_over_its_turn_and_resumed_never_refused(bool reached)
+    // Q2, #9043: an unattended bounded wait (AutoTurnWait) still refuses past its bound: TurnsBusyException, none ended; the idle hold is kept
+    // for the retry (CarryHolds, #8864), which adopts it.
+    [Fact]
+    public async Task An_unattended_bounded_wait_refuses_past_its_bound_and_keeps_its_holds_for_the_retry()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
         headless.InPackage = _ => true;
         var working = await Connected(headless, "t7");
-        if (!reached) { headless.Channels.Registered(working.Key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") }); }
+        var idle = await Connected(headless, null);
 
-        var suspension = await headless.SuspendForUpdateAsync();
+        var busy = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
 
-        Assert.NotNull(suspension);
-        Assert.True(suspension.Complete);
-        Assert.Equal([Keeper], suspension.Ended);
-        Assert.True(Store()!.Launch(working.Key)!.Suspended);
-        Assert.Equal(reached ? new[] { "keeper.end" } : Array.Empty<string>(), working.Channel.Sent);
-        Assert.Equal(working.Key, Assert.Single(headless.Suspended()).Key);
+        Assert.Equal(1, busy.Busy);
+        Assert.Empty(working.Channel.Sent);
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(working.Key)!.Registered, Store()!.Launch(idle.Key)!.Suspended));
+        Assert.Empty(headless.Suspended());
+        Assert.NotNull(await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)));
         StillTheKeepersClaim(working.Op!.Value);
     }
 
-    // The host after the update: a keeper the last host started registers again with its request and nonce and is taken back, its
-    // session named again; nothing is spawned for it and its turn's receipt is not touched. What the last host kept is said once.
-    // Review of #8396: "the turn went on" was said for any connection under the launch, so a keeper ended and resumed for the update
-    // (the same launch, another process) falsely produced it. It is said only for the same keeper process; a resumed session is said to
-    // be resumed, its turn not carried over; a keeper that is gone (in a turn or not) is said to be not running, to be resumed from Launch.
+    // #10374: mail queued for a session and not yet read.
+    Guid Mail(string session)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes("are you there?");
+        var op = Guid.NewGuid();
+        Assert.NotNull(Store()!.Admit(Envelope.Create(new(1, op, "acct", new(session, AddressMode.SuccessorAllowed, null), Guid.NewGuid(), 1, 1, Verb.Append,
+            MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)),
+            bytes, DateTimeOffset.UtcNow, null, "c", null, null), new(OriginKind.Person, "local", null))).Receipt);
+        return op;
+    }
+    void Read(Guid op) => Assert.Null(Store()!.Transition(op, Store()!.Outcome(op)!.Value.Revision, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+
+    // #10374 (B, Eng R8): P0, sessions held deaf for hours while one other stayed in a turn: an unattended update's retries kept adopting
+    // the same holds. One held MaxHeld is given back to read its mail, and no retry holds it again until that mail is read.
+    [Fact]
+    public async Task A_keeper_held_MaxHeld_is_given_back_and_not_held_again_until_its_mail_is_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var headless = Open(clock: () => now);
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        var mail = Mail(idle.Session);
+        now += HeadlessLauncher.MaxHeld - TimeSpan.FromSeconds(1);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+
+        now += TimeSpan.FromSeconds(1);
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+
+        Read(mail);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
+    // #10374 review: mail the dispatcher parks for good stays queued; the keeper it was given back for counts as reading only MaxHeld, so it
+    // does not refuse every later unattended update.
+    [Fact]
+    public async Task A_keeper_given_back_stops_counting_as_reading_MaxHeld_later_even_if_its_mail_stays_queued()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var headless = Open(clock: () => now);
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Mail(idle.Session);
+        now += HeadlessLauncher.MaxHeld;
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+
+        now += HeadlessLauncher.MaxHeld;
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
+    // #10374 (A, Eng R8): a person's message to a session held between an unattended update's tries gives the hold back at once; the
+    // next try does not hold it again while that message is unread. A session no update holds is left alone.
+    [Fact]
+    public async Task A_persons_message_wakes_a_session_held_between_an_updates_tries()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+        headless.Wake(idle.Session);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+
+        var mail = Mail(idle.Session);
+        headless.Wake(idle.Session);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+        Read(mail);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
+    // A person's press (owner, Dec 18) never refuses for a turn: past its bound a keeper in a turn outside the installation is left running;
+    // one inside it or unreadable is suspended and asked to end over its turn for the new host to resume. 7HWbt-/7HhjY8: so is an idle one; an
+    // idle one outside it is given back, still registered, and never asked to end. 7HWbua: a press goes on when a suspended keeper's link
+    // broke before it could be asked to end; it stays suspended, its keeper exits on its own, and the new host resumes it.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task A_persons_update_goes_on_past_its_bound_and_suspends_only_a_keeper_in_a_turn_inside_the_installation(bool inside, bool reached)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        headless.InPackage = _ => inside;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+        if (!reached) { headless.Channels.Registered(working.Key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") }); }
+
+        var held = await headless.HoldTurnsAsync(TimeSpan.Zero, overTurns: true);
+        var suspension = await headless.SuspendForUpdateAsync(held);
+
+        Assert.NotNull(suspension);
+        Assert.True(suspension.Complete);
+        Assert.Equal(inside ? [Keeper, Keeper] : [], suspension.Ended);
+        Assert.Equal(inside ? ["keeper.end"] : Array.Empty<string>(), idle.Channel.Sent);
+        Assert.Equal(inside && reached ? ["keeper.end"] : Array.Empty<string>(), working.Channel.Sent);
+        Assert.Equal((inside, !inside), (Store()!.Launch(working.Key)!.Suspended, Store()!.Launch(working.Key)!.Registered));
+        Assert.Equal((inside, !inside), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(idle.Key)!.Registered));
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
+    // Eng, #9043: the keeper a person's press stops over its turn (it runs from the installation) is resumed by the new host after the restart.
+    // Q2: so is one whose link is gone but whose keeper runs (the install ends it too), not asked to end; one exited (ended) is never resumed.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_keeper_a_persons_update_stopped_over_its_turn_is_resumed_by_the_next_host(bool goneRuns)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var old = Open(alive: _ => goneRuns);
+        old.InPackage = _ => true;
+        var (working, gone) = (await Connected(old, "t7"), await Connected(old, null));
+        gone.Channel.Closing.SetResult();
+        Assert.True((await old.SuspendForUpdateAsync(await old.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)))!.Complete);
+        Assert.Equal(["keeper.end"], working.Channel.Sent);
+        Assert.Empty(gone.Channel.Sent);
+        var next = Open();
+        Assert.Equal((goneRuns ? new[] { working.Key, gone.Key } : [working.Key]).Order(), next.Suspended().Select(s => s.Key).Order());
+        var kept = next.Suspended().Single(s => s.Key == working.Key);
+        Assert.Equal((working.Key, working.Session), (kept.Key, kept.Session));
+        var resuming = next.ResumeAsync(Start(working.Key), working.Session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Contains(working.Session, spawned[^1].Arguments);
+        Assert.Null(await next.Registration()!.RegisterAsync(working.Key, nonce, Keeper));
+        Assert.Null(next.Launch()!.CommitSession(working.Key, Keeper.Identity, working.Session));
+        next.Committed(working.Key, working.Session);
+        Assert.Null(await resuming);
+        Assert.True(Store()!.Launch(working.Key)!.Registered);
+        Assert.Equal(goneRuns ? [gone.Key] : Array.Empty<Guid>(), next.Suspended().Select(s => s.Key));
+    }
+
+    // #8396: what an update's stop kept of its keepers is replaced by each stop and kept only once the stop goes ahead: a refused stop
+    // leaves no record claiming a restart, and a stop given back (the host keeps running) leaves nothing for a next host to say.
+    [Fact]
+    public async Task An_update_stop_keeps_each_keeper_and_its_turn_only_once_it_goes_ahead_and_one_given_back_keeps_none()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var path = Path.Combine(root, UpdateTurns.FileName);
+        var headless = Open();
+        headless.InPackage = _ => false;
+        var (working, idle) = (await Connected(headless, "t7"), await Connected(headless, null));
+        UpdateTurns.Write(root, [new(Guid.NewGuid(), "left-by-an-earlier-stop", "t1")], _ => { });
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        Assert.False(File.Exists(path));
+
+        Assert.True((await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)))!.Complete);
+        var kept = JsonSerializer.Deserialize<List<UpdateTurn>>(File.ReadAllText(path))!;
+        Assert.Equal(new[] { (working.Key, working.Session, (string?)"t7", Store()!.Launch(working.Key)!.Keeper), (idle.Key, idle.Session, null, Store()!.Launch(idle.Key)!.Keeper) }.OrderBy(t => t.Key),
+            kept.Select(t => (t.Request, t.Session, t.Turn, t.Keeper)).OrderBy(t => t.Request));
+        headless.UpdateAbandoned();
+        Assert.False(File.Exists(path));
+    }
+
+    // #8396: the host after the update says once what became of each keeper the last one stopped over. A turn is said to go on only for
+    // the same keeper process, and only as it reports over its new connection; a resumed session is said resumed, its turn not carried
+    // over; a row still suspended not yet resumed; a failed resume failed; a keeper gone (in a turn or not) not running, to resume from Launch.
     [Fact]
     public async Task The_next_host_says_once_what_became_of_each_keeper_and_that_a_turn_went_on_only_for_the_same_keeper()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var before = Open();
+        before.InPackage = _ => false;
         var (back, gone, other, paused) = (await Connected(before, "t7"), await Connected(before, "t9"), await Connected(before, "t3"), await Connected(before, "t5"));
         var (idleGone, idleBack) = (await Connected(before, null), await Connected(before, null));
-        // A capture showed "the turn went on" said from the reconnect alone. Of a keeper that is back, only what it then reports is said:
-        // `back` reports its turn still open, `ended` reports none, `quiet` reports nothing before the notice.
         var (ended, quiet, failed) = (await Connected(before, "t2"), await Connected(before, "t4"), await Connected(before, "t6"));
-        Assert.NotNull(await before.SuspendForUpdateAsync());
+        Assert.True((await before.SuspendForUpdateAsync(await before.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)))!.Complete);
         var started = spawned.Count;
         // `other` is recorded as another process than the one that registers below; `paused` was suspended for the update.
         UpdateTurns.Write(root, [.. UpdateTurns.Take(root, _ => { })!.Select(t => t.Request == other.Key ? t with { Keeper = "1:1" } : t)], _ => { });
-        Assert.Equal(paused.Key, Assert.Single(Store()!.SuspendAll([(paused.Key, Store()!.Launch(paused.Key)!.Keeper!)], overTurns: true).Suspended));
-        // Review of #8396 (Q2): a suspended row was said resumed with no keeper loading it; it is said not yet resumed, and a failed resume failed.
+        Assert.Equal(paused.Key, Assert.Single(Store()!.SuspendAll([(paused.Key, Store()!.Launch(paused.Key)!.Keeper!)], overTurns: true).Suspended).Request);
         Assert.Single(Store()!.SuspendAll([(failed.Key, Store()!.Launch(failed.Key)!.Keeper!)], overTurns: true).Suspended);
         var fresh = Guid.NewGuid();
         Assert.True(Store()!.Resume(failed.Key, fresh) && Store()!.FailResume(failed.Key, fresh));
@@ -139,21 +288,19 @@ public sealed partial class HeadlessLauncherTests
 
         Assert.Equal(new[] { (back.Session, KeeperFate.Same), (ended.Session, KeeperFate.Same), (quiet.Session, KeeperFate.Same), (gone.Session, KeeperFate.Gone), (other.Session, KeeperFate.Resumed),
             (paused.Session, KeeperFate.Resuming), (failed.Session, KeeperFate.Failed), (idleGone.Session, KeeperFate.Gone) }.Order(), said.Select(t => (t.Turn.Session, t.Fate)).Order());
-        Assert.Contains(lines, l => l.Contains($"session {paused.Session[..8]} had turn t5 running", StringComparison.Ordinal) && l.EndsWith("its session has not been resumed yet; the turn that was running did not carry over, and its outcome is unknown", StringComparison.Ordinal));
-        Assert.Contains(lines, l => l.Contains($"session {failed.Session[..8]} had turn t6 running", StringComparison.Ordinal) && l.EndsWith("its session could not be resumed; the turn's outcome is unknown", StringComparison.Ordinal));
         string Line(string session, string turn) => Assert.Single(lines, l => l.StartsWith($"[keeper-update-turn] session {session[..8]} had turn {turn} running when the host restarted for the update: ", StringComparison.Ordinal));
         Assert.EndsWith(": its keeper is connected again; the turn that was running is still open", Line(back.Session, "t7"), StringComparison.Ordinal);
         Assert.EndsWith(": its keeper is connected again; the turn that was running has since ended", Line(ended.Session, "t2"), StringComparison.Ordinal);
         Assert.EndsWith(": its keeper is connected again; it has not yet reported whether the turn that was running is still open", Line(quiet.Session, "t4"), StringComparison.Ordinal);
-        Assert.DoesNotContain(lines, l => l.Contains("went on", StringComparison.Ordinal));
+        Assert.EndsWith(": the session was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown", Line(other.Session, "t3"), StringComparison.Ordinal);
+        Assert.EndsWith(": its session has not been resumed yet; the turn that was running did not carry over, and its outcome is unknown", Line(paused.Session, "t5"), StringComparison.Ordinal);
+        Assert.EndsWith(": its session could not be resumed; the turn's outcome is unknown", Line(failed.Session, "t6"), StringComparison.Ordinal);
+        Assert.EndsWith("the session is not running, the turn's outcome is unknown; resume it from Launch", Line(gone.Session, "t9"), StringComparison.Ordinal);
+        Assert.Contains(lines, l => l.Contains($"session {idleGone.Session[..8]} had no turn running", StringComparison.Ordinal) && l.EndsWith("the session is not running; resume it from Launch", StringComparison.Ordinal));
         Assert.Equal(said.Single(t => t.Turn.Session == back.Session).What, Line(back.Session, "t7")[(Line(back.Session, "t7").IndexOf("update: ", StringComparison.Ordinal) + 8)..]);
-        Assert.Contains(lines, l => l.Contains($"session {other.Session[..8]} had turn t3 running", StringComparison.Ordinal) && l.Contains("was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown", StringComparison.Ordinal));
-        Assert.Contains(lines, l => l.Contains($"session {gone.Session[..8]} had turn t9 running", StringComparison.Ordinal) && l.Contains("the session is not running, the turn's outcome is unknown; resume it from Launch", StringComparison.Ordinal));
-        Assert.Contains(lines, l => l.Contains($"session {idleGone.Session[..8]} had no turn running", StringComparison.Ordinal) && l.Contains("the session is not running; resume it from Launch", StringComparison.Ordinal));
         Assert.Equal(started, spawned.Count);
         StillTheKeepersClaim(back.Op!.Value);
         StillTheKeepersClaim(gone.Op!.Value);
-        Assert.True(Store()!.Launch(gone.Key)!.Registered);
 
         // What a keeper reported counts for the connection it reported over: on a new one, nothing is known until it reports again.
         Assert.True(after.Channels.Heard(back.Key));
@@ -166,18 +313,13 @@ public sealed partial class HeadlessLauncherTests
         Assert.False(File.Exists(Path.Combine(root, UpdateTurns.FileName)));
     }
 
-    // Review of #8396. A record left by an earlier stop is replaced even when this stop has no keeper to keep. One that cannot be read,
-    // or is larger than this host would write, is no record (it only ever makes a notice), and is not left to be tried again. What a
-    // record holds is said in a log and a notice, so only plain id characters of it are kept.
+    // #8396: one record that cannot be read, or is larger than this host would write, is no record (it only ever makes a notice) and is
+    // not left to be tried again. What a record holds is said in a log and a notice, so only plain id characters of it are kept.
     [Fact]
-    public async Task A_stale_oversized_or_unreadable_record_says_nothing_and_what_a_record_holds_is_made_plain()
+    public void An_oversized_or_unreadable_record_says_nothing_and_what_a_record_holds_is_made_plain()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var path = Path.Combine(root, UpdateTurns.FileName);
-        UpdateTurns.Write(root, [new(Guid.NewGuid(), "left-by-an-earlier-stop", "t1")], _ => { });
-        Assert.NotNull(await Open().SuspendForUpdateAsync());
-        Assert.False(File.Exists(path));
-
+        Directory.CreateDirectory(root);
         foreach (var bad in new[] { "{ not json", "[" + new string(' ', UpdateTurns.MaxBytes) + "]" })
         {
             File.WriteAllText(path, bad);
@@ -188,11 +330,10 @@ public sealed partial class HeadlessLauncherTests
         File.WriteAllText(path, JsonSerializer.Serialize(new object[] { new { Request = id, Session = "s-1\r\n[keeper-turn] forged", Turn = "t7\u001b[31m " + new string('x', 200) }, new { Request = id, Session = "\n", Turn = "t" } }));
         var read = Assert.Single(UpdateTurns.Take(root, _ => { })!);
         Assert.Equal(("s-1keeper-turnforged", "t731m" + new string('x', 59)), (read.Session, read.Turn));
+        Assert.False(File.Exists(path));
     }
-
-    // Review of #8396: only the host's own payload folder was looked at. What an update removes or replaces is every payload of the
-    // installation: <root>\current and all of <root>\slots, found from the host's own folder. The rest of <root> is not: the runtime
-    // copy keepers are meant to run from may be beside them under the same root. With no such layout, the host's own folder alone.
+    // Review of #8396: what an update replaces is every payload of the installation (<root>\current and all of <root>\slots), not the rest
+    // of <root>, where the runtime copy may sit. With no such layout, the host's own folder alone.
     [Theory]
     [InlineData(@"C:\apps\bridge\slots\0.1.2-a\agent-bridge-host.exe", @"C:\apps\bridge\slots\0.1.2-a", true)]   // the host's own slot
     [InlineData(@"C:\apps\bridge\slots\0.1.1-b\agent-bridge-host.exe", @"C:\apps\bridge\slots\0.1.2-a\", true)]  // an older slot
@@ -203,6 +344,24 @@ public sealed partial class HeadlessLauncherTests
     [InlineData(@"C:\data\session-console\1\agent-bridge-host.exe", @"C:\apps\bridge\slots\0.1.2-a", false)]     // elsewhere
     [InlineData(@"C:\build\out\agent-bridge-host.exe", @"C:\build\out", true)]                                   // no installation layout: its own folder
     [InlineData(@"C:\build\other\agent-bridge-host.exe", @"C:\build\out", false)]
+    [InlineData(@"C:\agent-bridge-host.exe", @"C:\", true)]                                                      // a filesystem root
+    [InlineData(@"C:\tools\agent-bridge-host.exe", @"C:\", true)]
     public void A_keepers_program_is_in_the_installation_when_it_is_under_any_payload_an_update_replaces(string image, string hostFolder, bool replaceable) =>
-        Assert.Equal(replaceable, KeeperImage.Replaceable(image, hostFolder));
+        Assert.Equal(replaceable, KeeperImage.Replaceable(Local(image), Local(hostFolder)));
+
+    // Program's top-level code cannot be called from a test, so this pins the order: which keepers are the installation's is known before the
+    // host serves, so an update pressed at once never takes every keeper for the installation's and suspends one that runs elsewhere.
+    [Fact]
+    public void The_host_knows_which_keepers_are_the_installations_before_it_serves()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")),
+            @"(?m:^[ \t]*//.*$)", "");
+        int Line(string statement) => Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"(?m)^[ \t]*" + System.Text.RegularExpressions.Regex.Escape(statement))).Index;
+        Assert.True(Line("headless.InPackage = ") < Line("startGate.Serving();"));
+    }
+
+    // The cases are written as Windows paths; elsewhere they are the same paths in that platform's form.
+    static string Local(string path) => OperatingSystem.IsWindows() ? path : path.Replace("C:", "", StringComparison.Ordinal).Replace('\\', '/');
 }

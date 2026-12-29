@@ -18,6 +18,9 @@ public sealed class ReceiveHealthWatch(IReceiveHealthCounters counters)
     const int MaxPerEpisode = 3;
     (DateTimeOffset Since, DateTimeOffset Last, int Count)? episode;
 
+    // As of the last Evaluate: replies are still going unconfirmed.
+    public bool Stuck => episode is not null;
+
     // R5 only evaluates host-local measurements; routing a notice to the person is a later slice.
     public ReceiveHealthNotice? Evaluate(DateTimeOffset now)
     {

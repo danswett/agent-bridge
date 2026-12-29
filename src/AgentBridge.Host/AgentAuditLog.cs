@@ -24,7 +24,13 @@ public sealed record AgentAuditEntry(string Direction, string Request, string Pr
 {
     public string? Grant { get; init; }
     public FleetRoleAuthorizationAudit? RoleAuthorization { get; init; }
+    // The files an agent.send carries: their names (never their paths) and, once the sender has read them, size and sha256.
+    public AgentAuditFile[]? Files { get; init; }
 }
+
+public sealed record AgentAuditFile(string Name,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Size = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Sha256 = null);
 
 internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 
@@ -60,7 +66,8 @@ public sealed partial class AgentAuditLog
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousTailIncomplete = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Coverage? Coverage = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Coverage? Coverage = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AgentAuditFile[]? Files = null);
 
     static readonly string Genesis = new('0', 64);
     readonly object gate = new();
@@ -147,7 +154,8 @@ public sealed partial class AgentAuditLog
             var line = new Line(now, Cap(entry.Direction, MaxField), Cap(entry.Request, MaxField), Cap(entry.Principal, MaxField), chain,
                 Cap(entry.Action, MaxField), Cap(entry.Target, MaxField), Cap(entry.Outcome, MaxField), Cap(entry.Reason, MaxReason),
                 bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length,
-                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization);
+                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization,
+                Files: entry.Files is { Length: > 0 } files ? [.. files.Take(MaxChain).Select(f => f with { Name = Cap(f.Name, MaxField), Sha256 = f.Sha256 is null ? null : Cap(f.Sha256, MaxField) })] : null);
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
@@ -182,8 +190,9 @@ public sealed partial class AgentAuditLog
                 { Compact(folder, now, required, grant); reserve = CompletionReserve(folder, line); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
-                string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
-                var fault = faults.Contains("coverage-break") ? "coverage-break" : faults.FirstOrDefault(f => f != "none") ?? "none";
+                // #7041 A2: each head keeps its own stream's fault; a fault in the other stream must not stick to this one.
+                // Readers that answer for the profile still ask both streams.
+                var fault = anchored ? Continuity(profile, launch, log) : "none";
                 var file = Path.Combine(folder, FileFor(now, launch));
                 // #7814: a clock once ahead across UTC midnight left tomorrow's file, and every audited action was refused until real
                 // time reached it. A newest day file no later than the day AheadTolerance from now takes the line instead, so the chain
@@ -592,14 +601,54 @@ public sealed partial class AgentAuditLog
         var actual = CaptureHead(folder, launch, expected.RetiringRoot);
         if (actual.Root != expected.Root || actual.RootSha256 != expected.RootSha256) { return "coverage-break"; }
         var oldTail = Path.Combine(folder, expected.Tail);
+        // #7041 A1: a stop between the append and the head write lost nothing, so a clean head behind a whole, chained suffix heals.
         if ((actual.Tail != expected.Tail || actual.Length > expected.Length)
-            && Exists(oldTail) && PrefixIntact(oldTail, expected)) { return "audit-incomplete"; }
+            && Exists(oldTail) && PrefixIntact(oldTail, expected))
+        { return expected.Fault == "none" && SuffixChains(folder, launch, expected) ? "none" : "audit-incomplete"; }
         if (actual.Tail != expected.Tail) { return "coverage-break"; }
         if (actual.TailSha256 != expected.TailSha256) { return "coverage-break"; }
         if (actual.Length == expected.Length) { return expected.Fault; }
         // Losing only LF does not prove that the complete JSON record's contents vanished.
         return actual.Length > expected.Length || actual.Length == expected.Length - 1
             && EndsWithoutNewline(Path.Combine(folder, actual.Tail)) ? "audit-incomplete" : "coverage-break";
+    }
+    // Every byte past the head's tail line must be a complete line chained from it: no torn or unparseable line, no row that
+    // followed a torn tail, and the head's own tail line must have ended in LF.
+    static bool SuffixChains(string folder, bool launch, Head expected)
+    {
+        var files = Files(folder, launch).SkipWhile(f => Path.GetFileName(f) != expected.Tail).ToArray();
+        if (files.Length == 0) { return false; }
+        var previous = expected.TailSha256;
+        foreach (var file in files)
+        {
+            var bytes = File.ReadAllBytes(file);
+            var start = 0;
+            if (file == files[0])
+            {
+                if (expected.Length < 1 || bytes.Length < expected.Length || bytes[expected.Length - 1] != '\n') { return false; }
+                start = checked((int)expected.Length);
+            }
+            if (bytes.Length > start && bytes[^1] != '\n') { return false; }
+            while (start < bytes.Length)
+            {
+                var end = Array.IndexOf(bytes, (byte)'\n', start);
+                var raw = bytes.AsSpan(start, end - start);
+                try
+                {
+                    using var doc = JsonDocument.Parse(raw.ToArray());
+                    var row = doc.RootElement;
+                    if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty("v", out var v) || v.ValueKind != JsonValueKind.Number
+                        || !row.TryGetProperty("previousSha256", out var link) || link.ValueKind != JsonValueKind.String
+                        || link.GetString() != previous
+                        || row.TryGetProperty("previousTailIncomplete", out var torn) && torn.ValueKind != JsonValueKind.False)
+                    { return false; }
+                }
+                catch (JsonException) { return false; }
+                previous = Hash(raw.ToArray());
+                start = end + 1;
+            }
+        }
+        return true;
     }
     static bool PrefixIntact(string file, Head expected)
     {
@@ -912,7 +961,9 @@ public sealed partial class AgentAuditLog
     int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0, bool ageOnly = false)
     {
         var expected = ReadHead(folder, false);
-        if (expected is not null && (HeadFault(folder, false) == "coverage-break"
+        // The profile answer: a break in either stream holds retention, as when one head carried both (#7041 A2). The launches stream
+        // is asked live, as Compact does: its head stores a break only on its next append.
+        if (expected is not null && (HeadFault(folder, false) == "coverage-break" || Continuity(profile, true, log) == "coverage-break"
             || !VerifyProfile(profile, false, log, chainOnly: true).Intact))
         { log("agent audit retention skipped: coverage-break or unverifiable chain"); return 0; }
         var today = now.UtcDateTime.Date;

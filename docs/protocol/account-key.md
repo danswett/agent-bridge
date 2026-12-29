@@ -258,8 +258,20 @@ Wraps use section 4's format at kind `keywrap`, id = recipient id, with
 `generation` = 32 zeros, recipient add hash = `SHA-256(F("agent-bridge account p1 add v1", dh))`,
 and manifest hash = `SHA-256(F("agent-bridge account p1 manifest v1", account, epoch, commitment))`,
 which covers only the immutable fields, so a holders/pending edit needs no rewrap.
+In both, `dh` is the raw 65-byte point, `account` its UTF-8 digits, and `epoch` and
+`commitment` their raw 16 and 32 bytes. Reference: `pwa/js/account-keyring.js`; the Windows
+port is `src/AgentBridge.App.Core/AccountKeyring.cs`, tested against rows the PWA wrote.
 Order records use section 3's record key with kind `order`, id `p1`, sealed per
 order-records.md §2; the writer is the device id, and counters persist with the key.
+A counter is spent before its object is sealed, and is never below the device's reservation,
+its last seen own counter or the current time in milliseconds. Turning sync off keeps the
+reservation, so off and on never reuses a counter. If storage itself is lost, only the clock
+and a read of its own latest object recover it: a clock set back below an earlier counter can
+leave peers refusing that device's objects until the clock passes it. Per-writer floors rise
+only from opened objects, and every floor update runs under one Web Lock per account; without
+Web Locks it is refused. Turning sync off fences every start, engine and sealer of the account,
+waits for kept-key writes already begun, and clears floors under that same lock.
+Reference: `pwa/js/order-roam.js`.
 
 **Flow.** A device turns sync on from its own Settings toggle; it is off by default.
 1. Read the manifest. If it is absent, draw `K_epoch` and `epoch`, then create it with CAS
@@ -271,7 +283,8 @@ order-records.md §2; the writer is the device id, and counters persist with the
 3. Every holder, on each pull, wraps to each valid pending entry, puts that wrap, and then
    moves the id from `pending` to `holders` by CAS. A refused entry is dropped from `pending`.
 4. A pending device reads `keywrap/<its id>`, unwraps it with its identity key, checks the
-   commitment against the manifest, stores the key, and starts syncing.
+   commitment against the manifest, stores the key, and starts syncing. If it is still listed
+   as pending, it moves itself to `holders` by CAS, within the cap, retrying on a later pull.
 
 **Storage.** `K_epoch` and the counters live in this device's IndexedDB, never in
 localStorage, logs or any host channel. Turning sync off deletes this device's copy and

@@ -25,6 +25,10 @@ public static class RosterExecutionIdentity
         _ => "unknown",
     };
 
+    // The row's agent kind if it publishes a valid one (#8544), else null.
+    public static string? ReadKind(JsonElement row) =>
+        row.TryGetProperty("agentKind", out var kind) && kind.ValueKind == JsonValueKind.String && Kinds.Contains(kind.GetString()!) ? kind.GetString() : null;
+
     // A version as published: printable ASCII, 1 to 64 characters; anything else is not known.
     public static string? Clean(string? version) => version is { Length: > 0 and <= MaxVersion } v && v.All(c => c is >= ' ' and <= '~') ? v : null;
 

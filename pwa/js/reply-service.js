@@ -91,6 +91,7 @@ export class ReplyService extends AnswerService {
       payload: (e) => ({
         id: e.sessionId, request: e.request, text: e.answer.text,
         ...(e.answer.attachments?.length ? { attachments: e.answer.attachments.map((f) => ({ id: f.id })) } : {}),
+        ...(e.answer.mode ? { mode: e.answer.mode } : {}),
       }),
       final: () => false,
       marks: 'reply',
@@ -109,11 +110,13 @@ export class ReplyService extends AnswerService {
 
   #recover(record, late = false) {
     let reason = this.#state.expired(record) ? 'The first reply may have arrived. Check the conversation before sending again.'
-      : record.attachments.length ? 'An attachment is missing after reload. The first reply may have arrived; attach it again before a new send.' : null;
+      : record.attachments.length && record.unconfirmed === undefined ? 'An attachment is missing after reload. The first reply may have arrived; attach it again before a new send.' : null;
     if (reason && late) { reason += ` Unconfirmed reply: ${record.text}`; }
+    // A reply the host said was not confirmed is shown so again, files or not, and nothing is sent (#5796).
+    const terminal = !reason && record.unconfirmed !== undefined;
     const entry = super.restore({
-      ...record, answer: { text: record.text, attachments: [] },
-      outcome: reason ? 'unconfirmed' : null, reason,
+      ...record, answer: { text: record.text, attachments: [], ...(record.mode ? { mode: record.mode } : {}) },
+      outcome: reason || terminal ? 'unconfirmed' : null, reason: terminal ? record.unconfirmed : reason,
     });
     if (reason) { this.#restoring = this.#state.settle(entry, true); }
     else { this.#keep(record, entry); }
@@ -159,22 +162,24 @@ export class ReplyService extends AnswerService {
 
   // Sends a reply, with any prepared files. While one to this session is on its way it is
   // returned as is, and nothing more is sent.
-  submit({ hostId, sessionId, text, attachments = [] }) {
+  submit({ hostId, sessionId, text, attachments = [], mode }) {
     if (this.#state) {
-      return this.#state.claim({ hostId, sessionId, text, attachments }, this.uuid).then((record) => {
+      const was = this.get(hostId, sessionId);
+      const replace = was?.state === 'done' && was.outcome === 'unconfirmed' ? was.request : null;
+      return this.#state.claim({ hostId, sessionId, text, attachments, mode }, this.uuid, replace).then((record) => {
         if (!this.#state.active()) { throw new Error('The account changed. Nothing was sent.'); }
         if (this.#state.expired(record) || record.attachments.some((id, i) => attachments[i]?.id !== id) || record.attachments.length !== attachments.length) {
           return this.#recover(record, true);
         }
         const entry = super.submit({
-          hostId, sessionId, questionId: REPLY, answer: { text: record.text, attachments },
+          hostId, sessionId, questionId: REPLY, answer: { text: record.text, attachments, ...(record.mode ? { mode: record.mode } : {}) },
           request: record.request, firstSentAt: record.firstSentAt,
         });
         this.#keep(record, entry);
         return entry;
       });
     }
-    return super.submit({ hostId, sessionId, questionId: REPLY, answer: { text, attachments } });
+    return super.submit({ hostId, sessionId, questionId: REPLY, answer: { text, attachments, ...(mode ? { mode } : {}) } });
   }
 
   resend(hostId, sessionId) {
@@ -193,7 +198,7 @@ export class ReplyService extends AnswerService {
       withinMs: QUEUED_RECHECK_MS,
       holds: (e) => e.outcome === 'queued' && !e.reason?.startsWith('inbox:'),
       takes: (r) => !!r?.outcome && r.outcome !== 'queued' && r.outcome !== 'busy',
-      ask: (client, data) => client.reply({ id: data.id, request: data.request, text: data.text }),
+      ask: (client, data) => client.reply({ id: data.id, request: data.request, text: data.text, ...(data.mode ? { mode: data.mode } : {}) }),
     });
   }
 

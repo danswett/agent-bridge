@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 
@@ -78,35 +79,113 @@ public sealed class DelegateItem : Observable
     public override string ToString() => Label;
 }
 
-// A delegate in the conversation (ui.md §6.4): one meta line, "Started 3 delegates · 26m" or
-// "Delegate *name* reported back · 22m", the name linking to the delegate and the word Delegate
-// before it, so no name reads as the main agent's (DelegateLabel). Only the main agent's own
-// delegates, which report to it; a nested one reports to its parent, in the inspector. Drawn as
-// its words before the name, the name, and its words after. Kept per key and changed in place, as
-// its age moves on each minute: a replaced item would take a focused link with it.
+// A delegate in the conversation (ui.md §6.4, #661), the PWA's delegateEvents case for case: one
+// meta line per delegate (D2), "Started delegate *name* · 9m" becoming "Delegate *name* · ran 21m,
+// reported back · 9m" in place once it reports back; starts within a minute share a line (D3),
+// "Started *A* and *B* · 9m", "Started 3 delegates: *A*, *B* and 1 more", which one leaves for a
+// line of its own when it reports back. Each name links to its delegate, and the word Delegate
+// stays before it, so no name reads as the main agent's (DelegateLabel). Only the main agent's own
+// delegates, which report to it; a nested one reports to its parent, in the inspector. Kept per
+// key and changed in place, as its age moves on each minute: a replaced item would take a focused
+// link with it.
 public sealed class DelegateEvent : Observable
 {
     StatusGlyph? glyph;
     string before = "";
-    string? name;
-    string? agentId;
+    IReadOnlyList<DelegateName> names = [];
     string after = "";
+    string tip = "";
+    bool expanded;
 
     internal DelegateEvent(string key) { Key = key; }
 
-    public string Key { get; }
+    public string Key { get; internal set; }
     public StatusGlyph? Glyph { get => glyph; internal set { if (Set(ref glyph, value)) { Raise(nameof(Started)); Raise(nameof(HasGlyph)); Raise(nameof(GlyphShown)); } } }
-    public string Before { get => before; internal set { if (Set(ref before, value)) { Raise(nameof(Text)); } } }
-    public string? Name { get => name; internal set { if (Set(ref name, value)) { Raise(nameof(HasName)); Raise(nameof(Text)); } } }
-    public string? AgentId { get => agentId; internal set => Set(ref agentId, value); }
-    public string After { get => after; internal set { if (Set(ref after, value)) { Raise(nameof(Text)); } } }
+    public string Before { get => before; internal set { if (Set(ref before, value)) { Build(); } } }
+    public IReadOnlyList<DelegateName> Names
+    {
+        get => names;
+        internal set
+        {
+            if (names.SequenceEqual(value)) { return; }
+            names = value;
+            Raise(nameof(Names));
+            Raise(nameof(HasName));
+            Build();
+        }
+    }
+    public string After { get => after; internal set { if (Set(ref after, value)) { Build(); } } }
+    // Its absolute time in the viewer's own zone, "Started 12:41 PM, reported back 1:02 PM": its
+    // tooltip, and read after its words.
+    public string Tip { get => tip; internal set { if (Set(ref tip, value)) { Build(); } } }
+    // Three or more started together name two and "N more" until that is pressed.
+    public bool Expanded { get => expanded; set { if (Set(ref expanded, value)) { Build(); } } }
     public DateTimeOffset At { get; internal set; }
 
     public bool Started => Glyph is null;
-    public bool HasName => Name is not null;
+    public bool HasName => names.Count > 0;
     public bool HasGlyph => Glyph is not null;
     public StatusGlyph GlyphShown => Glyph ?? StatusGlyph.Idle;
-    public string Text => string.Join(" ", new[] { Before, Name, After }.Where(s => !string.IsNullOrEmpty(s)));
+    public string Text { get; private set; } = "";
+    // Its words in order, drawn one piece after another: words, each name, and "N more".
+    public ObservableCollection<DelegateEventPart> Parts { get; } = [];
+
+    // The PWA's eventParts: "Before A, B and C After", or with three or more not expanded, the first
+    // two and "N more". Changed a piece at a time, so a name's link that stays keeps its focus.
+    void Build()
+    {
+        var parts = new List<DelegateEventPart>();
+        if (before.Length > 0) { parts.Add(new(before)); }
+        var shown = names.Count >= 3 && !expanded ? names.Take(2).ToList() : names;
+        var more = names.Count - shown.Count;
+        var last = more > 0 ? shown.Count : shown.Count - 1;
+        for (var i = 0; i < shown.Count; i++)
+        {
+            if (i > 0) { parts.Add(i == last ? new("and") : new(",", glued: true)); }
+            var label = shown.Count == 1 && more == 0 ? $"{Join(before, shown[i].Name, after)} ({tip})" : $"{shown[i].Name} ({tip})";
+            parts.Add(new(shown[i].Name, shown[i].Id, label: label));
+        }
+        if (more > 0) { parts.AddRange([new("and"), new($"{more} more", more: more, label: $"Show {more} more ({tip})")]); }
+        if (after.Length > 0) { parts.Add(new(after)); }
+        // A piece that stays is moved to its place, not replaced, so a name that shifts keeps its focus.
+        for (var i = 0; i < parts.Count; i++)
+        {
+            var j = i;
+            while (j < Parts.Count && !Parts[j].Same(parts[i])) { j++; }
+            if (j == Parts.Count) { Parts.Insert(i, parts[i]); continue; }
+            if (j != i) { Parts.Move(j, i); }
+            Parts[i].Label = parts[i].Label;
+        }
+        while (Parts.Count > parts.Count) { Parts.RemoveAt(Parts.Count - 1); }
+        var text = string.Concat(parts.Select((p, i) => i == 0 || p.Glued ? p.Text : $" {p.Text}"));
+        if (text != Text) { Text = text; Raise(nameof(Text)); }
+    }
+
+    static string Join(params string[] words) => string.Join(" ", words.Where(w => w.Length > 0));
+
+    public override string ToString() => Text;
+}
+
+public sealed record DelegateName(string Name, string Id);
+
+// A piece of a delegate line: words; a name, linking to its delegate (AgentId); or "N more" (More),
+// which names the rest. Glued words follow the piece before with no space (a comma). Label is a
+// link's accessible name, with the line's absolute time; it alone changes in place, so a link keeps its focus. A
+// class, not a record: "N more" is found by identity in its own line, never in another that reads the same.
+public sealed class DelegateEventPart(string text, string? agentId = null, int more = 0, bool glued = false, string? label = null) : Observable
+{
+    string? shownLabel = label;
+
+    public string Text { get; } = text;
+    public string? AgentId { get; } = agentId;
+    public int More { get; } = more;
+    public bool Glued { get; } = glued;
+    public string? Label { get => shownLabel; internal set => Set(ref shownLabel, value); }
+    public bool IsName => AgentId is not null;
+    public bool IsMore => More > 0;
+    public bool IsWords => !IsName && !IsMore;
+
+    internal bool Same(DelegateEventPart o) => Text == o.Text && AgentId == o.AgentId && More == o.More && Glued == o.Glued;
 
     public override string ToString() => Text;
 }
@@ -495,47 +574,72 @@ public sealed class DelegatesViewModel : Observable
         }
     }
 
-    // The conversation's events: the main agent's own delegates starting (together, as one line)
-    // and reporting back, oldest first. Nested ones report to their parent, not the main agent.
+    // The conversation's events (the PWA's delegateEvents): the main agent's own delegates, each on
+    // one line (D2) or sharing one with those started within a minute of it (D3), in start order.
+    // Nested ones report to their parent, not the main agent.
     void SyncEvents(IReadOnlyList<Subagent> list, DateTimeOffset now)
     {
-        var mine = list.Where(a => a.Parent is null).ToList();
+        // A delegate that names itself its parent (a broken host) is taken as having none, as the lists do.
+        var mine = list.Where(a => a.Parent is null || a.Parent == a.Id).ToList();
         var wanted = new List<DelegateEvent>();
-        void Event(string key, StatusGlyph? glyph, string before, string? name, string? agentId, string after, DateTimeOffset at)
+        static string Clock(DateTimeOffset at) => at.ToLocalTime().ToString("t", CultureInfo.CurrentCulture);
+        // A line keyed anew (a start another joined) is the line it was, under its new key.
+        void Event(string key, string? was, StatusGlyph? glyph, string before, IReadOnlyList<Subagent> named, string after, string tip, DateTimeOffset at)
         {
             // A host that lists one id twice (a broken one) gets one line for it, not two.
             if (wanted.Any(w => w.Key == key)) { return; }
-            if (!events.TryGetValue(key, out var e)) { events[key] = e = new DelegateEvent(key); }
+            if (!events.TryGetValue(key, out var e))
+            {
+                if (was is not null && events.TryGetValue(was, out var old) && !wanted.Contains(old)) { events.Remove(was); e = old; e.Key = key; }
+                else { e = new DelegateEvent(key); }
+                events[key] = e;
+            }
             e.Glyph = glyph;
             e.Before = before;
-            e.Name = name;
-            e.AgentId = agentId;
+            e.Names = [.. named.Select(a => new DelegateName(NameOf(a), a.Id))];
             e.After = after;
+            e.Tip = tip;
             e.At = at;
             wanted.Add(e);
+        }
+        // How it reported back, or null while it hasn't: only once the host says it stopped, and when.
+        static (StatusGlyph Glyph, string Said)? Report(Subagent a) => a.EndedAt is null || a.Status is not (SubagentStatus.Idle or SubagentStatus.Ended) ? null
+            : a.Outcome switch
+            {
+                SubagentOutcome.Failed => (StatusGlyph.Failed, "failed"),
+                SubagentOutcome.Done => (StatusGlyph.Done, "reported back"),
+                _ => (a.Status == SubagentStatus.Ended ? StatusGlyph.Ended : StatusGlyph.Idle, "ended"),
+            };
+        void Merged(Subagent a, (StatusGlyph Glyph, string Said) r)
+        {
+            var ended = a.EndedAt!.Value;
+            var ran = a.StartedAt is { } s ? $"ran {Words.Duration(s, ended)}, " : "";
+            var tip = a.StartedAt is { } t ? $"Started {Clock(t)}, {r.Said} {Clock(ended)}" : $"{char.ToUpperInvariant(r.Said[0])}{r.Said[1..]} {Clock(ended)}";
+            Event($"d|{a.Id}", null, r.Glyph, DelegateLabel.SaysDelegate(NameOf(a)) ? "" : "Delegate", [a], $"· {ran}{r.Said} · {Words.Duration(ended, now)}", tip, a.StartedAt ?? ended);
         }
         var starts = mine.Where(a => a.StartedAt is not null).OrderBy(a => a.StartedAt).ToList();
         for (var i = 0; i < starts.Count;)
         {
             var batch = new List<Subagent> { starts[i] };
             while (++i < starts.Count && starts[i].StartedAt!.Value - batch[^1].StartedAt!.Value <= Together) { batch.Add(starts[i]); }
-            var at = batch[0].StartedAt!.Value;
-            var age = $"· {Words.Age(at, now)}";
-            var name = NameOf(batch[0]);
-            if (batch.Count == 1) { Event($"start|{batch[0].Id}", null, DelegateLabel.SaysDelegate(name) ? "Started" : "Started delegate", name, batch[0].Id, age, at); }
-            else { Event($"start|{batch[0].Id}", null, $"Started {batch.Count} delegates {age}", null, null, "", at); }
-        }
-        foreach (var a in mine.Where(a => a.EndedAt is not null && a.Status is SubagentStatus.Idle or SubagentStatus.Ended))
-        {
-            var (glyph, said) = (a.Status, a.Outcome) switch
+            var waiting = new List<Subagent>();
+            foreach (var a in batch)
             {
-                (_, SubagentOutcome.Failed) => (StatusGlyph.Failed, "failed"),
-                (_, SubagentOutcome.Done) => (StatusGlyph.Done, "reported back"),
-                (SubagentStatus.Ended, _) => (StatusGlyph.Ended, "ended"),
-                _ => (StatusGlyph.Idle, "reported back"),
-            };
-            var name = NameOf(a);
-            Event($"end|{a.Id}", glyph, DelegateLabel.SaysDelegate(name) ? "" : "Delegate", name, a.Id, $"{said} · {Words.Age(a.EndedAt!.Value, now)}", a.EndedAt!.Value);
+                if (Report(a) is { } r) { Merged(a, r); } else { waiting.Add(a); }
+            }
+            if (waiting.Count == 0) { continue; }
+            var at = waiting[0].StartedAt!.Value;
+            var (age, tip) = ($"· {Words.Duration(at, now)}", $"Started {Clock(at)}");
+            // Keyed by the batch, not by who is left in it, so it stays in place as they leave. One
+            // that became shared as another started was its first delegate's own line: that is kept.
+            var was = ReferenceEquals(waiting[0], batch[0]) ? $"d|{batch[0].Id}" : null;
+            if (waiting.Count == 1) { Event(batch.Count > 1 ? $"b|{batch[0].Id}" : $"d|{waiting[0].Id}", batch.Count > 1 ? was : null, null, DelegateLabel.SaysDelegate(NameOf(waiting[0])) ? "Started" : "Started delegate", waiting, age, tip, at); }
+            else { Event($"b|{batch[0].Id}", was, null, waiting.Count == 2 ? "Started" : $"Started {waiting.Count} delegates:", waiting, age, tip, at); }
+        }
+        // One that reported back with no start time the host knows: its report alone.
+        foreach (var a in mine.Where(a => a.StartedAt is null))
+        {
+            if (Report(a) is { } r) { Merged(a, r); }
         }
         foreach (var gone in events.Keys.Where(k => !wanted.Any(e => e.Key == k)).ToList()) { events.Remove(gone); }
         // Stable, so events at the same moment keep the order they were built in.

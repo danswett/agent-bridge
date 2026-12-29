@@ -45,11 +45,43 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     sealed record Staged(string Peer, string Ids, string? Text, IReadOnlyList<InboxPromptFile> Files, DateTimeOffset At, Claim? Pending);
     readonly Dictionary<(string Session, Guid Request), Staged> staged = []; // under `staging`
     readonly SemaphoreSlim staging = new(1, 1);
-    readonly ConcurrentDictionary<Guid, (string Prompt, string Peer, string Account, DateTimeOffset At, DateTimeOffset? Committed)> held = new();
+    // A launch's first prompt, held from the launch until its session's store takes it. Bytes: its append's payload, for the room check;
+    // Attached: its attachments (#8288 row 11), claimed and staged when it was held, consumed once the store takes it, released otherwise.
+    sealed record Attached(AttachmentStore Store, Claim Claim, IReadOnlyList<AttachmentRef> Refs, IReadOnlyList<InboxPromptFile> Files);
+    readonly ConcurrentDictionary<Guid, (string Prompt, string Peer, string Account, DateTimeOffset At, DateTimeOffset? Committed, long Bytes, Attached? Files)> held = new();
+    readonly object holding = new(); // Hold's room check and add (#8568)
     readonly Dictionary<Guid, Task> retries = [];
     readonly CancellationTokenSource stopping = new();
 
-    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => AppendAsync(account(), request, peer, ct, first: false);
+    // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
+    // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
+    internal Func<string, TimeSpan?>? TurnAge { get; set; }
+    // #10374 (A): told of each person's message the store took, so a session an update holds is given back to read it; agent mail waits.
+    internal Action<string>? PersonWrote { get; set; }
+
+    public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
+    {
+        var result = await AppendAsync(account(), request, peer, ct, first: false);
+        // Only a sender marked the owner's (Eng R8): agent mail can come without a Sender (LiteDeliver's typed path when the session turns
+        // inbox-owned under it, ReplyService routing it to the inbox), and must not wake. Unmarked person paths wait for MaxHeld.
+        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued)
+        {
+            try { PersonWrote?.Invoke(request.Id); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"inbox: a held session could not be woken for a person's message ({e.GetType().Name})"); }
+        }
+        // Only mail still queued waits for the turn: an admitted one (an injected steer), one being cancelled, or one the dispatcher holds
+        // for good (revision-limit, no-effect retries spent: it does not run when the turn ends) is not held behind it.
+        return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
+            reason is not (ReplyResult.InboxQueued + "provider-admitted" or ReplyResult.InboxQueued + "cancel-requested") &&
+            !reason.StartsWith(ReplyResult.InboxQueued + InboxHost.Held, StringComparison.Ordinal) &&
+            Held(request.Id) is { } age ? result with { Reason = $"{reason}; held behind a turn running {(int)age.TotalMinutes} min" } : result;
+    }
+
+    TimeSpan? Held(string session)
+    {
+        try { return TurnAge?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
 
     // Headless ask_user Q3: the open form a session's keeper reported (keeper.question), by session and bridge question id; null: not reported.
     internal Func<string, Guid, KeeperQuestions.Asked?>? OpenQuestion { get; set; }
@@ -64,7 +96,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
-            var question = CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
+            var question = request.ToolCall is { Length: > 0 } call ? CopilotAcpAdapter.PermissionQuestionId(request.Id, call) : CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
             if (replies.Answered(request, peer, question) is { } known) { return Task.FromResult(known); }
             if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
@@ -86,7 +118,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             return inbox.OrCreate() is not { } store ? null
-                : new InboxReplies(owner, () => store, _ => { }, clock).Answered(request, peer, CopilotAcpAdapter.FormQuestionId(request.Id, request.Question));
+                : new InboxReplies(owner, () => store, _ => { }, clock).Answered(request, peer, request.ToolCall is { Length: > 0 } call
+                    ? CopilotAcpAdapter.PermissionQuestionId(request.Id, call) : CopilotAcpAdapter.FormQuestionId(request.Id, request.Question));
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
@@ -96,7 +129,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     }
 
     // The envelope names the account, and the store refuses another account's (busy), so a sign-in change never moves input across accounts.
-    async Task<ReplyResult> AppendAsync(string? owner, ReplyRequest request, string? peer, CancellationToken ct, bool first)
+    async Task<ReplyResult> AppendAsync(string? owner, ReplyRequest request, string? peer, CancellationToken ct, bool first, IReadOnlyList<InboxPromptFile>? files = null)
     {
         // Read-only refuses a reply as typed replies are refused; a held first prompt waits for it to lift instead.
         if (readOnly() is { } off) { return new(first ? AnswerOutcome.Busy : AnswerOutcome.Refused, off); }
@@ -111,8 +144,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
                 await DeliverHeldAsync(launch, request.Id, ct) is { Outcome: AnswerOutcome.Busy })
             { return new(AnswerOutcome.Busy, "inbox:first-prompt-pending"); }
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
+            // A launch's attachments were staged when its first prompt was held: that append names them as staged then.
             return request.Attachments is { Count: > 0 } && !first
-                ? await AttachedAsync(replies, request, peer, ct) : await replies.ReplyAsync(request, peer, ct);
+                ? await AttachedAsync(replies, request, peer, ct) : await replies.ReplyAsync(request, peer, ct, files);
         }
         // A store closed by a sign-out racing it, a locked or unreadable file: no custody is known, so busy and retried.
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
@@ -140,6 +174,24 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // A retry of a turn cancel first admitted under this request key, by the same caller for the same session (TurnCancelOp): it reports that
+    // first cancel's retained outcome even after its turn ended, and with no read-only gate or wake, since it admits nothing new. Null when the
+    // key is not such a cancel (or its row is gone), so the caller fences a new one on the current turn; busy when the store cannot be read, as
+    // no custody is known. The envelope and receipt come from one read, so a sweep between them cannot send a retry through Cancel (#8174 review).
+    public ReplyResult? CancelRetry(Guid key, string session, Origin origin)
+    {
+        try
+        {
+            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
+            return InboxReplies.Replay(store, key, session, origin);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: a turn cancel retry for {session} did not complete ({e.GetType().Name})");
+            return new(AnswerOutcome.Busy, Unavailable);
+        }
+    }
+
     // A reply with attachments: its files staged and named in the append, or why not. One at a time, so a retry racing its first try never
     // claims the same attachments twice.
     async Task<ReplyResult> AttachedAsync(InboxReplies replies, ReplyRequest request, string? peer, CancellationToken ct)
@@ -149,7 +201,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (request.Clear is not null || !Guid.TryParseExact(request.Request, "D", out var key)) { return await replies.ReplyAsync(request, peer, ct); }
         if (Attachments is not { } files) { return new(AnswerOutcome.Refused, "this host does not take attachments; send the reply without them"); }
         var from = peer ?? "";
-        var ids = string.Join(",", request.Attachments!.Select(a => a.Id.ToLowerInvariant()));
+        // A signed send's file facts are part of what it is: different facts under the same ids claim afresh, so the store checks them.
+        var ids = string.Join("\n", request.Attachments!.Select(a => a.Signed is { } s
+            ? $"{a.Id.ToLowerInvariant()}\0{s.Size}\0{s.Sha256}\0{s.Name}" : a.Id.ToLowerInvariant()));
         await staging.WaitAsync(ct);
         try
         {
@@ -215,9 +269,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     }
 
     // A claim's files, staged privately, as the prompt names them. Throws, leaving nothing staged, as AttachmentStore.Stage does.
+    // Their paths travel in JSON, not a typed @ mention, so a spaced folder keeps its long name.
     static List<InboxPromptFile> Stage(AttachmentStore files, Claim claim) =>
         // A staged name is 32 hex digits, a dash, then the safe name the person sees.
-        [.. files.Stage(claim).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
+        [.. files.Stage(claim, mentionable: false).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
             AttachmentFiles.MimeType(path), new FileInfo(path).Length))];
 
     // Under `staging`. At the cap the oldest entry makes room. A pending entry another reply displaces under its key is settled: released when
@@ -242,16 +297,73 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     const string AgentPeer = "agent:";
 
     // Before the keeper is spawned, for a non-empty prompt. A request already held keeps its first prompt. False: nothing is held for this
-    // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive.
-    public bool Hold(Guid launch, string prompt, string peer)
+    // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive: no account, too many
+    // held, or no room in the store for the new session's first append (#8568).
+    public bool Hold(Guid launch, string prompt, string peer) => Hold(launch, prompt, peer, null, out _);
+
+    // #9860 review: HeadlessLauncher.FirstPromptHeld and ReleaseFirstPrompt. A refused or failed launch lets go of its hold (and gives back
+    // its attachments' claim) at once, not after HeldFor; a hold its session already committed is kept for its append.
+    public bool IsHeld(Guid launch) => held.ContainsKey(launch);
+
+    public void Release(Guid launch)
     {
+        if (held.TryGetValue(launch, out var old) && old.Committed is null && held.TryRemove(new(launch, old))) { old.Files?.Store.Release(old.Files.Claim); }
+    }
+
+    // #8288 row 11: a launch with attachments holds them with its first prompt, claimed now from the launching device's uploads (as a typed
+    // launch claims them) and staged privately, so they are the launch's from here and its append names them (InboxPrompt). Null when held;
+    // else why not, nothing claimed, and the launcher refuses the launch before a keeper is started.
+    public string? Hold(Guid launch, string prompt, string peer, IReadOnlyList<AttachmentRef> attachments) =>
+        Hold(launch, prompt, peer, attachments, out var why) ? null : why;
+
+    bool Hold(Guid launch, string prompt, string peer, IReadOnlyList<AttachmentRef>? attachments, out string why)
+    {
+        why = HeadlessLauncher.NotHeld;
         var now = clock();
-        foreach (var (key, old) in held) { if (old.Committed is null && now - old.At > HeldFor) { held.TryRemove(new(key, old)); } }
+        foreach (var (key, old) in held)
+        {
+            if (old.Committed is null && now - old.At > HeldFor && held.TryRemove(new(key, old))) { old.Files?.Store.Release(old.Files.Claim); }
+        }
         if (held.ContainsKey(launch)) { return true; } // a repeat is not refused for a prompt that is held
         if (account() is not { Length: > 0 } owner) { log($"inbox: launch {launch:D}'s first prompt was not held: no account is signed in"); return false; }
         if (held.Count >= MaxHeld) { log($"inbox: launch {launch:D}'s first prompt was not held: {MaxHeld} launches are waiting for their keepers"); return false; }
-        held.TryAdd(launch, (prompt, peer, owner, now, null));
-        return true;
+        // #8568: a store with no room for a new session's first append would refuse the keeper's append for good, so the launch is refused
+        // now (NotHeld) rather than answered Started. The room is checked for this prompt plus every prompt already held for the account and not
+        // yet appended, and the hold is added under the same lock, so two launches cannot both be held on room for one. A store that cannot be
+        // read here is left to the append, as before.
+        lock (holding)
+        {
+            if (held.ContainsKey(launch)) { return true; }
+            Attached? files = null;
+            if (attachments is { Count: > 0 })
+            {
+                if (Attachments is not { } store) { why = "this host does not take attachments"; return false; }
+                var (claim, problem) = store.Claim(peer, attachments);
+                if (claim is null) { why = problem!; return false; }
+                try { files = new(store, claim, attachments, Stage(store, claim)); }
+                catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or InvalidOperationException)
+                {
+                    store.Release(claim);
+                    log($"inbox: could not stage {claim.Count} attachment(s) for launch {launch:D} ({e.GetType().Name})");
+                    why = e is InvalidDataException ? e.Message : "could not stage attachments";
+                    return false;
+                }
+            }
+            long bytes = files is null ? System.Text.Encoding.UTF8.GetByteCount(prompt) : InboxPrompt.Encode(prompt, files.Files).Length;
+            var prompts = held.Values.Where(h => h.Account == owner).Select(h => h.Bytes).Append(bytes).ToArray();
+            string? full = null;
+            try { full = inbox.OrCreate()?.Headroom(prompts); }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+            if (full is not null)
+            {
+                if (files is not null) { files.Store.Release(files.Claim); }
+                log($"inbox: launch {launch:D}'s first prompt was not held: {full}");
+                why = full;
+                return false;
+            }
+            held.TryAdd(launch, (prompt, peer, owner, now, null, bytes, files));
+            return true;
+        }
     }
 
     // After keeper.session commits the session, on each ack (a retry's too). Null when nothing is held for the launch. Busy is retried a few
@@ -317,11 +429,16 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     {
         if (!held.TryGetValue(launch, out var first)) { return null; }
         // An agent's launch keeps its authenticated agent origin on the first prompt (the #7218 verdict's follow-up), as its later mail does.
-        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt,
+        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Attachments = first.Files?.Refs,
             Sender = first.Peer.StartsWith(AgentPeer, StringComparison.Ordinal) ? new DeliverySender(first.Peer[AgentPeer.Length..]) : null };
-        var result = await AppendAsync(first.Account, request, first.Peer, ct, first: true);
+        var result = await AppendAsync(first.Account, request, first.Peer, ct, first: true, first.Files?.Files);
         if (result.Outcome == AnswerOutcome.Busy) { return result; }
-        held.TryRemove(new(launch, first));
+        if (!held.TryRemove(new(launch, first))) { return result; }
+        // Taken: the attachments are the session's now (their staged copies stay for the keeper). Not taken: they stay for another send.
+        if (first.Files is { } files)
+        {
+            if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale) { files.Store.Release(files.Claim); } else { files.Store.Consume(files.Claim); }
+        }
         if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale)
         { log($"inbox: launch {launch:D}'s first prompt was not taken for {session}: {result.Reason ?? result.Outcome.ToString()}"); }
         return result;

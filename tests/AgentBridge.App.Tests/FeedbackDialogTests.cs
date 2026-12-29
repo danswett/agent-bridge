@@ -141,7 +141,8 @@ public sealed class FeedbackDialogTests
             using System.Runtime.InteropServices;
             using System.Threading.Tasks;
             public class MainWindow {
-                bool feedbackDialogOpen, feedbackWhenLoaded;
+                bool feedbackDialogOpen, feedbackWhenLoaded, open = true;
+                FeedbackDialog? feedbackDialog;
                 readonly RootView Root = new();
                 Func<FeedbackDialog>? CreateFeedbackDialog;
                 readonly NoNotice architectureNotices = new();
@@ -154,6 +155,7 @@ public sealed class FeedbackDialogTests
             class FeedbackDialog {
                 public object? XamlRoot { get; set; }
                 public event Action<object, object>? Opened;
+                public void OnScreen(bool shown) { }
                 public Task ShowAsync() { Opened?.Invoke(this, this); return Task.CompletedTask; }
             }
             static class AppLog { public static void Write(string text) { } }

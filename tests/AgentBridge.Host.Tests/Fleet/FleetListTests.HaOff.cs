@@ -26,20 +26,13 @@ public sealed partial class FleetListTests
             .Where(f => !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar) && !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar));
 
     [Fact]
-    public void The_fleet_read_path_reaches_Home_Assistant_code_only_for_the_node_id_derivation()
+    public void The_fleet_read_path_reaches_no_Home_Assistant_code()
     {
-        var fleet = Path.Combine("AgentBridge.Host", "Fleet");
-        var users = Sources(fleet, "*.cs")
-            .Where(f => File.ReadAllText(f).Contains("AgentBridge.HomeAssistant", StringComparison.Ordinal))
-            .Select(f => Path.GetFileName(f)!).Order(StringComparer.Ordinal).ToArray();
-        Assert.Equal(["FleetNameEnrollment.cs", "FleetPublisher.cs"], users);
-        foreach (var file in users)
-        {
-            var text = File.ReadAllText(Sources(fleet, file).Single());
-            var names = Regex.Matches(text, @"\bHa[A-Z]\w*").Select(m => m.Value).Distinct().ToArray();
-            Assert.Equal(["HaContract"], names);
-            Assert.DoesNotContain("HaContract.", Regex.Replace(text, @"HaContract\.NodeId\(", ""));
-        }
+        // Node ids come from SessionNodeId (#7687), so no fleet file names the connector or its types.
+        var fleet = Sources(Path.Combine("AgentBridge.Host", "Fleet"), "*.cs").ToArray();
+        Assert.Contains(fleet, f => Path.GetFileName(f) == "FleetPublisher.cs");
+        Assert.DoesNotContain(fleet,
+            f => File.ReadAllText(f) is var text && (text.Contains("AgentBridge.HomeAssistant", StringComparison.Ordinal) || Regex.IsMatch(text, @"\bHa[A-Z]\w*")));
         // The relay's registry holds records and forwards them; it has no Home Assistant dependency of any kind.
         Assert.DoesNotContain(Sources("AgentBridge.Relay", "*").Where(f => f.EndsWith(".cs") || f.EndsWith(".csproj")),
             f => File.ReadAllText(f).Contains("HomeAssistant", StringComparison.OrdinalIgnoreCase));

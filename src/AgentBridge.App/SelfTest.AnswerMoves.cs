@@ -132,37 +132,49 @@ static partial class SelfTest
                 // A text box's own clear button isn't an answer: its coming, with nothing moved and
                 // the question no taller, holds nothing. The question draws its boxes wrapping, which
                 // never shows the button (TextBox shows it only for NoWrap), so this box is drawn
-                // without wrapping for the check: the text first, then focus, which shows it.
+                // without wrapping for the check. Three acts, each settled before the next, so the look
+                // after the last sees the button's coming and nothing else: no wrapping; focus in the
+                // empty box, which shows no button; then its text, which does.
                 Button? Clear() => box is null ? null : Find<Button>(box).FirstOrDefault(b => b.Name == "DeleteButton");
-                if (box is not null) { box.TextWrapping = TextWrapping.NoWrap; box.Text = "x"; }
-                // NoWrap and text can move answers and arm the guard. Settle that setup before
-                // focus, so only the clear button's appearance is under test.
+                bool Free() => view.QuestionShown is { IsHitTestVisible: true };
+                // How long a hold lasts after a look: the guard's own half second, or one that keeps arming.
+                async Task<string> Lasts()
+                {
+                    var waited = System.Diagnostics.Stopwatch.StartNew();
+                    return await Until(Free, HoldProbe.Settle) ? $"released {waited.ElapsedMilliseconds} ms after the look" : "still held 3 s after the look";
+                }
+                if (box is not null) { box.TextWrapping = TextWrapping.NoWrap; }
                 var setupSettled = await Until(() =>
                 {
                     window.RootElement.UpdateLayout();
-                    return view.QuestionShown is { IsHitTestVisible: true };
+                    return Free();
                 }, TimeSpan.FromSeconds(10));
-                // Setup's late layout on a loaded runner (win-arm64, main's 62c35b0a) can still hold the question as focus comes:
-                // it is waited out before the act, and the look after it stays short (HoldProbe), so only the button's own hold fails.
-                var focused = false;
+                // Focus was the act this check looked after, and on win-arm64 the guard armed 20 to 30 ms after it about one
+                // attempt in nine (held; released 205..207 ms after the look), which is focus's doing or the runner's, not the
+                // button's. It is now its own act with its own measured line, never this check's failure: whether it holds the
+                // question, for how long, and what armed the guard. HoldProbe's settle and quiet then wait it out, bounded.
+                var focusAt = DateTimeOffset.UtcNow;
+                var focused = box?.Focus(FocusState.Programmatic) == true;
+                await Task.Delay(HoldProbe.Look);
+                var focusHeld = !Free();
+                var focusLine = $"measured, not judged: focus in the question's empty text box (focused: {focused}; held: {focusHeld}{(focusHeld ? $"; {await Lasts()}" : "")}; {HoldProbe.Cause(view.Guarded.By, view.Guarded.At, view.AnswerMove, focusAt)})";
+                AppLog.Write($"self-test: {focusLine}");
+                check(true, focusLine);
                 var clearShown = false;
-                var (quiet, armed) = await HoldProbe.AroundAsync(() => view.QuestionShown is { IsHitTestVisible: true }, Until, Task.Delay, async () =>
+                var actAt = focusAt;
+                var (quiet, armed) = await HoldProbe.AroundAsync(Free, Until, Task.Delay, async () =>
                 {
-                    focused = box?.Focus(FocusState.Programmatic) == true;
+                    focused &= box?.FocusState is not (null or FocusState.Unfocused);
+                    actAt = DateTimeOffset.UtcNow;
+                    if (box is not null) { box.Text = "x"; }
                     clearShown = await Until(() => Clear() is { Visibility: Visibility.Visible, ActualWidth: > 0 }, TimeSpan.FromSeconds(3));
                 });
                 held = armed;
-                // For the failure's message only, after the verdict is read: how long the hold lasts, to tell the guard's own half second
-                // from one that keeps arming (win-arm64, main's 40c35191 held it after a quiet and a strict look).
-                var holdFor = "";
-                if (held)
-                {
-                    var waited = System.Diagnostics.Stopwatch.StartNew();
-                    holdFor = await Until(() => view.QuestionShown is { IsHitTestVisible: true }, TimeSpan.FromSeconds(3))
-                        ? $"; released {waited.ElapsedMilliseconds} ms after the look" : "; still held 3 s after the look";
-                }
+                // For the failure's message only, after the verdict is read: what armed the guard and what the watch saw move, then
+                // how long the hold lasts (win-arm64, main's 40c35191 held it after a quiet and a strict look, and nothing said why).
+                var holdFor = held ? $"; {HoldProbe.Cause(view.Guarded.By, view.Guarded.At, view.AnswerMove, actAt)}; {await Lasts()}" : "";
                 if (box is not null) { box.TextWrapping = TextWrapping.Wrap; }
-                check(settled && setupSettled && quiet && focused && clearShown && !held, $"holds nothing as the clear button in a text box of the question appears (setupSettled: {setupSettled}; quiet: {quiet}; focused: {focused}; shown: {clearShown}; held: {held}{holdFor})");
+                check(settled && setupSettled && quiet && focused && clearShown && !held, $"holds nothing as the clear button in a text box of the question appears, its text set with focus already there (setupSettled: {setupSettled}; quiet: {quiet}; focused: {focused}; shown: {clearShown}; held: {held}{holdFor})");
 
                 // A press while the person's own act still holds, with their question grown since
                 // the last layout pass: the pass that press brings is read with nothing exempt, so

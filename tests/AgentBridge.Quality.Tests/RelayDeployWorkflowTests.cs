@@ -249,9 +249,22 @@ public sealed class RelayDeployWorkflowTests
     public void Every_path_the_relay_image_copies_triggers_the_workflow_and_the_production_gate()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        var copied = File.ReadAllLines(Path.Combine(root, "src", "AgentBridge.Relay", "Dockerfile"))
-            .Select(line => System.Text.RegularExpressions.Regex.Match(line, @"^COPY (?!--)(\S+) "))
-            .Where(m => m.Success).Select(m => m.Groups[1].Value).ToList();
+        var copied = new List<string>();
+        foreach (var line in File.ReadAllLines(Path.Combine(root, "src", "AgentBridge.Relay", "Dockerfile")).Select(l => l.Trim()))
+        {
+            var words = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || !(words[0].Equals("COPY", StringComparison.OrdinalIgnoreCase) || words[0].Equals("ADD", StringComparison.OrdinalIgnoreCase)))
+                continue;
+            // Every build-context source counts; only a copy from another stage reads nothing from the context. A form this
+            // cannot read (ADD, JSON array, heredoc, continuation) fails here rather than let an input go unwatched.
+            Assert.True(words[0] == "COPY" && !line.EndsWith('\\') && !line.Contains('[') && !line.Contains("<<"), $"Unsupported Dockerfile line: {line}");
+            var flags = words.Skip(1).TakeWhile(w => w.StartsWith("--")).ToList();
+            if (flags.Any(f => f.StartsWith("--from=")))
+                continue;
+            var operands = words.Skip(1 + flags.Count).ToList();
+            Assert.True(operands.Count >= 2, $"COPY without a source and destination: {line}");
+            copied.AddRange(operands.SkipLast(1));
+        }
         Assert.Contains("src/AgentBridge.Protocol", copied);
         Assert.Contains("src/AgentBridge.Roster", copied);
         var yaml = new YamlStream();

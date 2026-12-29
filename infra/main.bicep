@@ -60,6 +60,9 @@ param deployProduction bool = false
 @description('False: leave the staging app untouched (its identity, vault and stores are still defined). infra-deploy.yml\'s production apply sets it, so it never re-states a staging image a rollout has just replaced; staging\'s own run follows.')
 param deployStaging bool = true
 
+@description('Define staging\'s resources only: production\'s identity, vault and role assignments and the workspace\'s saved searches are left as they are, not re-stated. infra/ci-apply.sh\'s staging run sets it, so its what-if lists nothing a staging run may not change. Never with deployProduction.')
+param stagingOnly bool = false
+
 @description('Object id of the staging deploy principal (GitHub OIDC, environment staging).')
 param stagingDeployerPrincipalId string = ''
 
@@ -215,7 +218,7 @@ module stagingApp 'modules/relay-app.bicep' = {
   dependsOn: [environment]
 }
 
-module productionApp 'modules/relay-app.bicep' = {
+module productionApp 'modules/relay-app.bicep' = if (!stagingOnly) {
   name: 'relay-production'
   params: {
     location: location
@@ -242,13 +245,13 @@ module productionApp 'modules/relay-app.bicep' = {
 
 // Production's alerts, availability test and budget (ops/alerts.md). With production, like the
 // app itself, and only once there's an address to send alerts to.
-module monitoring 'modules/monitoring.bicep' = if (deployApps && deployProduction && !empty(alertEmail) && !empty(appInsightsName)) {
+module monitoring 'modules/monitoring.bicep' = if (deployApps && deployProduction && !stagingOnly && !empty(alertEmail) && !empty(appInsightsName)) {
   name: 'relay-monitoring'
   params: {
     location: location
     alertEmail: alertEmail
     productionAppName: production.name
-    productionHostname: production.?customDomain ?? productionApp.outputs.fqdn
+    productionHostname: production.?customDomain ?? productionApp!.outputs.fqdn
     appInsightsName: appInsightsName
     budgetAmount: budgetAmount
     budgetStartDate: budgetStartDate
@@ -257,8 +260,8 @@ module monitoring 'modules/monitoring.bicep' = if (deployApps && deployProductio
   }
 }
 
-// The relay queries in ops/queries/relay.kql, as saved searches in the workspace.
-module savedSearches 'modules/saved-searches.bicep' = {
+// The relay queries in ops/queries/relay.kql, as saved searches in the workspace (shared, so not on a staging-only run).
+module savedSearches 'modules/saved-searches.bicep' = if (!stagingOnly) {
   name: 'relay-saved-searches'
   params: {
     workspaceName: logs.name
@@ -266,16 +269,16 @@ module savedSearches 'modules/saved-searches.bicep' = {
 }
 
 output stagingFqdn string = stagingApp.outputs.fqdn
-output productionFqdn string = productionApp.outputs.fqdn
+output productionFqdn string = stagingOnly ? '' : productionApp!.outputs.fqdn
 output environmentDomain string = manageEnvironment ? environment!.properties.defaultDomain : ''
 output verificationId string = manageEnvironment ? environment!.properties.customDomainConfiguration.customDomainVerificationId : ''
-output productionCustomDomain string = productionApp.outputs.customDomain
-output productionExtraCustomDomains array = productionApp.outputs.extraCustomDomains
+output productionCustomDomain string = stagingOnly ? '' : productionApp!.outputs.customDomain
+output productionExtraCustomDomains array = stagingOnly ? [] : productionApp!.outputs.extraCustomDomains
 output stagingExtraCustomDomains array = stagingApp.outputs.extraCustomDomains
 output stagingCustomDomain string = stagingApp.outputs.customDomain
 output stagingVault string = stagingApp.outputs.vaultName
-output productionVault string = productionApp.outputs.vaultName
+output productionVault string = stagingOnly ? '' : productionApp!.outputs.vaultName
 output stagingBlobAccountUrl string = stagingApp.outputs.blobAccountUrl
-output productionBlobAccountUrl string = productionApp.outputs.blobAccountUrl
+output productionBlobAccountUrl string = stagingOnly ? '' : productionApp!.outputs.blobAccountUrl
 output stagingRosterAccountUrl string = stagingApp.outputs.rosterAccountUrl
-output productionRosterAccountUrl string = productionApp.outputs.rosterAccountUrl
+output productionRosterAccountUrl string = stagingOnly ? '' : productionApp!.outputs.rosterAccountUrl

@@ -39,6 +39,10 @@ public sealed class HostHealthWatch
     string? pendingVersion;
     bool updateNoticed;
 
+    // As of the last Evaluate: CPU is still at or above the threshold on a fresh sample, and an update is still pending.
+    public bool CpuHigh => cpuSince is not null;
+    public bool UpdatePending => !string.IsNullOrWhiteSpace(pendingVersion);
+
     public IReadOnlyList<HostHealthNotice> Evaluate(ProcessLoadReport? sample, UpdateRelease? updates, DateTimeOffset now)
     {
         var version = updates?.Version;

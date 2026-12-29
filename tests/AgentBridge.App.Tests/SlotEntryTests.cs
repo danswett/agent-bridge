@@ -70,7 +70,7 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
-    public void An_unrepairable_active_slot_falls_back_to_previous_then_legacy_then_fails_closed()
+    public void An_unrepairable_active_slot_falls_back_to_previous_then_fails_closed_never_into_legacy()
     {
         var old = PointerTarget("old");
         var store = new SlotPointer(Root);
@@ -87,10 +87,9 @@ public sealed partial class SlotPreparationTests
         File.WriteAllText(Path.Combine(Root, old.Slot.RelativePath, "dropped.txt"), "stray");
         var legacy = Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "current")).FullName, "agent-bridge-hostw.exe");
         File.WriteAllText(legacy, "legacy host");
-        using (var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")) { Assert.Equal((legacy, (SlotPointer.Target?)null), (launch.Executable, launch.Target)); }
-
-        File.Delete(legacy);
-        Assert.ThrowsAny<IOException>(() => SlotEntry.Resolve(Root, "agent-bridge-hostw.exe"));
+        // Both packages are gone and neither slot matches its kept verification: the release from before slots is
+        // not started in their place (Dec 18, 2026).
+        Assert.StartsWith("Slot package missing: repair needed", Assert.Throws<PackageMismatchException>(() => SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")).Message);
     }
 
     [Fact]
@@ -159,12 +158,64 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    [Trait("Category", "Process")]   // the junction is made by cmd.exe /c mklink /J, a real child process
+    public void The_hosts_installation_root_agrees_with_the_apps_on_every_layout()
+    {
+        var current = Path.Combine(Root, "current");
+        var slot = Path.Combine(Root, "slots", "0.1.2-a");
+        Directory.CreateDirectory(current);
+        // Laid out as an installation with no Update.exe: the app treats it as no installation, the host refuses to guess.
+        Assert.Null(SlotEntry.RootForPayload(slot));
+        Assert.Throws<IOException>(() => AgentBridge.Host.Core.Updates.InstallRoot.For(slot));
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        foreach (var payload in new[] { current, current + Path.DirectorySeparatorChar, slot, temp })
+        {
+            Assert.Equal(SlotEntry.RootForPayload(payload), AgentBridge.Host.Core.Updates.InstallRoot.For(payload));
+        }
+        Assert.NotNull(AgentBridge.Host.Core.Updates.InstallRoot.For(slot));
+        // Reached through a link above the root: both refuse it.
+        var link = Root + "-link";
+        if (OperatingSystem.IsWindows())
+        {
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, Root])
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+            mklink.StandardOutput.ReadToEnd();
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+        }
+        else { Directory.CreateSymbolicLink(link, Root); }
+        try
+        {
+            Assert.Throws<InvalidDataException>(() => SlotEntry.RootForPayload(Path.Combine(link, "current")));
+            Assert.Throws<IOException>(() => AgentBridge.Host.Core.Updates.InstallRoot.For(Path.Combine(link, "current")));
+        }
+        finally { Directory.Delete(link); }
+    }
+
+    [Fact]
     public void Missing_root_launcher_after_activation_is_unavailable_not_legacy()
     {
         LegacyFile();
         File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
         new SlotPointer(Root).Publish(PointerTarget("new"));
         Assert.Throws<FileNotFoundException>(() => SlotEntry.StablePath(Path.Combine(Root, "current"), "agent-bridge-hostw.exe"));
+    }
+
+    // #8860: with slots off the hosts run from current\ and an older one there admits only current\AgentBridge.exe, so
+    // an app running from a slot moves onto current\; one already there, or not in an installation, has nowhere to go.
+    [Fact]
+    public void Only_an_app_running_from_a_slot_moves_onto_legacy_current()
+    {
+        var legacy = LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        var slot = Path.Combine(Root, "slots", "0.2.0-abc");
+        Directory.CreateDirectory(slot);
+
+        Assert.Equal(legacy, SlotEntry.LegacyAppFor(slot));
+        Assert.Null(SlotEntry.LegacyAppFor(Path.Combine(Root, "current")));
+        Assert.Null(SlotEntry.LegacyAppFor(Path.GetTempPath()));
+        File.Delete(legacy);
+        Assert.Null(SlotEntry.LegacyAppFor(slot));
     }
 
     [Theory]
