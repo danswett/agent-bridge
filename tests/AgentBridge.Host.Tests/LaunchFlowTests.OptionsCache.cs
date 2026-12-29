@@ -295,11 +295,11 @@ public sealed partial class LaunchFlowTests
         launcher.Watched(1);
         Assert.Contains(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
 
-        var resume = launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Newest, Prompt = "carry on", Permissions = "ask" }, "test");
-        await WaitAsync(() => Task.FromResult(starter.Pids.Count == 1));
+        // Awaited first: the starter lists its pid before the launch records where it ran, so a wait on the pid could ask too soon.
+        await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Newest, Prompt = "carry on", Permissions = "ask" }, "test");
+        Assert.Single(starter.Pids);
 
         Assert.DoesNotContain(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
-        await resume;
     }
 
     // The fixture's source, its Changed held back until the test delivers one.
