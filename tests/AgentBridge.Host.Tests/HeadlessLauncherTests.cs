@@ -667,9 +667,40 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal((reopened, InputOwner.Inbox), (Store()!.LaunchOf(session), Store()!.OwnerOf(session)));
         Assert.Equal(kept with { Key = reopened }, Assert.Single(headless.Suspended()));
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
-        // Its ended launch is no longer its source: a second resume is not adopted again.
-        Assert.Equal("resuming", headless.Reopen(Guid.NewGuid(), kept with { Key = reopened }));
-        Assert.Equal((null, "resuming"), headless.Reopenable(session));
+        // Its ended launch is no longer its source: a second resume is not adopted from it again.
+        Assert.Equal("stale-source", headless.Reopen(Guid.NewGuid(), kept));
+        // #10372 review (PRRT_kwDOVZt1Uc7Jvzvx): the adoption left unfinished (refused before its keeper spawned, or cut off by a restart)
+        // is the source a live retry takes over, even after a restart, but only while no keeper it started can still be running.
+        var restarted = Open(gone: _ => true);
+        Assert.Equal((kept with { Key = reopened }, (string?)null), restarted.Reopenable(session));
+        _ = restarted.ResumeAsync(Start(reopened), session, CancellationToken.None);
+        Assert.Equal((null, "resuming"), restarted.Reopenable(session));
+        Assert.True(Store()!.Launch(reopened)!.Suspended);
+        Assert.Equal((null, "live"), Open(alive: _ => true, gone: _ => false).Reopenable(session));
+        Assert.Equal((null, "keeper-unknown"), Open(gone: _ => false).Reopenable(session));
+        var spawn = Path.Combine(root, "launches", reopened.ToString("N") + ".json");
+        var marked = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(spawn))!;
+        Assert.Equal(Keeper.Identity, marked["keeper"]!.GetValue<string>());
+        marked["keeper"] = "";
+        File.WriteAllText(spawn, marked.ToJsonString());
+        Assert.Equal((null, "keeper-unknown"), Open(gone: _ => true).Reopenable(session));
+        marked["keeper"] = Keeper.Identity;
+        File.WriteAllText(spawn, marked.ToJsonString());
+        var later = Open(gone: _ => true);
+        var retried = Guid.NewGuid();
+        Assert.Null(later.Reopen(retried, kept with { Key = reopened }));
+        Assert.True(Store()!.Launch(retried)!.Suspended);
+        Assert.True(Store()!.Launch(reopened)!.GivenUp);
+        Assert.Equal(kept with { Key = retried }, Assert.Single(later.Suspended()));
+        // #10372 review (PRRT_kwDOVZt1Uc7Jxzv5): a spawn file that cannot be read at the spawn is not marked, so no keeper is started
+        // (one started unmarked would read after a restart as none, and be taken over while it may run).
+        var count = spawned.Count;
+        using (new FileStream(Path.Combine(root, "launches", retried.ToString("N") + ".json"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal((null, "keeper-unknown"), Open(gone: _ => true).Reopenable(session));
+            Assert.NotNull(await later.ResumeAsync(Start(retried), session, CancellationToken.None));
+        }
+        Assert.Equal(count, spawned.Count);
     }
 
     // #10078 review (P1): a holder that appeared after the caller's check is read again in the adoption, last before it commits; it refuses

@@ -2123,6 +2123,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
                         { return "its launch records are unreadable"; }
                     }
+                    // Recovery admits like a launch: the workspace must still be approved and not excluded, checked again just before the resume starts.
+                    string? Admit() => Approved(s.Directory, ct) is not { } w ? "its workspace is not approved" : options.AgentExcludedWorkspace?.Invoke(w.Label) == true || InExcluded(s.Directory) ? "its workspace is excluded" : null;
                     var now = reopened.Contains(s.Key) ? "it was reopened" : Reopened();
                     if (now is null)
                     {
@@ -2137,22 +2139,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         }
                         var unfinished = provenance.Unfinished(s.Key);
                         await ResumeOneAsync(headless, s, "after an app update", ct,
-                            () => Reopened() is { } r ? Keep + r : (unfinished ? ResumeUnsettled(s) : null), keepHeld: true);
+                            () => Reopened() is { } r ? Keep + r : (unfinished ? ResumeUnsettled(s) : null) ?? Admit(), stillFresh: Admit, keepHeld: true);
                     }
-                    else if (now != "it was reopened") { log($"launch {Short(s.Key)}: not resumed, {now}; it stays suspended"); }
-                    else
-                    {
-                        // A reopen left unfinished by a crash is a new launch too: its policy is checked again before it starts.
-                        if (ResumeUnsettled(s) is { } unsettled)
-                        {
-                            log($"launch {Short(s.Key)}: its unfinished reopen is no longer allowed ({unsettled}); it is given up");
-                            headless.GiveUpResume(s.Key, s.Session, unsettled);
-                            AbandonGivenUp(headless, s.Key);
-                            continue;
-                        }
-                        if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : (HeldBy(s.Session) is var h && h == "holders-unknown" ? Unsure + h : h) ?? ResumeUnsettled(s), keepHeld: true) is null)
-                        { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
-                    }
+                    // #10367: a reopen left unfinished (refused, or cut off by the restart) is not resumed here: its caller's dispatch and slot proof
+                    // cannot be got again, so it stays suspended, its record kept, until a live caller reopens it (and takes it over).
+                    else { log($"launch {Short(s.Key)}: not resumed, {(now == "it was reopened" ? "its reopen's caller cannot be checked again" : now)}; it stays suspended"); }
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
@@ -2383,6 +2374,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return refused; }
         var (kept, why) = headless.Reopenable(id);
         if (kept is null) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({why})"); return refused; }
+        // #10372 review (Jvzvx): a reopen still owned by its live caller is not taken over.
+        if (reopening.ContainsKey(kept.Key)) { log($"launch {Short(key)}: session {Short(id)} not reopened headless (its reopen is in progress)"); return refused; }
         if (input) { return Refused("a headless reopen carries no prompt or attachments; send them once it has started"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         var agent = agentPrincipal is not null || worker;
@@ -2409,7 +2402,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         var depth = agentPrincipal is not null ? 1 : kept.Depth;
         var (role, sessionRole, displayRole, agentOrigin) = (provenance.RoleKept(id), provenance.SessionRoleKept(id), provenance.DisplayRoleKept(id), provenance.AgentOriginKept(id));
-        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent); }
+        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent, fresh: true, takesOver: kept.Key); }
         catch (InvalidOperationException e) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({e.Message})"); return Refused("the launch record could not be written"); }
         string? adoptHolder = null;
         reopening[key] = 0; // recovery must not resume a reopen its live caller owns
@@ -2419,6 +2412,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             log($"launch {Short(key)}: session {Short(id)} not reopened headless ({notAdopted})");
             return adoptHolder is not null && notAdopted == adoptHolder ? Refused(HeldPrefix + adoptHolder) : refused;
         }
+        // A source taken over (a reopen left unfinished): its record is abandoned, so it reaches no later adopt.
+        try { if (provenance.AbandonUnbound(kept.Key)) { credentials?.AbandonUnnamed(Provisional(kept.Key)); } }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         var launched = new LaunchedWith { Agent = "copilot", Resume = id, Cwd = kept.Directory, Model = kept.Model, Permissions = kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask };
         string? failed = null;
         try { failed = await ResumeOneAsync(headless, kept with { Key = key, Depth = depth }, "reopened after its keeper ended", ct, Held, account, () => Unsettled() ?? proofFresh?.Invoke(), keepHeld: true, liveReopen: true); }

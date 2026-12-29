@@ -338,7 +338,8 @@ public sealed partial class InboxStore
             if (from is { } source)
             {
                 if (OwnerOf(session) != InputOwner.Inbox) { return "session-released"; }
-                if (LaunchOf(session) != source.Request || Launch(source.Request) is not { Registered: true, Keeper: { } k, Session: { } named }
+                // A suspended source (#10372 review): a reopen left unfinished, its keeper proven never started or gone by the caller.
+                if (LaunchOf(session) != source.Request || Launch(source.Request) is not { Keeper: { } k, Session: { } named } row || !(row.Registered || row.Suspended)
                     || named != session || source.Keeper != $"{k} {named}")
                 { return "stale-source"; }
             }

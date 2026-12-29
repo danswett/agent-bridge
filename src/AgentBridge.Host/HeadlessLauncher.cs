@@ -540,8 +540,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         { return ("not-headless", default); }
         if (current.OwnerOf(session) != InputOwner.Inbox) { return ("session-released", default); }
         if (row.ResumeFailed || row.Loading && FailedLoading(request, row)) { return (LaunchRow.ResumeFailedCode, default); }
-        if (row.Suspended || row.Loading || !row.Registered || pending.ContainsKey(request)) { return ("resuming", default); }
-        if (Stored(request) is not { } keeper) { return ("keeper-unknown", default); }
+        if (row.Loading || pending.ContainsKey(request)) { return ("resuming", default); }
+        KeeperProcess? keeper;
+        if (row.Registered) { keeper = Stored(request); }
+        // #10372 review (Jvzvx): a reopen's adoption left suspended (refused, or cut off by a restart) is taken over by a live retry, but only
+        // with no keeper started for it, or the one started proven gone; one marked but not recorded, or a spawn file not read, is unknown.
+        else if (!row.Suspended) { return ("resuming", default); }
+        else if (Spawned(request) is not { } spawned) { return ("keeper-unknown", default); }
+        else if (spawned is not (true, var started)) { return ("resuming", default); }
+        else if (started is null) { return (null, new(request, $"{column} {named}")); }
+        else { keeper = Process(started); }
+        if (keeper is null) { return ("keeper-unknown", default); }
         // exited when wired (unknown stays unknown); else gone, which proves only an end, never liveness.
         bool? ended = exited is not null ? exited(keeper) : gone?.Invoke(keeper);
         if (ended is not { } over) { return ("keeper-unknown", default); }
@@ -642,7 +651,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw new InvalidOperationException("the launch's session is held");
         }
         KeeperProcess keeper;
-        try { keeper = startKeeper(start, arguments.ToArguments()); }
+        try
+        {
+            // A reopen's resume marks its spawn file before the keeper starts, so a restart never takes for none a keeper it may have started.
+            if (waiting.Resume is not null) { MarkKeeper(start.Key, ""); }
+            keeper = startKeeper(start, arguments.ToArguments());
+        }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             // Nothing was started: the launch is told now, not left waiting on a keeper that never ran.
@@ -656,6 +670,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         keepers[request] = keeper;
         if (waiting.Resume is null) { KeepSpawn(new(start.Key, "", start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort, start.Context)); }
+        else
+        {
+            try { MarkKeeper(start.Key, keeper.Identity); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { log($"launch {request.ToString("D")[..8]}: its keeper could not be recorded, so it is not taken over: {e.GetType().Name}"); }
+        }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
@@ -666,13 +685,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // resumed. Effort and context are written only when set, so a file kept before them reads as none.
     string SpawnFile(Guid key) => Path.Combine(root, "launches", key.ToString("N") + ".json");
 
-    bool KeepSpawn(HeadlessSuspended s)
+    bool KeepSpawn(HeadlessSuspended s, bool adopted = false)
     {
         var key = s.Key;
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "launches"));
             var json = new JsonObject { ["cwd"] = s.Directory, ["model"] = s.Model, ["allowAll"] = s.AllowAll, ["depth"] = s.Depth };
+            if (adopted) { json["adopted"] = true; }
             if (s.Effort is not null) { json["effort"] = s.Effort; }
             if (s.Context is not null) { json["context"] = s.Context; }
             File.WriteAllText(SpawnFile(key), json.ToJsonString());
@@ -695,7 +715,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             if (Compose() is null || Existing() is not { } current) { return "no inbox store is open"; }
-            refused = KeepSpawn(s)
+            refused = KeepSpawn(s, from is not null)
                 ? current.Adopt(s.Key, Guid.NewGuid(), s.Session, from, holder) : "its spawn settings could not be kept";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { refused = $"the inbox store could not adopt it ({e.GetType().Name})"; }
@@ -730,6 +750,32 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return null;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return $"the inbox store could not adopt it ({e.GetType().Name})"; }
+    }
+
+    // A reopen's spawn file (adopted) and the keeper a resume of it started: none, "" before its start, then its identity. Only a missing file
+    // reads as not adopted; one that cannot be read throws (#10372 review Jxzv5), so it is never taken for a file with no keeper started.
+    (bool Adopted, string? Keeper) SpawnedKeeper(Guid key)
+    {
+        string text;
+        try { text = File.ReadAllText(SpawnFile(key)); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (false, null); }
+        var json = JsonNode.Parse(text);
+        return (json?["adopted"]?.GetValue<bool>() == true, json?["keeper"]?.GetValue<string>());
+    }
+
+    // SpawnedKeeper, or null when its spawn file cannot be read.
+    (bool Adopted, string? Keeper)? Spawned(Guid key)
+    {
+        try { return SpawnedKeeper(key); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
+    }
+
+    // A spawn file that cannot be read throws (SpawnedKeeper): before the start the keeper is then not started, after it it stays unknown.
+    void MarkKeeper(Guid key, string keeper)
+    {
+        if (SpawnedKeeper(key) is not (true, _) || JsonNode.Parse(File.ReadAllText(SpawnFile(key))) is not JsonObject json) { return; }
+        json["keeper"] = keeper;
+        File.WriteAllText(SpawnFile(key), json.ToJsonString());
     }
 
     HeadlessSuspended? ReadSpawn(Guid key, string session)
