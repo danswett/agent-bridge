@@ -182,11 +182,27 @@ then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after
 Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
 or signing out forgets the epoch key and the floors, but only once this device's own wrap of that
 key is confirmed on the relay: until then the kept key may be the account's only copy, so it stays
-until a later start confirms the wrap. Known gaps:
+until a later start confirms the wrap. W6 keeps the epoch key across restarts in
+`FileKeyValueStore`, one DPAPI (CurrentUser) file per key under the app's data folder, and gives the
+keyring the device key as its public point and raw ECDH, so a TPM-held key unwraps without leaving
+the TPM. Known gaps:
 - The app does not start it yet. Activation lands with account scoping (W7), so one account's order is never resealed under another's key.
 - The relay has no record-change push yet, so `OnChanged` is not wired.
-- The key and floors are kept in memory only.
-- A TPM-held device key shows as unavailable, because the W2 keyring needs the private half.
+- The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
+
+`SessionOrder.syncStore()` (S6a) is the store. Only a person's move or pin writes row registers,
+keying unkeyed rows of that list in drawn order (or re-keying it when keys disagree); placements
+and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
+it in and redraws: registered rows take their register's order in the slots they hold, and
+unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+A group delete's lift is a move too. A role adopting a row takes its register (a role row's own
+register keeps precedence) and ends the session's; unadoption keys it again. A full machine list
+ends every row it drops, registered or not; a reload keeps a staged batch owed; and a newer
+staged membership is never expired before its batch draws it. "Newer" means any different
+register, including a same-counter tie the merge broke by value. A move leaves alone a row that a
+staged register moves to the other list. A new or renamed group refuses a control character, as
+a record does (order-records.md §3); a name kept from before stays on this device and is left out
+of the record until renamed.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on

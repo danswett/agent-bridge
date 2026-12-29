@@ -420,6 +420,20 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.False(Directory.Exists(Path.Combine(f.Root, "wt")) && Directory.EnumerateFileSystemEntries(Path.Combine(f.Root, "wt")).Any());
     }
 
+    // Q35 P1 on #9624: a token-shaped account name is never repeated in the refusal or written to host.log, only withheld.
+    [Theory]
+    [InlineData("ghp_0123456789abcdefghijklmnopqrstuvwxyzAB")]
+    [InlineData("sk-short1")]
+    public async Task A_token_shaped_account_name_is_withheld_from_the_refusal_and_the_host_log(string name)
+    {
+        var result = await Launcher(WithAccount("copilot", new(false, name)), account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
+        Assert.Equal((LaunchOutcome.Refused, "copilot-account"), (result.Outcome, result.Code));
+        Assert.Contains("(withheld: not a token name)", result.Reason);
+        Assert.DoesNotContain(name, result.Reason);
+        Assert.Contains(logged, l => l.Contains("reason=copilot-account cause=", StringComparison.Ordinal));
+        Assert.DoesNotContain(logged, l => l.Contains(name, StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task A_token_shaped_token_name_is_withheld_from_the_refusal_and_host_log()
     {
@@ -621,6 +635,9 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains("no premium interactions", result.Reason);
         Assert.Empty(starter.Specs);
+        // #9088: its own code, not the fleet's catch-all policy, and the host log says the cause.
+        Assert.Equal("copilot-account", result.Code);
+        Assert.Contains(logged, l => l.Contains("reason=copilot-account cause=octo has no premium interactions left", StringComparison.Ordinal));
     }
 
     [Fact]

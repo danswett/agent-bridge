@@ -4108,6 +4108,89 @@ public partial class MergeRuleTests
         }
     }
 
+    // #10436: #8248 merged on an older run's green while main's newest run, still going, had already failed Windows 8/9, and while a
+    // failed-jobs re-run of the run before it was queued. A run still going or cancelled is never evidence, but what it already failed holds.
+    [Theory]
+    [InlineData("going", "Main is red (CI c600000): named job light failed in run 6, which is still going")]
+    [InlineData("rerun", "Main is red (CI c600000): named job light failed in run 6, which is still going")]
+    [InlineData("cancelled", "Main is red (CI c600000): named job product (ubuntu-latest) ended cancelled in run 6, which was cancelled")]
+    public void A_required_job_already_failed_in_a_newer_main_run_still_going_or_cancelled_holds_main_red(string shape, string description)
+    {
+        var (posted, output) = JudgedWithRunSix(shape);
+
+        Assert.Contains($" failure merge-rule {description}", posted, StringComparison.Ordinal);
+        Assert.Contains("newer than run 5", output, StringComparison.Ordinal);
+    }
+
+    // Only a required job's last real result holds: one the re-run already passed, or a job main_green doesn't name, does not; nor does a run
+    // older than the evidence that decided.
+    [Theory]
+    [InlineData("passed-on-rerun")]
+    [InlineData("not-required")]
+    [InlineData("older-than-evidence")]
+    public void A_newer_main_run_still_going_holds_nothing_it_has_not_failed_in_a_required_job(string shape)
+    {
+        var (posted, _) = JudgedWithRunSix(shape);
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    // Attempts are read newest-first and the first real result decides: a failure its re-run already passed is never read, so its
+    // annotations failing to load (404/5xx) can't turn main to error while the re-run's shards still go (#10440 review r5076544208).
+    [Fact]
+    public void A_failure_a_newer_attempt_already_passed_is_never_read_for_infra_annotations()
+    {
+        var jobs = ProductRun().Where(job => job.Key != "light-node").Select((job, i) => (object)new { id = job.Key == "plan" ? PlanJobBase + 6 : 6000 + i, name = job.Key,
+            status = job.Key == "product (windows-latest)" ? "in_progress" : "completed", conclusion = job.Key == "product (windows-latest)" ? null : job.Value,
+            run_attempt = 1, runner_id = 1, steps = Array.Empty<object>() }).ToList();
+        jobs.Add(new { id = 6100, name = "light-node", status = "completed", conclusion = "failure", run_attempt = 1, runner_id = 1,
+            steps = new[] { new { name = "Set up job", status = "completed", conclusion = "failure" } } });
+        jobs.Add(new { id = 6200, name = "light-node", status = "completed", conclusion = "success", run_attempt = 2, runner_id = 1, steps = Array.Empty<object>() });
+
+        var (posted, _) = JudgeRealMain(new() { [5] = ProductRun() }, going: 6,
+            raw: new() { [6] = JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }) }, notes: "gh cut this short");
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    // Main: run 6 (shaped as asked) above green run 5, or for "older-than-evidence" a green finished run 7 above it.
+    static (string Posted, string Output) JudgedWithRunSix(string shape)
+    {
+        (string Name, string Status, string? Conclusion, int Attempt) Done(string name, int attempt = 1, string conclusion = "success") => (name, "completed", conclusion, attempt);
+        (string Name, string Status, string? Conclusion, int Attempt)[] jobs = shape switch
+        {
+            "going" or "older-than-evidence" => [Done("plan"), Done("light", conclusion: "failure"), Done("app (win-x64)"), Done("app (win-arm64)"), ("product (ubuntu-latest)", "in_progress", null, 1)],
+            "rerun" => [Done("plan"), Done("plan", 2), Done("light", conclusion: "failure"), ("light", "queued", null, 2), Done("app (win-x64)"), Done("app (win-x64)", 2),
+                Done("app (win-arm64)"), Done("app (win-arm64)", 2), Done("product (ubuntu-latest)"), Done("product (ubuntu-latest)", 2)],
+            "cancelled" => [Done("plan"), Done("light"), Done("app (win-x64)"), Done("app (win-arm64)"), Done("product (ubuntu-latest)", conclusion: "cancelled")],
+            "passed-on-rerun" => [Done("plan"), Done("plan", 2), Done("light", conclusion: "failure"), Done("light", 2), Done("app (win-x64)"), Done("app (win-x64)", 2),
+                Done("app (win-arm64)"), Done("app (win-arm64)", 2), ("product (ubuntu-latest)", "in_progress", null, 2)],
+            "not-required" => [Done("plan"), Done("attest", conclusion: "failure"), ("light", "in_progress", null, 1), ("product (ubuntu-latest)", "queued", null, 1)],
+            _ => throw new ArgumentOutOfRangeException(nameof(shape)),
+        };
+        var six = shape switch
+        {
+            "rerun" or "passed-on-rerun" => (6L, "queued", (string?)null, 2),
+            "cancelled" => (6L, "completed", "cancelled", 1),
+            _ => (6L, "in_progress", null, 1),
+        };
+        var runs = shape == "older-than-evidence" ? new[] { (7L, "completed", (string?)"success", 1), six, (5L, "completed", "success", 1) } : [six, (5L, "completed", "success", 1)];
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRuns(runs),
+            jobsByRun: new Dictionary<long, string> { [6] = JsonSerializer.Serialize(new { total_count = jobs.Length,
+                jobs = jobs.Select((j, i) => new { id = j.Name == "plan" ? PlanJobBase + 6 : i + 1, name = j.Name, status = j.Status, conclusion = j.Conclusion, run_attempt = j.Attempt }) }) });
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
+            return (Assert.Single(github.Posted), output.ToString());
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
     [Fact]
     public void The_fixes_main_label_exempts_only_the_main_check_so_a_sensitive_fix_still_needs_its_receipt()
     {
@@ -4873,21 +4956,28 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    // A run cancelled after its required jobs passed: only a job main_green doesn't name ended cancelled, so it holds nothing (#10436).
+    static readonly string CancelledHoldingNothing = JsonSerializer.Serialize(new { total_count = 6, jobs =
+        new[] { "plan", "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "attest" }.Select((name, i) => new
+            { id = name == "plan" ? PlanJobBase + 8 : i + 1, name, status = "completed", conclusion = name == "attest" ? "cancelled" : "success", run_attempt = 1 }) });
+
     [Fact]
-    public void Main_skips_cancelled_runs_without_reading_them_and_a_running_one_whose_plan_is_not_done()
+    public void Main_passes_over_cancelled_runs_and_a_running_one_whose_plan_is_not_done()
     {
         foreach (var running in new[] { "in_progress", "completed" })
         {
             // A running run whose plan finished but whose product jobs aren't created yet is passed over, not malformed.
             var github = new FakeGitHub(GraphQLPullRequest(Head),
                 mainRuns: MainRuns((9, "in_progress", null, 1), (8, "completed", "cancelled", 1), (5, "completed", "success", 1)),
-                jobsByRun: new Dictionary<long, string> { [9] = $$"""{"total_count":1,"jobs":[{"id":1,"name":"plan","status":"{{running}}","conclusion":{{(running == "completed" ? "\"success\"" : "null")}},"run_attempt":1}]}""" });
+                jobsByRun: new Dictionary<long, string> { [9] = $$"""{"total_count":1,"jobs":[{"id":1,"name":"plan","status":"{{running}}","conclusion":{{(running == "completed" ? "\"success\"" : "null")}},"run_attempt":1}]}""",
+                    [8] = CancelledHoldingNothing });
             var config = WriteConfig();
             try
             {
-                MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+                var output = new StringWriter();
+                MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
                 Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-                Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/8/jobs?", StringComparison.Ordinal));
+                Assert.Contains("Main: ci.yml run 5 (attempt 1)", output.ToString(), StringComparison.Ordinal);
             }
             finally { File.Delete(config); }
         }
@@ -4932,19 +5022,22 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    // A cancelled run is never the evidence, whichever way it would judge: only once older evidence reads green is it read, for what it
+    // already failed (#10436).
     [Theory]
     [InlineData("success", "success")]
     [InlineData("failure", "failure")]
     public void Cancelled_runs_do_not_replace_the_newest_completed_non_cancelled_verdict(string conclusion, string state)
     {
         var github = new FakeGitHub(GraphQLPullRequest(Head),
-            mainRuns: MainRuns((6, "completed", "cancelled", 1), (5, "completed", conclusion, 1)));
+            mainRuns: MainRuns((6, "completed", "cancelled", 1), (5, "completed", conclusion, 1)),
+            jobsByRun: new Dictionary<long, string> { [6] = CancelledHoldingNothing.Replace($"{PlanJobBase + 8}", $"{PlanJobBase + 6}", StringComparison.Ordinal) });
         var config = WriteConfig();
         try
         {
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-            Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/6/jobs?", StringComparison.Ordinal));
+            Assert.Equal(state == "success", github.RestPaths.Any(p => p.Contains("/actions/runs/6/jobs?", StringComparison.Ordinal)));
         }
         finally { File.Delete(config); }
     }
