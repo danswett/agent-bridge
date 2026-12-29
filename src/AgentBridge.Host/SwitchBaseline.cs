@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBridge.App.Core;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 
@@ -54,52 +55,20 @@ static class SwitchBaseline
     // the replacement host, or one arriving after recovery has taken over, writes nothing. Null when it is; otherwise why not.
     static string? Pending(string root, string transaction, long generation, (int Pid, long Started) self, DateTimeOffset now)
     {
-        var file = new FileInfo(Path.Combine(root, "update-txn.json"));
-        // Read only where recovery reads it (UpdateTransaction.Read refuses a reparse point on its path, SlotPointer.NoLinks):
-        // a record reached through a link is not the one recovery judges.
-        for (string? current = file.FullName; current is not null; current = Path.GetDirectoryName(current))
-        {
-            FileAttributes attributes;
-            try { attributes = File.GetAttributes(current); }
-            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { continue; }
-            if ((attributes & FileAttributes.ReparsePoint) != 0) { return "the pending switch cannot be read"; }
-        }
-        if (!file.Exists) { return "no pending switch"; }
-        if (file.Length is <= 0 or > 64 * 1024) { return "the pending switch cannot be read"; }
-        try
-        {
-            byte[] bytes;
-            // Read without blocking recovery: sharing delete lets it still replace or clear the record (UpdateTransaction.Read).
-            using (var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
-            {
-                if (stream.Length is <= 0 or > 64 * 1024) { return "the pending switch cannot be read"; }
-                bytes = new byte[stream.Length];
-                stream.ReadExactly(bytes);
-            }
-            using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 16 });
-            var record = document.RootElement;
-            if (!(record.ValueKind == JsonValueKind.Object
-                && record.TryGetProperty("Transaction", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == transaction
-                && record.TryGetProperty("Generation", out var number) && number.ValueKind == JsonValueKind.Number && number.TryGetInt64(out var g) && g == generation
-                && record.TryGetProperty("Phase", out var phase) && phase.ValueKind == JsonValueKind.String && phase.GetString() == "pending-health"))
-            {
-                return "not this installation's pending switch";
-            }
-            if (!(record.TryGetProperty("OldPair", out var pair) && pair.ValueKind == JsonValueKind.Object
-                && pair.TryGetProperty("HostPid", out var pid) && pid.ValueKind == JsonValueKind.Number && pid.TryGetInt32(out var p) && p == self.Pid
-                && pair.TryGetProperty("HostStarted", out var started) && started.ValueKind == JsonValueKind.Number && started.TryGetInt64(out var s) && s == self.Started))
-            {
-                return "this host is not the pending switch's old host";
-            }
-            return record.TryGetProperty("UpdateDeadline", out var deadline) && deadline.ValueKind == JsonValueKind.String
-                && deadline.TryGetDateTimeOffset(out var by) && now < by
-                ? null : "the pending switch is past its update deadline";
-        }
-        catch (JsonException) { return "the pending switch cannot be read"; }
+        // Read only as recovery reads it, with the observer's own reader (UpdateTransaction.Read): a record it refuses, damaged
+        // or reached through a link, is one recovery cannot act on, so the host must not leave for it.
+        UpdateTransaction.Record? record;
+        try { record = new UpdateTransaction(root).Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "the pending switch cannot be read"; }
+        if (record is null) { return "no pending switch"; }
+        if (record.Transaction != transaction || record.Generation != generation || record.Phase != UpdateTransaction.Phase.PendingHealth)
+        { return "not this installation's pending switch"; }
+        if (record.OldPair.HostPid != self.Pid || record.OldPair.HostStarted != self.Started) { return "this host is not the pending switch's old host"; }
+        return now < record.UpdateDeadline ? null : "the pending switch is past its update deadline";
     }
-
-    // The installation this host runs from: root\current (legacy) or root\slots\<slot>, with Update.exe in root. App.Core's
-    // SlotEntry.RootForPayload, which the host cannot reference; the files written here refuse a reparse point themselves.
+    // The installation this host runs from: root\current (legacy) or root\slots\<slot>, with Update.exe in root. A copy of
+    // App.Core's SlotEntry.RootForPayload, to be replaced by it (#10567); the files written here refuse a reparse point themselves.
     public static string? InstallRoot(string payload)
     {
         var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
