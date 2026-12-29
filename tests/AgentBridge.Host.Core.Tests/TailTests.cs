@@ -217,11 +217,41 @@ public class TailTests
         Assert.False(tail.Complete);
         Fixture.Append(path, "next");
         Assert.Equal(TailOutcome.Appended, tail.Read(sink));
-        Assert.Equal((false, false), (tail.Complete, tail.Dropped));
+        Assert.Equal((false, true), (tail.Complete, tail.Dropped));
 
         File.WriteAllText(path, "new\n");
         Assert.Equal(TailOutcome.Restarted, tail.Read(sink));
         Assert.True(tail.Complete);
+    }
+
+    // A skimmed line is only counted, never applied: whatever it held is lost to the session's state, so a switch's health
+    // gate fails it closed (Q35 on #10559) until a full read.
+    [Fact]
+    public void A_transcript_read_only_in_its_tail_has_dropped_what_it_skimmed()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "t.jsonl");
+        File.WriteAllText(path, "prefix\nmiddle\nlast\n");
+        var tail = Tail(f, path, tail: 5);
+
+        tail.Read(new Recorder());
+
+        Assert.True(tail.Dropped);
+    }
+
+    [Fact]
+    public void A_transcript_whose_skim_budget_ran_out_has_dropped_what_it_skipped()
+    {
+        using var f = new Fixture();
+        var path = Path.Combine(f.Root, "t.jsonl");
+        File.WriteAllText(path, "prefix\nmiddle\nlast\n");
+        var tail = Tail(f, path, tail: 5, skim: 1);
+        var sink = new Recorder();
+
+        tail.Read(sink);
+
+        Assert.Equal(["last"], sink.Parsed);
+        Assert.True(tail.Dropped);
     }
 
     [Fact]

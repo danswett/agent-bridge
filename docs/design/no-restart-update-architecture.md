@@ -245,8 +245,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    successor first, since each profile has its own host and the result file is the installation's),
    after the relay accepts it and a complete discovery pass, or by its 20 s budget with what holds; its
    pipe must answer a request within what is left of that budget, and anything unsettled (a session's
-   process unknown, its transcript not read or a record of it dropped, though a long one read only in
-   its tail is read; restore not started, failed, or its record unreadable, which is not Restored) is
+   process unknown, its transcript not read or any of it not applied: a record dropped, or skimmed or
+   skipped by a long one's bounded first read, failed closed until #10563 narrows it before U4c; restore not started, failed, or its record unreadable, which is not Restored) is
    named unresolved. U4 queues nothing, so replay is trivially done (U5).
    `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
    baseline for another switch, or a live baseline session not listed once under its ids fails by name.

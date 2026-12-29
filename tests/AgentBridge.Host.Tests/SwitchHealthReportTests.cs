@@ -48,7 +48,7 @@ public sealed class SwitchHealthReportTests : IDisposable
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => throw new InvalidOperationException("not coherent");
         public SessionStopSafetySnapshot? CaptureStopSafety() => InProgress ? null
-            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, !Unread.Contains(e.Key), !PartlyRead.Contains(e.Key) && !Dropped.Contains(e.Key)) { TranscriptDropped = Dropped.Contains(e.Key) })]);
+            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, !Unread.Contains(e.Key), !PartlyRead.Contains(e.Key) && !Dropped.Contains(e.Key)) { TranscriptDropped = Dropped.Contains(e.Key) || PartlyRead.Contains(e.Key) })]);
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -255,9 +255,10 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
     }
 
-    // A long transcript is read only in its tail (the source's bounded cold read): its session is restored, not unresolved.
+    // A long transcript read only in its tail (the source's bounded cold read) skimmed what it did not apply: failed closed
+    // (Q35 on #10559) until #10563 tells a skim that changed nothing apart.
     [Fact]
-    public async Task A_session_whose_long_transcript_was_read_in_its_tail_is_resolved()
+    public async Task A_session_whose_long_transcript_was_read_only_in_its_tail_is_unresolved()
     {
         sessions.Live["s1"] = new(4242, Now);
         Baseline();
@@ -265,7 +266,7 @@ public sealed class SwitchHealthReportTests : IDisposable
 
         await Drive(Report());
 
-        Assert.Empty(Written!.Unresolved);
+        Assert.Equal(["session s1: a transcript record was dropped"], Written!.Unresolved);
         Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
     }
 
