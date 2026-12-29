@@ -219,7 +219,8 @@ public sealed class LaunchServiceOptions
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
     // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
     public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
-    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle.
+    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle,
+    // as is a resumable store's change or discovery's hold (#7697).
     public string? ConfigFolder { get; init; }
     public TimeSpan ConfigSettle { get; init; } = TimeSpan.FromSeconds(1);
 
@@ -406,11 +407,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (versionGate)
             {
                 source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+                source.HeldChanged += () => ResumableMoved(null);
                 var (revision, sessions) = source.RevisedSnapshot();
                 seeded = revision;
                 foreach (var live in sessions) { models[live.Id] = live.Model; }
             }
         }
+        resumable.Touched = ResumableMoved;
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
@@ -451,7 +454,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumes between their request and their launch's end, counted per session and held by file for other host processes
-    // (ResumableHold): ResumableRetention leaves them alone.
+    // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
     // How long a resume waits out a move before it is refused (tests shorten it).
@@ -932,6 +935,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }, null, (at - options.Time.GetUtcNow()).Add(TimeSpan.FromMilliseconds(1)) is { Ticks: > 0 } wait ? wait : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
             due.Add(timer);
         }
+    }
+
+    // #7697: a resumable store's change, or discovery's hold, rechecks the options soon after while a channel watches, and the
+    // recheck tells a notice when the answer moved (a write can change nothing offered). Not a write of a session still live here
+    // (by discovery, or a launch's process still running): a live transcript changes every few seconds, and Moved tells its end.
+    void ResumableMoved(string? id)
+    {
+        lock (versionGate) { if (!watching || id is not null && models.ContainsKey(id)) { return; } }
+        if (id is not null) { lock (pendingGate) { if (launchedOn.TryGetValue(id, out var started) && starter.Running(started)) { return; } } }
+        Settle();
     }
 
     // A session that came, went or changed model: the resumable list and each agent's models follow the live sessions.
@@ -1523,6 +1536,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 ? HeadlessReplayAsync(key, named, peer, null, request.Workspace ?? "its folder")
                 : Task.FromResult(Refused("that launch request already resumed a different session; send a new request id"));
         }
+        // #10373 review: a keeper that could not be spawned, a refusal or a busy answer (discovery held) leaves the adopted resume suspended;
+        // a retry runs the live checks and its resume again rather than being answered with that remembered outcome.
+        if (keeper.ResumeOwned(key))
+        { requests.Retire(key, new LaunchOwner(peer, RequestBinding(request)), r => r.Outcome is LaunchOutcome.Failed or LaunchOutcome.Refused or LaunchOutcome.Busy); }
         return LaunchOnceAsync(request, peer, null, dispatch: dispatch, worker: worker, audited: true);
     }
 
@@ -2178,6 +2195,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its given-up record could not be dropped ({e.GetType().Name}); it is kept"); }
     }
 
+    // KeeperTurnWatch: a launch suspended for a turn that never ended, resumed as after an update; null once loaded, else why (retry: RetryPrefix, kept suspended; read-only too).
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
+
     // #8439 part 2: the one launch whose keeper a refresh suspended, resumed as an update's is (its account and credential made again).
     public async Task ResumeRefreshedAsync(Guid key, CancellationToken ct)
     {
@@ -2207,23 +2228,29 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal static TimeSpan UnsureRetry = TimeSpan.FromSeconds(2);
     string? HeldBy(string id) => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
-        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false, bool liveReopen = false)
+        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false, bool liveReopen = false, bool retry = false, Func<string?>? readOnly = null)
     {
         var unfinished = provenance.Unfinished(s.Key);
-        var failed = await ResumeAttemptAsync(headless, s, why, ct, held, checkedAccount, stillFresh, keepHeld, liveReopen);
+        var failed = await ResumeAttemptAsync(headless, s, why, ct, held, checkedAccount, stillFresh, keepHeld, liveReopen, retry, readOnly);
         // A held result keeps its record: the row stays suspended (#9858 Q29).
         if (failed is not null && unfinished && !failed.StartsWith(HeldPrefix, StringComparison.Ordinal)) { AbandonGivenUp(headless, s.Key); }
         return failed;
     }
 
     async Task<string?> ResumeAttemptAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held,
-        (LaunchAccount Account, bool Login)? checkedAccount, Func<string?>? stillFresh, bool keepHeld, bool liveReopen)
+        (LaunchAccount Account, bool Login)? checkedAccount, Func<string?>? stillFresh, bool keepHeld, bool liveReopen, bool retry, Func<string?>? readOnly)
     {
         var retained = await ResumingHoldAsync(s.Session, ct);
         using var hold = retained.Hold;
-        if (retained.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
+        string Refuse(string refusal) // a retried (stuck-turn) resume stays suspended, never a give-up (Eng R5)
+        {
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refusal}"); return HeadlessStart.RetryPrefix + refusal; }
+            headless.GiveUpResume(s.Key, s.Session, refusal); return refusal;
+        }
+        if (retained.Refused is { } unheld) { return Refuse(unheld); }
         var (account, login) = checkedAccount ?? await CheckAgentAccount(s.Key, "copilot", ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        if (account.Refusal is { } refused) { return Refuse(refused); }
+        if (readOnly?.Invoke() is { } serving) { log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})"); return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})"; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
@@ -2248,7 +2275,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // starts: the keeper may call this after the live caller has let go of its key (#9858 review).
                 if (adopting && !liveReopen) { _ = FollowHeadless(s.Key, session, null, null, null); }
             },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Retry = retry, Effort = s.Effort, Context = s.Context,
             StillFresh = keepHeld && stillFresh is not null ? () => stale = stillFresh() : stillFresh,
             // #8257 review: read again inside the nonce update, after any store wait.
             Holder = held is null ? null : () => late = held(),

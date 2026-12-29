@@ -25,7 +25,8 @@ namespace AgentBridge.Host;
 internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, Func<string?> readOnly, Func<string, CancellationToken, Task<bool>> wake,
     Func<DateTimeOffset> clock, Action<string> log) : IDisposable
 {
-    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed (a refused launch) is let go after HeldFor.
+    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed is let go at once when its
+    // launch is refused (Release), or after HeldFor otherwise.
     // One whose keeper committed its session is kept until the store decides, retried in the background while busy for up to RetryFor.
     internal const int MaxHeld = 128;
     internal static readonly TimeSpan HeldFor = TimeSpan.FromHours(1);
@@ -301,15 +302,6 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     // held, or no room in the store for the new session's first append (#8568).
     public bool Hold(Guid launch, string prompt, string peer) => Hold(launch, prompt, peer, null, out _);
 
-    // #9860 review: HeadlessLauncher.FirstPromptHeld and ReleaseFirstPrompt. A refused or failed launch lets go of its hold (and gives back
-    // its attachments' claim) at once, not after HeldFor; a hold its session already committed is kept for its append.
-    public bool IsHeld(Guid launch) => held.ContainsKey(launch);
-
-    public void Release(Guid launch)
-    {
-        if (held.TryGetValue(launch, out var old) && old.Committed is null && held.TryRemove(new(launch, old))) { old.Files?.Store.Release(old.Files.Claim); }
-    }
-
     // #8288 row 11: a launch with attachments holds them with its first prompt, claimed now from the launching device's uploads (as a typed
     // launch claims them) and staged privately, so they are the launch's from here and its append names them (InboxPrompt). Null when held;
     // else why not, nothing claimed, and the launcher refuses the launch before a keeper is started.
@@ -363,6 +355,21 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             }
             held.TryAdd(launch, (prompt, peer, owner, now, null, bytes, files));
             return true;
+        }
+    }
+
+    // #8257 review: whether a first prompt is held for the launch now, by the rule Hold prunes by (an unexpired or committed hold), so the
+    // launcher knows a refused attempt took the hold itself and lets it go.
+    public bool IsHeld(Guid launch) => held.TryGetValue(launch, out var first) && (first.Committed is not null || clock() - first.At <= HeldFor);
+
+    // #8257 review: a launch refused after its prompt was held lets the hold go now, rather than counting against the account's room for
+    // HeldFor, and gives its attachments' claim back (#10373 review). A hold its keeper already committed is kept: that prompt is still owed
+    // to the session.
+    public void Release(Guid launch)
+    {
+        if (held.TryGetValue(launch, out var first) && first.Committed is null && held.TryRemove(new(launch, first)))
+        {
+            first.Files?.Store.Release(first.Files.Claim);
         }
     }
 
@@ -429,7 +436,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     {
         if (!held.TryGetValue(launch, out var first)) { return null; }
         // An agent's launch keeps its authenticated agent origin on the first prompt (the #7218 verdict's follow-up), as its later mail does.
-        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Attachments = first.Files?.Refs,
+        // Urgent whoever launched it: owner mail is urgent (steering contract §4b), and the keeper sweeps urgent before normal, so a normal
+        // first prompt could follow a reply sent after it. No turn runs yet, so nothing is steered.
+        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Urgent = true, Attachments = first.Files?.Refs,
             Sender = first.Peer.StartsWith(AgentPeer, StringComparison.Ordinal) ? new DeliverySender(first.Peer[AgentPeer.Length..]) : null };
         var result = await AppendAsync(first.Account, request, first.Peer, ct, first: true, first.Files?.Files);
         if (result.Outcome == AnswerOutcome.Busy) { return result; }

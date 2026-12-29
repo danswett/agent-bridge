@@ -1280,6 +1280,8 @@ controls consume that same contract; this extraction does not disable or remove 
     ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
     version until their next start. The host's unattended update stop still waits for busy headless keepers;
     a person's press waits only up to its bound, then stops over them (#9043, inbox-contract.md §7.6).
+    After a stop that went ahead, the new host says once, in its log and to the account's devices,
+    what became of each keeper (#8396).
     Either way nothing is installed until every keeper running from anywhere under the installation root
     (`current\` or any slot, since Velopack's apply ends every process under it, #10398) has exited
     (keepers left on a runtime copy don't hold the package and don't block): one still running

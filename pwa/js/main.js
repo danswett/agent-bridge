@@ -36,9 +36,8 @@ import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
-import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow, signBypass } from './transfer.js';
 import { sendChief } from './ui/make-chief.js';
-import { pinnedIdsFor } from './push-filters.js';
 import { holdersFrom, SeatReader } from './role-seats.js';
 import { replyAccount } from './reply-state.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
@@ -912,6 +911,12 @@ function begin(account) {
           const key = hosts.route(targetId) ? hosts.link(targetId)?.channel?.hs?.remoteStatic : null;
           if (!key) { return Promise.reject(new Error(`not connected to ${name()}`)); }
           return signTrust({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), question, choice });
+        },
+        // #1008: the person's yes to Claude's Bypass Permissions warning, for the launch with this request.
+        signBypass: (request) => {
+          const key = hosts.route(targetId) ? hosts.link(targetId)?.channel?.hs?.remoteStatic : null;
+          if (!key) { return Promise.reject(new Error(`not connected to ${name()}`)); }
+          return signBypass({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), request });
         },
         answer: (data) => {
           const client = hosts.route(targetId)?.client;
