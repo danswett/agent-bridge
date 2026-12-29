@@ -138,6 +138,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public bool TranscriptComplete;
         public bool TranscriptDropped;
         public bool TranscriptMissing;
+        public long? TranscriptLength;
         public DateTimeOffset? LastEventAt;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
@@ -272,7 +273,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
             return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
                 new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
-                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt) { TranscriptDropped = e.TranscriptDropped, TranscriptMissing = e.TranscriptMissing })]);
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt) { TranscriptDropped = e.TranscriptDropped, TranscriptMissing = e.TranscriptMissing, TranscriptLength = e.TranscriptLength })]);
         }
     }
 
@@ -679,7 +680,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
             var tracker = entry?.Tracker ?? NewTracker(discovered);
             // What a pass read is this pass's alone: one whose read fails keeps none of the last pass's (Copilot on #7279).
-            if (entry is not null) { (entry.TranscriptRead, entry.TranscriptMissing, entry.TranscriptDropped) = (false, false, false); }
+            if (entry is not null) { (entry.TranscriptRead, entry.TranscriptMissing, entry.TranscriptDropped, entry.TranscriptLength) = (false, false, false, null); }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -711,6 +712,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry.TranscriptComplete = tracker.TranscriptComplete;
             entry.TranscriptDropped = tracker.TranscriptDropped;
             entry.TranscriptMissing = tracker.TranscriptMissing;
+            entry.TranscriptLength = tracker.TranscriptLength;
             entry.LastEventAt = tracker.LastEventAt;
             Commit(entry, full);
         }
