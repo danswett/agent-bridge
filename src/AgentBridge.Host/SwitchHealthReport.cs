@@ -11,9 +11,9 @@ namespace AgentBridge.Host;
 // accept it and for a complete discovery pass after the restored boundaries (RestoreRecorder, then the source's first
 // pass), then writes the result once: its slot, its own pid and start, whether its own pipe answers a request, every
 // session with its instance id, and anything it could not settle as unresolved (discovery held, a session whose process
-// is unknown or whose transcript was not read, as stop safety counts it, or lost a record; restore not settled). A transcript read
-// only in its tail (the source's bounded cold read of a long one) is read: its session is restored as the old host had it; one
-// whose oversized record was dropped while parsing is not. The pipe probe shares the budget. A budget that runs out still
+// is unknown or whose transcript was not read, as stop safety counts it, or dropped or held a malformed record; restore not
+// settled). A transcript read only in its tail (the source's bounded cold read of a long one) has dropped what it skimmed, so its
+// session is unresolved until #10563. The pipe probe shares the budget. A budget that runs out still
 // writes what holds, so the gate fails by name rather than by silence. U4 queues no registrations, so there is nothing to
 // replay yet (U5 adds the queue and its replay).
 static class SwitchHealthReport
@@ -95,6 +95,8 @@ static class SwitchHealthReport
                 try { answers = await pipeAnswers(bounded.Token).WaitAsync(bounded.Token); }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested) { answers = false; }
             }
+            // An answer the probe returned only once the budget had run out came too late, cancellation or not.
+            answers &= time.GetUtcNow() < until;
             var result = new SwitchHealthFiles.Result(baseline.Transaction, baseline.Generation, "slots/" + Path.GetFileName(folder), pid, started,
                 answers, relay() == RelayState.Connected, Restored: pass is not null && unsettled is null, Replayed: true, listed, unresolved);
             SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile, result);

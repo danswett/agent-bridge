@@ -72,6 +72,27 @@ public sealed class SwitchBaselineTests : IDisposable
             new("s2", SessionInstance.Id(Machine, "s2", 4343, Now.AddMinutes(1).UtcTicks), 4343, Now.AddMinutes(1).UtcTicks)]), Written, strict: true);
     }
 
+    // The record read through a link is not the installation's: refused, as UpdateTransaction.Read refuses it (Copilot on #10556).
+    [Fact]
+    public void A_pending_switch_reached_through_a_link_cannot_be_read()
+    {
+        // A junction needs no privilege on Windows, where a file symlink does.
+        var linked = root + "-link";
+        if (OperatingSystem.IsWindows())
+        {
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", linked, root]) { RedirectStandardOutput = true })!;
+            mklink.StandardOutput.ReadToEnd();
+            mklink.WaitForExit();
+        }
+        else { Directory.CreateSymbolicLink(linked, root); }
+        try
+        {
+            Assert.Equal("the pending switch cannot be read", SwitchBaseline.Write(linked, Txn, 7, Machine, sessions));
+            Assert.Null(Written);
+        }
+        finally { Directory.Delete(linked); }
+    }
+
     // No live session is a complete account too.
     [Fact]
     public void A_host_with_no_sessions_writes_an_empty_baseline()

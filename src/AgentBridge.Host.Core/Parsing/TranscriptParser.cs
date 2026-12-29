@@ -15,12 +15,16 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     string? _mainText;
     bool _completePrefix = true;
     internal event Action<MainTextPublication>? MainTextPublished;
+    // A parsed record could not be read since the last reset: lost to the session's state, as a dropped line is
+    // (TranscriptTail.Dropped).
+    internal bool Lost { get; private set; }
 
     public virtual void Reset()
     {
         S.Reset();
         _record = null;
         _completePrefix = true;
+        Lost = false;
     }
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
@@ -117,6 +121,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         using var doc = TryParse(line);
         if (doc is not { RootElement.ValueKind: JsonValueKind.Object } d)
         {
+            Lost = true;
             LoseProvenance();
             Unreadable(line.Span);
             return;
@@ -134,6 +139,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         catch (InvalidOperationException)
         {
             _mainText = null;
+            Lost = true;
             LoseProvenance();
             Unreadable(line.Span);
             visible = true;

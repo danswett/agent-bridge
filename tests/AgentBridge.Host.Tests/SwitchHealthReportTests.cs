@@ -48,7 +48,7 @@ public sealed class SwitchHealthReportTests : IDisposable
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => throw new InvalidOperationException("not coherent");
         public SessionStopSafetySnapshot? CaptureStopSafety() => InProgress ? null
-            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, !Unread.Contains(e.Key), !PartlyRead.Contains(e.Key) && !Dropped.Contains(e.Key)) { TranscriptDropped = Dropped.Contains(e.Key) })]);
+            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, !Unread.Contains(e.Key), !PartlyRead.Contains(e.Key) && !Dropped.Contains(e.Key)) { TranscriptDropped = Dropped.Contains(e.Key) || PartlyRead.Contains(e.Key) })]);
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -163,6 +163,40 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal("s1", Assert.Single(Written.Sessions).SessionId);
     }
 
+    // Claude names no transcript until its first message: such a session has nothing to restore either (Q35 on #10559).
+    [Fact]
+    public async Task A_claude_session_before_its_first_message_is_restored()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Empty(Written!.Unresolved);
+        Assert.Equal("c1", Assert.Single(Written.Sessions).SessionId);
+    }
+
+    // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
+    [Fact]
+    public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
+    {
+        using var f = new Fixture();
+        var started = DateTimeOffset.Parse("2026-12-09T11:00:00Z");
+        Fixture.Append(f.CopilotSession("s1", lockPid: 4242, lockWrite: started), Copilot.User("hello", 1), "{ not json", Copilot.TurnStart(2));
+        f.Processes.Run(AgentKind.Copilot, 4242, startedAt: started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session s1: a transcript record was dropped"], Written!.Unresolved);
+    }
+
     // A pass that fails to read the session keeps it from the last pass, but not that pass's "no transcript yet": what this
     // pass read is unknown, so it is unresolved (Copilot on #7279).
     [Fact]
@@ -255,9 +289,10 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
     }
 
-    // A long transcript is read only in its tail (the source's bounded cold read): its session is restored, not unresolved.
+    // A long transcript read only in its tail (the source's bounded cold read) skimmed what it did not apply: failed closed
+    // (Q35 on #10559) until #10563 tells a skim that changed nothing apart.
     [Fact]
-    public async Task A_session_whose_long_transcript_was_read_in_its_tail_is_resolved()
+    public async Task A_session_whose_long_transcript_was_read_only_in_its_tail_is_unresolved()
     {
         sessions.Live["s1"] = new(4242, Now);
         Baseline();
@@ -265,7 +300,7 @@ public sealed class SwitchHealthReportTests : IDisposable
 
         await Drive(Report());
 
-        Assert.Empty(Written!.Unresolved);
+        Assert.Equal(["session s1: a transcript record was dropped"], Written!.Unresolved);
         Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
     }
 
@@ -302,6 +337,18 @@ public sealed class SwitchHealthReportTests : IDisposable
     {
         Baseline();
         pipe = false;
+
+        await Drive(Report());
+
+        Assert.False(Written!.PipeAnswered);
+    }
+
+    // An answer that comes once the budget has run out came too late, even one the probe had ready (Q35 on #10559).
+    [Fact]
+    public async Task A_pipe_answer_after_the_budget_is_not_an_answer()
+    {
+        Baseline();
+        probe = _ => { time.Advance(TimeSpan.FromSeconds(21)); return Task.FromResult(true); };
 
         await Drive(Report());
 

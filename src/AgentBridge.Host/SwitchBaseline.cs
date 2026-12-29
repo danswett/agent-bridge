@@ -58,6 +58,15 @@ static class SwitchBaseline
     static string? Pending(string root, string transaction, long generation, (int Pid, long Started) self, DateTimeOffset now)
     {
         var file = new FileInfo(Path.Combine(root, "update-txn.json"));
+        // Read only where recovery reads it (UpdateTransaction.Read refuses a reparse point on its path, SlotPointer.NoLinks):
+        // a record reached through a link is not the one recovery judges.
+        for (string? current = file.FullName; current is not null; current = Path.GetDirectoryName(current))
+        {
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(current); }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { continue; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0) { return "the pending switch cannot be read"; }
+        }
         if (!file.Exists) { return "no pending switch"; }
         if (file.Length is <= 0 or > 64 * 1024) { return "the pending switch cannot be read"; }
         try
