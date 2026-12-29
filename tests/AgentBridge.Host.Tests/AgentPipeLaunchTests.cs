@@ -395,6 +395,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         if (moves) { Assert.Contains(HandoffRows(), l => l.Contains(next) && l.Contains("\"done\"")); } else { Assert.DoesNotContain(HandoffRows(), l => l.Contains("\"done\"")); }
     }
 
+    // Q37 (r5081523497's root): the handoff seats only a successor that could then hold the seat, through the host's own SeatableProcess:
+    // a one-shot successor is refused and the holder kept, so the Chief is never evicted for a seat nobody holds.
+    [Theory]
+    [InlineData(SessionRoles.OneShot, false)]
+    [InlineData(null, true)]
+    public async Task A_one_shot_successor_is_not_handed_the_seat_and_the_holder_keeps_it(string? sessionRole, bool moves)
+    {
+        var (pipe, holder, next, body) = SeatedChiefLaunching();
+        pipe.Launch.IsChief = c => c.Session == holder;
+        var source = new FleetPublisherTests.Source { Binding = s => s == next ? new(200, SuccessorStarted) : null };
+        launcher.RecordedSessionRole = (_, _) => sessionRole;
+        pipe.Launch.SeatProcess = new SessionService(source, new("machine", "Test", "windows", "0.1.0"), launcher: launcher).SeatableProcess;
+
+        Assert.True((await GrantedLaunch(pipe, body)).Registered);
+
+        Assert.Equal(moves ? next : holder, ChiefSeat.Read(folder).Seat!.Session);
+    }
+
     // Q37 M4: the handoff's audit row is written before the seat moves, and a handoff whose row cannot be written does not move it.
     [Theory]
     [InlineData(true)]
@@ -3243,6 +3261,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public string? RegisteredSession, ObservedSession;
         public bool LateRegistration;
         public Func<IDisposable>? TerminalFailure;
+        // #10503 S2 (Q37): the session role a launch record gives the seat eligibility, when a test records one.
+        public Func<string, SessionProcess?, string?>? RecordedSessionRole;
+        public bool LaunchedSession(string session, SessionProcess? process) => RecordedSessionRole is not null && process is not null;
+        public string? SessionRoleOf(string session, SessionProcess? process) => RecordedSessionRole?.Invoke(session, process);
         public Action? RegisterPending, StopFollowingPending;
         public event Action<Guid, string>? RequestRegistered;
         public event Action<Guid, string?>? RequestFollowingEnded;
