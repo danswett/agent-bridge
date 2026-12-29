@@ -200,6 +200,30 @@ public partial class AgentLiteSenderTests
     }
 
     // Answers as the real receiver does, so the sealed envelope is checked end to end rather than assumed.
+    // #10507: the compaction-cap alert sends as this host's own caller, host:compaction-cap. It must sign with the live
+    // instance and reach the other host as that principal, and an equal copy (what a pipe or relay caller could present) signs nothing.
+    [Fact]
+    public async Task The_hosts_own_caller_signs_and_arrives_as_its_host_principal_but_a_copy_of_it_signs_nothing()
+    {
+        using var r = new Rig();
+        Receiving(r);
+        var folder = Directory.CreateTempSubdirectory("hostcaller-").FullName;
+        try
+        {
+            var credentials = new AgentCredentials(folder, Self);
+            var host = credentials.HostCaller("host:compaction-cap", AgentBridge.Protocol.AgentProtocol.ScopeReadReply);
+            var sender = new AgentLiteSender(r.Mode, r.Link, credentials.IsLive, () => { r.Signed++; return r.Signer; }, OwnStatic, null,
+                TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+
+            var sent = await sender.SendAsync(host, new LiteSendInput(Other, "agent-b2", "cap"), default);
+
+            Assert.Equal(LiteKind.Delivered, sent.Kind);
+            Assert.Equal(("agent", "host:compaction-cap", Self), (r.Deliver.Envelope!.Body.Principal.Kind, r.Deliver.Envelope.Body.Principal.SenderId, r.Deliver.Envelope.Body.Principal.Machine));
+            var copy = await sender.SendAsync(host with { }, new LiteSendInput(Other, "agent-b2", "cap"), default);
+            Assert.Equal((LiteKind.Refused, AgentLiteSender.NoCredential, 1), (copy.Kind, copy.Code, r.Signed));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
     static void Receiving(Rig r, LiteDelivery? result = null, string? target = null)
     {
         r.Deliver = new Deliver(result ?? new LiteDelivery(true, null));
