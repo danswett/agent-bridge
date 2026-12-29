@@ -344,7 +344,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
-| `sessions.queue.discard` | `session.queue.action` with `action: "discard"`: drop one queued message ([Queue actions](#sessionqueueaction)). Offered where a delivery lane runs, on the same terms as `sessions.window.show` |
+| `sessions.queue.discard` | `session.queue.action` with `action: "discard"`: drop one queued message ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.window.show` wherever the host wires its delivery lanes, even with lane delivery off; the action is then refused (`the delivery lane is not running`) |
 | `sessions.queue.promote` | `session.queue.action` with `action: "promote"`: move one queued message to the urgent lane ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
 | `sessions.queue.deliver` | `session.queue.action` with `action: "deliver"`: deliver one queued message and every one listed before it now ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
 | `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
@@ -1706,7 +1706,8 @@ A person acts on one message waiting in a session's host lane (#4891). Request `
 `{ "id": "<session id>", "request": "<request UUID>", "action": "<action>", "reason": "<why>" }`
 (`QueueActionRequest`). Each action has its own capability: `discard` (`sessions.queue.discard`),
 `promote` (`sessions.queue.promote`) and `deliver` (`sessions.queue.deliver`). `reason` is at most
-200 characters, required and nonblank for `discard`, optional otherwise. Callers are those of
+200 characters, required and nonblank for `discard`, optional otherwise; the audit row's reason is
+capped at 200 characters including the `<action>: ` prefix, so a reason near the limit is cut short there. Callers are those of
 `session.window.show`: the unscoped local app, or a relay peer with a current `person` pin; an
 agent is always refused.
 
@@ -1720,7 +1721,9 @@ action is refused while the delivery journal is uncertain.
 - `discard` drops the entry. The sender's status then reads `Dropped` with code `discarded`, and its
   lane notice says `reason=discarded by the person`; the person's reason never reaches the sender
   or the target, and the target's typed drop summary does not count it.
-- `promote` moves the entry to the urgent lane, typed next at the next safe point. It stays urgent
+- `promote` moves the entry to the urgent lane. That does not mean typed next: urgent entries go by
+  sender class (owner, then system, then agent), in arrival order within a class, so an urgent entry
+  of the same class already waiting, or one of a higher class at any time, goes first. It stays urgent
   across a host restart; an entry already urgent is `done`.
 - `deliver` promotes the named entry and every entry waiting before it, in lane order, skipping any
   being handed off now; later arrivals wait.
