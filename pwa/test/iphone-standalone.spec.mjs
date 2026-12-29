@@ -135,3 +135,89 @@ test('installed on an iPhone, the box is three lines, in landscape too, and lowe
   expect(short.h).toBeLessThan(92);
   expect(short).toMatchObject({ overflowY: 'hidden', scrolls: false });
 });
+
+// #10236: installed on an iPhone, a transcript holding long unbroken tokens (a session id on an agent
+// message's origin line, a 40-hex SHA, a code span, a long URL) wraps inside the column; nothing pans sideways.
+const sideways = (page) => page.evaluate(() => {
+  const wide = [...document.querySelectorAll('.stream-scroll, .conversation, .session-pane')]
+    .filter((e) => e.getClientRects().length)
+    .map((e) => { e.scrollLeft = 1000; return { cls: e.className, over: e.scrollWidth - e.clientWidth, left: e.scrollLeft }; })
+    .filter((r) => r.over > 0 || r.left > 0);
+  const col = document.querySelector('.stream-scroll');
+  const box = col.getBoundingClientRect();
+  const out = [...col.querySelectorAll('*')]
+    .filter((e) => e.getClientRects().length && !e.closest('.md-table, pre'))
+    .filter((e) => { const r = e.getBoundingClientRect(); return r.width && (r.right > box.right + 0.5 || r.left < box.left - 0.5); })
+    .map((e) => e.className || e.tagName);
+  // A touch pan on iOS moves any box that can scroll; the transcript column scrolls up and down only.
+  return { doc: document.documentElement.scrollWidth - innerWidth, wide, out, pan: getComputedStyle(col).overflowX };
+});
+
+test('installed on an iPhone, long unbroken tokens wrap and the transcript does not scroll sideways', async ({ page }) => {
+  await installed(page, { long: false });
+  const sha = 'd4c1e9a07b3f52c68e10a9f4b7d2c35e8a61f09b';
+  await page.evaluate(({ id, sha, at }) => {
+    const d = window.agentBridgeDemo;
+    const s = d.host.get(id) ?? { id };
+    d.upsert({
+      ...s,
+      id,
+      activity: {
+        ...(s.activity ?? {}),
+        userMessage: `Merged at ${sha}; see https://github.com/danswett/agent-bridge/pull/10108/commits/${sha}${sha}`,
+        userMessageFrom: 'agent',
+        userMessageLabel: `session ${sha}-a6c4-44d08-on-DSWETT-HOME-${sha}`,
+        response: `Head is \`${sha}${sha}\` and ${sha}${sha}${sha} after https://example.invalid/${sha}/${sha}/${sha}`,
+        reasoning: null,
+        currentTool: null,
+      },
+      question: null,
+      updatedAt: at,
+    });
+  }, { id: IDLE, sha, at: later() });
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    await frame(page);
+    await expect(page.locator('.stream').getByText(sha, { exact: false }).first()).toBeVisible();
+    const seen = await sideways(page);
+    expect({ ...seen, pan: ['hidden', 'clip'].includes(seen.pan) }, `at ${width}px`).toEqual({ doc: 0, wide: [], out: [], pan: true });
+  }
+});
+
+// #10241: a short time ("9:41") keeps a 44px-wide target (ui.md §6.4, A11). The target grows inward from the
+// time's anchored edge, so it never crosses the visible column.
+const timeTargets = (page) => page.evaluate(() => {
+  const col = [...document.querySelectorAll('.stream-scroll')].find((e) => e.getClientRects().length && e.getBoundingClientRect().width > 0);
+  const box = col.getBoundingClientRect();
+  return [...col.querySelectorAll('.msg-time')].filter((e) => e.getClientRects().length).map((el) => {
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    const y = r.top + r.height / 2;
+    let lo = null; let hi = null;
+    for (let x = Math.max(0, Math.floor(r.left - 60)); x <= Math.min(innerWidth - 1, Math.ceil(r.right + 60)); x += 1) {
+      if (document.elementFromPoint(x, y)?.closest('.msg-time') === el) { lo ??= x; hi = x; }
+    }
+    return { text: el.textContent, w: Math.round(r.width), span: lo === null ? 0 : hi - lo + 1, inside: lo !== null && lo >= box.left - 0.5 && hi <= box.right + 0.5 };
+  });
+});
+
+test('installed on an iPhone, a short message time keeps a 44px-wide target inside the column', async ({ page }) => {
+  await installed(page, { long: false });
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    await frame(page);
+    // Shorten the first visible time to a clock time ("9:41"), which renders narrower than 44px.
+    const shortened = await page.evaluate(() => {
+      const col = [...document.querySelectorAll('.stream-scroll')].find((e) => e.getClientRects().length && e.getBoundingClientRect().width > 0);
+      const el = col && [...col.querySelectorAll('.msg-time')].find((e) => e.getClientRects().length);
+      if (!el) return false;
+      (el.querySelector('time') || el).textContent = '9:41';
+      return true;
+    });
+    expect(shortened, `a visible time at ${width}px`).toBe(true);
+    const seen = await timeTargets(page);
+    expect(seen.length, `times at ${width}px`).toBeGreaterThan(0);
+    expect(seen.some((t) => t.w < 44), `a short time at ${width}px: ${JSON.stringify(seen)}`).toBe(true);
+    expect(seen.filter((t) => t.span < 44 || !t.inside), `at ${width}px`).toEqual([]);
+  }
+});

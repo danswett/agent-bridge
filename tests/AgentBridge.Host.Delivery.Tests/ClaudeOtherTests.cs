@@ -149,7 +149,7 @@ public class ClaudeOtherTests
     [Fact]
     public void Only_one_question_of_one_choice_takes_words_and_only_words_that_can_be_read_back()
     {
-        var (screen, _) = ClaudeOther.Read(Opened(), Colour);
+        var screen = ClaudeOther.Read(Opened(), Colour).Screen! with { CodePage = new(437, 1) };
         // A list of several choices is drawn with boxes ([ ] Red), so this screen is not it.
         Assert.Contains("answer at the machine", ClaudeOther.Read(Opened(), Colour with { Multi = true }).Problem);
         Assert.Contains("by itself", ClaudeOther.Plan(new([Colour, new("Which size?", false, ["Small", "Large"])]), Own("violet"), screen!).Problem);
@@ -291,6 +291,9 @@ public class ClaudeOtherTests
         Assert.Contains("reads as one of the options", ClaudeOther.Plan(new([PetsField]), Picked("Cat", new { other = "Dog" }), screen!).Problem);
         Assert.Contains("only one", ClaudeOther.Plan(new([PetsField]), Picked(new { other = "fish" }, new { other = "bird" }), screen!).Problem);
         Assert.Contains("not one of the choices", ClaudeOther.Plan(new([PetsField]), Picked("Hamster", new { other = "fish" }), screen!).Problem);
+        // #8063 holds for a list of several choices too: its words are typed on the same kind of row.
+        Assert.Contains("East Asian", ClaudeOther.Plan(new([PetsField]), Picked(new { other = "café" }), screen! with { CodePage = new(932, 2) }).Problem);
+        Assert.Null(ClaudeOther.Plan(new([PetsField]), Picked(new { other = "a goldfish" }), screen! with { CodePage = new(932, 2) }).Problem);
         // A label holding a comma makes the record ambiguous, as it does for ticks alone.
         var commas = new ClaudeField(Pets, true, ["Cat, small", "Dog"]);
         Assert.Contains(Pets, ClaudeOther.Expected(new([commas]), Picked("Dog", new { other = "fish" }))!.Ambiguous!);
@@ -416,6 +419,13 @@ public class ClaudeOtherTests
         Assert.False(Held(tops[5], Topping(r => { r[4] = "    1. [ ] Cheese"; r[6] = "    2. [√] Ham"; r[8] = "    3. [√] Olives"; r[11] = "  >    Next"; r[13] = Confirming; })));
         Assert.False(Held(tops[5], Topping(r => { r[4] = "    1. [ ] Cheese"; r[6] = "    2. [√] Ham"; r[10] = "    4. [√] Type something else"; r[11] = "  >    Next"; r[13] = Confirming; })));
         Assert.Contains("no header", ClaudeOther.Form(new([Size, Toppings with { Header = null }]), answer).Problem);
+        // A header of only spaces reads back as nothing, and two questions with one header read back as each other (#9124 review).
+        Assert.Contains("no header", ClaudeOther.Form(new([Size, Toppings with { Header = "   " }]), answer).Problem);
+        Assert.Contains("same header", ClaudeOther.Form(new([Size, Toppings with { Header = Size.Header }]), answer).Problem);
+        Assert.Contains("same header", ClaudeOther.Form(new([Size, Toppings with { Header = " " + Size.Header + " " }]), answer).Problem);
+        // A step outside the form is refused before a key, never thrown.
+        Assert.Contains("no step", ClaudeOther.Step(Pizza, answer, -1, Sizing()).Problem);
+        Assert.Contains("no step", ClaudeOther.Step(Pizza, answer, 3, Sizing()).Problem);
         Assert.Contains("at least one", ClaudeOther.Form(Pizza, Ordered(new { other = "medium-ish" }, Array.Empty<object>())).Problem);
         Assert.Contains("unanswered", ClaudeOther.Form(Pizza, Own("medium-ish", Size.Name)).Problem);
         Assert.Contains("not one of the choices", ClaudeOther.Form(Pizza, Ordered("Huge", new object[] { new { other = "basil" } })).Problem);
@@ -427,4 +437,51 @@ public class ClaudeOtherTests
         var joined = new ClaudeForm([Size, Toppings with { Options = ["Cheese", "Ham", "Cheese, Ham"] }]);
         Assert.Contains("joined together", ClaudeOther.Step(joined, answer, 0, Sizing()).Problem);
     }
+
+    // #8063: a console in an East Asian code page may draw an East Asian Ambiguous character (much of the Latin, Greek and
+    // Cyrillic admitted above, and the dashes and quotes) two cells wide. There only printable ASCII is admitted, the rest
+    // refused before any key; in a Western or UTF-8 console, or one whose code page is not known, the words are admitted as
+    // before (an unknown page is not refused: the read-back still stops a wrong submit there, Eng R7b on the design).
+    [Theory]
+    [InlineData(932, 2)]
+    [InlineData(936, 2)]
+    [InlineData(949, 2)]
+    [InlineData(950, 2)]
+    [InlineData(1361, 2)]
+    [InlineData(932, 1)]
+    public void In_an_East_Asian_code_page_only_printable_ASCII_is_typed_and_the_rest_is_refused_before_any_key(int page, int maxCharSize)
+    {
+        var read = ClaudeOther.Read(Opened(), Colour).Screen!;
+        var screen = read with { CodePage = new(page, maxCharSize) };
+        {
+            foreach (var ambiguous in new[] { "café", "Ω", "синий", "it’s", "a – b", "5 €", "°", "×" })
+            {
+                var (plan, problem) = ClaudeOther.Plan(new([Colour]), Own(ambiguous), screen!);
+                Assert.Null(plan);
+                Assert.Contains("East Asian", problem);
+                Assert.Contains("answer at the machine", problem);
+            }
+            Assert.Equal("navy blue, #2 (dark)", ClaudeOther.Plan(new([Colour]), Own("navy blue, #2 (dark)"), screen!).Plan!.Fields[0].Answer);
+        }
+        foreach (var western in new ConsoleCodePage?[] { new(437, 1), new(1252, 1), new(65001, 4), null })
+        {
+            Assert.Null(ClaudeOther.Plan(new([Colour]), Own("café Ω синий it’s – 5 €"), read with { CodePage = western }).Problem);
+        }
+    }
+
+    // The worker's line, after the rows: taken only when it is exactly "codepage <page> <max char size>"; anything else is no
+    // code page, and so not known.
+    [Theory]
+    [InlineData("codepage 437 1", 437, 1)]
+    [InlineData("codepage 65001 4", 65001, 4)]
+    [InlineData("codepage 932 2", 932, 2)]
+    [InlineData("codepage 437", null, null)]
+    [InlineData("codepage 437 1 x", null, null)]
+    [InlineData("codepage -437 1", null, null)]
+    [InlineData("codepage 0 1", null, null)]
+    [InlineData("codepage 437 0", null, null)]
+    [InlineData("codepage x 1", null, null)]
+    [InlineData("codepage  437 1", null, null)]
+    public void The_workers_code_page_line_is_taken_only_when_it_is_well_formed(string line, int? page, int? maxCharSize) =>
+        Assert.Equal(page is null ? null : new ConsoleCodePage(page.Value, maxCharSize!.Value), ConsoleCodePage.Parse(line));
 }

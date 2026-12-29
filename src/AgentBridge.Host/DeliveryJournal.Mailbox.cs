@@ -50,8 +50,10 @@ public sealed partial class DeliveryJournal
     }
 
     // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
-    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it.
-    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false)
+    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it. The incarnation is exact: a stored
+    // blob binds its record's start as written (#8927 design). Only `live`, a retry carrying the sender's live process as a restarted host
+    // re-estimates it, matches within SessionProcess.StartSlack (#9648 review).
+    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false, bool live = false)
     {
         lock (gate)
         {
@@ -61,7 +63,7 @@ public sealed partial class DeliveryJournal
             { return senderClass != "owner" && Damaged(item.Target) || Find(item.Request) is not null ? false : null; }
             var f = e.Accepted.Mailbox!;
             return e.Accepted.Session == item.Target && e.Class == senderClass && f.SenderId == item.Sender.Id &&
-                f.Account == item.Account && f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks &&
+                f.Account == item.Account && (live ? item.Process.Is(f.Pid, f.StartedAt) : f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks) &&
                 Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body).Body);
         }
     }
@@ -214,6 +216,17 @@ public sealed partial class DeliveryJournal
     // in the journal would let a journal copy confirm guesses of short bodies.
     internal string PageHash(string text) { lock (gate) { return Convert.ToHexStringLower(hmac.ComputeHash(
         StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "mailbox-page", text }))))[..16]; } }
+
+    // A host system notice's UUID, keyed and domain-separated as PageHash is: stable for this host, unguessable to an agent,
+    // so no agent offer can take a notice's UUID first and block it.
+    internal Guid NoticeId(string session, string key)
+    {
+        byte[] bytes;
+        lock (gate) { bytes = hmac.ComputeHash(StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "system-notice-v1", session, key })))[..16]; }
+        bytes[6] = (byte)(bytes[6] & 0x0F | 0x80);
+        bytes[8] = (byte)(bytes[8] & 0x3F | 0x80);
+        return new Guid(bytes, bigEndian: true);
+    }
 
     bool Mailed(string id, string session, bool owner) => Refused(id, session, owner) || mailbox.ContainsKey(Canon(id));
 

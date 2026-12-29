@@ -9,12 +9,14 @@ namespace AgentBridge.Quality;
 static class LandingPlanCommand
 {
     internal const string Usage = """
-          landing-plan --repository OWNER/REPO --repo DIR [--max K] [--summary FILE]
+          landing-plan --repository OWNER/REPO --repo DIR [--max K] [--except N@HEAD[,N@HEAD...]]
+                       [--summary FILE]
               The batch a landing train would take now, and nothing else: no merge, disarm, comment or ref.
               Candidates are merge-step's (open, same repository, into main, armed or ready with merge-rule
               green), oldest first. A member needs arm-check's yes, a CLEAN or UNSTABLE merge state, and a
               snapshot that read the main commit and merge-rule-generation checkpoint the first member's read.
-              At most K members (default 8, 1 to 50). Prints "landing: batch main=<commit> generation=<16 hex>
+              At most K members (default 8, 1 to 50); a pull request named by --except at that head is left
+              out and takes no place in the batch. Prints "landing: batch main=<commit> generation=<16 hex>
               members=#N@<head>,..." or "landing: no batch", and one line for each candidate left out; FILE
               (--summary) gets the batch line. Exit 1 if a candidate or the GraphQL budget couldn't be read.
         """;
@@ -48,14 +50,15 @@ static class LandingPlanCommand
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--max" or "--summary"; i += 2)
+        for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--max" or "--except" or "--summary"; i += 2)
             options.TryAdd(args[i], args[i + 1]);
         var max = DefaultMax;
         if (args.Count != options.Count * 2 || !options.TryGetValue("--repo", out var dir)
             || !options.TryGetValue("--repository", out var repository) || !Regex.IsMatch(repository, @"\A[\w.-]+/[\w.-]+\z")
-            || options.TryGetValue("--max", out var k) && !(int.TryParse(k, NumberStyles.None, CultureInfo.InvariantCulture, out max) && max is >= 1 and <= MaxMax))
+            || options.TryGetValue("--max", out var k) && !(int.TryParse(k, NumberStyles.None, CultureInfo.InvariantCulture, out max) && max is >= 1 and <= MaxMax)
+            || options.TryGetValue("--except", out var named) && !Regex.IsMatch(named, @"\A[1-9][0-9]*@[0-9a-f]{40}(,[1-9][0-9]*@[0-9a-f]{40})*\z"))
         {
-            output.WriteLine("landing-plan: usage: landing-plan --repository OWNER/REPO --repo DIR [--max K] [--summary FILE]");
+            output.WriteLine("landing-plan: usage: landing-plan --repository OWNER/REPO --repo DIR [--max K] [--except N@HEAD[,N@HEAD...]] [--summary FILE]");
             return 2;
         }
         var rate = gh(["api", "rate_limit", "--jq", ".resources.graphql.remaining"]);
@@ -73,6 +76,7 @@ static class LandingPlanCommand
             "-f", "query=" + MergeStepCommand.Open, "--jq", MergeStepCommand.OpenJq]);
         if (open.Exit != 0) return 1;
         var candidates = new List<Candidate>();
+        var except = new HashSet<string>(options.TryGetValue("--except", out var list) ? list.Split(',') : [], StringComparer.Ordinal);
         var failed = 0;
         foreach (var pr in open.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -82,10 +86,16 @@ static class LandingPlanCommand
                 return 1;
             }
             // A full batch needs no more snapshots: each costs GraphQL points, and the rest are the next batch's to read.
-            if (Pick(candidates, max).Members.Count >= max) break;
-            if (MergeStepCommand.Judge(gh, repository, dir, pr, output) is not { } j) { failed = 1; continue; }
+            // They are still named as left out, unread.
+            if (Pick(candidates, max).Members.Count >= max) { candidates.Add(new(pr, "", "", "", "", "the batch is full")); continue; }
+            if (MergeStepCommand.Judge(gh, repository, dir, pr, output) is not { } j)
+            {
+                output.WriteLine($"landing: #{pr} left out: it could not be read");
+                failed = 1;
+                continue;
+            }
             var head = Regex.Match(j.Said, @"^arm: yes head=([0-9a-f]{40})$", RegexOptions.Multiline).Groups[1].Value;
-            candidates.Add(new(pr, head, j.State, j.Main, j.Generation, j.Rc == 0 && head.Length > 0 ? null : "arm-check did not say yes"));
+            candidates.Add(new(pr, head, j.State, j.Main, j.Generation, j.Rc != 0 || head.Length == 0 ? "arm-check did not say yes" : except.Contains($"{pr}@{head}") ? "it is excepted at this head" : null));
         }
         var batch = Pick(candidates, max);
         foreach (var (c, reason) in batch.Out) output.WriteLine($"landing: #{c.Pr} left out: {reason}");

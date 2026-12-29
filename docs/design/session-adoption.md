@@ -191,7 +191,13 @@ agent mail, stop (`StopOptions.InboxEnd`), adapter answers and runtime state. Pe
   - answers go through the inbox only;
   - stop uses the keeper's end, or terminates the keeper, never `/exit`.
 
-A pilot with Allow all needs no permission answers (D4).
+A pilot with Allow all needs no permission answers (D4). An approval answered through the inbox meets
+`AnswerService.InboxApprovalRefusal` before anything is admitted, whatever agent asks (conditions C2, C3): a caller the host cannot
+name is refused `answer-requires-person`, and so is a local caller `CallerGuard` classes as `Other` (its answer arrives under an
+`untraced:` sender, since an unreadable process chain proves no person); Home Assistant is refused `answer-requires-person` too,
+since its service credential proves no person either; one that must be answered at the machine is refused; Allow is refused for a truncated
+approval and needs the escaped-command confirmation as a typed approval does; only Deny skips those. Until a route opens approvals
+for an agent, every approval is then refused `inbox:answer-unsupported`.
 
 ## 5. End of legacy routing: deletion list
 
@@ -203,7 +209,7 @@ Inventory: console-input-retirement.md.
 - **Replies:** `ReplyService.cs`, `ReplyService.Clear.cs`, `ReplyService.Handoff.cs` (typed path), `OwnerReplyQueue.cs`, and the
   mailbox-versus-typing fork in `PersonReplyMailbox.cs` (its `null` typed fallback) consumed by `SessionService` reply ingress.
 - **Clear and send:** the `sessions.replyClear` capability, `ReplyClearWiring` and composer clearing.
-- **Home Assistant ingress:** `HaReplies.cs` and the `HaRunning.cs` answerer call the old replier and answerer directly. They are
+- **Home Assistant ingress:** the `HaRunning.cs` answerer calls the old answerer directly (`HaReplies.cs` is gone, #7686). It is
   retired with the HA connector's reply and answer surface (Eng, condition d).
 - **Answers:** `AnswerService.cs` typed answers. Questions are answered through the runtime's own request (ACP
   `request_permission` and question callbacks).
