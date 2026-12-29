@@ -190,6 +190,8 @@ behind the relay, not on a designated VM. The host launch journal remains the
 local execution evidence; service records keep verified references and bindings.
 R3a may first use the existing host-local name store to repair initial-name
 publication; that interim capture is not roaming or beta durability completion.
+R3b-2 publishes that host-local store's name group, dark, with who set each name
+and a durable person clear in a sidecar (fleet-registry-extension.md, name).
 R3b moves same-session metadata to the shared service once Beta P0 lane B2's
 durable CAS primitive exists; R4's committed assignments also depend on B2.
 Until then each owning host keeps its committed assignments as local execution
