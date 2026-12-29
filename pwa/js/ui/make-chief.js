@@ -33,6 +33,8 @@ export async function sendChief({ route, key, sign, op }) {
 
 export class MakeChief {
   #pending = false;
+  // The last press got no answer, so its session may be Chief: a retry that sends nothing keeps saying so (r5081910570).
+  #unknown = false;
   #offered = false;
   #held = null;
   #gone = new AbortController();
@@ -62,16 +64,18 @@ export class MakeChief {
     this.button.setAttribute('aria-busy', String(this.#pending));
   }
   #say(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
+  #unsent(text, tone) { if (!this.#unknown) { this.#say(text, tone); } }
   async press() {
     if (!this.pressable) { return; }
     const key = this.key() ?? null;
     this.#pending = true;
     this.#draw();
     try {
-      if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#say('Not made Chief.', 'ok'); return; }
+      if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#unsent('Not made Chief.', 'ok'); return; }
       // The sheet was confirmed for the card as it was: one that went stale, unoffered or onto another session meanwhile sends nothing.
-      if ((this.key() ?? null) !== key) { this.#say('Not made Chief: the card moved to another session; nothing was sent.', 'warn'); return; }
-      if (!this.#available) { this.#say('Not made Chief: the card changed while you confirmed; nothing was sent.', 'warn'); return; }
+      if ((this.key() ?? null) !== key) { this.#unknown = false; this.#say('Not made Chief: the card moved to another session; nothing was sent.', 'warn'); return; }
+      if (!this.#available) { this.#unsent('Not made Chief: the card changed while you confirmed; nothing was sent.', 'warn'); return; }
+      this.#unknown = false;
       this.#say(`Making Chief on ${this.machineName}...`, 'progress');
       const r = await this.make();
       if (r?.outcome === 'done' || r?.outcome === 'unchanged') { this.#say(`Chief on ${this.machineName}.`, 'ok'); }
@@ -80,7 +84,7 @@ export class MakeChief {
       const why = error?.reason ?? error?.message ?? 'the connection failed';
       // No answer came back (a timeout or a closed channel), so the machine may have seated it: never told as not made. A press
       // again is answered unchanged once it is.
-      if (error?.fromHost === false) { this.#say(`Not confirmed: ${why}; this session may now be Chief on ${this.machineName}. Make Chief again to check.`, 'warn'); }
+      if (error?.fromHost === false) { this.#unknown = true; this.#say(`Not confirmed: ${why}; this session may now be Chief on ${this.machineName}. Make Chief again to check.`, 'warn'); }
       else { this.#say(`Not made Chief on ${this.machineName}: ${why}.`, 'bad'); }
     } finally {
       this.#pending = false;
