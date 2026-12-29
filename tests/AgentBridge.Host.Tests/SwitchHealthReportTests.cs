@@ -52,7 +52,8 @@ public sealed class SwitchHealthReportTests : IDisposable
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
-        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Action? Refreshed;
+        public Task RefreshAsync(CancellationToken cancellationToken = default) { Refreshed?.Invoke(); return Task.CompletedTask; }
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -271,6 +272,20 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(Report());
 
         Assert.Equal(["discovery held: a discovery pass failed", "session s2: its process is unknown"], Written!.Unresolved);
+    }
+
+    // The startup pass runs before the host sets up its headless sessions, which a resumed keeper's runtime needs to be told apart.
+    [Fact]
+    public async Task A_healthy_headless_switch_is_judged_by_a_pass_begun_after_the_host_set_up_its_sessions()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        sessions.HeldNow = new("headless sessions not set up", [AgentKind.Copilot]);
+        sessions.Refreshed = () => sessions.HeldNow = null;
+
+        await Drive(Report());
+
+        Assert.Empty(Written!.Unresolved);
     }
 
     [Fact]

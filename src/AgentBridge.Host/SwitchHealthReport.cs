@@ -8,8 +8,8 @@ namespace AgentBridge.Host;
 // switch that started it, which the observer judges against the old host's baseline (SwitchHealth). Only a host started
 // from a slot (root\slots\<slot>) with a switch baseline in its root, of the profile whose old host wrote that baseline (its
 // successor mark, MarkSuccessor; each profile has its own host, the result file is the installation's), reports. It waits, up to its budget, for the relay to
-// accept it and for a complete discovery pass after the restored boundaries (RestoreRecorder, then the source's first
-// pass), then writes the result once: its slot, its own pid and start, whether its own pipe answers a request, every
+// accept it and for a complete discovery pass after the restored boundaries (RestoreRecorder) and its headless sessions
+// (it starts one itself), then writes the result once: its slot, its own pid and start, whether its own pipe answers a request, every
 // session with its instance id, and anything it could not settle as unresolved (discovery held, a session whose process
 // is unknown or whose transcript was not read, as stop safety counts it, dropped or held a malformed record, or is gone or
 // shorter than the baseline recorded; restore not settled). A transcript read only in its tail (the source's bounded cold read
@@ -60,8 +60,16 @@ static class SwitchHealthReport
             if (baseline is null) { return null; }
             if (!Successor(profile, baseline)) { log($"switch health: this profile's host is not generation {baseline.Generation}'s successor; nothing reported"); return null; }
             var until = time.GetUtcNow() + budget;
+            // The source's startup pass ran before the host set up its headless sessions (HeadlessSessions), which a resumed
+            // keeper's runtime needs to be told apart, so it can hold discovery or leave a session out. This report starts
+            // once they are set up: only a pass begun now counts (#10560). Off the caller's thread, since a pass is synchronous work.
+            await Task.Yield();
+            var refreshed = false;
+            try { await sessions.RefreshAsync(ct).WaitAsync(budget, time, ct); refreshed = true; }
+            catch (TimeoutException) { }
+            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { log($"switch health: the discovery pass failed: {e.Message}"); }
             SessionStopSafetySnapshot? pass;
-            while (((pass = sessions.CaptureStopSafety()) is null || relay() != RelayState.Connected) && time.GetUtcNow() < until)
+            while (((pass = refreshed ? sessions.CaptureStopSafety() : null) is null || relay() != RelayState.Connected) && time.GetUtcNow() < until)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(250), time, ct);
             }
