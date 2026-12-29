@@ -49,11 +49,14 @@ public sealed class HostControlOptions
     public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
-    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it.
-    public Func<TimeSpan?, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
+    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it; past it a person's press (OverTurns) goes on (#9043), an unattended one is refused.
+    public Func<TimeSpan?, bool, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
     public Action? RestartAsked { get; init; }
+    // U4b: a host.restart for a slot switch ({"switch":{"transaction","generation"}}) first writes the switch's baseline
+    // (SwitchBaseline.Write): null when written, otherwise why not, and the host does not leave. Null here refuses every switch.
+    public Func<string, long, string?>? SwitchBaseline { get; init; }
     // host.probes.hold: holds the usage probes whose process goes with the host, and says why the
     // host should not be stopped yet, or null when it may be (#238).
     public Func<string?> HoldProbes { get; init; } = () => null;
@@ -82,6 +85,7 @@ public sealed class HostControlOptions
     public Func<string?> PathWarning { get; init; } = () => null;
     public Func<string?> SenderCustody { get; init; } = () => null;
     public Func<string?> InboxStore { get; init; } = () => null;
+    public Func<UpdateTurnWait?> UpdateTurnWait { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -253,6 +257,7 @@ public sealed class HostControl
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
             InboxStore = options.InboxStore(),
+            UpdateTurnWait = options.UpdateTurnWait(),
             AgentsConfig = loaded.AgentsProblems.Count == 0 ? null
                 : $"agents config has a problem: {string.Join("; ", loaded.AgentsProblems)}; run agent-bridge-host config show",
             DevBox = options.DevBox(),
@@ -373,6 +378,7 @@ public sealed class HostControl
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
                 var turnWait = HostStopRequest.TurnWaitFor(Read<HostStopRequest>(data)?.TurnWait);
+                var overTurns = Read<HostStopRequest>(data)?.OverTurns == true;
                 IDisposable? prepared;
                 if (replacement && options.PrepareUpdateStop is { } updateStop)
                 {
@@ -380,13 +386,12 @@ public sealed class HostControl
                     // goes meanwhile, nothing will install or restore, so the fence is given back and the host stays up.
                     using var gone = new CancellationTokenSource();
                     _ = channel.Closed.ContinueWith(_ => { try { gone.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
-                    try { prepared = await updateStop(turnWait, gone.Token); }
+                    try { prepared = await updateStop(turnWait, overTurns, gone.Token); }
                     catch (OperationCanceledException) when (gone.IsCancellationRequested)
                     {
                         log("not stopping for the update: the app that asked went before deliveries here finished");
                         throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                     }
-                    catch (TurnsBusyException e) { throw new InvalidOperationException(e.Message); }
                     if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
                     if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
                     {
@@ -405,13 +410,36 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
-                return new ChannelReply(new { stopping = true }, _ =>
+                return new ChannelReply(new { stopping = true }, async _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
                     if (replacement) { options.PrepareReplacement?.Invoke(); }
-                    options.Stop(); return Task.CompletedTask;
+                    else if (options.Lifecycle is { } lifecycle && !await lifecycle.AnnounceStopAsync())
+                    {
+                        log("stopping without the relay hearing it: the stop announce was not accepted");
+                    }
+                    options.Stop();
                 }, RunsIfUnsent: true);
             case HostOps.Restart:
+                if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("switch", out var switching))
+                {
+                    // Nothing for a switch is left to a default: without its baseline the host stays.
+                    if (switching.ValueKind != JsonValueKind.Object || !switching.TryGetProperty("transaction", out var txn) || txn.ValueKind != JsonValueKind.String
+                        || !switching.TryGetProperty("generation", out var gen) || gen.ValueKind != JsonValueKind.Number || !gen.TryGetInt64(out var generation))
+                    {
+                        log("not restarting for the switch: it has no transaction and generation");
+                        throw new InvalidOperationException($"switch-baseline-refused: {HostOps.Restart} for a switch needs its transaction and generation");
+                    }
+                    string? refused;
+                    try { refused = options.SwitchBaseline is { } baseline ? baseline(txn.GetString()!, generation) : "this host cannot write a switch baseline"; }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { refused = e.Message; }
+                    if (refused is not null)
+                    {
+                        log($"not restarting for the switch: {refused}");
+                        throw new InvalidOperationException($"switch-baseline-refused: {refused}");
+                    }
+                    log("restarting for a switch: its baseline is written");
+                }
                 log("restarting: asked by the app");
                 // The updater, migrate and rollback send no "asked", so no cause is recorded for their restarts (#1964).
                 var leave = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("asked", out var asked) && asked.ValueKind == JsonValueKind.True

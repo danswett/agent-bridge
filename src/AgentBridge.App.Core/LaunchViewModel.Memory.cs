@@ -12,6 +12,7 @@ public sealed record LaunchMemory
     public IReadOnlyDictionary<string, LaunchAgentMemory>? Agents { get; init; }
 }
 
+// No Profile (#7720, ui.md 6.15 rule 6): one an earlier app kept is dropped on load and never sent.
 public sealed record LaunchAgentMemory(string? Model = null, string? Effort = null, string? Context = null);
 
 public sealed partial class LaunchViewModel
@@ -46,7 +47,7 @@ public sealed partial class LaunchViewModel
     {
         seeded.Clear();
         gone.Clear();
-        resume = profile = model = effort = context = null;
+        resume = model = effort = context = null;
         scope = "";
         var mem = Memory(m);
         agent = Seed(nameof(Agent), mem?.Agent, mem?.AgentLabel);

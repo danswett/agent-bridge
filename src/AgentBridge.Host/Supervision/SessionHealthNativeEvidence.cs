@@ -7,20 +7,38 @@ namespace AgentBridge.Host.Supervision;
 internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentials? credentials)
 {
     readonly Guid run = Guid.NewGuid();
-    // Quiet working turns seen last pass; the next pass must find the same process and transcript before marking.
+    // Quiet working turns seen by the last accepted pass; the next pass must find the same process and transcript before marking.
     Dictionary<string, Stall> stalls = [];
+    // Each pass gets its own revision, so a state change between passes is never held at the source's unchanged one.
+    long revisions;
     // Covers the reaper's 15-minute safety pass when no session event nudges it sooner.
     static readonly TimeSpan Reconfirm = TimeSpan.FromMinutes(20);
-    sealed record Stall(SessionProcess Process, DateTimeOffset? Answered, DateTimeOffset? Activity, DateTimeOffset At);
+    internal sealed record Stall(SessionProcess Process, DateTimeOffset? Answered, DateTimeOffset? Activity, DateTimeOffset? Event, DateTimeOffset At);
 
-    public Func<SessionStopSafety, long, DateTimeOffset, SessionReaperHealthFact> Capture(SessionReaperSettings? config = null)
+    public sealed class Pass
+    {
+        readonly SessionHealthNativeEvidence owner;
+        readonly Dictionary<string, Stall> prior;
+        readonly Dictionary<string, Stall> next = [];
+        readonly Func<SessionStopSafety, DateTimeOffset, Dictionary<string, Stall>, Dictionary<string, Stall>, SessionReaperHealthFact> read;
+
+        internal Pass(SessionHealthNativeEvidence owner, Dictionary<string, Stall> prior,
+            Func<SessionStopSafety, DateTimeOffset, Dictionary<string, Stall>, Dictionary<string, Stall>, SessionReaperHealthFact> read)
+            => (this.owner, this.prior, this.read) = (owner, prior, read);
+
+        public SessionReaperHealthFact Read(SessionStopSafety row, DateTimeOffset at) => read(row, at, prior, next);
+
+        // Only an accepted acquisition becomes the next pass's first observation.
+        public void Commit() => Interlocked.CompareExchange(ref owner.stalls, next, prior);
+    }
+
+    public Pass Capture(SessionReaperSettings? config = null)
     {
         var live = credentials?.ObserveLiveLaunches();
-        var prior = stalls;
-        var next = stalls = [];
+        var revision = Interlocked.Increment(ref revisions);
         TimeSpan? quiet = config is { StalePolicy: true, UnresponsiveEvidence: true }
             ? TimeSpan.FromMinutes(config.UnresponsiveQuietMinutes) : null;
-        return (row, revision, at) => Read(row, revision, at, live, quiet, prior, next);
+        return new(this, Volatile.Read(ref stalls), (row, at, prior, next) => Read(row, revision, at, live, quiet, prior, next));
     }
 
     SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at, IReadOnlySet<AgentCredential>? live,
@@ -43,11 +61,13 @@ internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentia
         if (quiet is { } wait && session is { Status: SessionStatus.Working, AnsweredAt: { } answered, LastActivityAt: { } activity }
             && !question && !busy && error is null)
         {
+            // Model and hook records advance only the native last-event time, and they are progress too.
             var last = answered > activity ? answered : activity;
+            if (row.LastEventAt is { } evented && evented > last) last = evented;
             if (last >= process.StartedAt && at - last >= wait)
             {
                 stalled = last;
-                var seen = new Stall(process, answered, activity, at);
+                var seen = new Stall(process, answered, activity, row.LastEventAt, at);
                 exhausted = prior.TryGetValue(session.Id, out var before) && before with { At = at } == seen
                     && at > before.At && at - before.At <= Reconfirm;
                 next[session.Id] = seen;

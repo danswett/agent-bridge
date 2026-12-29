@@ -12,16 +12,35 @@ public sealed partial class MoveStripView : UserControl
 
     readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     DateTimeOffset stepSince;
+    bool shown = true;
 
     public MoveStripView()
     {
         InitializeComponent();
         Visibility = Visibility.Collapsed;
-        clock.Tick += UiCallbacks.TimerTicks((_, _) => Move?.Tick(DateTimeOffset.UtcNow - stepSince));
+        clock.Tick += UiCallbacks.TimerTicks((_, _) => Draw());
         Unloaded += (_, _) => clock.Stop();
     }
 
     public MoveProgressViewModel? Move { get => (MoveProgressViewModel?)GetValue(MoveProperty); set => SetValue(MoveProperty, value); }
+
+    // #7700: the working step's seconds tick only while the Sessions page is on screen; back on
+    // screen they are drawn at once.
+    public bool Shown
+    {
+        get => shown;
+        set
+        {
+            if (shown == value) { return; }
+            shown = value;
+            if (value) { Draw(); }
+            Sync();
+        }
+    }
+
+    void Draw() => Move?.Tick(DateTimeOffset.UtcNow - stepSince);
+
+    void Sync() { if (shown && Move is { IsMoving: true }) { clock.Start(); } else { clock.Stop(); } }
 
     void Bind(MoveProgressViewModel? old, MoveProgressViewModel? now)
     {
@@ -43,7 +62,7 @@ public sealed partial class MoveStripView : UserControl
         AutomationProperties.SetName(Region, m.Head);
         GoTo.Visibility = Ui.Show(m.CanGoToIt);
         Retry.Visibility = Dismiss.Visibility = Ui.Show(m.AcceptsAnswers);
-        if (m.IsMoving) { clock.Start(); } else { clock.Stop(); }
+        Sync();
     }
 
     void Say(string text, bool assertive)
