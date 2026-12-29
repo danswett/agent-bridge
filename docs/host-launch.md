@@ -83,8 +83,10 @@ that gate. Builders and standing leads remain interactive by default.
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
 another machine is a launch too: [host-transfer.md](host-transfer.md). Home Assistant cards no
-longer launch: since HA retirement H3 (#7686) the connector publishes status only. The settings
-they draw on are the profile's `config.json` ([host-config.md](host-config.md)). The code is
+longer launch, and they are no host launch route: the native connector is retired (#7684, it never
+starts), so a Home Assistant card's status comes only from a machine still running the legacy
+agent-ha-bridge daemon (HA retirement H3, #7686). The launch settings
+draw on are the profile's `config.json` ([host-config.md](host-config.md)). The code is
 `src/AgentBridge.Host.Delivery/Launch/`.
 
 A launch sets no Home Assistant address in the agent's environment, and `homeAssistant` settings
