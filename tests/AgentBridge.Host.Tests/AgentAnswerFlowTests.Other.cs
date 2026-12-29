@@ -53,15 +53,15 @@ public sealed partial class AgentAnswerFlowTests
     const string Switch = "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel";
 
     static List<string> DatabaseStep() =>
-        ["  Ask  Which   Which   Submit", "", "  Which database?", "  > 1. PostgreSQL", "       About PostgreSQL", "    2. SQLite", "       About SQLite",
+        ["  Ask  Database   Features   Submit", "", "  Which database?", "  > 1. PostgreSQL", "       About PostgreSQL", "    2. SQLite", "       About SQLite",
             "    3. DuckDB", "       About DuckDB", "    4. Type something else", "", Switch];
 
     static List<string> FeaturesStep() =>
-        ["  Ask  Which √   Which   Submit", "", "  Which features?", "  > 1. [ ] Auth", "           About Auth", "    2. [ ] Billing", "           About Billing",
+        ["  Ask  Database √   Features   Submit", "", "  Which features?", "  > 1. [ ] Auth", "           About Auth", "    2. [ ] Billing", "           About Billing",
             "    3. [ ] Search", "           About Search", "    4. [ ] Type something else", "       Next", "", "  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"];
 
     static List<string> ReviewStep(string features) =>
-        ["  Ask  Which √   Which √   Submit", "", "  Which:  MariaDB", "  Which:  " + features, "", "  > 1. Submit answers", "    2. Cancel", "", Switch];
+        ["  Ask  Database √   Features √   Submit", "", "  Database:  MariaDB", "  Features:  " + features, "", "  > 1. Submit answers", "    2. Cancel", "", Switch];
 
     [Fact]
     public async Task A_form_with_words_of_your_own_is_typed_a_question_at_a_time_each_planned_from_its_screen_then_delivered()

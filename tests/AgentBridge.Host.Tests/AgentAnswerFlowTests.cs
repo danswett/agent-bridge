@@ -29,7 +29,14 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
     string ledger = "";
     int second = 10;
 
-    static readonly JsonObject Input = Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite", "DuckDB"]), ("Which features?", true, ["Auth", "Billing", "Search"]));
+    // Its own header per question, as a form's review reads the answers back by them (#9124 refuses two alike).
+    static readonly JsonObject Input = Headed(Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite", "DuckDB"]), ("Which features?", true, ["Auth", "Billing", "Search"])), "Database", "Features");
+
+    static JsonObject Headed(JsonObject input, params string[] headers)
+    {
+        for (var i = 0; i < headers.Length; i++) { input["questions"]![i]!["header"] = headers[i]; }
+        return input;
+    }
 
     public async Task InitializeAsync()
     {

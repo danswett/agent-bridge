@@ -103,6 +103,7 @@ public partial class ClaudeAndCodexPlannerTests
         Assert.Contains("expected a list", Answers.Check(Ask(input).Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which features?"] = new { other = "Search" } })));
         // A form of several questions offers it in each (#42 part b), read back by their headers on its review screen.
         var formed = Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite"]), ("Which size?", false, ["Small", "Large"]));
+        formed["questions"]![1]!["header"] = "Size";
         var mixed = CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" });
         var two = Ask(formed);
         Assert.All(two.Question.Fields, f => Assert.True(f.AllowOther));
