@@ -208,6 +208,20 @@ public sealed class McpToolsTests
         Assert.All(host.Calls, call => Assert.Equal("session.launch", call.Op));
     }
 
+    // #9088: a Copilot account refusal tells an MCP caller its validated cause beside the code; a token-shaped one is dropped.
+    [Theory]
+    [InlineData("COPILOT_GITHUB_TOKEN on Lab was rejected by GitHub (401): it is expired or revoked", true)]
+    [InlineData("COPILOT_GITHUB_TOKEN ghp_abc on Lab was rejected by GitHub (401)", false)]
+    public async Task A_copilot_account_refusal_shows_its_cause_as_detail(string cause, bool shown)
+    {
+        var host = new FakeHost { Answer = (op, d) => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)d!["request"]!), Guid.Empty, 0, new(LaunchOutcome.Refused, cause), null, false, null, null, "copilot-account"),
+            ProtocolJson.Options) };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), new JsonObject { ["agent"] = "copilot", ["workspace"] = "App" });
+        Assert.Equal(("refused", "copilot-account"), ((string?)answer["outcome"], (string?)answer["reason"]));
+        Assert.Equal(shown ? cause : null, (string?)answer["detail"]);
+    }
+
     [Theory]
     [InlineData("lost")]
     [InlineData("empty")]
@@ -462,14 +476,15 @@ public sealed class McpToolsTests
             Task.FromResult(JsonSerializer.SerializeToElement(new JsonObject { ["outcome"] = "refused", ["reason"] = "policy" }));
     }
 
-    // #10155/#10240: only a caller below read+reply+launch is told how to adopt at it; one that has it is refused for another reason.
+    // #10155/#10240/#10503: a caller below read+reply+launch is pointed at the Chief, never at adoption, which a launched session cannot use.
     [Fact]
-    public async Task End_refused_for_policy_points_a_lower_scope_caller_at_the_read_reply_launch_adoption()
+    public async Task End_refused_for_policy_points_a_lower_scope_caller_at_the_chief_not_at_adoption()
     {
         var low = await McpTools.EndAsync(new ConnHost("sessions.read", "sessions.reply"), Session1, null);
         Assert.Equal("policy", (string?)low["reason"]);
-        Assert.Contains("agents adopt", (string?)low["next"]);
-        Assert.Contains("--scope read+reply+launch", (string?)low["next"]);
+        Assert.DoesNotContain("adopt", (string?)low["next"]);
+        Assert.Contains("read+reply+launch", (string?)low["next"]);
+        Assert.Contains("Chief", (string?)low["next"]);
         Assert.Null((await McpTools.EndAsync(new ConnHost("sessions.launch"), Session1, null))["next"]);
         var plain = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "refused", ["reason"] = "policy" } };
         Assert.Null((await McpTools.EndAsync(plain, Session1, null))["next"]);

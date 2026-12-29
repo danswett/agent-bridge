@@ -344,6 +344,9 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.queue.discard` | `session.queue.action` with `action: "discard"`: drop one queued message ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.window.show` wherever the host wires its delivery lanes, even with lane delivery off; the action is then refused (`the delivery lane is not running`) |
+| `sessions.queue.promote` | `session.queue.action` with `action: "promote"`: move one queued message to the urgent lane ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
+| `sessions.queue.deliver` | `session.queue.action` with `action: "deliver"`: deliver one queued message and every one listed before it now ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
 | `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
@@ -417,7 +420,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-`session.queue.action` (`sessions.queue.discard`/`promote`/`deliver`, for the person in the app only) takes `{id, request, action, reason?}` and returns `{outcome: done|gone|refused|failed, reason?}`. `discard` removes one entry. `promote` moves one entry to the urgent lane. `deliver` promotes the named entry and every entry listed before it (the cutoff), in listed order. `done` means promoted, not delivered: delivery follows on the lane as usual. Agents get `refused`. No push updates are offered.
+A person acts on one entry with [`session.queue.action`](#sessionqueueaction) (`discard`, `promote` or `deliver`). No push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.
@@ -1697,6 +1700,42 @@ console can be shown or the host does not support it; `failed` means the attempt
 failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
 read as `failed`. This changes no keystroke delivery and launches no new session.
 
+### `session.queue.action`
+
+A person acts on one message waiting in a session's host lane (#4891). Request `data` is
+`{ "id": "<session id>", "request": "<request UUID>", "action": "<action>", "reason": "<why>" }`
+(`QueueActionRequest`). Each action has its own capability: `discard` (`sessions.queue.discard`),
+`promote` (`sessions.queue.promote`) and `deliver` (`sessions.queue.deliver`). `reason` is at most
+200 characters, required and nonblank for `discard`, optional otherwise; the audit row's reason is
+capped at 200 characters including the `<action>: ` prefix, so a reason near the limit is cut short there. Callers are those of
+`session.window.show`: the unscoped local app, or a relay peer with a current `person` pin; an
+agent is always refused.
+
+Two refusals come first and write no audit row: a host that cannot act on queued messages, and a
+session it does not know. Otherwise the host appends an audit row (`principal` `person:local` or `person:<device id>`, `request`,
+`target` the session, `reason` "<action>" or "<action>: <why>", outcome `attempted`) before the
+lane sees the request, and a second row with the result. An `attempted` row that cannot be written
+refuses the action. The result row is written after the action has happened, so failing to write it
+does not change the outcome; an `attempted` row with no result row shows that gap. An entry being handed off now is refused, one no longer waiting is `gone`, and every
+action is refused while the delivery journal is uncertain.
+
+- `discard` drops the entry. The sender's status then reads `Dropped` with code `discarded`, and its
+  lane notice says `reason=discarded by the person`; the person's reason never reaches the sender
+  or the target, and the target's typed drop summary does not count it.
+- `promote` moves the entry to the urgent lane. That does not mean typed next: urgent entries go by
+  sender class (owner, then system, then agent), in arrival order within a class, so an urgent entry
+  of the same class already waiting, or one of a higher class at any time, goes first. It stays urgent
+  across a host restart; an entry already urgent is `done`.
+- `deliver` promotes the named entry and every entry waiting before it, in lane order, skipping any
+  being handed off now. A named entry already urgent is `done` at once, and the entries before it
+  are not promoted. Later arrivals stay queued, though later urgent work of a higher class still
+  goes first, as for `promote`.
+
+`done` for `promote` and `deliver` means promoted, not delivered: delivery follows on the lane as usual.
+
+Result is `{ "outcome", "reason"? }` (`QueueActionResult`): `done`, `gone`, `refused` (nothing
+changed) or `failed` (the action could not be recorded; read the queue again). Unknown outcomes read as `failed`.
+
 ### `session.input.clear`
 
 Clears a Copilot session's input box from afar, for a box a parked doorbell or stray
@@ -1808,6 +1847,7 @@ itself, once per launch, however often the question's `id` changes (it does when
 waiting for a folder-trust answer"), nothing the agent said and no folder, opening the machine's Needs you. It is not a new kind and not a planner: nothing
 sends a tap, and a question answered or gone before any device was sent it is forgotten without a notice. No other startup question is notified, and a launch that first asks in its last two minutes of being followed, or is past the [listed cap](v1-launch.md#left-waiting-at-a-question) before its notice went, gets none. It follows the device's own `notify` filters for the `question` kind.
 A device that filters a session's finished turns is still told when a question it was shown is no longer waiting: the host sends it the `resolved` notice, and drops a question not yet sent, when the turn ends.
+A session watch digest (the `question` kind, `needsYou` class) is filtered **per notice** (#10081): a session waiting at a prompt counts as that session's `question`; a session idle with work, missing, or finished counts as that session's `finished` turn; a host notice keeps the digest's own `question` check. Each device's digest is built from only the notices it wants, so two devices can get different digests from one pass; a device that wants none of them gets no digest, and one already queued is dropped. A queued digest is rebuilt against the same filters before it goes. A passive digest (#10326: only finished or idle-with-work notices, no host notice) goes as the `finished` kind in the `done` class, silent, at normal urgency, titled "N sessions finished/idle"; any prompt, missing or host notice keeps it `question`/`needsYou`.
 
 ### `push.unsubscribe`
 
@@ -1914,7 +1954,7 @@ it for either. The design record, with the open and answered questions, is draft
 | `manage.subscribe` | `{}` | `ManageState`, then a `manage.state` event with the `ManageState` whenever it changes |
 | `manage.restart` | `ManageCommand` | `ManageResult` |
 | `manage.hooks.repair` | `ManageCommand`; its body's `args` is `{ "agent": "copilot" \| "claude" \| "codex" \| "agency" }` | `ManageResult` |
-| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
+| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it), `chiefSession` (a session id to seat as the Chief, or `null` to clear the seat; [#10503](https://github.com/danswett/agent-bridge/issues/10503)) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
 | `manage.stop`, `manage.config.get`, `manage.config.set` | `ManageCommand` | `ManageResult`, always refused `needs-roster` until #55 |
 | `manage.haToken.set` | `ManageHaTokenRequest`: `{ "command", "secret" }` | The same; the request is refused before it is read, so the secret is never parsed |
 
@@ -1946,7 +1986,7 @@ person sets every host in one tap instead of editing each `config.json`, a clien
 `enabled` to `agents.enabled`, `launch` to `agents.launch.enabled`, `endWhenIdle` to
 `agents.endWhenIdle.enabled`, `allowAllLaunch` to `agents.inbound.local.launch.allowAllLaunch` (an absent
 launch grant is made as `{ "workspaces": "approved", "permissions": "ask", "allowAllLaunch": true }`;
-`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), and `rolesSha256` to `fleet.roles`: the whole role catalog
+`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), `chiefSession` to `chief-seat.json` beside `config.json` (the session's launch-recorded process this host seats as the Chief for `agents.chiefRole`, audited `manage.chief.seat` before anything is written; `null` clears it), and `rolesSha256` to `fleet.roles`: the whole role catalog
 travels beside the command as `data.roles`, JSON text of at most 48 KiB, and the signed `rolesSha256` (the SHA-256 of
 its UTF-8 bytes, 64 lowercase hex) binds it to the press. A catalog without the hash, the hash without a catalog, or a
 catalog that is not the one signed is `bad-args`; one that would not load as `fleet.roles` (`agent-bridge-host fleet roles`) is
@@ -2406,6 +2446,7 @@ is for disposable evaluation, not production service enrollment.
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
 | `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`, `doorbell-parked`, `doorbell-width`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. It also covers filed mailbox mail whose doorbell cannot ring yet, with `pendingCount` the unread mail; `doorbell-width` is an idle, empty box too narrow for the pointer (#10113). Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives while the composer cannot be read and ends at the first positive empty observation, busy or idle, without waiting for the backlog to drain (#6806). Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
 | `mailboxStuck` | object? | The host's mailbox hold standing past its stuck time (10 minutes, [doorbell-mailbox-delivery.md](../design/doorbell-mailbox-delivery.md)) while it holds this session's agent or system mail, untyped: `reason` (`reader-unproven`, `probe-unfit`, `mailbox-unfiled`, `doorbell-unrung`: filed mail whose doorbell a box that is not busy, but unreadable, holding text or too narrow for the pointer, has kept from ringing (#10113); another is shown without words), `held` (that mail now, at least 1), `since` (the hold's start). Absent otherwise, and from a host without the mailbox. Clients show it as Details' "Mail stuck" row, not while the machine is away. Host-local: the fleet roster does not carry it |
+| `compactionCap` | object? | **New (#10391).** The host saw this session's transcript reach its compaction cap (15) while the session was listed and not ending: `count` (the compactions counted now, at least `cap`), `cap`, `action` (the last step the host has done: `reached`, flagged; `told`, an agent-driven session was sent host mail to write its handover and stop (a session a person drives is never told); `alerted`, the sessions holding a role `agents.compactionCapAlert` lists were sent host mail about it, on this host or through the role's relay seat on another; `alert-unrouted`, no session anywhere holds one, and the host log says which roles; later hosts may add more, and another is shown without words), `at` (when it first saw the cap) and `told` (an agent-driven session only: `false` while the tell has not been taken, and the lead is alerted anyway, saying so; `true` once it is; absent otherwise). The tell is retried until it lands. Kept by the host across restarts, so it is never recorded or acted on twice; a session first seen past the cap while ending is not flagged. Absent otherwise, and from an older host. Host-local: the fleet roster does not carry it |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
 

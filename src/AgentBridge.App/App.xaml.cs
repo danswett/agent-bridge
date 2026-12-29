@@ -33,6 +33,9 @@ public partial class App : Application
     readonly bool installed;
     MainWindow? window;
     TrayIcon? tray;
+    // The main view model's handlers, kept so Quit can take them off before the tray goes (#8854).
+    Action<string>? trayTip;
+    Action? turnsSettled;
     DispatcherTimer? timer;
     ResumeNotifier? dueResume;
     AutoUpdater? autoUpdater;
@@ -231,6 +234,8 @@ public partial class App : Application
         // Usage kept between runs for the account (#172), beside them too.
         main = self = new MainViewModel(localMachine, new UsageViewModel(cache: new UsageCache(Path.Combine(appData, $"{options.Profile}-usage.json"))), settings, new SessionOrder(Path.Combine(appData, $"{options.Profile}-order.json")),
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
+        // The order-roaming keyring's epoch key, kept beside them (#759 W6), encrypted to the Windows user.
+        main.RoamingKept = new FileKeyValueStore(Path.Combine(appData, $"{options.Profile}-keyring"));
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
         settings.FleetFlags.Follow(main);
         settings.AgentSwitches.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Key, m.IsLocal, m.Host, !m.Offline && m.Host.State == LinkState.Connected));
@@ -252,7 +257,8 @@ public partial class App : Application
             () => main.AllCards.Any(c => c.Reply?.Turns.Pending == true),
             due => { timingsDue.Stop(); if (due is { } d) { timingsDue.Interval = d + TimeSpan.FromMilliseconds(50); timingsDue.Start(); } }, ui.Post);
         timingsDue.Tick += UiCallbacks.TimerTicks((_, _) => timings.Report());
-        main.TurnsSettled += timings.Report;
+        turnsSettled = timings.Report;
+        main.TurnsSettled += turnsSettled;
         Machine Remote(FleetHost h) =>
             Build(h.Id, new HostConnection(ct => link!.OpenAsync(h.Id, ct), ui, AppLog.Write) { RetryDelay = TimeSpan.FromSeconds(options.Demo ? 0.5 : 5), RefusedRetryDelay = Fleet.RefusedRetryDelay }, new FoldStore(null), () => null, link!.Blobs, link);
         if (options.Demo)
@@ -379,11 +385,12 @@ public partial class App : Application
             return;
         }
 
-        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
+        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, () => { AppLog.Write("quit: chosen from the tray"); Quit(); },
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
-        main.TrayTipChanged += tip => tray?.SetTip(tip);
+        trayTip = tip => tray?.SetTip(tip);
+        main.TrayTipChanged += trayTip;
         // Due-time, not a fixed tick (#7700): on screen when the next job is due (main.NextDue), and each
         // second while a start-up notice waits for the screen; off screen only when a toast is due.
         var tick = timer = new DispatcherTimer();
@@ -485,6 +492,7 @@ public partial class App : Application
             });
             if (startup is not null) { _ = Task.Run(() => { olderBootstrap = startup.Older(installedHostw); ui.Post(appUpdate.Changed); }); }
             autoUpdater.StateChanged += () => ui.Post(appUpdate.Changed);
+            autoUpdater.TurnWaitChanged += () => ui.Post(appUpdate.Changed);
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
             // How the update went (#1167): where the window was open for it, it opens again and says
@@ -732,6 +740,8 @@ public partial class App : Application
     {
         if (quitting) { return; }
         quitting = true;
+        // #10449: a quit that cuts an install short says so, beside the trigger's own line (the tray's, an update's, a hand-over's).
+        if (autoUpdater?.State.Installing is { } since) { AppLog.Write($"quit with an update install under way since {since.ToLocalTime():HH:mm:ss}"); }
         timer?.Stop();
         dueResume?.Dispose();
         autoUpdater?.StopClock();
@@ -746,6 +756,7 @@ public partial class App : Application
         showWait?.Unregister(null);
         updateQuitWait?.Unregister(null);
         updateQuit?.Dispose();
+        if (main is not null) { main.TrayTipChanged -= trayTip; main.TurnsSettled -= turnsSettled; }
         takeOverWait?.Unregister(null);
         takeOverReady?.Dispose();
         tray?.Dispose();

@@ -102,6 +102,7 @@ Only existing `LocalClient` `hello`, `session.get` and `session.answer` are used
 Supply a non-nil UUID for this intent; keep it only for that same session/question/choice. The command never retries automatically or retargets a request.
 `AgentAncestry.Inside` checks fresh, complete ancestry before connecting and immediately before submitting. Agent children and unknown/partial ancestry fail closed.
 Only an ordinary main-session Copilot approval's single `decision` choice is supported. Missing, stale, changed, delegated, at-machine, truncated, escaped, trust, form and unsupported shapes/choices are refused.
+An approval with `input` (P9a) prints it under "It runs:" after the message, and is refused if it would mislead a terminal, as its message is. Approve then sends `inputShown` (`QuestionInputs.Shown`, the vectors in [v1-sessions.md](protocol/v1-sessions.md)) to a host offering `sessions.approveInput`; Deny, and a host without it, send none.
 Exit 0 means delivered; 3 means unconfirmed (including a lost/malformed post-submit response); 4 means refused/stale/busy/unavailable; 2 means invalid syntax. Raw host reasons are not printed.
 This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4-evidence.md#c1---reconcile-the-person-cli-action-transport-and-caller-contract) at `0ebc6673898fd1d8b66d98bf7e356a9644a15eeb` is still a proposed follow-up, not a landed contract. Relay-only person-device trust/escaped approval and full S4/live qualification remain separate.
 
@@ -120,7 +121,7 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question asked by itself, of one option (`choice`) or several (`multi`, beside any ticks; #42) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
 | Claude Code | Free text in any other `AskUserQuestion` (several questions) | Refused: no field offers `allowOther` (below) |
 | Claude Code | More than four questions, a question without options, two questions with the same text, a multi-select past its ninth option, input the host cannot read | Refused, `answerAtMachine`. Claude Code refuses every one of these shapes itself before drawing a prompt (#1001, below), so only a damaged transcript reaches them |
-| Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
+| Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort. With `permissions.claudeApproval` on: approve or deny from a person's device through the relay only ([below](#claude-permission-prompts-1003)) |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
 | Codex | An approval seen only in the rollout, or one agent-ha-bridge has already typed into | Refused, `answerAtMachine` |
 | Codex | Its blocking question, `request_user_input` (Plan mode) | Listed, and refused: `answerAtMachine` for now (#7947). As captured on codex-cli 0.172.0 a digit selects that option and submits at once, and the list wraps, so nothing is typed into it until each key is held to the screen. Its free text is "None of the above" with notes behind Tab |
@@ -765,6 +766,31 @@ permission prompts from another device is turned off on this machine".
 **Untested live.** Whether the screen reads the same through Windows Terminal (a pseudo
 console) as through a classic console is to be checked on a real session before relying
 on it; if it cannot be read, approvals are refused and nothing is typed.
+
+## Claude permission prompts (#1003)
+
+Off by default. With `permissions.claudeApproval` on in [config.json](host-config.md) (Windows,
+not on a read-only host), `agent-bridge-host hooks install claude` (add `--profile <name>` on a host
+running a profile other than `default`) registers Claude's `PermissionRequest` hook;
+run setup again after changing the setting, and it removes the hook once the setting is off. A
+setup migrated from agent-ha-bridge refuses `hooks install`; its hooks come from migration. The
+hook needs the live credential the host issues to a session it launches (`AGENT_BRIDGE_TOKEN`,
+inherited by Claude from that launch): a Claude session started on its own asks nobody, and its
+prompt stays at the machine. The
+hook proves the pipe it reaches is this host, then waits on it (`approval.wait`) for up to 100 s,
+and the prompt is listed as the session's approval and pushed as any question is. The PWA offers
+Approve or Deny on any held prompt. The Windows app and Home Assistant offer them only when the
+message is drawn as written (no misleading reference, and a shape they draw as is); otherwise, as
+with `Bash: echo hi | cat`, it shows there as answered at the machine. Nothing is typed into
+Claude: the hook prints the verdict.
+
+Only an answer from a person's device through the relay settles it. One on this machine's pipe,
+from Home Assistant or from an agent is refused, and the prompt keeps waiting. A prompt whose
+shown message (`tool: command`, tool name and escapes included) is longer than 300 characters, or
+one that changed since it was listed, is answered at the machine. Approve
+on a prompt with escapes takes the #803 confirmation. No answer within the wait, or any failure,
+prints nothing, and Claude shows its own prompt at the machine: nothing is ever allowed by default,
+and nothing is remembered. Design: [claude-approval-channel.md](design/claude-approval-channel.md).
 
 ## The keys (Claude Code)
 

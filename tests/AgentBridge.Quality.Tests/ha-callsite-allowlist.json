@@ -10,6 +10,7 @@
   {"Path":"build/test-shadow-week.ps1","Sites":2,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Tests of the shadow-week setup: write a homeAssistant config section"},
   {"Path":"mcp/test/ha-off.test.mjs","Sites":1,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"The MCP static guard: fails if mcp/src names HA (it names HA in order to forbid it)"},
   {"Path":"pwa/js/demo.js","Sites":2,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Demo data: the homeassistant:demo driver principal"},
+  {"Path":"pwa/test/machines.spec.mjs","Sites":2,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Test guard: the #2857 test blocks HA's HTTP and WebSocket by port, then asserts nothing asked; no HA call"},
   {"Path":"pwa/test/prompts.spec.mjs","Sites":2,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Test data: the homeassistant driver principal"},
   {"Path":"pwa/test/ui.spec.mjs","Sites":3,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Test data: the homeassistant driver principal"},
   {"Path":"pwa/test/unit/prompt-origin.test.mjs","Sites":2,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Test data: the homeassistant driver principal"},

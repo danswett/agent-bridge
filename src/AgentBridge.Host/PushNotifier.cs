@@ -259,8 +259,11 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // have no session. Null when this host cannot launch.
     public Func<IReadOnlyList<TrustQuestion>>? TrustQuestions { get; set; }
 
+    // Native (APNs) registrations; null on a host that cannot send them, which refuses push.apns.*.
+    readonly ApnsStore? apns;
+
     public PushNotifier(ISessionSource source, MachineInfo machine, PushStore store, PushOptions? options = null, Action<string>? log = null, TimeProvider? time = null,
-        RemoteAuthorization? trust = null)
+        RemoteAuthorization? trust = null, ApnsStore? apns = null)
     {
         this.source = source;
         this.machine = machine;
@@ -269,6 +272,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         this.log = log ?? (_ => { });
         this.time = time ?? TimeProvider.System;
         this.trust = trust;
+        this.apns = apns;
         source.Changed += OnChanged;
         var now = this.time.GetUtcNow();
         lock (gate)
@@ -329,6 +333,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 if (dropped > 0) { log($"signed in to another account: dropped {dropped} push subscription(s)"); }
                 outbox.Clear();
                 shownOn.Clear();
+                if (apns?.Bind(next.AccountId) is > 0 and var native) { log($"signed in to another account: dropped {native} native push registration(s)"); }
                 // The new account's devices have heard nothing yet.
                 signInSent.Clear();
             }
@@ -383,17 +388,23 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             var now = time.GetUtcNow();
             foreach (var sub in store.All)
             {
-                if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, key)) { continue; }
+                if (!MayNotify(sub)) { continue; }
+                // #10081: a watch digest carries only the notices this device's filters want, in its own words; none wanted, nothing sent.
+                var kept = notices is null ? null : Wanted(sub, notices);
+                var digest = kept is null ? null : WatchDigest.Compose(kept, WatchDigest.SessionLabel);
+                if (kept is null && !sub.Wants(NoticeKind.Question, key)) { continue; }
                 outbox.RemoveAll(o => o.Device == sub.Device && o.Session == key);
+                if (kept is not null && digest is null) { continue; }
                 outbox.Add(new Outgoing
                 {
                     Device = sub.Device,
                     Session = key,
                     Kind = NoticeKind.Question,
-                    Plain = WatchMessage(sub, key, title, body, now, notices),
-                    Watch = notices?.ToArray(),
+                    Plain = WatchMessage(sub, key, digest?.Title ?? title, digest?.Body ?? body, now, kept),
+                    Watch = kept,
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
-                    Urgency = "high",
+                    // #10326: a digest of only finished or idle sessions is news, not a call to act.
+                    Urgency = kept is not null && WatchDigest.IsPassive(kept) ? "normal" : "high",
                     Topic = PushNotice.Topic(machine.Id, key),
                     Created = now,
                     NotBefore = now,
@@ -415,16 +426,30 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(open.Session)}"
                 : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, key),
-            Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
+            Silent = Passive(notices) ? true : null,
+            Data = Passive(notices)
+                ? new PushNoticeData { Kind = NoticeKind.Finished, Machine = machine.Id, Session = "", Class = NotificationClass.Done, At = at }
+                : new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
         },
     }));
+
+    static bool Passive(IReadOnlyList<WatchNotice>? notices) => notices is not null && WatchDigest.IsPassive(notices);
+
+    // #10081: which watch notices a device's filters want. A prompt is a question about its session; an idle, missing or finished
+    // session is that session's finished turn; a host notice (R5) is about the machine, so it keeps the whole-digest question check.
+    static WatchNotice[] Wanted(PushSubscriber sub, IEnumerable<WatchNotice> notices) => [.. notices.Where(n => n.Rule switch
+    {
+        WatchRule.Host => sub.Wants(NoticeKind.Question, WatchKey),
+        WatchRule.Prompt => sub.Wants(NoticeKind.Question, n.Session),
+        _ => sub.Wants(NoticeKind.Finished, n.Session),
+    })];
 
     bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
     {
         if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no session episode.
         // Each notice is kept only while what it says is still true: the same prompt, the same idle episode (R2), still gone (R3), still finished (R4).
         // R5 host notices (#6579) are about the machine, not discovery: each is kept while its host condition still holds.
-        var current = notices.Where(n => n.Rule == WatchRule.Host ? HostStillTrue?.Invoke(n) != false : source.Held is null && (n.Rule, source.Get(n.Session)) switch
+        var current = Wanted(sub, notices).Where(n => n.Rule == WatchRule.Host ? HostStillTrue?.Invoke(n) != false : source.Held is null && (n.Rule, source.Get(n.Session)) switch
         {
             (WatchRule.Missing, var s) => s is null && MissingExplained?.Invoke(n.Session) != true,
             (WatchRule.Idle, var s) => s is { Status: SessionStatus.Idle } && s.StatusSince == n.Since,
@@ -436,6 +461,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
         outgoing.Plain = WatchMessage(sub, WatchKey, digest.Title, digest.Body, outgoing.Created, current);
+        outgoing.Urgency = WatchDigest.IsPassive(current) ? "normal" : "high";
         return true;
     }
 
@@ -515,7 +541,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     internal object? Handle(PushPeer peer, string op, JsonElement data)
     {
-        if (op is not (Ops.PushSubscribe or Ops.PushUnsubscribe or Ops.PushList)) { return null; }
+        if (op is not (Ops.PushSubscribe or Ops.PushUnsubscribe or Ops.PushList
+            or ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List)) { return null; }
         // Push goes straight to a device, around the relay's account boundary, so the host
         // keeps it itself: only a device of the account this host is signed in to, which that
         // account's relay connection lists, may register, list or remove.
@@ -530,6 +557,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             throw new InvalidOperationException("notifications require a current full-key person pin");
         }
+        if (op.StartsWith(ApnsPushRequest.Capability + ".", StringComparison.Ordinal)) { return Native(peer, op, data, grant); }
         switch (op)
         {
             case Ops.PushSubscribe:
@@ -557,6 +585,37 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 }
             default:
                 return new PushListResult([.. store.All.Select(s => new PushDevice(s.Device, s.Name, ServiceOf(s.Endpoint), s.Since, s.Device == peer.Device))]);
+        }
+    }
+
+    // push.apns.* behind the same gate as push.*. Never downgraded to Web Push, and the token is never logged.
+    object Native(PushPeer peer, string op, JsonElement data, TrustedPeerLease? grant)
+    {
+        if (apns is null) { throw new InvalidOperationException("this host does not support native push"); }
+        ApnsPushRequest request;
+        try { request = ApnsPushRequest.Read(op, data); }
+        catch (JsonException e) { throw new ArgumentException(e.Message); }
+        var who = peer.Device[..Math.Min(8, peer.Device.Length)];
+        switch (op)
+        {
+            case ApnsPushRequest.Subscribe:
+                {
+                    var name = Clean(request.Device) ?? Clean(peer.Name) ?? "device";
+                    // Checked again under the store's lock: a switch to another account since the
+                    // check in Handle must not keep this registration for that account.
+                    _ = apns.Put(new ApnsRegistration(peer.Device, name, request.Target!, request.Token!, request.KeyId!, request.Keys!.P256dh, request.Keys.Auth, time.GetUtcNow(), grant), peer.AccountId)
+                        ?? throw new InvalidOperationException("notifications are only for devices of this host's own account");
+                    log($"native push registration from {name} ({who}, apns:{request.Target}); {apns.Count} in all");
+                    return new PushSubscribeResult(true, apns.Count);
+                }
+            case ApnsPushRequest.Unsubscribe:
+                {
+                    var removed = apns.Remove(peer.Device, request.Target!, peer.AccountId);
+                    if (removed) { log($"native push registration removed by {who} (apns:{request.Target}); {apns.Count} left"); }
+                    return new PushUnsubscribeResult(removed);
+                }
+            default:
+                return new PushListResult([.. apns.All.Select(r => new PushDevice(r.Device, r.Name, "apns:" + r.Target, r.Since, r.Device == peer.Device))]);
         }
     }
 

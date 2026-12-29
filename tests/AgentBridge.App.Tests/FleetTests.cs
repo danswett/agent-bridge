@@ -434,6 +434,34 @@ public sealed class FleetTests : IAsyncLifetime
         });
     }
 
+    // #2857: the list is the hosts' roster alone, never Home Assistant's entities. A session that
+    // ends on another machine leaves at once, and a machine gone silent keeps its rows, offline.
+    [Fact]
+    public async Task Without_Home_Assistant_a_session_ended_on_another_machine_leaves_at_once_and_a_silent_machines_rows_stay_offline()
+    {
+        Assert.DoesNotContain(typeof(MainViewModel).Assembly.GetReferencedAssemblies(), a => a.Name == "AgentBridge.HomeAssistant");
+        remoteHost.Sessions.Add(Make.Session("ending", updated: Make.T0.AddMinutes(2)));
+        await BothMachinesAsync();
+        await Wait.UntilAsync(() => Card("ending") is not null, "the other machine's second session");
+
+        await remoteHost.SendAsync(Events.SessionRemove, new SessionRemoved("ending"));
+        await Wait.UntilAsync(() => Card("ending") is null, "the ended session's row gone");
+        var there = Card("there")!;
+        Assert.False(TestUi.Read(() => there.Away));
+
+        Leave();
+        clock.Advance(TimeSpan.FromSeconds(20));
+        await Wait.UntilAsync(() => there.Away, "the silent machine's rows marked offline");
+        var here = Card("here")!;
+        TestUi.Read(() =>
+        {
+            Assert.Equal(["there", "here"], main.Sessions.Select(c => c.Id));
+            Assert.Equal("Offline · Build server", there.RowFacts);
+            Assert.False(here.Away);
+            return true;
+        });
+    }
+
     [Theory]
     [InlineData(false, "ungrouped")]
     [InlineData(false, "grouped")]
@@ -952,6 +980,31 @@ public sealed class FleetTests : IAsyncLifetime
         await remoteHost.SendAsync(Events.SessionUpsert, Make.Session("late", updated: Make.T0.AddMinutes(5)));
 
         await Wait.UntilAsync(() => { lock (opened) { return opened.Contains("late"); } }, "the session to open");
+    }
+
+    // An offline machine with no cards of its own says when it was last seen (#7700): its row's words move on with
+    // the clock, never staler than the sweep left them, though nothing else on screen is changing.
+    [Fact]
+    public async Task An_offline_machines_last_seen_is_never_staler_than_the_sweep()
+    {
+        await BothMachinesAsync();
+        await remoteHost.SendAsync(Events.SessionRemove, new SessionRemoved("there"));
+        await Wait.UntilAsync(() => Card("there") is null && TestUi.Read(() => main.NeedsYou.Count) == 0, "the other machine's card gone");
+        // Past every card's seconds, so only the row's own clock could wake the sweep.
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Leave();
+        await Wait.UntilAsync(() => Remote().Offline, "the other machine to be offline");
+        var since = Remote().OfflineSince!.Value;
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(3);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            var drawn = Rows().Single(r => r.Key == "remote-id").Facts;
+            Assert.True(MainTests.Fresh(drawn, now => $"Last seen {Words.Ago(since, now)}", clock.GetUtcNow()), $"{drawn} at {clock.GetUtcNow() - since}");
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
     }
 
     [Fact]
@@ -2026,7 +2079,7 @@ public sealed class FleetTests : IAsyncLifetime
         public void Set(FleetState state, params (string Id, string Name)[] hosts)
         {
             State = state;
-            Hosts = [.. hosts.Select(h => new FleetHost(h.Id, h.Name))];
+            Hosts = [.. hosts.Concat(Always.Where(a => hosts.All(h => h.Id != a.Id))).Select(h => new FleetHost(h.Id, h.Name))];
             DropAbsent();
             Changed?.Invoke();
         }
@@ -2049,23 +2102,10 @@ public sealed class FleetTests : IAsyncLifetime
 
         public void Start() { }
 
-        // What the account's machines hand on, and the commands signed: (source, session, to).
-        public List<TransferSource> Sources { get; } = [];
+        // The commands signed: (source, session, to).
         public List<(string From, string Session, string To)> Signed { get; } = [];
-        // Holds every answer about sources until it completes: machines slow to answer.
-        public TaskCompletionSource? HoldSources { get; set; }
-        public int Asked;
-        // How many of those asked fresh, not answered from what machines said before.
-        public int AskedFresh;
-
-        public async Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct, bool fresh = true)
-        {
-            Interlocked.Increment(ref Asked);
-            if (fresh) { Interlocked.Increment(ref AskedFresh); }
-            if (HoldSources is { } hold) { await hold.Task; }
-            // As RelayFleetLink: nothing to ask the machines through while the relay is not up.
-            return State != FleetState.Connected ? [] : [.. Sources.Where(s => s.HostId != target)];
-        }
+        // Hosts online in every Set too: a machine that is there throughout.
+        public List<(string Id, string Name)> Always { get; } = [];
 
         public SignedCommand? SignTransfer(TransferSource from, string session, string to)
         {
@@ -2075,6 +2115,10 @@ public sealed class FleetTests : IAsyncLifetime
                 return new SignedCommand { Body = $"body{Signed.Count}", By = "by", Mac = "mac" };
             }
         }
+
+        // The machines whose key cannot be proved; any other's is, whether or not the channel here holds one.
+        public HashSet<string> Keyless { get; } = [];
+        public byte[]? TransferKey(string hostId, byte[]? proved) => Keyless.Contains(hostId) ? null : proved ?? [1];
 
         // This app's device id, the people's devices the relay lists, and the folder-trust answers
         // signed: (machine, question, choice, request).
@@ -2092,14 +2136,30 @@ public sealed class FleetTests : IAsyncLifetime
             }
         }
 
+        // The machines whose link is still coming up: a channel to one fails as the relay's does before its host answers.
+        public HashSet<string> Failing { get; } = [];
+
+        // Ends every channel open to a machine, as the relay does when its link to it drops.
+        public void Drop(string hostId)
+        {
+            List<IClientChannel> gone;
+            lock (open) { gone = [.. open.Where(o => o.Host == hostId).Select(o => o.Channel)]; open.RemoveAll(o => o.Host == hostId); }
+            foreach (var ch in gone) { _ = ch.DisposeAsync().AsTask(); }
+        }
+
         public async Task<IClientChannel> OpenAsync(string hostId, CancellationToken ct)
         {
+            lock (Failing) { if (Failing.Contains(hostId)) { throw new IOException("the machine's link is still coming up"); } }
             if (State != FleetState.Connected || !Hosts.Any(h => h.Id == hostId) || !Endpoints.TryGetValue(hostId, out var e)) { throw new HostNotRunningException("the machine is offline"); }
             IClientChannel ch = await LocalClient.ConnectAsync(e, TimeSpan.FromSeconds(1), ct);
             if (Through is { } through) { ch = through(hostId, ch); }
-            lock (open) { open.Add((hostId, ch)); }
+            lock (open) { open.Add((hostId, ch)); opened.Add(hostId); }
             return ch;
         }
+
+        // How many channels were opened to a machine: a look at what it offers opens none (#7708).
+        readonly List<string> opened = [];
+        public int OpenedTo(string hostId) { lock (open) { return opened.Count(h => h == hostId); } }
 
         // What each channel opened is seen through, when a test changes how it answers.
         public Func<string, IClientChannel, IClientChannel>? Through { get; set; }
@@ -2245,7 +2305,7 @@ public sealed class RelayFleetLinkTests
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task The_account_s_machines_that_hand_sessions_on_are_listed_with_their_keys_and_a_command_signed_for_one_is_theirs_alone()
+    public async Task A_command_signed_for_the_machine_a_session_is_on_is_theirs_alone_and_only_for_the_key_proved_for_it()
     {
         await using var relay = await TestRelay.StartAsync();
         var token = relay.TokenFor(7, "octo");
@@ -2268,12 +2328,8 @@ public sealed class RelayFleetLinkTests
         link.Start();
         await Wait.UntilAsync(() => link.State == FleetState.Connected && link.Hosts.Count == 3, "the machines in presence", Patience);
 
-        // To bring one to the build server: the others are asked, and only the laptop hands it on.
-        var source = Assert.Single(await link.TransferSourcesAsync(server.Id, default));
-
-        Assert.Equal((laptop.Id, "Laptop", "Fix the flaky test"), (source.HostId, source.MachineName, Assert.Single(source.Resumable).Title));
-        Assert.Equal(laptop.Key.Public, source.Key);
-        // Another machine's key named as the laptop's, or none, is never signed for (#7708).
+        // What the laptop's link proved for it; another machine's key named as the laptop's is never signed for (#7708).
+        var source = new TransferSource(laptop.Id, "Laptop", laptop.Key.Public, [session]);
         Assert.Null(link.SignTransfer(source with { Key = server.Key.Public }, session.Id, server.Id));
         Assert.Null(link.SignTransfer(source with { Key = [] }, session.Id, server.Id));
         var command = link.SignTransfer(source, session.Id, server.Id)!;
@@ -2284,56 +2340,6 @@ public sealed class RelayFleetLinkTests
         var read = JsonSerializer.Deserialize<CommandBody>(body, ProtocolJson.Options)!;
         Assert.Equal(("user", link.DeviceId, laptop.Id, session.Id, server.Id), (read.Principal.Kind, read.Principal.Device, read.Target.Machine, read.Target.Session, read.To));
         Assert.Equal(300, read.ExpiresAt - read.IssuedAt);
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task Machines_coming_and_going_ask_only_a_new_machine_what_it_hands_on_and_a_fresh_ask_asks_each_again()
-    {
-        await using var relay = await TestRelay.StartAsync();
-        var token = relay.TokenFor(7, "octo");
-        var session = new ResumableSession { Id = "0f3c4d5e-6a7b-4c8d-9e0f-a1b2c3d4e5f6", Agent = AgentKind.Copilot, Launcher = "copilot", Title = "Fix the flaky test" };
-        var asks = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
-        async Task<Device> HostAsync(string name)
-        {
-            var d = await relay.ConnectAsync(token, name, "host");
-            d.Hub.JsonOptions = ProtocolJson.Options;
-            d.Hub.Handler = (_, op, _) =>
-            {
-                if (op == LaunchProtocol.Options) { asks.AddOrUpdate(name, 1, (_, n) => n + 1); }
-                return Task.FromResult<object?>(op switch
-                {
-                    Ops.Hello => new HelloResult(1, new MachineInfo(d.Id, name, "windows", "0.1.0"), [LaunchProtocol.Capability, TransferProtocol.ServeCapability]),
-                    LaunchProtocol.Options => new LaunchOptions { Resumable = [session with { Title = name }], Defaults = new LaunchDefaults { Permissions = LaunchProtocol.Ask } },
-                    _ => null,
-                });
-            };
-            return d;
-        }
-        await using var laptop = await HostAsync("Laptop");
-        await using var server = await HostAsync("Build server");
-        var old = await HostAsync("Old PC");
-        await using var link = new RelayFleetLink(_ => Task.FromResult<RelayAccount?>(new RelayAccount(relay.Url.ToString(), token, "7", "octo")), P256KeyPair.Generate(), Product.DeviceName("Test PC"));
-        link.Start();
-        await Wait.UntilAsync(() => link.State == FleetState.Connected && link.Hosts.Count == 3, "the machines in presence", Patience);
-        string Listed(IReadOnlyList<TransferSource> got) => string.Join(",", got.Select(s => s.MachineName).Order(StringComparer.Ordinal));
-        string Asked() => string.Join(",", asks.OrderBy(a => a.Key, StringComparer.Ordinal).Select(a => $"{a.Key}={a.Value}"));
-
-        Assert.Equal("Laptop,Old PC", Listed(await link.TransferSourcesAsync(server.Id, default, fresh: false)));
-        Assert.Equal("Laptop=1,Old PC=1", Asked());
-
-        // One leaving and another coming asks only the one that came (#7697); the list is as before, with it.
-        await old.DisposeAsync();
-        await Wait.UntilAsync(() => link.Hosts.Count == 2, "the old PC gone", Patience);
-        Assert.Equal("Laptop", Listed(await link.TransferSourcesAsync(server.Id, default, fresh: false)));
-        await using var added = await HostAsync("New PC");
-        await Wait.UntilAsync(() => link.Hosts.Count == 3, "the new PC in presence", Patience);
-        Assert.Equal("Laptop,New PC", Listed(await link.TransferSourcesAsync(server.Id, default, fresh: false)));
-        Assert.Equal("Laptop=1,New PC=1,Old PC=1", Asked());
-
-        // The page opening asks each again: a short channel hears no notice of a change.
-        Assert.Equal("Laptop,New PC", Listed(await link.TransferSourcesAsync(server.Id, default)));
-        Assert.Equal("Laptop=2,New PC=2,Old PC=1", Asked());
     }
 
     [Fact]

@@ -286,7 +286,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body))).Message); }
         else { await handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body); }
         // A refusal leaves the bound assignment exactly as it was.
-        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : target, assignments.Read(target)!.By);
+        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : AgentBridge.Host.Fleet.FleetAssignments.Launch, assignments.Read(target)!.By);
         Assert.Equal(accepted ? [9062] : [8000], assignments.Read(target)!.Assignment!.WorkItems);
     }
 
@@ -1467,6 +1467,20 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(0, Volatile.Read(ref stops));
     }
 
+    // #9044: an update's stop refused for headless turns carries their session ids beside the reason (inTurn), through HostControl and the pipe.
+    [Fact]
+    public async Task An_update_stop_refused_for_turns_names_the_sessions_in_them_beside_the_reason()
+    {
+        var refused = new TurnsBusyException(2, HostStopRequest.PersonTurnWait, ["session-a", "session-b"]);
+        prepareUpdateStop = _ => throw refused;
+        var ch = await ConnectAsync();
+
+        var e = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: HostStopRequest.PersonTurnWait)));
+        Assert.Equal(refused.Message, e.Message);
+        Assert.Equal(["session-a", "session-b"], e.InTurn);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
     static bool IsDisposed(CancellationTokenSource source)
     {
         try { _ = source.Token; return false; }
@@ -1724,7 +1738,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Automatic = true };
         var app = await ConnectAsync();
         await app.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         // Not even the app asks through its own pipe: it updates this machine from Settings.
         var asked = await Assert.ThrowsAsync<HostErrorException>(() => app.CallAsync(UpdateProtocol.Install, new { request = Guid.NewGuid().ToString() }));
         Assert.Equal(UpdateService.ThroughTheRelay, asked.Message);
@@ -1737,7 +1751,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport, new UpdateReport(state with { Available = "9.9.9" })));
             Assert.StartsWith($"refused: this connection is from pid 4242; only the {Product.App}", refused.Message);
         }
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Fact]
@@ -1777,11 +1791,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Phase = UpdatePhase.Downloading, Progress = 25 };
 
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         chain = Chain(!agent);
         state = state with { Progress = 75 };
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
 
         foreach (var op in new[] { HostOps.Stop, HostOps.Restart, HostOps.UpdateDepart, UpdateProtocol.Install })
         {
@@ -1789,7 +1803,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         }
         Assert.Equal(0, stops);
         Assert.Equal(0, restarts);
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Theory]

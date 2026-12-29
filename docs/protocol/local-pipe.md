@@ -344,6 +344,13 @@ and headless keepers run from ([host-launch.md](../host-launch.md)), which gains
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
+**The switch exception: the installation's update observer may restart it for a switch.** The root
+observer of a no-restart update ([no-restart-update-architecture.md](../design/no-restart-update-architecture.md),
+section 5 step 3) is the installation's own root launcher, `agent-bridge-hostw.exe` beside `Update.exe`. With its whole
+ancestry read and no agent in it, it may call `host.restart` carrying `switch` (`{"transaction","generation"}`), and
+nothing else. The host still leaves only once it has written that switch's baseline, which it writes only for the
+installation's own pending transaction (`update-txn.json`: that id and generation, pending health).
+
 ## Person-set display titles (`session.title`)
 
 The local app and person-invoked host CLI may send `{ "id", "title" }` to `session.title`;
@@ -1204,6 +1211,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `disk` | The profile's disk for fleet launches: `diskLow: ...` under 1 GiB free (the fleet grant and fleet launches are refused), `disk unknown` when free space cannot be read (launches still allowed), absent when fine (#2771). |
 | `senderCustody` | Cross-machine sends held in the sender outbox (#6809): `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine sends are refused` once full. Absent when empty, off Windows, and on older hosts |
 | `inboxStore` | An inbox store fault for input ownership (#7788): the signed-in account's store cannot open (its ownership is read read-only and inbox delivery is unavailable), or a store cannot be read at all (every console session refuses typing). Absent when every store reads, and on older hosts |
+| `updateTurnWait` | While an update's host stop waits for headless sessions to finish their turn (#10449): `{ busy, until }`, how many are still in one and when the wait ends. Pushed as it starts, as the count changes, and as it ends. The app's Updating screen says it ("Waiting up to h:mm for N sessions to finish a turn") instead of looking hung. Absent otherwise, and on older hosts |
 | `agentsConfig` | What is wrong with `config.json`'s `agents` section (#6840): `agents config has a problem: <each problem, naming its key>; run agent-bridge-host config show`, read afresh for each status. The app shows it on its host line. Absent when the section reads clean, and on older hosts |
 | `readOnly` | Why the host acts on nothing from other devices now (`delivery.readOnly`, or agent-ha-bridge running, G5); absent when it does. The app carries out no install a device asked for while it is set, and checks it again just before stopping the host |
 | `updateAsks` | Presses of Check and Install from the account's other devices waiting for the app (#51): `[{ request, kind: check \| install, by, at, now? }]`, `by` naming the device (`"pwa 1a2b3c4d"`). `now`, on an Install that is an Update now (#1159): `{ release, accept?, until }`, the release the person was shown, what they confirmed it may go over (`UpdateBusy`), and when the press's 15 minutes end. Absent when none. At most 8, each dropped once the app reports it taken or after ten minutes (an Update now's at `until`, if sooner). The pipe itself asks for no update: `update.*` is refused here, for the app included, which updates its own machine from Settings |

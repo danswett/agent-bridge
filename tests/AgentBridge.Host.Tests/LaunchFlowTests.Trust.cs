@@ -200,7 +200,7 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         };
 
         // Exercise the nested boundary directly; the outer role allowlist must not mask it.
-        var result = await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(request, ProtocolJson.Options));
+        var result = await AnswerTrustAsync(answers, client.Id, request);
 
         if (role == TrustedPeerStore.Person && !revoked && !otherSigner)
         {
@@ -219,6 +219,26 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             Assert.Empty(screens.Plans);
             Assert.Empty(screens.Typed);
         }
+    }
+
+    [Fact]
+    public async Task A_trust_answer_whose_session_never_appears_fails_and_names_what_the_host_logged_instead_of_hanging()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        starter.Registers = false;
+        screens.Rows = CodexAsks(Path.GetDirectoryName(app)!);
+        var answers = ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        var q = (await LaunchTrustAsync(ch, new { agent = "codex", workspace = "App", prompt = "go" })).GetProperty("trust");
+        // The question goes, but no session ever registers: with time frozen, the confirmation looks for it for ever.
+        screens.OnTyped = _ => screens.Rows = ["› go"];
+
+        var miss = await Assert.ThrowsAnyAsync<Xunit.Sdk.XunitException>(() =>
+            AnswerTrustAsync(answers, client.Id, Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key), TimeSpan.FromMilliseconds(500)));
+
+        Assert.Contains("did not return within 0.5 s", miss.Message);
+        // A line logged before the answer was given: the answer's own lines are logged from the thread pool, and may come after the bound.
+        Assert.Contains("is asking whether to trust the folder", miss.Message);
     }
 
     [Fact]
@@ -723,6 +743,54 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         var args = Assert.Single(starter.Specs).Arguments;
         Assert.Contains("--dangerously-skip-permissions", args);
         Assert.DoesNotContain("--settings", args);
+    }
+
+    // #1008: launch.options says bypass only to a caller whose yes would be taken, so no device offers a warning whose yes refuses the launch.
+    [Fact]
+    public async Task Launch_options_offer_the_Bypass_Permissions_warning_only_to_a_persons_approved_device_while_the_setting_is_on()
+    {
+        var answers = ServeTrust(Trusting());
+        await using var other = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "Other host", "host");
+        var ch = await OpenAsync();
+        async Task<bool> Offered(SecureChannel c) => (await RequestAsync(c, LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+
+        Assert.True(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = false;
+        Assert.False(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = true;
+        trustLauncher.TrustDevices = [];
+        Assert.False(await Offered(ch));
+        // Even approved, a machine of the account is not a person's device.
+        await other.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
+        trustLauncher.TrustDevices = [Wire.DeviceId(client.Key.Public), Wire.DeviceId(other.Key.Public)];
+        Assert.False(await Offered(await other.Hub.OpenAsync(host.Id)));
+        Assert.True(await Offered(ch));
+        var piped = await new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }
+            .HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { }));
+        Assert.Null(Assert.IsType<LaunchOptions>(piped).Bypass);
+        // The same digest the PWA's BYPASS.shown pins (pwa/test/unit/transfer.test.mjs), so a device never signs other words.
+        Assert.Equal("f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11", TrustProtocol.BypassShown);
+    }
+
+    // #1008, Phase 1: with key pins off (restrictions off, the default) a person's device is any device of the account the relay lists as a
+    // phone, browser or Windows app; no pin is needed for the offer. Pins on, the same unpinned device is not offered it.
+    [Fact]
+    public async Task With_pins_off_any_signed_in_persons_device_is_offered_Bypass_without_a_pin()
+    {
+        ServeTrust(Trusting());
+        var pins = new TrustedPeerStore(Path.Combine(f.Root, "bypass-pins"), host.Key.Public, () => host.Relay.AccountId);
+        pins.Reset();
+        async Task<bool> Offered(bool pinsOn)
+        {
+            using var trust = new RemoteAuthorization(pinsOn, pins);
+            var answers = new FolderTrustAnswers(host.Key, trustLauncher) { Trust = trust };
+            answers.Attach(host.Relay);
+            host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }.HandleAsync;
+            return (await RequestAsync(await OpenAsync(), LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+        }
+
+        Assert.True(await Offered(pinsOn: false));
+        Assert.False(await Offered(pinsOn: true));
     }
 
     // #995, Creative 6680283740: a worker that did not start is not a window that changed. The

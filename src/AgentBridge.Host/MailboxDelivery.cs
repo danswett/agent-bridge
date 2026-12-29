@@ -72,6 +72,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal TimeProvider Time { get; init; } = TimeProvider.System;
     // #6191: the session's current bound incarnation (null: none or unknown); the transcript and screen are that one's.
     internal Func<string, DoorbellTarget?>? Current { get; init; }
+    // #10374 (C): who owns a session's input; an inbox-owned one is never named unproven (DoorbellOff).
+    internal IInputOwnership? Ownership { get; init; }
     internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, (string Ring, string Reason)> parkedBlockers = new(StringComparer.Ordinal);
@@ -104,9 +106,12 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // #8536: why a session the setting covers gets no doorbell, for the sender's receipt: its live incarnation has no proven reader now.
     // A reader's proof is scoped to its open MCP pipes, so this is also a session that read its inbox and then disconnected (#8562 review):
     // the code says unproven, never that it never read. Its mail is typed or held for a probe. Null when it rings, or the setting does not cover it.
+    // #10374 (C): null for an inbox-owned session too. Its keeper takes its mail from the inbox, never by a reader, so "unproven" there was
+    // false and sent people chasing a deafness that was not there.
     internal string? DoorbellOff(string session)
     {
         if (Off || Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
+        if (Ownership?.Read(session) is { Owned: true, Unreadable: null }) { return null; }
         var setting = mode(); var kind = agent(session);
         return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Format(new(0, 1, 1, 1, session)) is not null
             ? Lite.LiteDoorbell.Unproven : null;

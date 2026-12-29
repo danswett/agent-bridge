@@ -163,7 +163,8 @@ suites:
     runner: local
     project: tests/AgentBridge.Transport.Tests
     command: dotnet test tests/AgentBridge.Transport.Tests -c Release
-    where: ci.yml product
+    # relay.yml relay-tests runs this whole suite as the relay's own deploy gate (#10355).
+    where: ci.yml product; relay.yml relay-tests
     baseline: { tests: 122, skipped: 2, seconds: 13 }
     status: exists
 

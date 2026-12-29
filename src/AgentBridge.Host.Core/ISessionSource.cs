@@ -69,6 +69,9 @@ public interface ISessionSource : IAsyncDisposable
     // consumer of GetUnbudgeted has. Raised with the session's id.
     event EventHandler<string>? UnbudgetedChanged { add { } remove { } }
 
+    // Held began, ended or changed (#7697): what can be resumed follows it, and no session change marks it.
+    event Action? HeldChanged { add { } remove { } }
+
     // session.get { id, agent }: one of the session's sub-agents with its own response,
     // reasoning and tool history, within the session budget. Null when the session has gone
     // or has no sub-agent by that id, or from a source that lists none.

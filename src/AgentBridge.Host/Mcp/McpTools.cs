@@ -170,9 +170,10 @@ public static class McpTools
         {
             answer["reason"] = reason;
             if (FleetEndCommands.Hint(reason) is { } next) { answer["next"] = next; }
-            // end is listed for any session.launch scope (#10155), but the host only accepts it at read+reply+launch (#10240).
+            // end is listed for any session.launch scope (#10155), but the host only accepts it at read+reply+launch (#10240) or from the Chief
+            // (#10503). A session the host launched cannot be adopted, so adoption is never the advice.
             else if (reason == "policy" && host is IMcpConnection c && !c.Has("sessions.launch"))
-            { answer["next"] = "ending sessions needs read+reply+launch: adopt this session with 'agents adopt <session> --scope read+reply+launch'"; }
+            { answer["next"] = "ending another session needs read+reply+launch or the Chief role (agents.chiefRole): ask the Chief to end it"; }
         }
         return answer;
     }
@@ -233,12 +234,15 @@ public static class McpTools
         void Apply(FleetLaunchReceipt receipt)
         {
             answer.Remove("reason");
+            answer.Remove("detail");
             answer["outcome"] = receipt.Result!.Outcome.ToString().ToLowerInvariant();
             answer["registered"] = receipt.Registered;
             answer["permissions"] = receipt.Permissions;
             // #7524: on a started, registered launch the audit reason is a note that its proof is pending, not a refusal.
             if (receipt.Registered && receipt.Reason == FleetGrantLaunch.AuditPending) { answer["audit"] = "pending"; }
             else if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
+            // #9088: a Copilot account refusal's validated cause, beside its code, as the CLI receipt shows it.
+            if (FleetLaunchCommands.Detail(receipt.Reason, receipt.Result.Reason) is { } detail) { answer["detail"] = detail; }
             if (receipt.Result.Session is { } session) { answer["session"] = session; }
         }
         try
