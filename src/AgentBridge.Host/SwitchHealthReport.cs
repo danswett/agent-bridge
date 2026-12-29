@@ -46,7 +46,7 @@ static class SwitchHealthReport
     }
 
     public static async Task<SwitchHealthFiles.Result?> RunAsync(string payload, string profile, int pid, long started, string machine, ISessionSource sessions,
-        Func<CancellationToken, Task<bool>> pipeAnswers, Func<RelayState> relay, Func<string?> restore, TimeProvider time, Action<string> log, TimeSpan budget,
+        Func<CancellationToken, Task<bool>> pipeAnswers, Func<Task?> relay, Func<string?> restore, TimeProvider time, Action<string> log, TimeSpan budget,
         CancellationToken ct)
     {
         try
@@ -69,7 +69,7 @@ static class SwitchHealthReport
             catch (TimeoutException) { }
             catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { log($"switch health: the discovery pass failed: {e.Message}"); }
             SessionStopSafetySnapshot? pass;
-            while (((pass = refreshed ? sessions.CaptureStopSafety() : null) is null || relay() != RelayState.Connected) && time.GetUtcNow() < until)
+            while (((pass = refreshed ? sessions.CaptureStopSafety() : null) is null || !Up(relay)) && time.GetUtcNow() < until)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(250), time, ct);
             }
@@ -110,7 +110,7 @@ static class SwitchHealthReport
             // An answer the probe returned only once the budget had run out came too late, cancellation or not.
             answers &= time.GetUtcNow() < until;
             var result = new SwitchHealthFiles.Result(baseline.Transaction, baseline.Generation, "slots/" + Path.GetFileName(folder), pid, started,
-                answers, relay() == RelayState.Connected, Restored: pass is not null && unsettled is null, Replayed: true, listed, unresolved);
+                answers, Up(relay), Restored: pass is not null && unsettled is null, Replayed: true, listed, unresolved);
             SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile, result);
             log($"switch health: reported for generation {baseline.Generation} ({unresolved.Count} unresolved)");
             return result;
@@ -122,6 +122,10 @@ static class SwitchHealthReport
             return null;
         }
     }
+
+    // relay gives the completion of the connection the relay accepted, null while none is: only one that has not ended
+    // counts. The host's relay view (HostControl.RelayNow) stays Connected through a normal close and the backoff after it.
+    static bool Up(Func<Task?> relay) => relay() is { IsCompleted: false };
 
     // Whether this host's own pipe takes a connection and answers a request within the wait, connection and answer
     // together: a refusal is an answer too.

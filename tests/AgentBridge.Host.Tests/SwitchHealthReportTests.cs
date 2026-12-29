@@ -16,7 +16,9 @@ public sealed class SwitchHealthReportTests : IDisposable
     readonly FakeTimeProvider time = new(Now);
     readonly Armed clock;
     readonly Sessions sessions = new();
-    RelayState relay = RelayState.Connected;
+    // The relay connection the relay accepted, until it ends; null while none is up.
+    static readonly Task Up = new TaskCompletionSource().Task;
+    Task? relay = Up;
     bool pipe = true;
     Func<CancellationToken, Task<bool>>? probe;
     string? unsettled;
@@ -67,7 +69,7 @@ public sealed class SwitchHealthReportTests : IDisposable
         SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, source ?? sessions, probe ?? (_ => Task.FromResult(pipe)), Relay, () => unsettled, clock, _ => { },
             TimeSpan.FromSeconds(20), CancellationToken.None);
 
-    RelayState Relay()
+    Task? Relay()
     {
         if (time.GetUtcNow() >= Now.AddSeconds(20)) { Thread.Sleep(stall); }
         return relay;
@@ -249,7 +251,7 @@ public sealed class SwitchHealthReportTests : IDisposable
     {
         sessions.Live["s1"] = new(4242, Now);
         Baseline();
-        relay = RelayState.Connecting;
+        relay = null;
 
         var run = Report();
         await Task.Delay(50);
@@ -259,6 +261,19 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(run);
         Assert.Equal((false, true), (Written!.RelayAccepted, Written.Restored));
         Assert.True(time.GetUtcNow() >= Now.AddSeconds(20));
+    }
+
+    // The host's relay view stays Connected through a normal close and the backoff after it, until the next attempt.
+    [Fact]
+    public async Task A_relay_connection_that_ended_after_it_was_accepted_is_not_accepted()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        relay = Task.CompletedTask;
+
+        await Drive(Report());
+
+        Assert.Equal((false, true), (Written!.RelayAccepted, Written.Restored));
     }
 
     [Fact]
@@ -397,12 +412,12 @@ public sealed class SwitchHealthReportTests : IDisposable
     // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline,
     // however slowly it finishes after it.
     [Theory]
-    [InlineData(RelayState.Connected)]
-    [InlineData(RelayState.Connecting)]
-    public async Task A_probe_still_waiting_at_the_budget_did_not_answer(RelayState state)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_probe_still_waiting_at_the_budget_did_not_answer(bool connected)
     {
         Baseline();
-        relay = state;
+        relay = connected ? Up : null;
         probe = ct => Task.Delay(Timeout.InfiniteTimeSpan, ct).ContinueWith(_ => true, TaskScheduler.Default);
         stall = TimeSpan.FromMilliseconds(100);
 
@@ -464,7 +479,7 @@ public sealed class SwitchHealthReportTests : IDisposable
 
         Assert.Contains("""
                     _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, identity.Folder, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
-                        ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => control.RelayNow.State,
+                        ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => Volatile.Read(ref pinRelay)?.Completion,
                         () => heldProblem is { } held ? $"the restored boundaries were not held: {held}" : restore.Unsettled, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
             """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
     }
