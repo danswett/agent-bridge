@@ -163,6 +163,23 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal("s1", Assert.Single(Written.Sessions).SessionId);
     }
 
+    // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
+    [Fact]
+    public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
+    {
+        using var f = new Fixture();
+        var started = DateTimeOffset.Parse("2026-12-09T11:00:00Z");
+        Fixture.Append(f.CopilotSession("s1", lockPid: 4242, lockWrite: started), Copilot.User("hello", 1), "{ not json", Copilot.TurnStart(2));
+        f.Processes.Run(AgentKind.Copilot, 4242, startedAt: started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session s1: a transcript record was dropped"], Written!.Unresolved);
+    }
+
     // A pass that fails to read the session keeps it from the last pass, but not that pass's "no transcript yet": what this
     // pass read is unknown, so it is unresolved (Copilot on #7279).
     [Fact]

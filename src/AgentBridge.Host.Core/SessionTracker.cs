@@ -199,7 +199,7 @@ internal sealed class SessionTracker
             _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
-            TranscriptDropped = _tail.Dropped;
+            TranscriptDropped = _tail.Dropped || _parser.Lost;
             TranscriptMissing = outcome is TailOutcome.Missing;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's

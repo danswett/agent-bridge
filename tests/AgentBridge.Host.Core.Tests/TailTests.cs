@@ -254,6 +254,20 @@ public class TailTests
         Assert.True(tail.Dropped);
     }
 
+    // A parsed record that is not JSON costs only that record, but it is lost: the parser says so until it starts over (Q35 on #10559).
+    [Fact]
+    public void A_malformed_parsed_record_is_lost_until_the_parser_starts_over()
+    {
+        var parser = new AgentBridge.Host.Core.Parsing.CopilotParser(new AgentBridge.Host.Core.Parsing.SessionState(), TimeProvider.System);
+        parser.Parse(System.Text.Encoding.UTF8.GetBytes(Copilot.User("hello", 1)));
+        Assert.False(parser.Lost);
+
+        parser.Parse(System.Text.Encoding.UTF8.GetBytes("{ not json"));
+        Assert.True(parser.Lost);
+        parser.Reset();
+        Assert.False(parser.Lost);
+    }
+
     [Fact]
     public void A_dropped_appended_line_invalidates_previously_complete_evidence()
     {
