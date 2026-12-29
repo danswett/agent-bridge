@@ -181,14 +181,14 @@ public sealed class ClaudeAnswerTests
     {
         var (_, question) = await Asked(Ask(Colour));
         var (raised, stop) = (new List<string?>(), new CancellationTokenSource());
-        var keeper = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, stop.Token), (code, _) => { lock (raised) { raised.Add(code); } return Task.CompletedTask; }, stop.Token,
-            async ct => (await adapter.NegotiateAsync(ct)).Snapshot.Unshown);
-        async Task Until(int n) { for (var i = 0; i < 200 && raised.Count < n; i++) { await Task.Delay(10); } }
+        TaskCompletionSource[] said = [new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)];
+        var keeper = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, stop.Token), (code, _) => { lock (raised) { raised.Add(code); if (raised.Count <= 2) { said[raised.Count - 1].SetResult(); } } return Task.CompletedTask; },
+            stop.Token, async ct => (await adapter.NegotiateAsync(ct)).Snapshot.Unshown);
         claude.Say(Ask("""[{"question":"Which colour?","options":"Red"}]""", request: "malformed"));
-        await Until(1);
+        await said[0].Task.WaitAsync(Within);
         claude.FailWrites = true;
         Assert.Equal(Outcome.Unknown, (await Send(question, """{"Which colour?":"Blue"}""")).Outcome);
-        await Until(2);
+        await said[1].Task.WaitAsync(Within);
         stop.Cancel();
         await keeper.WaitAsync(Within);
         Assert.Equal(["claude-request-unshown", null], raised);
