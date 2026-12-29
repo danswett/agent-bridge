@@ -1195,6 +1195,29 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData("ask")]
+    [InlineData("allowAll")]
+    public async Task Legacy_started_replay_preserves_registration_and_permissions_without_inventing_remaining(string permissions)
+    {
+        var receipt = Receipt(true) with { Caps = null, Reason = "policy", Permissions = permissions };
+        var launches = 0;
+        var result = await Run(Flags, (op, _) =>
+        {
+            if (op == LaunchProtocol.Launch) { launches++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal("started", result.Json.GetProperty("outcome").GetString());
+        Assert.True(result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(Session.ToString("D"), result.Json.GetProperty("sessionId").GetString());
+        Assert.Equal(permissions, result.Json.GetProperty("permissions").GetString());
+        Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.False(result.Json.TryGetProperty("remaining", out _));
+        Assert.Equal(1, launches);
+    }
+
+    [Theory]
     [InlineData(null, "result")]
     [InlineData("result", "outcome")]
     [InlineData(null, "usage")]
@@ -1340,6 +1363,47 @@ public sealed class FleetLaunchCommandsTests
             op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
         Assert.Equal(5, result.Exit);
         Assert.Equal(("refused", reason), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+    }
+
+    sealed class Rejecting(int status) : AgentBridge.Host.Core.Usage.IUsageHttp
+    {
+        public Task<AgentBridge.Host.Core.Usage.UsageHttpResponse> GetAsync(Uri uri, IReadOnlyList<KeyValuePair<string, string>> headers, CancellationToken ct) =>
+            Task.FromResult(new AgentBridge.Host.Core.Usage.UsageHttpResponse(status, ""));
+    }
+
+    // #9088 (#9624's review): a target's rejected COPILOT_GITHUB_TOKEN reaches the fleet CLI with its cause beside the code: the
+    // account check's text, through the target's receipt and the sending host, naming the credential, the machine and GitHub's 401.
+    [Fact]
+    public async Task A_rejected_copilot_token_reaches_the_cli_with_its_cause()
+    {
+        const string token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+        var account = await new AgentBridge.Host.Delivery.CopilotLaunchAccount(new Rejecting(401), () => token, machine: "box-a").CheckAsync(null, CancellationToken.None);
+        var refused = new LaunchResult(LaunchOutcome.Refused, account.Refusal) { Code = LaunchService.CopilotAccountCode };
+        var result = await Run(Flags, (op, data) =>
+        {
+            if (op != LaunchProtocol.Launch) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            var input = Assert.IsType<FleetLaunchInput>(data);
+            var sent = AgentBridge.Host.Lite.FleetRemoteLaunchSender.Normalize(FleetGrantLaunch.Receipt(null, refused, input, FleetGrantLaunch.Reason(refused)), input);
+            return Task.FromResult(JsonSerializer.SerializeToElement(sent, ProtocolJson.Options));
+        });
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", "copilot-account"), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+        Assert.StartsWith("COPILOT_GITHUB_TOKEN on box-a was rejected by GitHub (401)", result.Json.GetProperty("detail").GetString());
+        Assert.DoesNotContain(token, result.Json.GetRawText());
+    }
+
+    // A detail is only a Copilot account refusal's, and never one that is long, multi-line or carries anything shaped like a token.
+    [Theory]
+    [InlineData("copilot-account", "the Copilot CLI's sign-in on box-a was rejected by GitHub (403)", true)]
+    [InlineData("policy", "the Copilot CLI's sign-in on box-a was rejected by GitHub (403)", false)]
+    [InlineData("copilot-account", "token ghp_0123456789abcdefghijklmnopqrstuvwxyzAB was rejected", false)]
+    [InlineData("copilot-account", "token github_pat_11AAAAAAA was rejected", false)]
+    [InlineData("copilot-account", "launch.agents.copilot.account names token 'sk-short1', which is not listed", false)]
+    [InlineData("copilot-account", "line one\nline two", false)]
+    public void A_receipt_detail_is_kept_only_when_bounded_and_token_free(string code, string text, bool kept)
+    {
+        Assert.Equal(kept ? text : null, FleetLaunchCommands.Detail(code, text));
+        Assert.Null(FleetLaunchCommands.Detail(code, new string('a', 20) + " " + new string('b', 301)));
     }
 
     [Fact]

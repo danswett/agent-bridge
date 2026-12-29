@@ -10,6 +10,17 @@ public class WatchDigestTests
     [Fact]
     public void Nothing_to_say_is_no_digest() => Assert.Null(WatchDigest.Compose([], Label));
 
+    // #6579 (S5c): host notices ride the same digest after the session part; they are neither counted as sessions nor listed as names.
+    [Fact]
+    public void Host_notices_follow_the_sessions_and_are_not_counted_as_sessions()
+    {
+        var host = N(WatchRule.Host, "") with { Text = "Host CPU high.", Final = true };
+        var all = Enumerable.Range(0, 11).Select(i => N(WatchRule.Prompt, i.ToString("00"))).Append(host).ToList();
+        var d = WatchDigest.Compose(all, Label)!.Value;
+        Assert.Equal("11 sessions need you", d.Title);
+        Assert.Equal("11 waiting at a prompt: n-00, n-01, n-02, n-03, n-04, n-05, n-06, n-07, n-08, n-09 and 1 more. Host CPU high.", d.Body);
+    }
+
     [Fact]
     public void A_single_prompt_names_the_session_and_says_what_it_is_doing()
     {
@@ -33,6 +44,24 @@ public class WatchDigestTests
         var d = WatchDigest.Compose([N(WatchRule.Prompt, "a"), N(WatchRule.Missing, "b"), N(WatchRule.Finished, "c"), N(WatchRule.Finished, "d")], Label)!.Value;
         Assert.Equal("4 sessions need you", d.Title);
         Assert.Equal("1 waiting at a prompt, 1 missing, 2 finished and idle (end them?): n-a, n-b, n-c, n-d", d.Body);
+    }
+
+    // #10326: a digest of only finished or idle sessions asks nothing, so its words say so; any prompt, missing or host notice makes it a question.
+    [Fact]
+    public void A_digest_of_only_finished_or_idle_sessions_is_passive_and_says_so()
+    {
+        WatchNotice[] passive = [N(WatchRule.Finished, "a"), N(WatchRule.Idle, "b"), N(WatchRule.Finished, "c")];
+        Assert.True(WatchDigest.IsPassive(passive));
+        var d = WatchDigest.Compose(passive, Label)!.Value;
+        Assert.Equal("3 sessions finished/idle", d.Title);
+        Assert.Equal("1 idle with work, 2 finished and idle: n-a, n-b, n-c", d.Body);
+        Assert.Equal("1 session finished/idle", WatchDigest.Compose([N(WatchRule.Finished, "a")], Label)!.Value.Title);
+
+        Assert.False(WatchDigest.IsPassive([]));
+        Assert.False(WatchDigest.IsPassive([.. passive, N(WatchRule.Prompt, "d")]));
+        Assert.False(WatchDigest.IsPassive([.. passive, N(WatchRule.Missing, "d")]));
+        Assert.False(WatchDigest.IsPassive([.. passive, N(WatchRule.Host, "") with { Text = "Host CPU high." }]));
+        Assert.Equal("3 sessions need you", WatchDigest.Compose([.. passive, N(WatchRule.Host, "") with { Text = "Host CPU high." }], Label)!.Value.Title);
     }
 
     [Fact]

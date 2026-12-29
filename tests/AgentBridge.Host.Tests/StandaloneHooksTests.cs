@@ -103,7 +103,11 @@ public sealed class StandaloneHooksTests : IDisposable
         Assert.True(state!.Standalone);
         Assert.Equal(Homes, state.Homes);
         Assert.Equal(Path.Combine(Profile, "runtime"), state.RuntimeRoot);
-        Assert.Equal(state.RuntimeRoot, (string?)Read(Path.Combine(Profile, "hooks", HookRunner.PointerFile))["runtimeRoot"]);
+        var pointer = Read(Path.Combine(Profile, "hooks", HookRunner.PointerFile));
+        Assert.Equal(state.RuntimeRoot, (string?)pointer["runtimeRoot"]);
+        Assert.Equal(LocalEndpoint.For(Profile).Address, (string?)pointer["pipe"]);
+        Assert.Equal(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(Source))!, "agent-bridge-host.exe"), (string?)pointer["host"]);
+        Assert.Equal(HookRunner.HostPipe(Path.Combine(Profile, "hooks")), ((string)pointer["pipe"]!, (string)pointer["host"]!));
         Assert.Equal(File.ReadAllBytes(Source), File.ReadAllBytes(Hook));
         var hooks = Read(Registration(agent))["hooks"]!.AsObject();
         foreach (var name in events) { Assert.Single(hooks[name]!.AsArray()); }
@@ -1238,6 +1242,25 @@ public sealed class StandaloneHooksTests : IDisposable
 
         Assert.False(codex.Present);
         Assert.False(File.Exists(Owner("codex")));
+    }
+
+    [Theory]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true}}", true)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true},\"delivery\":{\"readOnly\":true}}", false)]
+    [InlineData("{}", false)]
+    public async Task Claudes_PermissionRequest_is_registered_only_with_claudeApproval_on_and_removed_once_it_is_off(string config, bool on)
+    {
+        Write(Path.Combine(Profile, HostSettings.FileName), "{\"permissions\":{\"claudeApproval\":true}}");
+        await Setup.InstallAsync("claude", false, TextWriter.Null);
+        Write(Path.Combine(Profile, HostSettings.FileName), config);
+
+        await Setup.InstallAsync("claude", false, TextWriter.Null);
+
+        var held = Read(Registration("claude"))["hooks"]!["PermissionRequest"]?.AsArray().Single()!["hooks"]!.AsArray().Single()!;
+        Assert.Equal(on && OperatingSystem.IsWindows(), held is not null);
+        if (held is null) { return; }
+        Assert.EndsWith("' claude permission", (string)held["command"]!, StringComparison.Ordinal);
+        Assert.Equal(120, (int)held["timeout"]!);
     }
 
     [Theory]

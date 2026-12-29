@@ -1,7 +1,7 @@
 namespace AgentBridge.App.Core;
 
 // What Launch remembers, per machine, as the person picks (ui.md 6.15 rule 4, #7711): Workspace, Agent and Permissions for the
-// machine; Model, Effort and Context for the machine and that agent. Kept in the app's settings, ids and names only: never a
+// machine; Profile, Model, Effort and Context for the machine and that agent. Kept in the app's settings, ids and names only: never a
 // credential, a credit figure or a prompt. One machine's choices are never used for another.
 public sealed record LaunchMemory
 {
@@ -12,7 +12,8 @@ public sealed record LaunchMemory
     public IReadOnlyDictionary<string, LaunchAgentMemory>? Agents { get; init; }
 }
 
-public sealed record LaunchAgentMemory(string? Model = null, string? Effort = null, string? Context = null);
+// Profile is the offered id only (#7711 L7e, Q6): never the account behind it, its credits or a credential.
+public sealed record LaunchAgentMemory(string? Model = null, string? Effort = null, string? Context = null, string? Profile = null);
 
 public sealed partial class LaunchViewModel
 {
@@ -25,6 +26,7 @@ public sealed partial class LaunchViewModel
 
     public string AgentNote => gone.GetValueOrDefault(nameof(Agent), "");
     public string WorkspaceNote => gone.GetValueOrDefault(nameof(Workspace), "");
+    public string ProfileNote => gone.GetValueOrDefault(nameof(Profile), "");
     public string ModelNote => gone.GetValueOrDefault(nameof(Model), "");
     public string EffortNote => gone.GetValueOrDefault(nameof(Effort), "");
     public string ContextNote => gone.GetValueOrDefault(nameof(Context), "");
@@ -58,11 +60,11 @@ public sealed partial class LaunchViewModel
     }
 
     // Another agent shown: that agent's remembered values on this machine, else its defaults.
-    (Choice? Model, Choice? Effort, Choice? Context) SeedAgent(string? id)
+    (Choice? Model, Choice? Effort, Choice? Context, Choice? Profile) SeedAgent(string? id)
     {
-        foreach (var c in new[] { nameof(Model), nameof(Effort), nameof(Context) }) { seeded.Remove(c); gone.Remove(c); }
+        foreach (var c in new[] { nameof(Model), nameof(Effort), nameof(Context), nameof(Profile) }) { seeded.Remove(c); gone.Remove(c); }
         var t = id is null ? null : Memory(machine)?.Agents?.GetValueOrDefault(id);
-        return (Seed(nameof(Model), t?.Model), Seed(nameof(Effort), t?.Effort), Seed(nameof(Context), t?.Context));
+        return (Seed(nameof(Model), t?.Model), Seed(nameof(Effort), t?.Effort), Seed(nameof(Context), t?.Context), Seed(nameof(Profile), t?.Profile));
     }
 
     // After every draw: a remembered or picked value that did not survive is named at its control. One that did survive
@@ -75,9 +77,9 @@ public sealed partial class LaunchViewModel
         if (applies) { gone[control] = $"{was.Label} is no longer offered on {Name}. Using the default."; }
     }
 
-    static readonly HashSet<string> CheckedControls = [nameof(Agent), nameof(Workspace), nameof(Model), nameof(Effort), nameof(Context)];
+    static readonly HashSet<string> CheckedControls = [nameof(Agent), nameof(Workspace), nameof(Profile), nameof(Model), nameof(Effort), nameof(Context)];
 
-    // The person picked: kept for this machine (and, for Model, Effort and Context, its agent), and that control's note goes.
+    // The person picked: kept for this machine (and, for Profile, Model, Effort and Context, its agent), and that control's note goes.
     void Remember(string? control, Choice value)
     {
         if (control is null) { return; }
@@ -91,6 +93,7 @@ public sealed partial class LaunchViewModel
             nameof(Agent) => mem with { Agent = value.Value, AgentLabel = value.Label },
             nameof(Workspace) => mem with { Workspace = value.Value },
             nameof(Permissions) => mem with { Permissions = value.Value },
+            nameof(Profile) when tuning is not null => Tuned(mem, tuning with { Profile = value.Value }),
             nameof(Model) when tuning is not null => Tuned(mem, tuning with { Model = value.Value }),
             nameof(Effort) when tuning is not null => Tuned(mem, tuning with { Effort = value.Value }),
             nameof(Context) when tuning is not null => Tuned(mem, tuning with { Context = value.Value }),

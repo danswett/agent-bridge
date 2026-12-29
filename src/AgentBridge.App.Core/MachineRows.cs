@@ -179,6 +179,7 @@ public sealed partial class MainViewModel
         }
         // A card's actions are its machine's row's, so a row that comes or goes is reflected on the Fleet page.
         SyncFleetCards();
+        if (restarting.Count > 0 || heldSince.Count > 0) { Due(); }
     }
 
     // Null while Installing is connected; the grace starts only when that channel goes away.
@@ -213,6 +214,14 @@ public sealed partial class MainViewModel
     // When each machine's current hold was first seen here, by key: per hold, so one that clears
     // and returns counts from its own start. Read on the Tick, which draws the row once it is due.
     readonly Dictionary<string, DateTimeOffset> heldSince = new(StringComparer.Ordinal);
+
+    // When the next hold waiting for its two minutes is drawn (#7700).
+    IEnumerable<DateTimeOffset> HeldDue(DateTimeOffset now) =>
+        heldSince.Values.Select(s => s + HeldRowAfter).Where(d => d > now);
+
+    // A hold whose two minutes are up and whose row does not yet say so.
+    bool HeldUndrawn(DateTimeOffset now) =>
+        heldSince.Any(h => now - h.Value >= HeldRowAfter && MachineRows.FirstOrDefault(r => r.Key == h.Key) is { Held: false });
 
     // The host's reason while the machine's hold has lasted HeldRowAfter, else null.
     string? HeldLong(Machine m, bool connected)
