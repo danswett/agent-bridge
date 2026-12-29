@@ -53,6 +53,7 @@ public sealed class ProductTestRetryTests : IDisposable
                 if (scenario == "guard-contract") failed = failed with { FullyQualifiedName = "TypedDeliveryContractGuardTests.Contract" };
                 if (scenario == "six-failed")
                     Trx(Results, "Example.Tests", [.. Enumerable.Range(0, 6).Select(i => Failed with { FullyQualifiedName = $"Example.Tests.Theory{i}", Name = $"Theory{i}" })]);
+                else if (scenario == "collided") Trx(Results, "Example.Tests", failed, failed with { Outcome = "Passed" }, Passed);
                 else Trx(Results, "Example.Tests", failed, scenario == "ambiguous" ? failed : Passed);
                 if (scenario != "missing-project") Trx(Results, "Other.Tests", Passed with { Assembly = "Other.Tests", Outcome = scenario == "multiple" ? "Failed" : "Passed" });
                 if (scenario == "foreign") Trx(Results, "Foreign", Passed with { Assembly = "Foreign" });
@@ -68,6 +69,8 @@ public sealed class ProductTestRetryTests : IDisposable
             { Trx(directory, assembly, Passed with { Assembly = assembly }); return (0, ""); }
             if (scenario is "contract" or "guard-contract")
             { Trx(directory, assembly, Failed with { FullyQualifiedName = scenario == "contract" ? "TypedDeliveryContractTests.Contract" : "TypedDeliveryContractGuardTests.Contract", Outcome = "Passed" }); return (0, ""); }
+            if (scenario == "collided")
+            { Trx(directory, assembly, Failed with { Outcome = "Passed" }, Failed with { Outcome = "Passed" }, Passed); return (0, ""); }
             if (scenario != "no-retry-trx")
                 Trx(directory, assembly, scenario switch
                 {
@@ -96,6 +99,15 @@ public sealed class ProductTestRetryTests : IDisposable
         Assert.Contains(System.Net.WebUtility.HtmlEncode(Failed.Name), File.ReadAllText(Summary));
         Assert.Contains("original failed TRX retained", File.ReadAllText(Summary));
         Assert.Equal("Failed", ProductTrx.Read(Results).Single(c => c.Assembly == Failed.Assembly && c.Name == Failed.Name).Outcome);
+    }
+    // xUnit truncates long theory arguments ("···"), so two data rows of one method can share a display name (#10591).
+    // The retry already runs the whole method; it passes only if every row with that name passes again.
+    [Fact]
+    public void A_failed_theory_case_whose_display_name_collides_with_a_sibling_is_still_retried()
+    {
+        Assert.Equal(0, Run("collided"));
+        Assert.Equal(2, calls.Count);
+        Assert.Contains("original failed TRX retained", File.ReadAllText(Summary));
     }
     [Theory]
     [InlineData("green", 0, 1)]
