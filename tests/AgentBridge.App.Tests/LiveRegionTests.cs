@@ -81,6 +81,18 @@ public class LiveRegionTests
         Assert.Equal("{x:Bind ViewModel.FleetNameError, Mode=OneWay}", (string?)error.Attribute(local + "ReceiptMarkView.Announcement"));
     }
 
+    // #10469: the Updating screen's line changes as turns finish; a polite live setting alone raises nothing, so the announcer says it.
+    [Fact]
+    public void Updating_screen_turn_waits_are_announced_through_the_live_region()
+    {
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace local = "using:AgentBridge.App";
+        var window = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "MainWindow.xaml"));
+        var body = Assert.Single(window.Descendants(ui + "TextBlock"), e => (string?)e.Attribute("AutomationProperties.AutomationId") == "UpdatingBody");
+        Assert.Equal("{x:Bind ViewModel.AppUpdate.UpdatingBody, Mode=OneWay}", (string?)body.Attribute("Text"));
+        Assert.Equal("{x:Bind ViewModel.AppUpdate.UpdatingAnnouncement, Mode=OneWay}", (string?)body.Attribute(local + "ReceiptMarkView.Announcement"));
+    }
+
     [Fact]
     public void Rebinding_session_details_does_not_repeat_a_stored_window_announcement()
     {

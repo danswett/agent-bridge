@@ -130,6 +130,9 @@ public sealed class AppUpdateViewModel : Observable
         ? $"Waiting up to {w.Until.ToLocalTime():t} for {(w.Busy == 1 ? "1 session" : $"{w.Busy} sessions")} to finish a turn. {Restarts}"
         : Restarts;
     static readonly string Restarts = $"{Product.Name} closes for a moment and opens again by itself. Your agents keep running.";
+    // #10469: what a screen reader hears of the line as turns finish (ReceiptMarkView.Announcement), only while the screen is up. With
+    // no wait the line is the screen's opening words, read with the heading as it takes focus, so they are not said again.
+    public string UpdatingAnnouncement => IsUpdating && turnWait() is not null ? UpdatingBody : "";
 
     // The new version's first start, where the window was open for the update (#1167): a success
     // bar the person can close, with What's new.
