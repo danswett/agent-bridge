@@ -26,6 +26,7 @@ public sealed class KeeperDrain : IDisposable
     readonly Func<DateTimeOffset> clock;
     readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1);
     readonly Sweep answering = new(Kind.Control), urging = new(Kind.Urgent);
+    int urgeWanted;
     int again;
     enum Kind { Ordered, Control, Urgent }
     sealed class Sweep(Kind kind) { public readonly Kind Kind = kind; public readonly SemaphoreSlim Gate = new(1, 1); public int Again; }
@@ -99,15 +100,20 @@ public sealed class KeeperDrain : IDisposable
 
     // Dispatches the session's queued operations in admission order. A call while a pass runs only marks it: the running pass, on release,
     // sees the mark and takes the pass again, so a wake that lands mid-pass always gets one more pass.
-    public async Task DrainAsync(CancellationToken ct = default)
+    public Task DrainAsync(CancellationToken ct = default) => DrainAsync(urge: true, ct);
+
+    // #8104 review: a pass sweeps urgent mail only when a wake asked for it. The ordered pass an urgent sweep resumes asks for none, so that
+    // sweep's refused mail is retried at the next independent wake, not again and again within this one.
+    async Task DrainAsync(bool urge, CancellationToken ct)
     {
+        if (urge) { Volatile.Write(ref urgeWanted, 1); }
         Volatile.Write(ref again, 1);
         // #7218 F1: a running pass can wait long on one admission (ACP holds a prompt until the running turn ends), so a call meanwhile persists
         // the progress of work already handed off now; the pass's own claim is live and skipped. Headless ask_user Q2: that call also dispatches
         // queued answers, since the turn holding the prompt may be waiting on one of them (contract §2: answers go ahead of blocked next-turn appends).
         // Answers never wait on reconciliation: each is fenced to its own open question, and a retained uncertain claim is never queued.
         // Urgent mail likewise never waits behind the pass: an adapter that can steer takes it into the running turn (CopilotAcpAdapter).
-        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await SweepAsync(answering, ct); Urge(ct); }
+        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await SweepAsync(answering, ct); if (urge) { Urge(ct); } }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
@@ -119,7 +125,7 @@ public sealed class KeeperDrain : IDisposable
                 var reconciled = await ReconcileAsync(ct);
                 await SweepAsync(answering, ct);
                 if (!reconciled) { continue; }
-                Urge(ct);
+                if (Interlocked.Exchange(ref urgeWanted, 0) == 1) { Urge(ct); }
                 foreach (var id in Queued(Kind.Ordered))
                 {
                     ct.ThrowIfCancellationRequested();
@@ -202,7 +208,7 @@ public sealed class KeeperDrain : IDisposable
     // Not awaited: an urgent message held until the turn ends (no steering) never holds back the caller or the ordered pass.
     // #8104 review: urgent mail that leaves the barrier (see Queued) lets the ordered pass it held back run again.
     void Urge(CancellationToken ct) => _ = UrgeAsync(ct).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-    async Task UrgeAsync(CancellationToken ct) { if (await SweepAsync(urging, ct)) { await DrainAsync(ct); } }
+    async Task UrgeAsync(CancellationToken ct) { if (await SweepAsync(urging, ct)) { await DrainAsync(urge: false, ct); } }
 
     // §4 GC rides the timer, at most once an hour per drain. It is store maintenance, not delivery: it sweeps every session's acknowledged,
     // retention-expired results (an ended session has no keeper left to sweep its own), under the host gate, never touching live work.
