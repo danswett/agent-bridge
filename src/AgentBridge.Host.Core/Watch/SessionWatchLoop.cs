@@ -14,26 +14,27 @@ public sealed class SessionWatchLoop(Func<IReadOnlyList<Session>> snapshot, Func
     readonly List<DateTimeOffset> failures = [];
 
     // With no owners nobody owns anything, so R2 and R3 stay silent whatever the rules say (#6584 turns them on behind sessionWatch.ownerRules).
+    // launched is independent of owners: agent-launched sessions never get R4, owner rules on or off (#10326).
     public static SessionWatchLoop Create(Func<IReadOnlyList<Session>> snapshot, Func<bool> held, WatchSettings settings,
         Action<string, string, IReadOnlyList<WatchNotice>?> notify, Func<DateTimeOffset> now, Action<string> log, WatchOwners? owners = null,
-        Func<DateTimeOffset, IReadOnlyList<WatchNotice>>? host = null) =>
+        Func<DateTimeOffset, IReadOnlyList<WatchNotice>>? host = null, Func<string, bool>? launched = null) =>
         owners is null
-            ? new(snapshot, held, new SessionWatch(settings, _ => null), notify, now, log, host)
+            ? new(snapshot, held, new SessionWatch(settings, _ => null, launched: launched), notify, now, log, host)
             : new(() => { var live = snapshot(); owners.Observe(live, held()); return live; }, held,
-                new SessionWatch(settings, owners.OwnerOf, owners.Ended), notify, now, log, host);
+                new SessionWatch(settings, owners.OwnerOf, owners.Ended, launched), notify, now, log, host);
 
     public static Task Start(Func<IReadOnlyList<Session>> snapshot, Func<bool> held, WatchSettings settings,
         Action<string, string, IReadOnlyList<WatchNotice>?> notify, Action<string> log, CancellationToken ct,
         Func<DateTimeOffset>? now = null, Func<CancellationToken, Task>? wait = null, WatchOwners? owners = null,
-        Func<DateTimeOffset, IReadOnlyList<WatchNotice>>? host = null) =>
-        Create(snapshot, held, settings, notify, now ?? TimeProvider.System.GetUtcNow, log, owners, host)
+        Func<DateTimeOffset, IReadOnlyList<WatchNotice>>? host = null, Func<string, bool>? launched = null) =>
+        Create(snapshot, held, settings, notify, now ?? TimeProvider.System.GetUtcNow, log, owners, host, launched)
             .RunAsync(wait ?? (token => Task.Delay(Tick, token)), ct);
 
     public static Task? StartIfEnabled(bool enabled, bool pushAvailable, Func<IReadOnlyList<Session>> snapshot, Func<bool> held,
         WatchSettings settings, Action<string, string, IReadOnlyList<WatchNotice>?> notify, Action<string> log, CancellationToken ct,
         Func<DateTimeOffset>? now = null, Func<CancellationToken, Task>? wait = null, WatchOwners? owners = null,
-        Func<DateTimeOffset, IReadOnlyList<WatchNotice>>? host = null) =>
-        enabled && pushAvailable ? Start(snapshot, held, settings, notify, log, ct, now, wait, owners, host) : null;
+        Func<DateTimeOffset, IReadOnlyList<WatchNotice>>? host = null, Func<string, bool>? launched = null) =>
+        enabled && pushAvailable ? Start(snapshot, held, settings, notify, log, ct, now, wait, owners, host, launched) : null;
 
     long lastPassTicks;
 

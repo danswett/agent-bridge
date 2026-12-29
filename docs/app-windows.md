@@ -1148,7 +1148,10 @@ controls consume that same contract; this extraction does not disable or remove 
     "Updating to version *v*" (a heading, which takes keyboard focus so a screen reader reads it,
     and a polite live region should focus not be had) and "*Product*
     closes for a moment and opens again by itself. Your agents keep running.", with no buttons,
-    on the page's layer (the window colour in high contrast). The rail and the pages under it are
+    on the page's layer (the window colour in high contrast). While the host's stop waits for
+    headless sessions to finish a turn (host.status `updateTurnWait`, #10449), the line starts
+    "Waiting up to *h:mm* for *N* sessions to finish a turn.", so a wait of minutes does not
+    read as a hang. The rail and the pages under it are
     collapsed meanwhile, out of reach of the pointer, Tab and a screen reader, and search is
     disabled; should the install not go ahead, they come back and focus returns where it was.
     It adds no wait. A window hidden in the tray stays hidden, so an update from another
@@ -1275,7 +1278,14 @@ controls consume that same contract; this extraction does not disable or remove 
     profile's host/launcher pair is not another profile, even without a connected host PID.
     Session consoles and headless keepers run from a runtime copy outside the installation
     ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
-    version until their next start. The host's update stop still waits for busy headless keepers.
+    version until their next start. The host's unattended update stop still waits for busy headless keepers;
+    a person's press waits only up to its bound, then stops over them (#9043, inbox-contract.md §7.6).
+    After a stop that went ahead, the new host says once, in its log and to the account's devices,
+    what became of each keeper (#8396).
+    Either way nothing is installed until every keeper running from anywhere under the installation root
+    (`current\` or any slot, since Velopack's apply ends every process under it, #10398) has exited
+    (keepers left on a runtime copy don't hold the package and don't block): one still running
+    past the app's keeper wait refuses the install whatever the trigger (#10128), and so does a root that can't be read.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
@@ -1566,13 +1576,19 @@ connector's Install button on a machine the dashboard drives.
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
   `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
-  (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
+  (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check, unless the train waits; GitHub
   can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
   `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
   with `release=train` and `use_ab_ci` (the release pool) for the newest fully green main commit (its R0 and R1 passed; up to 8 hours behind
   the head on main's first-parent line, with no revert after it; named in the `commit` input when it isn't the head) once the newest
   release is 4 hours old, the daily ring isn't red, that commit follows the latest release, no release run is going and no train for it got past
-  the plan guard (one the guard refused may go again after an hour). Otherwise
+  the plan guard (one the guard refused may go again after an hour). A train waiting for its window (any wake, the schedule's
+  or a dispatch's too) sleeps toward it within `--wait-minutes`, then chains the next check by dispatching `publish-pending.yml`
+  unless a schedule or dispatch run of it is queued already (#10362; the schedule gapped over 4 hours on Dec 27). Its own API reads count against the budget, so a run ends within the job's 25-minute timeout. A red, stale
+  or missing daily ring waits likewise (a 30-minute retry, so the run sleeps its whole budget and chains; each chained run re-reads the ring, about every 16 minutes), since a later scheduled CI or Ring
+  isn't a wake (#10375). A release run still going waits likewise (rechecked every 10 minutes), and a transient read
+  failure after a sleep is retried each minute within the budget, then chains toward the last known window. The job's
+  `publish-pending` concurrency group runs one check at a time; a wake whose job its `if:` skips never enters it. Otherwise
   it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using AgentBridge.App;
 using AgentBridge.App.Core;
@@ -1635,6 +1636,54 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(applied);
     }
 
+    // Q2 (#9043): an unattended install's bounded turn wait is not a person's press; a keeper that stays still refuses it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unattended_update_with_a_turn_wait_still_refuses_over_a_keeper_that_stays()
+    {
+        await StartAsync();
+        var updating = Manager(packageNow: () => [], keepers: () => { held.Advance(TimeSpan.FromSeconds(31)); return [9090]; });
+        processes.OnStart = () => host.Start();
+        var applied = false;
+
+        var busy = await Assert.ThrowsAsync<HostBusyException>(() =>
+            updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: HostStopRequest.AutoTurnWait));
+
+        Assert.Contains("keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
+        Assert.False(applied);
+        Assert.False(Assert.Single(host.Sent(HostOps.Stop)).TryGetProperty("overTurns", out var o) && o.GetBoolean());
+    }
+
+    // #10128 (QL P1): a keeper still running past the wait is one the app cannot prove was suspended (its host crashed, never got the
+    // Stop, or runs another profile), so a person's press refuses too rather than install over a live runtime with no resume record;
+    // and the next press waits for it again.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_persons_update_refuses_over_a_keeper_that_stays_and_waits_again_in_its_next_attempt()
+    {
+        await StartAsync();
+        var looks = 0;
+        var updating = Manager(packageNow: () => [], keepers: () =>
+        {
+            Interlocked.Increment(ref looks);
+            held.Advance(TimeSpan.FromSeconds(31));
+            return [9090];
+        });
+        processes.OnStart = () => host.Start();
+        var press = HostStopRequest.PersonTurnWait;
+        var applied = false;
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            looks = 0;
+            var busy = await Assert.ThrowsAsync<HostBusyException>(() =>
+                updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: press, overTurns: true)).WaitAsync(FakeHost.Patience);
+            Assert.Contains("keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
+            Assert.True(looks >= 1);
+        }
+
+        Assert.False(applied);
+    }
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_update_stops_nothing_when_a_host_of_the_package_cannot_be_reached()
@@ -2098,6 +2147,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Equal("0.2.0", auto.Ready);
+        // Copilot on #8730: refused at the stop, not the probe; the shared status still records it.
+        var last = prefs.LastUpdate!;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.OtherProfile, "0.2.0"), (last.Outcome, last.Code, last.To));
+        Assert.Equal(started, last.Reason);
     }
 
     // A check under way when Restart to update is pressed may replace or drop the release
@@ -3294,6 +3347,233 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal("Try again", banner.ActionLabel);
+        // Copilot on #8730: the shared status no longer shows it ready; it names the blocking profile and the release.
+        var last = prefs.LastUpdate!;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.OtherProfile, "0.2.0"), (last.Outcome, last.Code, last.To));
+        Assert.Contains("bridge profile 'work'", last.Reason, StringComparison.Ordinal);
+    }
+
+    // Copilot on #8730: a device's Install still held for delivery does not hide a newer local profile refusal.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_local_profile_refusal_shows_over_an_older_held_device_install()
+    {
+        updaterUi = new Recording([]);
+        prefs = prefs with { AutoUpdate = false };
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await AskedAsync(UpdateAskKind.Install);
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the device install held by delivery");
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
+        Assert.Equal(Press, auto.State.Request);
+        othersProbe = () => "bridge profile 'work' host (pid 4242) runs from this installation";
+
+        var why = await auto.RestartToUpdateAsync(_ => Task.FromResult(true));
+
+        Assert.Contains("bridge profile 'work'", why, StringComparison.Ordinal);
+        Assert.False(updater.Applied);
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, UpdateStatus.From(auto.State, time.GetUtcNow(), TimeZoneInfo.Utc)!.Kind);
+
+        // Copilot on #8730: while a newer local press runs, the older refusal is no longer shown over the device's Install.
+        UpdateState? during = null;
+        othersProbe = () => { during ??= auto.State; return "bridge profile 'work' host (pid 4242) runs from this installation"; };
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true));
+        Assert.Equal(Press, during?.Request);
+    }
+
+    // A waiting Update now whose press the host has ACKed; later reports are refused while refuse() says so.
+    async Task<UpdateReporter> PressReportedAsync(Func<bool> refuse)
+    {
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
+        host.On(HostOps.UpdateReport, _ => refuse() ? throw new InvalidOperationException("no") : new { ok = true });
+        var reporter = new UpdateReporter(connection, auto, log.Add);
+        await NowAsync();
+        await Wait.UntilAsync(() => Reports().LastOrDefault()?.State.RequestNow == true, "the press reported");
+        return reporter;
+    }
+
+    // Copilot on #8730: a refusal shown over a waiting Update now isn't marked one, or devices read it as superseding theirs.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_local_refusal_shown_over_a_waiting_Update_now_is_not_marked_an_Update_now()
+    {
+        using var reporter = await PressReportedAsync(() => false);
+        othersProbe = () => "bridge profile 'work' host (pid 4242) runs from this installation";
+        var held = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HostOps.UpdateReport, _ => held.Task);
+
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true));
+
+        var state = auto.State;
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, UpdateStatus.From(state, time.GetUtcNow(), TimeZoneInfo.Utc)!.Kind);
+        Assert.NotEqual(Press, state.Request);
+        Assert.Equal((false, (string?)null), (state.RequestNow, state.WaitingCode));
+
+        // GPT on #8730: the press resumes as itself, and the host hears so before the stop (its refusal report's ACK held), so takes no other.
+        UpdateState? atStop = null;
+        host.StopsWhenAsked(_ => atStop = Reports()[^1].State);
+        othersProbe = null;
+        await GoIdleAsync("s1");
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => auto.State.Phase == UpdatePhase.Installing, "the press resumed", TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+        held.TrySetResult(new { ok = true });
+        await Wait.UntilAsync(() => updater.Applied, "the install", TimeSpan.FromSeconds(5));
+        Assert.Equal((Press, true), (atStop?.Request, atStop?.RequestNow));
+    }
+
+    // GPT on #8730: a report refused or timed out is not a host that knows the press goes on, so it gets no stop.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_Update_now_the_host_was_not_told_is_under_way_is_refused_before_the_stop()
+    {
+        var refuse = false;
+        using var reporter = await PressReportedAsync(() => refuse);
+        var stopped = false;
+        host.StopsWhenAsked(_ => stopped = true);
+        refuse = true;
+
+        await GoIdleAsync("s1");
+        time.Advance(AutoUpdater.SettleFor);
+
+        await Wait.UntilAsync(() => auto.State.Last?.Outcome == UpdateOutcome.Refused, "the press refused", TimeSpan.FromSeconds(5));
+        Assert.Equal((AutoUpdater.PressUnreported, false, false), (auto.State.Last!.Reason, stopped, updater.Applied));
+    }
+
+    // Q34 on #8730: a local Restart to update answers the device's waiting press too, so it waits for the same ACK.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_local_restart_over_a_waiting_Update_now_the_host_was_not_told_of_gets_no_stop()
+    {
+        var refuse = false;
+        using var reporter = await PressReportedAsync(() => refuse);
+        var stopped = false;
+        host.StopsWhenAsked(_ => stopped = true);
+        refuse = true;
+
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true));
+
+        Assert.Equal((false, false), (stopped, updater.Applied));
+    }
+
+    // Q34 on 7b1e3120: host A's ACK is in its memory alone, so a host B started before the stop gets the gate too.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_restarted_after_the_ACK_is_not_stopped_without_its_own()
+    {
+        var refuse = false;
+        using var reporter = await PressReportedAsync(() => refuse);
+        var stopped = false;
+        manager.StopQueued = () =>
+        {
+            manager.StopQueued = null;
+            host.StopAsync().Wait(TimeSpan.FromSeconds(30));
+            refuse = true;
+            host.Start();
+            host.StopsWhenAsked(_ => stopped = true);
+        };
+
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true)).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal((false, false), (stopped, updater.Applied));
+    }
+
+    // QL on d2e9f963: the stop reached host B while the link still held A (its drop not yet seen); A's ACK is not B's.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_stop_that_reaches_another_host_than_the_link_does_not_take_the_links_ACK()
+    {
+        using var reporter = await PressReportedAsync(() => false);
+        await using var other = new FakeHost { Status = FakeHost.StatusOf() with { ProcessId = 6161 } };
+        other.Start();
+        var stopped = false;
+        other.StopsWhenAsked(_ => stopped = true);
+        managerConnect = ct => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true)).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal((false, false), (stopped, updater.Applied));
+    }
+
+    // The one exception to that gate: with no host link a local restart is recovery. Nothing holds a request to mislead
+    // (the host is gone and devices reach it only through it), so it installs, and the device's press is carried by it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_local_restart_with_no_host_link_over_a_waiting_Update_now_installs_without_the_ACK()
+    {
+        using var reporter = await PressReportedAsync(() => false);
+        processes.OnStart = () => throw new InvalidOperationException("the launch failed");
+        await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+        for (var i = 0; i < 5 && !log.Any(l => l.Contains("an update installs without it", StringComparison.Ordinal)); i++)
+        {
+            await auto.TickAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            time.Advance(AutoUpdater.ReattachAtMost);
+        }
+        Assert.Contains(log, l => l.Contains("an update installs without it", StringComparison.Ordinal));
+        var reports = Reports().Count;
+
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true)).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(updater.Applied, auto.State.Last?.Reason);
+        Assert.Equal((Press, reports), (auto.State.Request, Reports().Count));
+    }
+
+    // Q34 on 6ccdeb1e: a host down at that probe but started before the stop reloads the press; the stop itself is gated.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_started_after_the_no_link_probe_is_not_stopped_without_the_ACK()
+    {
+        var refuse = false;
+        using var reporter = await PressReportedAsync(() => refuse);
+        processes.OnStart = () => throw new InvalidOperationException("the launch failed");
+        await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+        refuse = true;
+        var stopped = false;
+        manager.StopQueued = () => { manager.StopQueued = null; host.Start(); host.StopsWhenAsked(_ => stopped = true); };
+
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true)).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal((false, false), (stopped, updater.Applied));
+        Assert.Equal((null, null, false), (prefs.UpdatedFrom, prefs.UpdateRequest, prefs.UpdateWindowOpen));
+    }
+
+    // The host-down probe fails closed: one that can't tell (here it throws) counts as a running host, so the gate holds.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_probe_that_fails_counts_as_a_running_host_for_the_ACK_gate()
+    {
+        using var reporter = await PressReportedAsync(() => false);
+        processes.OnStart = () => throw new InvalidOperationException("the launch failed");
+        await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+        managerConnect = _ => throw new InvalidOperationException("the probe broke");
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true)).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal((false, AutoUpdater.PressUnreported), (updater.Applied, auto.State.Last?.Reason));
+    }
+
+    // Q34 on b7586008: the link, not the host, was down (an attempt under way); the host still answers, so it gets the gate.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_local_restart_while_the_link_reconnects_to_a_running_host_gets_no_stop_without_the_ACK()
+    {
+        TaskCompletionSource? gate = null;
+        linkConnect = async ct => { if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); } return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct); };
+        using var reporter = await PressReportedAsync(() => false);
+        Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        var stopped = false;
+        host.StopsWhenAsked(_ => stopped = true);
+
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(true)).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal((false, false), (stopped, updater.Applied));
+        Volatile.Read(ref gate)!.TrySetResult();
     }
 
     [Theory]
@@ -3304,7 +3584,6 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData(@"installing 0.2.0 failed: C:\Users\dana\AppData\Local\AgentBridge\Update.exe is missing", "the installer reported an error")]
     [InlineData("the host's status could not be read: pipe agent-bridge-7 broken", "the host didn't answer")]
     [InlineData("the update downloaded changed while the host stopped (0.2.0 is no longer the one ready): 0.3.0 is ready now, so choose Restart to update again", "a newer update was downloaded meanwhile")]
-    [InlineData(@"Access to the path 'C:\x\y' is denied (0x80070005)", "of an unexpected error")]
     [InlineData("0.2.0 is no longer the update downloaded (0.3.0 is); nothing was installed", "a newer update was downloaded meanwhile")]
     public void A_failed_install_keeps_its_summary_and_shows_the_exact_refusal(string why, string kind)
     {
@@ -3313,6 +3592,25 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var hint = why.Contains("runs from this installation", StringComparison.Ordinal) ? $". {AppUpdateViewModel.SlotInstallsHint}" : "";
         Assert.Equal($"The update didn't install because {kind}. Details: {why}{hint}", said);
     }
+
+    // #8408: a reason no rule knows is quoted once, never called "an unexpected error".
+    [Fact]
+    public void An_unknown_refusal_is_quoted_as_the_updaters_words()
+    {
+        const string Why = @"Access to the path 'C:\x\y' is denied (0x80070005)";
+        Assert.Equal($"The update didn't install because the updater said: {Why}.", AppUpdateViewModel.DidNotInstall(Why, again: true));
+    }
+
+    // Copilot on #8767: a multi-line unknown refusal quotes its first line once; Details adds only the rest.
+    [Fact]
+    public void A_multi_line_unknown_refusal_does_not_repeat_its_first_line()
+    {
+        Assert.Equal("The update didn't install because the updater said: Access denied. Details: at Foo()",
+            AppUpdateViewModel.DidNotInstall("Access denied.\nat Foo()", again: true));
+        Assert.Equal("The update didn't install because the updater said: Access denied.",
+            AppUpdateViewModel.DidNotInstall("Access denied.", again: true));
+    }
+
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
     // time, so the devices were told an old answer was new. Checks through the shared updater now
@@ -4049,6 +4347,29 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(AutoUpdater.HostStartsAtMost, processes.Started.Count);
         Assert.Empty(tasks.Ran);
         Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("it stays down", StringComparison.Ordinal));
+    }
+
+    // #8992 (one VM, Dec 19): the host gone with no stop marker and every start failing must not hold updates silently.
+    // Within a bound the release installs without it ("a host not running holds nothing to lose"), or Needs you is told.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_down_for_good_still_lets_the_update_install_or_says_Needs_you_within_an_hour()
+    {
+        InstallBetweenTurns();
+        // The settle timer's ticks are recorded, not run: every tick here is DownTickAsync's, its host start run out on held.
+        updaterUi = new Recording([]);
+        await StartAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+
+        for (var i = 0; i < 60 && !updater.Applied && auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) != true; i++)
+        {
+            await DownTickAsync();
+            time.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        Assert.True(updater.Applied || auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) == true,
+            $"neither installed nor Needs you after an hour; waiting: {auto.State.Waiting ?? "(none)"}");
     }
 
     // node-b's case (#800): the host alive, the app's link to it stuck in an attempt that never ends.
@@ -5342,10 +5663,39 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.Equal(checks, updater.Checks);
         Assert.Single(host.Sent(HostOps.Stop));
+        // Copilot on #8730: the failure stays shown between presses; a new press is newer than it.
+        var zone = TimeZoneInfo.Utc;
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, UpdateStatus.From(auto.State, time.GetUtcNow(), zone)!.Kind);
 
         updater.ApplyFails = null;
+        UpdateStatusLine? during = null;
+        updater.OnApply = () => during = UpdateStatus.From(auto.State, time.GetUtcNow(), zone);
         Assert.Null(await auto.RestartToUpdateAsync());
         Assert.True(updater.Applied);
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, during!.Kind);
+    }
+
+    // Copilot on #8730: a tick's failed check behind a waiting press is newer than it but not its result; the press still shows under way.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_press_waiting_behind_a_failing_check_still_shows_as_under_way()
+    {
+        await StartAsync();
+        await auto.TickAsync();
+        updater.CheckFails = new HttpRequestException("rate limited", null, System.Net.HttpStatusCode.TooManyRequests);
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        time.Advance(AutoUpdater.CheckEvery);
+        var tick = auto.TickAsync();
+        await Wait.UntilAsync(() => updater.Checks == 2, "the check under way");
+        UpdateStatusLine? during = null;
+        updater.OnApply = () => during = UpdateStatus.From(auto.State, time.GetUtcNow(), TimeZoneInfo.Utc);
+        var restart = auto.RestartToUpdateAsync();
+        updater.CheckGate.TrySetResult();
+        await tick;
+        Assert.Equal(UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
+        Assert.Null(await restart.WaitAsync(FakeHost.Patience));
+        Assert.True(updater.Applied);
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, during!.Kind);
     }
 
     // A host slow to go: its pipe still answers after it was asked to stop, until the test lets it
@@ -5758,6 +6108,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(((bool?)false, true), (handedOverBefore, prefs.UpdateHandedOver));
     }
 
+    // #10449: while the host's stop waits for headless sessions to finish their turn, the Updating screen says so (from host.status),
+    // rather than looking hung for minutes; it is not the install's to say once the install is over.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Restart_to_update_says_while_the_hosts_stop_waits_for_turns()
+    {
+        windowOpen = true;
+        await StartAsync();
+        await auto.TickAsync();
+        var wait = new UpdateTurnWait(2, time.GetUtcNow().AddMinutes(10));
+        var seen = new List<UpdateTurnWait?>();
+        auto.TurnWaitChanged += () => seen.Add(auto.TurnWait);
+        host.StopsWhenAsked(_ =>
+        {
+            host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = wait }).GetAwaiter().GetResult();
+            SpinWait.SpinUntil(() => seen.Count > 0, TimeSpan.FromSeconds(5));
+        });
+        Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true)));
+
+        Assert.True(updater.Applied);
+        Assert.Equal(wait, seen[0]);
+        Assert.All(seen.Skip(1), Assert.Null);
+        var screen = AppUpdateViewModel.For(auto);
+        Assert.DoesNotContain("Waiting", screen.UpdatingBody, StringComparison.Ordinal);
+    }
+
     // Asked from another device (#51): the press stands in for the switch, for that release, and
     // waits for the same idle as an automatic update.
     const string Press = "3f2a1b4c-5d6e-4f70-8192-a3b4c5d6e7f8";
@@ -5956,6 +6332,65 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
     }
 
+    // #9044: a refusal naming the sessions in a turn says which, by title (an id the list lacks, by its start), and so
+    // does Needs you once the hold outlasts its bound. A refusal naming none keeps the count alone (unknown, not idle).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_held_for_sessions_in_a_turn_names_them_while_waiting_and_in_Needs_you()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", title: "Fix the build"), Make.Session("s2", title: null) with { DisplayTitle = "Ship it" });
+        host.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(3, HostStopRequest.PersonTurnWait), ["s1", "s2", "0123456789abcdef"]));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held for turns");
+        const string named = "Update waiting: \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn";
+        Assert.StartsWith(named, auto.State.Waiting);
+        Assert.Contains("(3 headless sessions still in a turn after 10 min; none was interrupted", auto.State.Waiting);
+
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.EndsWith("; \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn", auto.State.Waiting);
+    }
+
+    // #9044 (review on #9702): three 60-character CJK titles are 540 bytes, past Waiting's 512. The names are fitted to what
+    // the message leaves, so every session is still named and the explanation, and Needs you's names, are never cut.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Long_titles_of_sessions_in_a_turn_are_shortened_so_the_whole_held_message_fits()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        string Title(char c) => new(c, 60);
+        await StartAsync(null, Make.Session("s1", title: Title('\u6F22')), Make.Session("s2", title: Title('\u5B57')), Make.Session("s3", title: Title('\u8A9E')));
+        host.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(3, HostStopRequest.PersonTurnWait), ["s1", "s2", "s3"]));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held for turns");
+        Assert.Matches("^Update waiting: \u201c\u6F22+\u2026?\u6F22*\u201d, \u201c\u5B57+\u2026?\u5B57*\u201d and \u201c\u8A9E+\u2026?\u8A9E*\u201d are in a turn; ", auto.State.Waiting);
+        Assert.Contains("; retrying at ", auto.State.Waiting);
+        Assert.True(Encoding.UTF8.GetByteCount(auto.State.Waiting!) <= UpdateProtocol.Reason);
+
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.Matches("; \u201c\u6F22+\u2026?\u6F22*\u201d, \u201c\u5B57+\u2026?\u5B57*\u201d and \u201c\u8A9E+\u2026?\u8A9E*\u201d are in a turn$", auto.State.Waiting);
+    }
+
     // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the
     // first hold, and nothing said so. Each hold is logged, and holds refusing every try past their bound are "Needs you".
     [Fact]
@@ -6094,6 +6529,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await NowAsync(accept: OneTurn, life: TimeSpan.FromSeconds(30));
             Assert.Equal([Press], Departed());
             Assert.Equal((Press, UpdateOutcome.Refused), (auto.State.Last?.Request, auto.State.Last?.Outcome));
+            // Copilot on #8730: the newer refusal shows, not the older local wait as ready.
+            Assert.Equal(UpdateStatusKind.CouldNotSwitch, UpdateStatus.From(auto.State, time.GetUtcNow(), TimeZoneInfo.Utc)!.Kind);
             var checks = updater.Checks;
             await shared.CheckAsync();
             Assert.Equal(checks + 1, updater.Checks);
@@ -6123,10 +6560,17 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         updater.Ready = null;
         Assert.True(banner.CanRestart);
         Assert.Equal("Cancel restart", banner.ActionLabel);
+        string? told = "";
+        void Told() => told = auto.State.Request;
+        auto.StateChanged += Told;
         Assert.Equal(AutoUpdater.NotNow, await banner.RestartAsync(null));
         Assert.Equal(AutoUpdater.NotNow, await installing.WaitAsync(FakeHost.Patience));
+        auto.StateChanged -= Told;
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.False(updater.Applied);
+        // Copilot on #8730: devices are told the ended press is gone, not left showing it.
+        Assert.Null(auto.State.Request);
+        Assert.Null(told);
         updater.Ready = "0.2.0";
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host");
         installing = auto.RestartToUpdateAsync(_ => Task.FromResult(true));
@@ -6480,6 +6924,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             Assert.Equal(kind == "auto" ? HostStopRequest.AutoTurnWait : HostStopRequest.PersonTurnWait,
                 TimeSpan.Parse(wait, System.Globalization.CultureInfo.InvariantCulture));
         }
+        // #8396: only a person's install (the press or Restart to update) asks the host to wait past turns.
+        Assert.Equal(kind is "press" or "local", stop.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True);
         if (kind == "now") { Assert.Equal([Press], Departed()); }
         else { Assert.Empty(Departed()); }
     }

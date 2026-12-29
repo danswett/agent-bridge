@@ -34,14 +34,34 @@ public sealed class KeeperDrain : IDisposable
         (this.host, this.store, this.session, this.held, this.clock) = (host, store, session, held, clock);
 
     // Null when another keeper already drains this session; the caller then keeps the store. Otherwise the drain owns and disposes it.
-    public static KeeperDrain? TryOpen(string lockDirectory, InboxStore store, string account, string session, IInboxAdapter runtime, Func<DateTimeOffset> clock)
+    // claimed: the session's lock its resume already took (ClaimAsync); the drain owns it from here, so the session is never unheld between.
+    public static KeeperDrain? TryOpen(string lockDirectory, InboxStore store, string account, string session, IInboxAdapter runtime, Func<DateTimeOffset> clock, FileStream? claimed = null)
+    {
+        var held = claimed ?? TryClaim(lockDirectory, account, session);
+        if (held is null) { return null; }
+        return new(new InboxHost(store, account, new KeeperJournal(store, runtime), clock, session), store, session, held, clock);
+    }
+
+    // #9043: a keeper resuming a session after an update claims that session's lock before it loads it, so it never loads alongside a keeper
+    // the update left alive (one drains under the lock until it exits). The old keeper goes once it reconnects and is refused; past the bound
+    // the claim is refused (null) and the resume fails closed, never loading the session twice.
+    public static async Task<FileStream?> ClaimAsync(string lockDirectory, string account, string session, TimeSpan within, TimeSpan poll, CancellationToken ct = default)
+    {
+        var until = DateTimeOffset.UtcNow + within;
+        while (true)
+        {
+            if (TryClaim(lockDirectory, account, session) is { } held) { return held; }
+            if (DateTimeOffset.UtcNow >= until) { return null; }
+            await Task.Delay(poll, ct);
+        }
+    }
+
+    static FileStream? TryClaim(string lockDirectory, string account, string session)
     {
         Directory.CreateDirectory(lockDirectory);
         var name = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(account + "\n" + session)))[..32];
-        FileStream held;
-        try { held = new FileStream(Path.Combine(lockDirectory, $"drain-{name}.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        try { return new FileStream(Path.Combine(lockDirectory, $"drain-{name}.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException) { return null; }
-        return new(new InboxHost(store, account, new KeeperJournal(store, runtime), clock, session), store, session, held, clock);
     }
 
     public HostPhase Phase => host.Phase;
@@ -149,14 +169,16 @@ public sealed class KeeperDrain : IDisposable
     // The keeper's timer: a drain every interval until cancelled, beside the host's wakes. A failed pass (the store under backpressure, say) is
     // retried at the next tick: its claims are already durable or reconciling, so a retry resends nothing. #7218 F1: a tick never waits for the
     // last one, whose pass may wait long on an admission (ACP holds a prompt until the running turn ends); a tick that finds a pass running
-    // persists progress instead. Every tick still running is joined before this returns.
+    // persists progress instead. Every tick still running is joined before this returns. Cancellation always ends it with an
+    // OperationCanceledException, including one that lands between a delay and the next tick (#9018).
     public async Task RunAsync(TimeSpan interval, CancellationToken ct, Action<Exception>? failed = null)
     {
         var ticks = new List<Task>();
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (true)
             {
+                ct.ThrowIfCancellationRequested();
                 ticks.RemoveAll(tick => tick.IsCompleted);
                 ticks.Add(Tick(ct, failed));
                 await Task.Delay(interval, ct);
