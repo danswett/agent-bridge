@@ -37,6 +37,16 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
     // session, text) -> Taken true when that host took it, false when it did not (tried again), null when the role has no holder to
     // send to (unrouted); Why says what happened.
     public Func<string, string, string, Task<(bool? Taken, string Why)>>? Remote { get; set; }
+    // #10484: false while the host is still wiring Send and Remote at startup; a sweep then records the cap but neither tells nor
+    // alerts, since an alert routed before Remote is wired would be marked unrouted for good.
+    public bool Ready { get; set; } = true;
+    // Remote's answer for one send (#10507). A busy inbox took nothing, so it is tried again, as is Unconfirmed (a duplicate beats a loss).
+    // Any other pending is held, by this host's outbox or by the other host's lane, and is taken: each retry has a new request id, so
+    // retrying a held alert would deliver one copy per retry.
+    internal static (bool? Taken, string Why) RemoteTaken(AgentBridge.Host.Lite.LiteOutcome sent) =>
+        sent.Kind is AgentBridge.Host.Lite.LiteKind.Delivered or AgentBridge.Host.Lite.LiteKind.Queued
+            || sent.Kind == AgentBridge.Host.Lite.LiteKind.Pending && !AgentBridge.Host.Lite.LiteDeliver.NothingTaken(sent)
+            ? (true, "") : (false, $"{sent.Kind.ToString().ToLowerInvariant()}{(sent.Code is { } code ? $": {code}" : "")}");
     readonly Dictionary<string, DateTimeOffset> retryAt = [];
     readonly HashSet<string> failSaid = [];
     // Who already took an alert still being retried (capped id, lead or role), so a retry goes only to the rest; memory only: a restart
@@ -92,7 +102,7 @@ internal sealed class CompactionCapWatch(string path, TimeProvider time, Action<
     // silently (Eng R8): a tell not taken still alerts the lead, saying so, and is tried again until it lands (Told false, then true).
     async Task StepAsync(IReadOnlyList<Session> sessions)
     {
-        if (Send is not { } send) { return; }
+        if (Send is not { } send || !Ready) { return; }
         var now = time.GetUtcNow();
         List<(Session Session, Seen Entry)> due;
         lock (gate)

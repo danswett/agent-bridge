@@ -636,7 +636,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var sessionTitles = new AgentBridge.Host.Fleet.SessionTitles(identity.Folder);
     await using var source = new SessionSource(options, processes, drivers: drivers, answerAttempted: attempts.IsClaimed, hostId: machine.Id);
     source.DisplayTitle = sessionTitles.Get;
-    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
+    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder, hostMeter.Time.For("FleetNames"), Log);
     attempts.Changed += source.AnswerAttemptsChanged;
     // A prompt held or let go is listed again at once, as an answer attempt is.
     if (claudeApprovals is not null) { claudeApprovals.Changed = _ => source.AnswerAttemptsChanged(); }
@@ -655,6 +655,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var compactionCap = new CompactionCapWatch(Path.Combine(identity.Folder, CompactionCapWatch.FileName), hostMeter.Time.For("CompactionCapWatch"), Log)
     {
         Changed = source.CompactionCapChangedAsync,
+        // #10484: neither tells nor alerts until Send and Remote are both wired, below.
+        Ready = false,
     };
     source.CompactionCap = compactionCap.Get;
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
@@ -712,7 +714,7 @@ async Task<int> ServeAsync(HostHandover handover)
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; },
-        gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
+        exited: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper), gone: keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Exited(keeper) == true)
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
@@ -721,6 +723,8 @@ async Task<int> ServeAsync(HostHandover handover)
         { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.HoldAttachedFirstPrompt = (launch, prompt, peer, refs) => inboxDelivery.Hold(launch, prompt, peer, refs);
+    headless.FirstPromptHeld = inboxDelivery.IsHeld;
+    headless.ReleaseFirstPrompt = inboxDelivery.Release;
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
         ? DateTimeOffset.UtcNow - at : null;
@@ -1118,6 +1122,8 @@ async Task<int> ServeAsync(HostHandover handover)
         launchOrigin: launcher.LaunchOf, shareMetadata: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.RosterShareMetadata: true },
         // #4972 R4b: the row activation's held assignment, under the same consent.
         assignmentOf: fleetAssignments.Read,
+        // #4971 R3b-2: the name the row carries, with who set it, under the same consent.
+        nameOf: fleetNames.Source,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1308,6 +1314,9 @@ async Task<int> ServeAsync(HostHandover handover)
             UsageOptions.ClaudeAccountFor(agentHomes.Claude, agentHomes.ClaudeConfigDirExplicit), Path.Combine(agentHomes.Codex, "config.toml")], Log);
     }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
+    // #10503 S2: Make Chief seats a session's launch-recorded incarnation, audited first in the agent audit log.
+    manage.SeatProcess = service.SeatableProcess;
+    manage.SeatAudit = row => agentAudit.Append(row);
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));
     void CheckAgentMutation(string agent)
@@ -1488,6 +1497,7 @@ async Task<int> ServeAsync(HostHandover handover)
     FleetStopCommands? fleetStop = null;
     FleetResumeCommands? fleetResume = null;
     AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null;
+    ReviewClaimHostActions? reviewActions = null;
     if (agentCredentials is { } grantCredentials)
     {
         // Gated like AgentLiteSender: ILiteMode.On (the agentMessaging.remote setting and any lite kill) before and after signing, and the source host audits its own refusals.
@@ -1517,14 +1527,16 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here. P2b: one
             // released claim is relaunched once as the reader-<family> class, as this host's review-sweeper caller; the ledger is the fence.
+            // P2c: a second death is one seat-fenced send to the escalateRole holder; the sender is set once it is built below.
             var reviewHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            reviewActions = new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
+                identity.Folder) { Seats = roleSeats, Roster = liteFleetRoster, Log = Log };
             _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
                 () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
                     ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
                 hostMeter.Time.For("ReviewClaimSweeper"), Log,
                 new ReviewRelaunchLedger(Path.Combine(identity.Folder, ReviewRelaunchLedger.FileName), hostMeter.Time.For("ReviewRelaunchLedger")),
-                new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
-                    identity.Folder)).RunAsync(stop.Token);
+                reviewActions).RunAsync(stop.Token);
         }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
@@ -1552,8 +1564,12 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log)
-                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null }, null, CancellationToken.None,
-                    () => HostSettings.RestrictionsOff(identity.Folder)) };
+                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null },
+                    () => fleetStop!.Chief(caller), CancellationToken.None, () => HostSettings.RestrictionsOff(identity.Folder),
+                    () => fleetStop!.MachineOff() is null, input.ChiefOverride == true) };
+            // #10503 S2: the Chief's launch into agents.chiefRole hands it the Chief seat at bind.
+            grantPipe.IsChief = fleetStop.Chief;
+            grantPipe.SeatProcess = service.SeatableProcess;
             // Serve fleet.end from another host of this account, gated by the same lite kill as remote launch.
             service.FleetRemoteEnd = new FleetRemoteEnd(fleetStop, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
             var idleEligible = EndWhenIdleService.Eligible(session => FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)),
@@ -1592,6 +1608,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Peers = new AgentBridge.Host.Lite.OwnLitePeers(new OwnPeers(identity.Folder, () => liteMode.On, () => identity.Account?.AccountId)) });
     var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox,
         files: () => attachments, blobs: relayBlobs);
+    if (reviewActions is not null) { reviewActions.Sender = liteSender; }
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
     if (senderOutbox is not null)
     {
@@ -1619,10 +1636,10 @@ async Task<int> ServeAsync(HostHandover handover)
             if (route.Session == capped) { return (null, "its holder is the capped session"); }
             var caller = agentCredentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
             var sent = await liteSender.SendAsync(caller, new(route.Machine, route.Session, text, Request: Guid.NewGuid().ToString("D")) { Seat = route.Seat }, stop.Token);
-            return sent.Kind is AgentBridge.Host.Lite.LiteKind.Delivered or AgentBridge.Host.Lite.LiteKind.Queued or AgentBridge.Host.Lite.LiteKind.Pending
-                ? (true, "") : (false, $"{sent.Kind.ToString().ToLowerInvariant()}{(sent.Code is { } code ? $": {code}" : "")}");
+            return CompactionCapWatch.RemoteTaken(sent);
         };
     }
+    compactionCap.Ready = true;
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, fleetList, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
@@ -1851,6 +1868,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 // #4972 R4a: the envelope and its launch group, both on this connection.
                 relaySupportsMetadataLaunch: AgentBridge.Host.Fleet.FleetPublisher.LaunchGroupOffered(relay.Capabilities),
                 relaySupportsMetadataAssignment: AgentBridge.Host.Fleet.FleetPublisher.AssignmentGroupOffered(relay.Capabilities),
+                relaySupportsMetadataName: AgentBridge.Host.Fleet.FleetPublisher.NameGroupOffered(relay.Capabilities),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
