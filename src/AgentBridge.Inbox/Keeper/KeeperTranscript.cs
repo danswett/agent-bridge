@@ -262,9 +262,14 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                 var old = at >= 0 ? turn.Parts[at].Tool : null;
                 var status = Text(update, "status") switch { "completed" => ToolStatus.Done, "failed" => ToolStatus.Failed, null => old?.Status ?? ToolStatus.Running, _ => ToolStatus.Running };
                 var now = clock();
+                // ACP's title is the whole command, which drawn as the name filled a phone's screen (#10499): the name is the call's kind, its
+                // one line only the agent's description (never the command), and the title is kept for a person who expands the row.
+                var input = update.ValueKind == JsonValueKind.Object && update.TryGetProperty("rawInput", out var raw) ? raw : default;
                 var tool = new ToolCall
                 {
-                    Id = id, Name = Text(update, "title") ?? old?.Name ?? Text(update, "kind") ?? "tool", Status = status, StartedAt = old?.StartedAt ?? now,
+                    Id = id, Name = Text(update, "kind") ?? old?.Name ?? "tool", Status = status, StartedAt = old?.StartedAt ?? now,
+                    Summary = Line(Text(input, "description"), Limits.ToolSummary) ?? old?.Summary,
+                    Detail = Kept(Text(update, "title"), Limits.ToolDetail) ?? old?.Detail,
                     EndedAt = status == ToolStatus.Running ? null : old?.EndedAt ?? now,
                 };
                 var part = new HistoryPart { Id = at >= 0 ? turn.Parts[at].Id : Unique(turn, id), Kind = HistoryPartKind.Tool, At = old?.StartedAt ?? now, Tool = tool };
@@ -404,6 +409,8 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     [GeneratedRegex("^[A-Za-z0-9_.-]{1,128}$")] private static partial Regex SessionName();
     static bool Named(string session) => SessionName().IsMatch(session) && session.Trim('.').Length > 0;
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    static string? Kept(string? text, int max) => string.IsNullOrWhiteSpace(text) ? null : Limits.KeepStart(text, max);
+    static string? Line(string? text, int max) => Kept(string.Join(' ', (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), max);
 }
 
 internal sealed record TranscriptFile(bool Limited, List<HistoryTurn> Turns, int First = 0);

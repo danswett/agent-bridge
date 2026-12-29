@@ -60,6 +60,39 @@ function originView(origin, at = null) {
 
 const TOOL_GLYPH = { running: 'working', done: 'done', failed: 'failed' };
 
+// The tool rows a person opened, by call id, so a turn drawn again as new messages arrive keeps each
+// row's choice (#10499). Only the newest are kept: a long session's ids never pile up.
+const openTools = new Set();
+const OPEN_TOOLS_KEPT = 200;
+let toolIds = 0;
+
+// One collapsed line per call (#10499): its status and description, else its name, never its
+// command; a tap shows the name and the call as its agent wrote it, and another hides them.
+function toolView(tool, at) {
+  const key = tool.id || null;
+  const open = key !== null && openTools.has(key);
+  const full = h('div', { class: 'history-tool-full', id: `history-tool-${++toolIds}`, hidden: !open },
+    h('p', { class: 'history-tool-name' }, tool.name), h('p', { class: 'history-tool-detail' }, tool.detail ?? tool.summary ?? ''));
+  const label = tool.summary ?? tool.name;
+  const toggle = h('button', { type: 'button', class: 'history-tool-toggle', 'aria-expanded': String(open), 'aria-controls': full.id, 'aria-label': `${label}, ${tool.status}` },
+    glyph(TOOL_GLYPH[tool.status] ?? 'done', { size: 12, label: tool.status }), h('span', { class: 'history-tool-label' }, label));
+  const root = h('div', { class: 'history-tool', dataset: { status: tool.status } }, toggle, timeButton(at), full);
+  root.toggleAttribute('data-open', open);
+  toggle.addEventListener('click', () => {
+    const now = toggle.getAttribute('aria-expanded') !== 'true';
+    full.hidden = !now;
+    root.toggleAttribute('data-open', now);
+    toggle.setAttribute('aria-expanded', String(now));
+    if (key === null) { return; }
+    openTools.delete(key);
+    if (now) {
+      openTools.add(key);
+      if (openTools.size > OPEN_TOOLS_KEPT) { openTools.delete(openTools.values().next().value); }
+    }
+  });
+  return root;
+}
+
 // The line above the oldest turn (ui.md §6.4): a way to load earlier turns, or what stands there
 // instead. Null when the machine holds nothing yet.
 export function topPlan(snapshot) {
@@ -123,8 +156,7 @@ function part(p, inline = null, reply = null) {
     return h('div', null, h('details', { class: 'history-reasoning' }, h('summary', null, 'Show reasoning'), h('p', { class: 'plain' }, p.text)), when(p.at));
   }
   if (p.kind === 'tool' && p.tool) {
-    return h('p', { class: 'history-tool', dataset: { status: p.tool.status } }, glyph(TOOL_GLYPH[p.tool.status] ?? 'done', { size: 12, label: p.tool.status }),
-      h('span', { class: 'history-tool-name' }, p.tool.name), h('span', { class: 'history-tool-summary' }, p.tool.summary ?? ''), timeButton(p.at));
+    return toolView(p.tool, p.at);
   }
   if (p.kind === 'delegate' && p.delegate) {
     const d = p.delegate;
