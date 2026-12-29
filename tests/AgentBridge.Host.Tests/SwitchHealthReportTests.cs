@@ -22,6 +22,8 @@ public sealed class SwitchHealthReportTests : IDisposable
     bool pipe = true;
     Func<CancellationToken, Task<bool>>? probe;
     string? unsettled;
+    // Run each time the report looks at the relay, as the world moves on while it waits.
+    Action? whileWaiting;
     // How long the report's work after the budget takes in real time, as under a loaded machine.
     TimeSpan stall;
     string Slot => Path.Combine(root, "slots", "0.2.0-abc");
@@ -56,7 +58,15 @@ public sealed class SwitchHealthReportTests : IDisposable
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Action? Refreshed;
-        public Task RefreshAsync(CancellationToken cancellationToken = default) { Refreshed?.Invoke(); return Task.CompletedTask; }
+        // A pass that cannot start (another holds the source's pass) until its token gives up; the token it was given.
+        public bool PassBlocked;
+        public CancellationToken PassToken;
+        public Task RefreshAsync(CancellationToken cancellationToken = default)
+        {
+            Refreshed?.Invoke();
+            PassToken = cancellationToken;
+            return PassBlocked ? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken) : Task.CompletedTask;
+        }
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -73,6 +83,7 @@ public sealed class SwitchHealthReportTests : IDisposable
     Task? Relay()
     {
         if (time.GetUtcNow() >= Now.AddSeconds(20)) { Thread.Sleep(stall); }
+        whileWaiting?.Invoke();
         return relay;
     }
 
@@ -292,6 +303,32 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["session c1: a transcript record was dropped"], Written!.Unresolved);
     }
 
+    // Nor one made before the relay came up: the pass the verdict reads searches after the wait, so a transcript written while
+    // the report waited is read (Q35 R1 DELTA on #10559).
+    [Fact]
+    public async Task A_transcript_written_while_the_report_waited_for_the_relay_is_read()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.Combine(f.ClaudeHome, "projects"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+        relay = null;
+        whileWaiting = () =>
+        {
+            if (relay is not null || time.GetUtcNow() < Now.AddSeconds(2)) { return; }
+            Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+            File.WriteAllText(f.ClaudeTranscript("c1"), "{ not json\n");
+            relay = Up;
+        };
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: a transcript record was dropped"], Written!.Unresolved);
+    }
+
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
@@ -492,6 +529,21 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(Report());
 
         Assert.False(Written!.PipeAnswered);
+    }
+
+    // The pass has only the budget: one that cannot start by then (another pass holding the source) is given up, not left
+    // waiting to run after the report, and the report keeps its deadline with no complete pass (Q35 R1 DELTA on #10559).
+    [Fact]
+    public async Task A_pass_that_cannot_start_by_the_budget_is_given_up()
+    {
+        Baseline();
+        sessions.PassBlocked = true;
+
+        await Drive(Report());
+
+        Assert.True(sessions.PassToken.IsCancellationRequested);
+        Assert.Equal(["discovery has no complete pass"], Written!.Unresolved);
+        Assert.InRange(time.GetUtcNow(), Now.AddSeconds(20), Now.AddSeconds(20.25));
     }
 
     // A wait that used the whole budget leaves the probe none: it is not asked, so nothing it has ready can count (Copilot on #10559).
