@@ -317,6 +317,23 @@ public sealed class KeeperServeTests
         { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
+    // #9963 review: a retry that makes an unopened request answerable removes it and emits only question, so question re-reads the count
+    // and the attention clears at zero rather than staying raised.
+    [Fact]
+    public async Task A_request_opened_as_a_question_on_retry_re_reads_the_unshown_count_and_clears_it()
+    {
+        var counts = new Queue<int>([1, 0]);
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "request-unopened:too-large", null, "t1", Guid.NewGuid(), null),
+            new(2, "question", null, "t1", Guid.NewGuid(), null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
+        Assert.Equal(["claude-request-unshown", null], raised);
+        Assert.Empty(counts);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
     // Only on change: a keeper started again, or a re-read giving the count already shown, sends nothing.
     [Fact]
     public async Task A_restart_or_a_re_read_with_an_unchanged_unshown_count_sends_nothing()
