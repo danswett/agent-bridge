@@ -14,11 +14,13 @@ namespace AgentBridge.Quality;
 /// behind it (N), X's commit is an ancestor of N's (so N's diff from the last passed base covers X's change), one of X's jobs has
 /// waited at least <see cref="HostedWait"/> for a hosted runner, none of X's release jobs (<see cref="Release"/>) is listed unskipped
 /// (a hosted job that gates nothing can wait while X signs or publishes, and release dispatch needs the commit's run green), and no
-/// other run relied on X (its plan-base record names X's
-/// commit as relied-parent; a missing, unfinished or unreadable record counts as relying). N plans only once X is gone, so it
-/// relies on nothing of X's. Right before cancelling it reads X and X's jobs again and keeps X if it finished, was re-run, got its
-/// hosted runner or listed a release job since; a run with more jobs than one page lists counts as a failed read. Any failed read
-/// cancels nothing.
+/// other run relied on X (a run relies only on its commit's first parent's run, so each run on a child of X's commit in the compare
+/// of X and N, whatever its id, is read; its plan-base record names X's commit as relied-parent, or a missing, unfinished or
+/// unreadable record counts as relying; a compare listing fewer commits than it counts fails the read). N plans only once X is gone,
+/// so it relies on nothing of X's. Right before cancelling it reads main's runs again and keeps X if any run is new or re-run, then
+/// reads X, X's jobs and N, and keeps X if it finished, was re-run, got its hosted runner or listed a release job since, or if N
+/// finished, started, was re-run or moved off its commit; a run with more jobs than one page lists counts as a failed read. Any
+/// failed read cancels nothing.
 /// </summary>
 static class MainLaneYield
 {
@@ -64,8 +66,8 @@ static class MainLaneYield
             var yields = Select(repository, runs, lanes, Read, now());
             if (yields.Count == 0) { output.WriteLine("No main lane is held by a superseded run waiting for a hosted runner."); return 0; }
             // A push that arrived while this tick read may already plan on a held run: the next tick looks again.
-            var known = runs.Select(r => r.Id).ToHashSet();
-            if (Runs(Read($"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100")).Any(r => !known.Contains(r.Id)))
+            var known = runs.Select(r => (r.Id, r.Attempt)).ToHashSet();
+            if (Runs(Read($"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100")).Any(r => !known.Contains((r.Id, r.Attempt))))
             { output.WriteLine("Main's runs changed while this tick read them; nothing is cancelled, the next tick looks again."); return 0; }
             foreach (var (held, waiting, why) in yields)
             {
@@ -79,6 +81,14 @@ static class MainLaneYield
                 var heldJobs = Read($"repos/{repository}/actions/runs/{held.Id}/jobs?filter=latest&per_page=100");
                 if (ReadJobs(heldJobs, now()).Stuck is null || Releasing(heldJobs))
                 { output.WriteLine($"Run {held.Id} started its release path or got its hosted runner before its lane was freed; left alone."); continue; }
+                // N covers X's change only while it still waits, unre-run, on its commit.
+                using (var next = JsonDocument.Parse(Read($"repos/{repository}/actions/runs/{waiting.Id}")))
+                {
+                    var status = next.RootElement.GetProperty("status").GetString();
+                    if (status is "completed" or "in_progress" || next.RootElement.GetProperty("run_attempt").GetInt64() != 1 ||
+                        next.RootElement.GetProperty("head_sha").GetString() != waiting.Sha)
+                    { output.WriteLine($"Run {waiting.Id} finished, started or was re-run before run {held.Id}'s lane was freed; left alone."); continue; }
+                }
                 if (dryRun) { output.WriteLine($"Would cancel run {held.Id} (#{held.Number}): {why}; run {waiting.Id} (#{waiting.Number}) waits behind it and covers its change."); continue; }
                 gh(["api", "-X", "POST", $"repos/{repository}/actions/runs/{held.Id}/cancel"]);
                 output.WriteLine($"Cancelled run {held.Id} (#{held.Number}): {why}; run {waiting.Id} (#{waiting.Number}) waits behind it and covers its change.");
@@ -106,13 +116,24 @@ static class MainLaneYield
             if (open.Count < 2) continue;
             var (held, waiting) = (open[0], open[^1]);
             if (held.Status != "in_progress" || waiting.Status == "in_progress" || held.Sha == waiting.Sha) continue;
+            // A run relies only on its commit's first parent's run, so only runs on X's children can rely on X; on linear main they
+            // lie between X and N. A compare listing fewer commits than it counts could miss one: the read fails.
+            HashSet<string> children;
             using (var compare = JsonDocument.Parse(read($"repos/{repository}/compare/{held.Sha}...{waiting.Sha}")))
+            {
                 if (compare.RootElement.GetProperty("status").GetString() != "ahead") continue;
+                var commits = compare.RootElement.GetProperty("commits");
+                if (commits.ValueKind != JsonValueKind.Array || compare.RootElement.GetProperty("total_commits").GetInt64() > commits.GetArrayLength())
+                    throw new InvalidDataException($"the compare of {held.Sha} and {waiting.Sha} lists fewer commits than it counts.");
+                children = [.. commits.EnumerateArray()
+                    .Where(c => c.GetProperty("parents").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } p && p.GetProperty("sha").GetString() == held.Sha)
+                    .Select(c => c.GetProperty("sha").GetString() ?? "")];
+            }
             var heldJobs = read($"repos/{repository}/actions/runs/{held.Id}/jobs?filter=latest&per_page=100");
             var (stuck, _, _) = ReadJobs(heldJobs, now);
             if (stuck is null || Releasing(heldJobs)) continue;
             // Another run's plan may have relied on this one: cancelling it would cost that run its green. The waiting run plans after.
-            var relied = runs.Where(r => r.Id > held.Id && r.Id != waiting.Id && r.Sha != held.Sha).Any(r =>
+            var relied = runs.Where(r => r.Id != held.Id && r.Id != waiting.Id && children.Contains(r.Sha)).Any(r =>
             {
                 var (_, otherPlan, otherDone) = ReadJobs(read($"repos/{repository}/actions/runs/{r.Id}/jobs?filter=latest&per_page=100"), now);
                 if (otherPlan is not { } planId || !otherDone) return true;

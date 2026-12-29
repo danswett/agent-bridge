@@ -312,9 +312,10 @@ lane's running first-attempt run only when the lane's newest waiting run is on a
 covers its change), one of its jobs has waited at least 10 minutes for a non-self-hosted runner, none of its release
 jobs (`publish-gate`, `sign`, `publish`, `attest`) is listed unskipped (a hosted job that gates nothing, such as
 `relay-image-sarif`, can wait while the run publishes, and release dispatch needs the commit's run green), it hasn't
-finished or been re-run, main's run list hasn't gained a run since the tick read it, and no other main run relied on it
-(a missing, unfinished or unreadable `plan-base` record counts as
-relying). Any failed read cancels nothing. Residuals: with every `ab-ci-main` runner busy the job itself queues and the
+finished or been re-run, main's run list hasn't gained or re-run a run since the tick read it, the waiting run still
+waits on its commit unre-run, and no run on a child of its commit in the compare to the waiting run, whatever its id,
+relied on it (a run relies only on its first parent's run; a missing, unfinished or unreadable `plan-base` record
+counts as relying, and a compare listing fewer commits than it counts fails the read). Any failed read cancels nothing. Residuals: with every `ab-ci-main` runner busy the job itself queues and the
 next tick does the work; with `AB_CI_MAIN_PUSH_LINUX_SHARDS` unset main's Ubuntu shards are hosted, which is what jams
 lanes in the first place. Off unless the variable is `true`; anything else is the kill switch.
 

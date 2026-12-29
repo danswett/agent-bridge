@@ -23,8 +23,13 @@ public sealed class MainLaneYieldTests
     });
 
     static string Note(string parent) => JsonSerializer.Serialize(new[] { new { title = "plan-base", message = $"base={C('a')} relied-parent={parent}" } });
-    static string Compare(string status) => JsonSerializer.Serialize(new { status });
-    static string Run(string status, long attempt = 1) => JsonSerializer.Serialize(new { status, run_attempt = attempt });
+    // The commits from the held run's commit to the waiting run's, each with its first parent.
+    static string Compare(string status, params (char Commit, char Parent)[] commits) => JsonSerializer.Serialize(new
+    {
+        status, total_commits = commits.Length,
+        commits = commits.Select(c => new { sha = C(c.Commit), parents = new[] { new { sha = C(c.Parent) } } }),
+    });
+    static string Run(string status, long attempt = 1, char commit = 'b') => JsonSerializer.Serialize(new { status, run_attempt = attempt, head_sha = C(commit) });
     static string JobsPath(long id) => $"{Repo}/actions/runs/{id}/jobs?filter=latest&per_page=100";
     static string NotesPath(long id) => $"{Repo}/check-runs/{id * 10}/annotations?per_page=100";
     static string ComparePath(char from, char to) => $"{Repo}/compare/{C(from)}...{C(to)}";
@@ -51,9 +56,11 @@ public sealed class MainLaneYieldTests
 
     static Dictionary<string, string> Stuck() => new()
     {
-        [ComparePath('b', 'c')] = Compare("ahead"),
+        // x is b's child, so x's run (250) may rely on b's (200); c, x's child, is the waiting run's commit.
+        [ComparePath('b', 'c')] = Compare("ahead", ('x', 'b'), ('c', 'x')),
         [JobsPath(200)] = Jobs(200, "completed", ("product (ubuntu-latest, 2/4)", "queued", "ubuntu-latest", 31), ("product (windows-latest, 3/9)", "in_progress", "self-hosted", 35)),
         [$"{Repo}/actions/runs/200"] = Run("in_progress"),
+        [$"{Repo}/actions/runs/300"] = Run("pending", commit: 'c'),
         [JobsPath(250)] = Jobs(250, "completed"),
         [NotesPath(250)] = Note("none"),
     };
@@ -189,6 +196,59 @@ public sealed class MainLaneYieldTests
     public void A_push_that_arrives_while_it_reads_cancels_nothing_this_tick()
     {
         var later = Runs((310, 106, 'd', "queued", 1), (300, 105, 'c', "pending", 1), (250, 101, 'x', "completed", 1), (200, 104, 'b', "in_progress", 1));
+        var (code, log, cancelled) = Yield(Jammed, Stuck(), "3", later);
+        Assert.Equal(0, code);
+        Assert.Empty(cancelled);
+        Assert.Contains("changed while this tick read", log, StringComparison.Ordinal);
+    }
+
+    // r4986064828, r4986100683: the waiting run that covers the held run's change was cancelled, re-run or started while the tick read.
+    [Theory]
+    [InlineData("completed", 1, 'c', 0)]
+    [InlineData("pending", 2, 'c', 0)]
+    [InlineData("in_progress", 1, 'c', 0)]
+    [InlineData("pending", 1, 'd', 0)]
+    [InlineData("queued", 1, 'c', 1)]
+    public void A_waiting_run_gone_or_changed_before_the_cancel_keeps_it(string status, long attempt, char commit, int cancels)
+    {
+        var reads = Stuck();
+        reads[$"{Repo}/actions/runs/300"] = Run(status, attempt, commit);
+        var (code, log, cancelled) = Yield(Jammed, reads);
+        Assert.Equal(0, code);
+        Assert.Equal(cancels, cancelled.Count);
+        if (cancels == 0) Assert.Contains("left alone", log, StringComparison.Ordinal);
+    }
+
+    // r4986064845: run ids follow arrival, not commit order, so b's child x can have a run older than b's and still rely on it.
+    [Fact]
+    public void A_dependent_with_an_older_run_id_keeps_it()
+    {
+        var runs = Runs((300, 105, 'c', "pending", 1), (190, 101, 'x', "completed", 1), (200, 104, 'b', "in_progress", 1));
+        var reads = Stuck();
+        reads[JobsPath(190)] = Jobs(190, "completed");
+        reads[NotesPath(190)] = Note(C('b'));
+        Assert.Empty(Yield(runs, reads).Cancelled);
+        reads[NotesPath(190)] = Note("none");
+        Assert.Single(Yield(runs, reads).Cancelled);
+    }
+
+    [Fact]
+    public void A_compare_listing_fewer_commits_than_it_counts_cancels_nothing()
+    {
+        var reads = Stuck();
+        var compare = System.Text.Json.Nodes.JsonNode.Parse(reads[ComparePath('b', 'c')])!;
+        compare["total_commits"] = 251;
+        reads[ComparePath('b', 'c')] = compare.ToJsonString();
+        var (code, _, cancelled) = Yield(Jammed, reads);
+        Assert.Equal(1, code);
+        Assert.Empty(cancelled);
+    }
+
+    // r5027045774: a dependent re-run after its plan was read keeps its id; its new attempt may plan on the held run.
+    [Fact]
+    public void A_dependent_re_run_while_it_reads_cancels_nothing_this_tick()
+    {
+        var later = Runs((300, 105, 'c', "pending", 1), (250, 101, 'x', "queued", 2), (200, 104, 'b', "in_progress", 1));
         var (code, log, cancelled) = Yield(Jammed, Stuck(), "3", later);
         Assert.Equal(0, code);
         Assert.Empty(cancelled);
