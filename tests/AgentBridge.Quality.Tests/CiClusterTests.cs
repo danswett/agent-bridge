@@ -25,6 +25,19 @@ public sealed class CiClusterTests
     }
 
     [Fact]
+    public void The_summary_stays_under_its_byte_cap_and_says_how_many_clusters_it_left_out()
+    {
+        var failures = new[] { new CiClusterFailure(1, "h1", "ubuntu", 1, 100, 1, Now), new CiClusterFailure(2, "h2", "ubuntu", 1, 200, 2, Now) };
+        var clusters = Enumerable.Range(0, 50).Select(i => new CiClusterFinding($"T.Ünïcode{i}", "UNKNOWN", failures, null, Now)).ToList();
+        var summary = CiCluster.Summary("o/r", 3, clusters, [], maxBytes: 2_000);
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(summary), 1, 2_000);
+        var shown = summary.Split('\n').Count(l => l.StartsWith("| T.", StringComparison.Ordinal));
+        Assert.InRange(shown, 1, 49);
+        Assert.Contains($"{50 - shown} more clusters not shown; the job log lists every one.", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("not shown", CiCluster.Summary("o/r", 3, clusters, []), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void A_summary_that_cannot_be_written_still_leaves_the_json()
     {
         foreach (var f in new[] { new CiClusterFixture { SummaryFails = true }, new CiClusterFixture { SummaryInvalid = true } })

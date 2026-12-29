@@ -80,7 +80,7 @@ static partial class CiCluster
 
     static string Stamp(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture);
 
-    static string Summary(string repository, int hours, IReadOnlyList<CiClusterFinding> clusters, IReadOnlyList<string> incomplete)
+    internal static string Summary(string repository, int hours, IReadOnlyList<CiClusterFinding> clusters, IReadOnlyList<string> incomplete, int maxBytes = 0)
     {
         var text = new StringBuilder($"### CI clusters (last {hours} h, armed pull requests)\n\n");
         if (clusters.Count == 0) text.Append("No test failed on two or more armed pull requests.\n");
