@@ -9,7 +9,8 @@ const source = readFileSync(new URL('../../js/ui/make-chief.js', import.meta.url
   .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
 const { MakeChief, CHIEF_PROMPT } = vm.runInNewContext(`${source}\n({ MakeChief, CHIEF_PROMPT })`, {
   holdOf, AbortController, openSheet: () => { throw new Error('no sheet in unit tests'); },
-  h: (_tag, props) => ({ ...props, dataset: {}, textContent: '', disabled: false }),
+  h: (_tag, props) => ({ ...props, dataset: {}, textContent: '', disabled: false, attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; } }),
 });
 
 test('the prompt is the ruled text, and nothing is sent until the person confirms', async () => {
@@ -42,4 +43,49 @@ test('a stale, hidden or gone card sends nothing', async () => {
   view.destroy();
   await view.press();
   assert.equal(calls, 0);
+});
+
+// r5080623933/r5081109094 (P1): the card going stale, unoffered or onto another session while the sheet is open sends nothing.
+test('a card that changes while its sheet is open sends nothing', async () => {
+  let calls = 0;
+  let session = 'a';
+  for (const [change, said] of [
+    [(v) => v.update({ offered: true, held: 'The machine is offline' }), 'Not made Chief: the card changed while you confirmed; nothing was sent.'],
+    [(v) => v.update({ offered: false }), 'Not made Chief: the card changed while you confirmed; nothing was sent.'],
+    [() => { session = 'b'; }, 'Not made Chief: the card moved to another session; nothing was sent.'],
+  ]) {
+    session = 'a';
+    const view = new MakeChief({ key: () => session, confirm: () => { change(view); return true; }, make: () => { calls++; return { outcome: 'done' }; } });
+    view.update({ offered: true });
+    await view.press();
+    assert.equal(view.status.textContent, said);
+  }
+  assert.equal(calls, 0);
+});
+
+// r5080624073 (P1): a lost reply (no answer from the host) may have seated the Chief, so it is never told as not made.
+test('a lost reply says the session may now be Chief, and a host refusal says not made', async () => {
+  let error = Object.assign(new Error('no answer from the machine'), { fromHost: false });
+  const view = new MakeChief({ machineName: 'Test PC', confirm: () => true, make: () => { throw error; } });
+  view.update({ offered: true });
+  await view.press();
+  assert.equal(view.status.textContent, 'Not confirmed: no answer from the machine; this session may now be Chief on Test PC. Make Chief again to check.');
+  assert.equal(view.status.dataset.tone, 'warn');
+  assert.equal(view.button.disabled, false);
+  error = Object.assign(new Error('refused'), { fromHost: true });
+  await view.press();
+  assert.equal(view.status.textContent, 'Not made Chief on Test PC: refused.');
+});
+
+// r5080624013: the opener stays focusable while the sheet is open, so the sheet can give focus back to it.
+test('the button stays focusable while its sheet is open and pressing it again then does nothing', async () => {
+  let calls = 0;
+  let seen = null;
+  const view = new MakeChief({ confirm: async () => { seen = [view.button.disabled, view.button.attributes['aria-disabled']]; await view.press(); return true; },
+    make: () => { calls++; return { outcome: 'done' }; } });
+  view.update({ offered: true });
+  await view.press();
+  assert.deepEqual(seen, [false, 'true']);
+  assert.equal(calls, 1);
+  assert.equal(view.button.attributes['aria-disabled'], undefined);
 });
