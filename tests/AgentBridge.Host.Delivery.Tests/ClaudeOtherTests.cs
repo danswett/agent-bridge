@@ -393,6 +393,9 @@ public class ClaudeOtherTests
         var review = Assert.Single(ClaudeOther.Step(Pizza, answer, 2, Reviewed()).Keys!.Sends);
         Assert.True(review.Enter);
         Assert.True(Held(review, Reviewed()));
+        // And it is held to those rows as it goes (#9125 review, Q34): an answer changed at the machine in the gap is never submitted.
+        Assert.False(Held(review, Reviewed("Cheese")));
+        Assert.False(Held(review, Reviewed(change: r => r[3] = "  Size:      large")));
         Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed("Cheese")).Problem);
         Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed("Not answered")).Problem);
         Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed(change: r => { r[6] = "    1. Submit answers"; r[7] = "  > 2. Cancel"; })).Problem);
