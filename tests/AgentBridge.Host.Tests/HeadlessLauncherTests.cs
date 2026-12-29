@@ -924,6 +924,28 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(retried, nonce != Store()!.Launch(key)!.Nonce);
     }
 
+    // #10271 review r5082180867: a loading recovery run while a retried resume's registered keeper exits does not fail the row the retry still owns.
+    [Fact]
+    public async Task A_retried_resume_keeps_its_row_from_recovery_while_its_keeper_exits()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        Guid nonce = default;
+        var ended = false;
+        Task<LaunchResult>? recovery = null;
+        HeadlessLauncher headless = null!;
+        headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { nonce = Store()!.Launch(key)!.Nonce; return Keeper; }, alive: _ => !ended, gone: _ => ended,
+            terminate: _ => { Assert.Null(Store()!.Register(key, nonce, Keeper.Identity)); ended = true; recovery = headless.LaunchAsync(Reopen(key, session), CancellationToken.None); return true; })
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotEqual(LaunchOutcome.Failed, (await recovery!.WaitAsync(TimeSpan.FromSeconds(10))).Outcome);
+        Assert.StartsWith(HeadlessStart.RetryPrefix, why, StringComparison.Ordinal);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
     // #10271 review: a new resume clears the previous attempt's abandoned mark, so its commit is not refused as given up.
     [Fact]
     public async Task A_new_resume_clears_the_earlier_abandoned_mark()
