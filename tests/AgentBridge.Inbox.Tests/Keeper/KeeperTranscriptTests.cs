@@ -74,6 +74,41 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // Admitted steering is never replayed: a replay of the turn it went into and those after it, keeps the steer where it
+    // was and never repeats the turn (#9828). A runtime notification (a system notice, with a response) is replayed and matches.
+    [Theory]
+    [InlineData(new[] { "p", "notice" }, new[] { "p:a", "steer:", "notice:n" })]
+    [InlineData(new[] { "p", "notice", "next" }, new[] { "p:a", "steer:", "notice:n", "next:a" })]
+    public void A_replay_keeps_admitted_steering_in_place(string[] replay, string[] expected)
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("agent_message_chunk", "a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.End("sess_1");
+            kept.Begin(AgentBridge.Protocol.TurnKind.Notification, "notice", AgentBridge.Protocol.UserMessageFrom.Notification);
+            kept.Apply(Update("agent_message_chunk", "n"));
+            kept.End("sess_1");
+            kept.Flush();
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            foreach (var prompt in replay)
+            {
+                resumed.ApplyReplay(Update("user_message_chunk", prompt));
+                resumed.ApplyReplay(Update("agent_message_chunk", prompt == "notice" ? "n" : "a"));
+            }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(expected, after.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text))));
+            Assert.Equal(AgentBridge.Protocol.TurnKind.Notification, after[1].Kind);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
     // A replay sharing no prompt with what was kept follows it: no saved turn is replaced by one it was not shown to cover.
     [Fact]
     public void A_replay_with_no_overlap_keeps_every_saved_turn()
@@ -212,10 +247,11 @@ public sealed class KeeperTranscriptTests
         var folder = Folder();
         try
         {
-            Directory.CreateDirectory(Path.Combine(folder, "sess_1.json")); // the move onto it fails
             var kept = new KeeperTranscript(folder);
             kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
             kept.End("sess_1");
+            // Made after End, which loads the session: there an unreadable file skips the write, so the move and its cleanup never ran (#9815).
+            Directory.CreateDirectory(Path.Combine(folder, "sess_1.json")); // the move onto it fails
             kept.Flush();
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
         }
@@ -632,6 +668,53 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // A fitted turn that kept no tool and no reasoning may have lost only reasoning, so its responses are still whole: a replay whose answer
+    // merely contains the saved one is a different turn (#9815: 3 responses of 12500 chars between 2 thoughts of 4096, the budget drops both thoughts).
+    [Fact]
+    public void A_fitted_turn_that_lost_only_its_reasoning_needs_the_same_answer()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            void Speak(Action<JsonElement> apply)
+            {
+                for (var i = 0; i < 3; i++)
+                {
+                    if (i > 0) { apply(Update("agent_thought_chunk", new string('t', 4096))); }
+                    apply(Update("agent_message_chunk", new string('a', 12500)));
+                }
+            }
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "x");
+            Speak(u => kept.Apply(u));
+            kept.End("sess_1");
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(2, before[0].PartsMore);
+            Assert.Equal(3, before[0].Parts.Count(p => p.Kind == AgentBridge.Protocol.HistoryPartKind.Response && p.Text!.Length == 12500));
+            Assert.DoesNotContain(before[0].Parts, p => p.Kind == AgentBridge.Protocol.HistoryPartKind.Reasoning);
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "x"));
+            Speak(resumed.ApplyReplay);
+            resumed.ApplyReplay(Update("agent_message_chunk", "NOT"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = new List<AgentBridge.Protocol.HistoryTurn>();
+            for (string? cursor = null; ;)
+            {
+                var page = KeeperTranscript.Read(folder, "sess_1", cursor, 50);
+                after.InsertRange(0, page.Turns!);
+                if ((cursor = page.Before) is null) { break; }
+            }
+            Assert.Equal(2, after.Count);
+            Assert.Equal(before[0].Id, after[0].Id);
+            Assert.Equal(AgentBridge.Protocol.UserMessageFrom.Other, after[1].Prompt!.From);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // A transcript that cannot be read now (not one that is gone) is never taken for an empty one, so a new turn never overwrites it (#9599 review).
     [Fact]
     public void An_unreadable_transcript_is_never_overwritten()
@@ -677,6 +760,30 @@ public sealed class KeeperTranscriptTests
             Assert.Equal<bool?>([true, true, null], page.Turns!.Select(t => t.Truncated));
             Assert.True(page.Partial);
             Assert.Null(KeeperTranscript.Read(folder, "sess_1", null, 1).Partial);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #9600 review: a running turn already saved (a usage update served it) and then abandoned with no steering leaves nothing on disk.
+    [Fact]
+    public void An_abandoned_turn_already_served_as_running_is_dropped_from_disk()
+    {
+        var folder = Folder();
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            var kept = new KeeperTranscript(folder, () => now);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.End("sess_1");
+            kept.Flush();
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "retried");
+            now = now.AddSeconds(5);
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "usage_update", used = 1, size = 2 }), "sess_1");
+            kept.Flush();
+            Assert.Equal<string>(["p", "retried"], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text));
+            kept.Abandon("sess_1");
+            kept.Flush();
+            Assert.Equal<string>(["p"], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text));
         }
         finally { Directory.Delete(folder, true); }
     }

@@ -86,6 +86,7 @@ public sealed class AppUpdateViewModel : Observable
     readonly Func<bool> waiting;
     readonly Action? cancel;
     readonly Func<bool> older;
+    readonly Func<UpdateTurnWait?> turnWait;
     readonly Func<Task<string?>>? rebootstrap;
     string? problem;
     bool restarting;
@@ -101,9 +102,10 @@ public sealed class AppUpdateViewModel : Observable
     // current updater (SlotMigration.Older), and the press that updates them (SlotMigration.Rebootstrap), null once done.
     public AppUpdateViewModel(Func<string?> ready, Func<Func<string, Task<bool>>?, Task<string?>> restart, Func<string?>? updating = null,
         Func<(string? App, string? Host)>? versions = null, Action<string>? refused = null, Func<bool>? waiting = null, Action? cancel = null,
-        Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null)
+        Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null, Func<UpdateTurnWait?>? turnWait = null)
     {
         this.older = older ?? (() => false);
+        this.turnWait = turnWait ?? (() => null);
         this.rebootstrap = rebootstrap;
         this.ready = ready;
         this.restart = restart;
@@ -116,7 +118,7 @@ public sealed class AppUpdateViewModel : Observable
 
     public static AppUpdateViewModel For(AutoUpdater auto, Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null) =>
         new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions, auto.LogManualRefusal, () => auto.WaitingForDelivery, auto.CancelDeliveryWait,
-            older, rebootstrap);
+            older, rebootstrap, () => auto.TurnWait);
 
     // The Updating screen (#1167): the window's content while the release is handed to Velopack,
     // only where the window was open when the install began. Its words are the screen's whole say:
@@ -124,7 +126,10 @@ public sealed class AppUpdateViewModel : Observable
     public string? UpdatingTo => updating();
     public bool IsUpdating => UpdatingTo is not null;
     public string UpdatingTitle => UpdatingTo is { } v ? $"Updating to version {v}" : "";
-    public static string UpdatingBody { get; } = $"{Product.Name} closes for a moment and opens again by itself. Your agents keep running.";
+    public string UpdatingBody => turnWait() is { } w
+        ? $"Waiting up to {w.Until.ToLocalTime():t} for {(w.Busy == 1 ? "1 session" : $"{w.Busy} sessions")} to finish a turn. {Restarts}"
+        : Restarts;
+    static readonly string Restarts = $"{Product.Name} closes for a moment and opens again by itself. Your agents keep running.";
 
     // The new version's first start, where the window was open for the update (#1167): a success
     // bar the person can close, with What's new.
@@ -191,13 +196,27 @@ public sealed class AppUpdateViewModel : Observable
 
     // Keep the summary, but show the exact refusal too (#2869): a generic error alone left a
     // person's press impossible to diagnose. This is the machine's authenticated update UI.
+    // What a check that passed over a newer pre-release says in place of "Up to date" (#8409).
+    public static string SkippedLine(string? current, string skipped) =>
+        $"Running {current}; {skipped} is a pre-release, which this machine does not take while Include pre-releases is off.";
+
     public static string DidNotInstall(string why, bool again)
     {
         var reason = Reason(why);
         var said = $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
-            + (reason == why ? "" : $" Details: {why}");
+            + (Details(why, reason) is { } more ? $" Details: {more}" : "");
         // Another process in the package stops only the legacy install, which replaces current; a slot install does not.
         return why.Contains(InPackage, StringComparison.Ordinal) ? $"{said.TrimEnd('.')}. {SlotInstallsHint}" : said;
+    }
+
+    // What the summary hasn't said: nothing if it quotes the whole refusal, else the lines after the first it quotes (Reason's fallback).
+    static string? Details(string why, string reason)
+    {
+        if (reason == why || reason.Contains(why, StringComparison.Ordinal)) { return null; }
+        var first = why.Split('\n')[0].Trim().TrimEnd('.');
+        if (first.Length == 0 || !reason.Contains(first, StringComparison.Ordinal)) { return why; }
+        var rest = why.IndexOf('\n') is var n and >= 0 ? why[(n + 1)..].Trim() : "";
+        return rest.Length == 0 ? null : rest;
     }
 
     const string InPackage = "runs from this installation";
@@ -222,7 +241,8 @@ public sealed class AppUpdateViewModel : Observable
         _ when why.Contains(UpdateBlockedException.Prefix, StringComparison.Ordinal) => "another program is holding a file in the installation",
         _ when why.Contains(InstallationFiles.Unknown, StringComparison.Ordinal) => "Windows file holders could not be checked; no file holder was confirmed",
         _ when why.StartsWith("installing ", StringComparison.Ordinal) && why.Contains(" failed: ", StringComparison.Ordinal) => "the installer reported an error",
-        _ => "of an unexpected error",
+        // #8408: a reason no rule knows is quoted, as every device words it, never "an unexpected error".
+        _ => UpdateStatus.Reason(why),
     };
 
     // The bar's words changed (ready, restarting, failed): MainWindow raises the bar's polite live

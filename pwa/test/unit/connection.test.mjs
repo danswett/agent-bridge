@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { BridgeConnection, PROBE_AFTER_MS, PROBE_TIMEOUT_MS, QUIET_AFTER_MS, REGISTRY_BASELINE_MS, REPLACED_GUARD_MS, REPLACED_WORDING } from '../../js/connection.js';
 import { CONNECTION_CHANGED } from '../../js/channels.js';
+import { LIVE_WINDOW_MS } from '../../js/fleet-registry-view.js';
 import { AnswerService } from '../../js/answer-service.js';
 
 const flush = async () => { for (let i = 0; i < 5; i++) { await Promise.resolve(); } };
@@ -526,6 +527,24 @@ test('a registry get the relay never answers is asked again', async (t) => {
   relays[0].onRegistry(registryKnown({ id: 2 }));
   t.mock.timers.tick(10 * REGISTRY_BASELINE_MS);
   assert.equal(relays[0].watched, 2, 'an answered get sets no deadline');
+});
+
+test('a live record is drawn again, stale, when its minute is up without a frame', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-16T12:00:00Z') });
+  const { conn, relays } = connected();
+  let drawn = 0;
+  conn.on('registry', () => { drawn++; });
+  await conn.start();
+  relays[0].onRegistry(registryPart('aaaaaaaaaaaaaaaa'));
+  relays[0].onRegistry(registryKnown());
+  assert.equal(conn.registry.snapshot()[0].live, true);
+  const before = drawn;
+  t.mock.timers.tick(LIVE_WINDOW_MS);
+  assert.equal(drawn, before);
+  t.mock.timers.tick(1);
+  assert.equal(drawn, before + 1);
+  assert.equal(conn.registry.snapshot()[0].live, false);
+  conn.stop();
 });
 
 test('closed again and again as a slow registry subscriber, the app waits longer each time', async (t) => {

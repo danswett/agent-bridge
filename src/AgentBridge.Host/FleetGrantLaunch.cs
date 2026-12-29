@@ -24,7 +24,9 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null,
     // The exact full session id this launch replaces, recorded on the roster; never a name, and never with resume. Omitted when null.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null,
+    // #9062 B2d: the committed work claim's ids, only with a claim (LaunchProtocol.Check); recorded with the launch for B2c to bind. Omitted when null.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchAssignment? Assignment = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -130,6 +132,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (input.Headless == true && (input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated)) { return "headless"; }
         if (LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { return "claim"; }
+        if (input.Assignment is not null && LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim,
+            DisplayRole = input.DisplayRole, Assignment = input.Assignment }) is not null) { return "assignment"; }
         return LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
             EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null ? "endWhenIdle" : null;
     }
@@ -171,7 +175,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
                 DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
                 FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
-                Headless = input.Headless, Replaces = input.Replaces } };
+                Headless = input.Headless, Replaces = input.Replaces, Assignment = input.Assignment } };
         }
         var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }
@@ -196,7 +200,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
             Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
             EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline,
-            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Replaces = input.Replaces } };
+            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Replaces = input.Replaces,
+            Assignment = input.Assignment } };
     }
     // Unknown or the same live process keeps the slot; an unconfirmed start was never tracked, so it never frees one.
     void ReleaseEndedWorkers()
@@ -340,19 +345,18 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             if (!moved.Accepted) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }
         }
         var recorded = counters.Lookup(context.Input.Grant, context.Input.Request, context.Subject, context.Binding);
-        return recorded.Problem == GrantCounterProblem.Duplicate ? Recorded(context, recorded) : Receipt(context, result, null, Reason(result));
+        return recorded.Problem == GrantCounterProblem.Duplicate ? Recorded(context, recorded, result) : Receipt(context, result, null, Reason(result));
     }
-    FleetLaunchReceipt Recorded(FleetLaunchContext context, GrantCounterResult record)
+    // #9088: only the first answer carries the live result's validated cause; a replay (no live result) is told the kept code only.
+    FleetLaunchReceipt Recorded(FleetLaunchContext context, GrantCounterResult record, LaunchResult? live = null)
     {
         var row = record.Reservation!;
-        if (row.Caps is null) { return new(context.Input.Request, row.Grant, row.Generation,
-            new(row.Outcome switch { GrantLaunchOutcome.Refused => LaunchOutcome.Refused,
-                GrantLaunchOutcome.Failed => LaunchOutcome.Failed, _ => LaunchOutcome.Unconfirmed }),
-            null, false, null, null, "policy"); }
         var outcome = row.Outcome switch { GrantLaunchOutcome.Started => LaunchOutcome.Started, GrantLaunchOutcome.Refused => LaunchOutcome.Refused,
             GrantLaunchOutcome.Failed => LaunchOutcome.Failed, _ => LaunchOutcome.Unconfirmed };
-        return new(context.Input.Request, row.Grant, row.Generation, new(outcome) { Session = row.Target?.Session },
-            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps, row.Reason);
+        var reason = row.Caps is null ? "policy" : row.Reason;
+        return new(context.Input.Request, row.Grant, row.Generation,
+            new(outcome, live is null ? null : FleetLaunchCommands.Detail(reason, live.Reason)) { Session = row.Target?.Session },
+            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps, reason);
     }
     // On a registered (started) receipt, this reason is a note: the start's audit proof could not be read; the launch is not refused.
     internal const string AuditPending = "audit-unavailable";
@@ -372,7 +376,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate"
         : result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
     static readonly string[] ServiceCodes = [LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, LaunchService.StartingCode,
-        LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode, LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode];
+        LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode, LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode,
+        LaunchService.CopilotAccountCode];
     static string CounterReason(GrantCounterResult result) => result.Problem switch
     { GrantCounterProblem.Full => "duplicate-store-full", GrantCounterProblem.Binding => "duplicate-id",
         GrantCounterProblem.Hourly or GrantCounterProblem.Daily or GrantCounterProblem.Live => "grant-exhausted",
@@ -389,7 +394,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal static GrantSubject Subject(AgentCredentials credentials, string account, string device, AgentCredential caller, bool ungranted = false)
     {
         if (!credentials.IsLive(caller) || caller.Kind != "session" || !ungranted && (caller.Scope != AgentProtocol.ScopeReadReplyLaunch
-            || caller.Depth != 0 || caller.LaunchId == AgentCredentials.AdoptedLaunch)) { throw new FleetLaunchDenied("policy"); }
+            || caller.Depth != 0)) { throw new FleetLaunchDenied("policy"); }
         return new(account, device, caller.Session, caller.Id, new(caller.RootPid, caller.RootStartUtc));
     }
     internal static string StoreReason(GrantStoreProblem problem) => problem switch

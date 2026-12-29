@@ -51,8 +51,8 @@ public static class AppHandover
         return Confirmed(ack, left, wait, () => clock.Elapsed);
     }
 
-    // The same, against a given clock (tests drive it).
-    public static bool Confirmed(WaitHandle ack, Func<bool> left, TimeSpan wait, Func<TimeSpan> elapsed)
+    // The same, against a given clock (tests drive it); internal so the clock is no public API (#9503).
+    internal static bool Confirmed(WaitHandle ack, Func<bool> left, TimeSpan wait, Func<TimeSpan> elapsed)
     {
         while (true)
         {

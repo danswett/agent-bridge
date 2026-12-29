@@ -37,6 +37,9 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.forms (L1, Eng R5 Dec 18): the person's switch for the forms a headless session's agent may open. On unless
+    // stated false; set at the machine only (config set), never by manage.agents.set; read at each keeper registration.
+    public bool HeadlessForms { get; init; } = true;
     // agents.roster.shareMetadata (#4972 R4a-0; docs/protocol/fleet-registry-extension.md, consent): the person's consent to publish
     // session metadata groups. Off unless stated true, whatever agents.restrictions says; read fresh for each publish.
     public bool RosterShareMetadata { get; init; }
@@ -44,6 +47,12 @@ public sealed record AgentPolicy
     // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
     public bool? CancelStuckTurns { get; init; }
     public bool StuckTurnCancelOn => CancelStuckTurns != false;
+    // agents.reviewClaims (#6894): how old a dead reader's review claim is before it is released (ReviewClaimSweeper), and the
+    // verdict folder it reads, never writes, to prove no verdict was posted; unset, nothing is released.
+    public int ReviewClaimMinutes { get; init; } = ReviewClaimSweeper.DefaultMinutes;
+    public string? ReviewVerdictFolder { get; init; }
+    // agents.reviewClaims.relaunchWorkspace (#6894 P2b): the workspace a released claim's reader is relaunched in; unset, none is.
+    public string? ReviewRelaunchWorkspace { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -62,6 +71,8 @@ public sealed record AgentPolicy
     // agents.chiefRole (#6860): the coordinator role, set only by the person, whose sessions are the Chief; null means nobody is.
     // It moves to FleetRoleAccountPolicy.ChiefRole when the account store ships.
     public string? ChiefRole { get; init; }
+    // agents.compactionCapAlert (#10391): the roles whose sessions on this host are alerted when a session reaches the compaction cap; empty: none.
+    public IReadOnlyList<string> CompactionCapAlert { get; init; } = [];
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
     // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
     // The own-account boundary and the kill switches never depend on it. A bad value is the Phase-1 default "off", and is said (#6840).
@@ -112,6 +123,7 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else if (h.Name == "forms") { policy = policy with { HeadlessForms = Bool(h.Value, "agents.headless.forms", problems) }; }
                         else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
@@ -216,9 +228,28 @@ public sealed record AgentPolicy
                         else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
                     }
                     break;
+                case "reviewClaims":
+                    if (!Object(p.Value, "agents.reviewClaims", problems, out var reviewClaims)) { return Denied(problems); }
+                    foreach (var r in reviewClaims.EnumerateObject())
+                    {
+                        if (r.Name == "timeoutMinutes") { policy = policy with { ReviewClaimMinutes = Int(r.Value, "agents.reviewClaims.timeoutMinutes", 5, 1440, ReviewClaimSweeper.DefaultMinutes, problems) }; }
+                        else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
+                        { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
+                        else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }
+                        else if (r.Name == "relaunchWorkspace" && r.Value.ValueKind == JsonValueKind.String && r.Value.GetString() is { Length: > 0 } relaunchIn)
+                        { policy = policy with { ReviewRelaunchWorkspace = relaunchIn }; }
+                        else if (r.Name == "relaunchWorkspace") { problems.Add("agents.reviewClaims.relaunchWorkspace is not a workspace name; no reader is relaunched"); }
+                        else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
+                    }
+                    break;
                 case "chiefRole":
                     if (p.Value.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(p.Value.GetString())) { policy = policy with { ChiefRole = p.Value.GetString() }; }
                     else { problems.Add("agents.chiefRole is one coordinator role name (letters, digits and hyphens, up to 64); nobody is the Chief"); }
+                    break;
+                case "compactionCapAlert":
+                    var alerted = Strings(p.Value, "agents.compactionCapAlert", problems);
+                    if (alerted is not null && alerted.All(LaunchProtocol.IsRole)) { policy = policy with { CompactionCapAlert = alerted }; }
+                    else if (alerted is not null) { problems.Add("agents.compactionCapAlert: a role is letters, digits and hyphens, up to 64; nobody is alerted"); }
                     break;
                 case "limits":
                     if (!Object(p.Value, "agents.limits", problems, out var limits)) { return Denied(problems); }
