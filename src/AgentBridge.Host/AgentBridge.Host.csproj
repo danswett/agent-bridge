@@ -36,6 +36,8 @@
     <ProjectReference Include="..\AgentBridge.Roster\AgentBridge.Roster.csproj" />
     <ProjectReference Include="..\AgentBridge.Host.Delivery\AgentBridge.Host.Delivery.csproj" />
     <ProjectReference Include="..\AgentBridge.Local\AgentBridge.Local.csproj" />
+    <!-- U4b: the switch baseline reads the switch transaction with the observer's own reader (UpdateTransaction.Read). -->
+    <ProjectReference Include="..\AgentBridge.App.Core\AgentBridge.App.Core.csproj" />
     <ProjectReference Include="..\AgentBridge.HomeAssistant\AgentBridge.HomeAssistant.csproj" />
     <ProjectReference Include="..\AgentBridge.AgentEnvelope\AgentBridge.AgentEnvelope.csproj" />
     <ProjectReference Include="..\AgentBridge.Inbox\AgentBridge.Inbox.csproj" />

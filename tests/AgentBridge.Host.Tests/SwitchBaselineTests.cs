@@ -27,8 +27,10 @@ public sealed class SwitchBaselineTests : IDisposable
         return (process.Id, process.StartTime.ToUniversalTime().Ticks);
     }
 
+    // Complete, as UpdateTransaction writes it: the observer's reader refuses any record it could not have written.
+    const string Next = """{"Slot":{"RelativePath":"slots/0.2.0-abc","Version":"0.2.0","Digest":{"Algorithm":"SHA256","Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"ManifestIdentity":"identity"},"Package":"packages/0.2.0.nupkg"}""";
     static string Txn7(string phase = "pending-health", int? hostPid = null, long? hostStarted = null, string deadline = "2100-01-01T00:00:00+00:00") =>
-        $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"{{phase}}","Release":"0.2.0","OldPair":{"HostPid":{{hostPid ?? Self.Pid}},"HostStarted":{{hostStarted ?? Self.Started}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"{{deadline}}"}""";
+        $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"{{phase}}","Release":"0.2.0","Next":{{Next}},"Previous":null,"OldPair":{"HostPid":{{hostPid ?? Self.Pid}},"HostStarted":{{hostStarted ?? Self.Started}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"{{deadline}}"}""";
 
     sealed class Sessions : ISessionSource
     {
@@ -72,25 +74,53 @@ public sealed class SwitchBaselineTests : IDisposable
             new("s2", SessionInstance.Id(Machine, "s2", 4343, Now.AddMinutes(1).UtcTicks), 4343, Now.AddMinutes(1).UtcTicks)]), Written, strict: true);
     }
 
-    // The record read through a link is not the installation's: refused, as UpdateTransaction.Read refuses it (Copilot on #10556).
-    [Fact]
-    public void A_pending_switch_reached_through_a_link_cannot_be_read()
+    // The record read through a link, as the root or any folder above it, is not the installation's: refused, as
+    // UpdateTransaction.Read refuses it (Copilot on #10556).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_pending_switch_reached_through_a_link_cannot_be_read(bool aboveTheRoot)
     {
         // A junction needs no privilege on Windows, where a file symlink does.
         var linked = root + "-link";
+        var target = aboveTheRoot ? Path.GetDirectoryName(root)! : root;
         if (OperatingSystem.IsWindows())
         {
-            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", linked, root]) { RedirectStandardOutput = true })!;
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", linked, target]) { RedirectStandardOutput = true })!;
             mklink.StandardOutput.ReadToEnd();
             mklink.WaitForExit();
         }
-        else { Directory.CreateSymbolicLink(linked, root); }
+        else { Directory.CreateSymbolicLink(linked, target); }
         try
         {
-            Assert.Equal("the pending switch cannot be read", SwitchBaseline.Write(linked, Txn, 7, Machine, sessions));
+            Assert.Equal("the pending switch cannot be read", SwitchBaseline.Write(aboveTheRoot ? Path.Combine(linked, Path.GetFileName(root)) : linked, Txn, 7, Machine, sessions));
             Assert.Null(Written);
         }
         finally { Directory.Delete(linked); }
+    }
+
+    // A record the observer's reader (UpdateTransaction.Read) refuses is one recovery cannot read: the host never leaves on it.
+    [Theory]
+    [InlineData("no-next")]
+    [InlineData("unknown-member")]
+    [InlineData("release-not-next")]
+    [InlineData("next-outside-packages")]
+    [InlineData("deadline-not-utc")]
+    [InlineData("no-launcher")]
+    public void A_record_recovery_cannot_read_is_no_pending_switch(string damage)
+    {
+        Pending(damage switch
+        {
+            "no-next" => Txn7().Replace($"\"Next\":{Next},", ""),
+            "unknown-member" => Txn7().Replace("\"Previous\":null", "\"Previous\":null,\"Extra\":1"),
+            "release-not-next" => Txn7().Replace("\"Release\":\"0.2.0\"", "\"Release\":\"0.3.0\""),
+            "next-outside-packages" => Txn7().Replace("packages/0.2.0.nupkg", "elsewhere/0.2.0.nupkg"),
+            "deadline-not-utc" => Txn7(deadline: "2100-01-01T00:00:00+01:00"),
+            _ => Txn7().Replace("\"LauncherPid\":77", "\"LauncherPid\":0"),
+        });
+
+        Assert.Equal("the pending switch cannot be read", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+        Assert.Null(Written);
     }
 
     // No live session is a complete account too.
@@ -153,19 +183,34 @@ public sealed class SwitchBaselineTests : IDisposable
         Assert.False(File.Exists(Path.Combine(other, "switch-successor")));
     }
 
-    // A baseline is only for this installation's own pending switch: that transaction and generation, pending health.
-    [Theory]
-    [InlineData(null)]
-    [InlineData("{damaged")]
-    [InlineData("""{"Transaction":"00000000000000000000000000000000","Generation":7,"Phase":"pending-health"}""")]
-    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":8,"Phase":"pending-health"}""")]
-    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":7,"Phase":"recovering"}""")]
-    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":7}""")]
-    public void A_baseline_is_only_for_the_installations_pending_switch(string? pending)
-    {
-        if (pending is null) { File.Delete(Path.Combine(root, "update-txn.json")); } else { Pending(pending); }
+    // A recovery under way, as recovery writes it: a record the reader accepts, in another phase.
+    static string Recovering() => Txn7(phase: "recovering").Replace("\"UpdateDeadline\"", "\"RecoveryGeneration\":8,\"UpdateDeadline\"");
 
-        Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+    // A baseline is only for this installation's own pending switch: that transaction and generation, pending health. Each
+    // other record is complete, so only the binding refuses it, not the reader (Copilot on #10556).
+    [Theory]
+    [InlineData("none", "no pending switch")]
+    [InlineData("damaged", "the pending switch cannot be read")]
+    [InlineData("other-transaction", "not this installation's pending switch")]
+    [InlineData("other-generation", "not this installation's pending switch")]
+    [InlineData("aborting", "not this installation's pending switch")]
+    [InlineData("recovering", "not this installation's pending switch")]
+    public void A_baseline_is_only_for_the_installations_pending_switch(string pending, string refused)
+    {
+        if (pending == "none") { File.Delete(Path.Combine(root, "update-txn.json")); }
+        else
+        {
+            Pending(pending switch
+            {
+                "damaged" => "{damaged",
+                "other-transaction" => Txn7().Replace(Txn, "00000000000000000000000000000000"),
+                "other-generation" => Txn7().Replace("\"Generation\":7", "\"Generation\":8"),
+                "aborting" => Txn7(phase: "aborting"),
+                _ => Recovering(),
+            });
+        }
+
+        Assert.Equal(refused, SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
         Assert.Null(Written);
     }
 
@@ -202,9 +247,9 @@ public sealed class SwitchBaselineTests : IDisposable
     public void A_switch_overtaken_while_its_baseline_is_written_is_refused()
     {
         sessions.Live["s1"] = new(4242, Now);
-        sessions.DuringPass = () => Pending(Txn7(phase: "recovering"));
+        sessions.DuringPass = () => Pending(Recovering());
 
-        Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+        Assert.Equal("not this installation's pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
     }
 
     // Recovery replacing or clearing the record while the host reads it: the read shares delete, so neither fails.
