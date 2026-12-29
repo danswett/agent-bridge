@@ -352,7 +352,7 @@ test('turned off during its first manifest read, a start publishes nothing and k
     kv: { get: async (k) => kv.get(k), put: async (k, v) => { kv.set(k, v); }, delete: async (k) => { kv.delete(k); } },
   });
   const started = roaming.connected({ records, identity: { deviceId: 'ab'.repeat(16) }, account: '12345' });
-  await settle();
+  for (let i = 0; !answer; i++) { assert.ok(i < 50, 'the start never reached its manifest read'); await settle(); }
   await roaming.setEnabled(false);
   answer({ error: 'not-found' });
   await started;
