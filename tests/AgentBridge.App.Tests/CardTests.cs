@@ -3160,20 +3160,20 @@ public sealed class CardTests : IAsyncLifetime
     public async Task A_truncated_question_is_fetched_whole_once_the_connection_is_ready()
     {
         host.Capabilities.Add(QuestionProtocol.Capability);
-        await using var c = host.Connect(start: false);
+        await using var c = host.Connect(start: false, log: linkLog.Enqueue);
         host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "abc" });
         IReadOnlyList<string> caps = [.. host.Capabilities];
-        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), new CardContext { Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => caps, MachineName = () => "Test PC", Host = c, Time = clock });
+        var card = Owned(c, new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), new CardContext { Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => caps, MachineName = () => "Test PC", Host = c, Time = clock }));
         try
         {
             Assert.Empty(host.Sent(QuestionProtocol.Op));
             c.Start();
             await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
             card.CurrentChanged();
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
             Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
         }
-        finally { card.Detach(); }
+        finally { Release(card); }
     }
 
     // A reconnect drops the whole and shows the listing, which may carry no fields: what was typed
@@ -3331,14 +3331,14 @@ public sealed class CardTests : IAsyncLifetime
     [Fact]
     public async Task A_host_without_the_capability_is_never_asked_for_the_whole_question()
     {
-        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Context());
+        var card = Owned(connection, new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Context()));
         try
         {
             await Task.Delay(200);
             Assert.Empty(host.Sent(QuestionProtocol.Op));
             Assert.False(card.Question!.Answerable);
         }
-        finally { card.Detach(); }
+        finally { Release(card); }
     }
 
     [Fact]
