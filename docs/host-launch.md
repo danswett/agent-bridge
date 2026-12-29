@@ -161,7 +161,7 @@ end, and the new host resumes it (#9043). The stopping host keeps a record of ev
 (`update-turns.json` in the inbox folder, replaced at every stop, kept only once the stop goes ahead); the next
 host reads it once and says, in its log (`[keeper-update-turn]`) and to the account's devices, what became of
 each keeper: the same process connected again (and whether its turn is still open), resumed under another
-keeper (the turn did not carry over; its outcome unknown), not yet resumed, could not be resumed, or gone
+keeper (the turn did not carry over; its outcome unknown), not yet resumed, could not be resumed, silent (its keeper has not connected again and is not proven exited: it may still be running, its turn's outcome unknown), or gone
 (resume it from Launch). No receipt is touched; an abandoned stop says nothing (#8396). The app installs only once every such keeper running anywhere under the installation root (`current\` or any slot; #10398) has exited; one still running past its keeper wait (its host crashed or never got the Stop) refuses the install, so a live turn is never ended without a resume record (#10128). A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
 so a copy cut short, partly deleted or altered at the same length is moved aside and copied again. The host
 hashes a copy once per process, then holds every file open shared only for reading until its package changes,
