@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -85,7 +86,13 @@ internal static class ManageAgents
         { return (null, ManageReason.InvalidValue, "the role catalog is not valid JSON or repeats a name"); }
     }
 
-    public static (ManageOutcome Outcome, string? Reason, string Detail) Apply(string folder, AgentsChange change)
+    // #10503 S2: what a Make Chief press needs from the host: the launch-recorded incarnation it seats, and its durable audit row (target,
+    // outcome), written before the seat is (Q39); false when that row could not be written.
+    internal sealed record SeatAccess(Func<string, SessionProcess?> Process, Func<string, string, bool> Audit);
+
+    public static (ManageOutcome Outcome, string? Reason, string Detail) Apply(string folder, AgentsChange change) => Apply(folder, change, null);
+
+    internal static (ManageOutcome Outcome, string? Reason, string Detail) Apply(string folder, AgentsChange change, SeatAccess? access)
     {
         var path = Path.Combine(folder, HostSettings.FileName);
         try
@@ -126,12 +133,26 @@ internal static class ManageAgents
             var seatRole = (root["agents"]?["chiefRole"] as JsonValue)?.TryGetValue<string>(out var named) == true ? named : null;
             if (change.ChiefSession is not null && seatRole is null)
             { return (ManageOutcome.Refused, ManageReason.InvalidValue, "a Chief seat needs agents.chiefRole set; nothing was changed"); }
-            var seated = ChiefSeat.Read(folder).Seat;
+            var (seated, seatReadable) = ChiefSeat.Read(folder);
+            var process = change.ChiefSession is { } seatSession ? access?.Process(seatSession) : null;
             var seatSame = !change.ChiefSessionNamed || (change.ChiefSession is null
-                ? !File.Exists(Path.Combine(folder, ChiefSeat.FileName))
-                : seated is { } s && s.Role == seatRole && string.Equals(s.Session, change.ChiefSession, StringComparison.OrdinalIgnoreCase));
+                ? seated is null && seatReadable
+                : seated is { } s && s.Role == seatRole && string.Equals(s.Session, change.ChiefSession, StringComparison.OrdinalIgnoreCase)
+                    && process is { StartedAt: { } at } && process.Is(s.Pid, s.Started.UtcTicks));
+            // A seat press is checked whole before anything is written (r5080631033): a seat it cannot replace, or a session this host
+            // holds no launch-recorded process for, refuses it with config.json untouched; then its audit row, which must be written (Q39).
+            if (!seatSame)
+            {
+                if (access is null) { return (ManageOutcome.Refused, ManageReason.Unavailable, "this host cannot seat a Chief; nothing was changed"); }
+                if (change.ChiefSession is not null && !seatReadable)
+                { return (ManageOutcome.Refused, ManageReason.Unavailable, "the Chief seat here is unreadable; clear it (chiefSession null) first; nothing was changed"); }
+                if (change.ChiefSession is not null && process is not { Id: > 0, StartedAt: not null })
+                { return (ManageOutcome.Refused, ManageReason.InvalidValue, "that session is not running here as a session this host launched; nothing was changed"); }
+                if (!access.Audit(change.ChiefSession ?? "clear", "attempted"))
+                { return (ManageOutcome.Refused, ManageReason.Unavailable, "the Chief seat's audit could not be written; nothing was changed"); }
+            }
             if (JsonNode.DeepEquals(before, root))
-            { return seatSame ? (ManageOutcome.Unchanged, null, "already set; nothing was changed") : Seat(folder, change, seatRole); }
+            { return seatSame ? (ManageOutcome.Unchanged, null, "already set; nothing was changed") : Seat(folder, change, seatRole, process, access!, configWritten: false); }
             // Read back as serve would; written only if it adds no problem (another section's own problem stays the machine's), in one step.
             var text = root.ToJsonString(Indented) + Environment.NewLine;
             var (after, broken) = HostSettings.Parse(text, path);
@@ -141,7 +162,7 @@ internal static class ManageAgents
             var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
             try { DurableText.Replace(temp, path, text); }
             finally { File.Delete(temp); }
-            return seatSame ? (ManageOutcome.Done, null, Summary(change)) : Seat(folder, change, seatRole);
+            return seatSame ? (ManageOutcome.Done, null, Summary(change)) : Seat(folder, change, seatRole, process, access!, configWritten: true);
         }
         catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException)
         { return (ManageOutcome.Refused, ManageReason.Unavailable, $"this machine's config.json cannot be changed from another device ({e.Message}); nothing was changed"); }
@@ -149,13 +170,21 @@ internal static class ManageAgents
         { return (ManageOutcome.Failed, ManageReason.Unavailable, "config.json is being changed elsewhere or could not be written; nothing was changed"); }
     }
 
-    // Written after config.json, under its lock; a seat that cannot be written fails the press and says so.
-    static (ManageOutcome Outcome, string? Reason, string Detail) Seat(string folder, AgentsChange change, string? role)
+    // Written after config.json and the seat's audit row, under the config's lock; a seat that still cannot be written fails the press,
+    // audited, and says what was written.
+    static (ManageOutcome Outcome, string? Reason, string Detail) Seat(string folder, AgentsChange change, string? role, SessionProcess? process,
+        SeatAccess access, bool configWritten)
     {
-        if (change.ChiefSession is null) { ChiefSeat.Clear(folder); }
-        else if (!ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person", 0, default)))
-        { return (ManageOutcome.Failed, ManageReason.Unavailable, "the Chief seat is unreadable or could not be written; clear it (chiefSession null) first"); }
-        return (ManageOutcome.Done, null, Summary(change));
+        bool done;
+        try
+        {
+            done = change.ChiefSession is null ? ChiefSeat.Clear(folder) || true
+                : ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person", process!.Id, process.StartedAt!.Value));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { done = false; }
+        access.Audit(change.ChiefSession ?? "clear", done ? "done" : "failed");
+        return done ? (ManageOutcome.Done, null, Summary(change))
+            : (ManageOutcome.Failed, ManageReason.Unavailable, $"the Chief seat could not be written{(configWritten ? "; the other agent settings were" : "; nothing was changed")}");
     }
 
     static string Summary(AgentsChange c) => string.Join(", ", new[]

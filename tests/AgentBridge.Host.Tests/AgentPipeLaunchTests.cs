@@ -395,6 +395,61 @@ public sealed class AgentPipeLaunchTests : IDisposable
         if (moves) { Assert.Contains(HandoffRows(), l => l.Contains(next) && l.Contains("\"done\"")); } else { Assert.DoesNotContain(HandoffRows(), l => l.Contains("\"done\"")); }
     }
 
+    // Q37 M4: the handoff's audit row is written before the seat moves, and a handoff whose row cannot be written does not move it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_handoff_is_audited_before_the_seat_moves_or_it_does_not_move(bool auditable)
+    {
+        var (pipe, holder, next, body) = SeatedChiefLaunching();
+        var asked = 0;
+        (bool Attempted, string Seated)? atCheck = null;
+        pipe.Launch.IsChief = c =>
+        {
+            if (++asked == 2) { atCheck = (HandoffRows().Any(l => l.Contains("\"attempted\"")), ChiefSeat.Read(folder).Seat!.Session); }
+            return c.Session == holder;
+        };
+        BlockedAuditFile? blocked = null;
+        if (!auditable)
+        {
+            var seatProcess = pipe.Launch.SeatProcess!;
+            pipe.Launch.SeatProcess = s =>
+            {
+                Assert.True(new AgentAuditLog(folder).Append(new("local", Guid.NewGuid().ToString(), "fixture", [], "fixture", "x", "ok")));
+                blocked ??= new BlockedAuditFile(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "agents-*.jsonl").Single());
+                return seatProcess(s);
+            };
+        }
+
+        try { Assert.True((await GrantedLaunch(pipe, body)).Registered); }
+        finally { blocked?.Dispose(); }
+
+        Assert.Equal(auditable ? next : holder, ChiefSeat.Read(folder).Seat!.Session);
+        if (auditable) { Assert.Equal((true, holder), atCheck); } else { Assert.Null(atCheck); }
+    }
+
+    // Q37 M8: agents.chiefRole changed between the Chief's launch and its successor's registration hands nothing over.
+    [Theory]
+    [InlineData("other")]
+    [InlineData(null)]
+    public async Task A_chief_role_changed_before_the_successor_binds_hands_nothing_over(string? role)
+    {
+        var (pipe, holder, _, body) = SeatedChiefLaunching();
+        pipe.Launch.IsChief = c => c.Session == holder;
+        launcher.BeforePrepare = () =>
+        {
+            var config = Path.Combine(folder, HostSettings.FileName);
+            var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(config))!;
+            root["agents"]!["chiefRole"] = role;
+            File.WriteAllText(config, root.ToJsonString());
+        };
+
+        Assert.True((await GrantedLaunch(pipe, body)).Registered);
+
+        Assert.Equal((holder, "person"), (ChiefSeat.Read(folder).Seat!.Session, ChiefSeat.Read(folder).Seat!.From));
+        Assert.DoesNotContain(HandoffRows(), l => l.Contains("\"done\""));
+    }
+
     // A successor this host holds no launch-recorded process for is given no seat: the seat binds an incarnation, never a bare session id.
     [Fact]
     public async Task A_successor_with_no_recorded_process_is_not_handed_the_seat()

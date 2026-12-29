@@ -91,6 +91,8 @@ public sealed class ManageService
     internal Func<bool> Enabled { get; set; } = () => false;
     // Why this machine acts on nothing from another device now (delivery.readOnly, agent-ha-bridge).
     public Func<string?> ReadOnly { get; init; } = () => null;
+    // #10503 S2: a Make Chief press seats the session's launch-recorded incarnation (SessionService.SeatableProcess), after its durable
+    // audit row (the agent audit log); without either, this host seats no one.
     internal Func<string, AgentBridge.Host.Core.SessionProcess?>? SeatProcess { get; set; }
     internal Func<AgentAuditEntry, bool>? SeatAudit { get; set; }
     // The same, perhaps a moment old, for what hello offers only.
@@ -381,7 +383,10 @@ public sealed class ManageService
             if (change is null) { return Refused(v, "agents", code!, words!); }
             if (!Enabled()) { return Refused(v, "agents", ManageReason.Disabled, "managing this machine from other devices was turned off here (permissions.remoteManage); nothing was changed"); }
             if (ReadOnly() is { } nowReadOnly) { return Refused(v, "agents", ManageReason.ReadOnly, $"this machine became read-only for other devices: {nowReadOnly}; nothing was changed"); }
-            var (outcome, reason, detail) = ManageAgents.Apply(folder, change);
+            var access = SeatProcess is { } seatProcess && SeatAudit is { } seatAudit
+                ? new ManageAgents.SeatAccess(seatProcess, (target, outcome) => seatAudit(new("local", v.Request, v.By, [], "manage.chief.seat", target, outcome)))
+                : null;
+            var (outcome, reason, detail) = ManageAgents.Apply(folder, change, access);
             Entry entry;
             lock (gate)
             {
