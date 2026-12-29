@@ -1392,6 +1392,84 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         if (unfinished) { Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session))); }
     }
 
+    // #10373 review: a keeper that could not be spawned leaves the adopted resume suspended; a retry of the same request runs again and
+    // starts it, never answered with the remembered failure.
+    [Fact]
+    public async Task A_retry_of_a_suspended_resume_whose_keeper_could_not_be_spawned_starts_it()
+    {
+        Resumable(Session, app, "Ended headless");
+        var spawning = new SpawnFailsOnce(new Playing(f));
+        var launcher = Launcher(Config(), headless: spawning, headlessOn: () => true,
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Headless = true, Permissions = LaunchProtocol.AllowAll };
+
+        var first = await launcher.LaunchAuditedAsync(request, "phone", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Failed, first.Outcome);
+
+        var retried = await launcher.ReconcileHeadlessAsync(request, "phone")!;
+        Assert.Equal((LaunchOutcome.Started, Session), (retried.Outcome, retried.Session));
+        Assert.Equal(2, spawning.Spawns);
+    }
+
+    // #10373 review: a retry answered Busy (discovery held) while the resume stays suspended is not that answer's for good: once the hold
+    // clears, the next retry starts it.
+    [Fact]
+    public async Task A_retry_of_a_suspended_resume_answered_busy_starts_it_once_the_hold_clears()
+    {
+        Resumable(Session, app, "Ended headless");
+        var spawning = new SpawnFailsOnce(new Playing(f));
+        var holding = new Holding(source);
+        var launcher = Launcher(Config(), headless: spawning, headlessOn: () => true,
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")), discovery: holding);
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session, Headless = true, Permissions = LaunchProtocol.AllowAll };
+        Assert.Equal(LaunchOutcome.Failed, (await launcher.LaunchAuditedAsync(request, "phone", _ => _ => { }, () => null)).Outcome);
+
+        holding.Held = new DiscoveryHeld("an unrecognised copilot process", [AgentKind.Copilot]);
+        Assert.Equal(LaunchOutcome.Busy, (await launcher.ReconcileHeadlessAsync(request, "phone")!).Outcome);
+        holding.Held = null;
+
+        var retried = await launcher.ReconcileHeadlessAsync(request, "phone")!;
+        Assert.Equal((LaunchOutcome.Started, Session), (retried.Outcome, retried.Session));
+        Assert.Equal(2, spawning.Spawns);
+    }
+
+    sealed class Holding(ISessionSource inner) : ISessionSource
+    {
+        public DiscoveryHeld? Held { get; set; }
+        public SessionProcess? ProcessOf(string id) => inner.ProcessOf(id);
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public Session? GetForDelivery(string id) => inner.GetForDelivery(id);
+        public Session? GetForStop(string id) => inner.GetForStop(id);
+        public (Session Budgeted, Session Unbudgeted)? GetForms(string id) => inner.GetForms(id);
+        public SessionFiles? Files(string id) => inner.Files(id);
+        public string? OtherHolder(string id, ISet<SessionProcess> console) => inner.OtherHolder(id, console);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    sealed class SpawnFailsOnce(Playing inner) : IHeadlessLauncher
+    {
+        public int Spawns;
+        bool started;
+        public bool Composed => true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref Spawns) > 1) { started = true; return inner.LaunchAsync(start, ct); }
+            start.Ended?.Invoke();
+            return Task.FromResult(new LaunchResult(LaunchOutcome.Failed, "the headless keeper could not be started"));
+        }
+        public bool HasLaunch(Guid key) => Spawns > 0;
+        public bool ResumeOwned(Guid key) => !started;
+        public string? Named(Guid key) => null;
+        public bool Owns(Guid key, SessionProcess process) => inner.Owns(key, process);
+    }
+
     // #9135: a session an app update's resume loads into a new keeper is a launch of this host again once that keeper's runtime
     // registers (SessionResumed, with the permissions it was launched with), so deliveries to it are not refused for want of a launch record.
     // A runtime the keeper does not run is never taken for it.

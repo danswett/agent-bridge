@@ -102,6 +102,7 @@ Only existing `LocalClient` `hello`, `session.get` and `session.answer` are used
 Supply a non-nil UUID for this intent; keep it only for that same session/question/choice. The command never retries automatically or retargets a request.
 `AgentAncestry.Inside` checks fresh, complete ancestry before connecting and immediately before submitting. Agent children and unknown/partial ancestry fail closed.
 Only an ordinary main-session Copilot approval's single `decision` choice is supported. Missing, stale, changed, delegated, at-machine, truncated, escaped, trust, form and unsupported shapes/choices are refused.
+An approval with `input` (P9a) prints it under "It runs:" after the message, and is refused if it would mislead a terminal, as its message is. Approve then sends `inputShown` (`QuestionInputs.Shown`, the vectors in [v1-sessions.md](protocol/v1-sessions.md)) to a host offering `sessions.approveInput`; Deny, and a host without it, send none.
 Exit 0 means delivered; 3 means unconfirmed (including a lost/malformed post-submit response); 4 means refused/stale/busy/unavailable; 2 means invalid syntax. Raw host reasons are not printed.
 This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4-evidence.md#c1---reconcile-the-person-cli-action-transport-and-caller-contract) at `0ebc6673898fd1d8b66d98bf7e356a9644a15eeb` is still a proposed follow-up, not a landed contract. Relay-only person-device trust/escaped approval and full S4/live qualification remain separate.
 
