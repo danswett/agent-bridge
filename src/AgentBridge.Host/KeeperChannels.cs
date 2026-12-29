@@ -50,6 +50,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // #8396: the launches whose keeper has reported its turn (open or none) over its present connection: until then nothing is known of its turn.
     readonly ConcurrentDictionary<Guid, IProtocolChannel> heard = new();
     public bool Heard(Guid request) => heard.TryGetValue(request, out var over) && channels.TryGetValue(request, out var now) && ReferenceEquals(over, now);
+    internal int HeardCount => heard.Count;
     readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, TaskCompletionSource<KeeperEndAnswer> Answer)> asked = new();
     public TimeSpan EndAnswer { get; init; } = TimeSpan.FromSeconds(5);
 
@@ -84,6 +85,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
                 if (current) { if (turns.TryRemove(request, out var _)) { unreported[request] = channel; } usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); openQuestions.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
                 ending.TryRemove(new(request, channel));
                 between.TryRemove(new(request, channel));
+                heard.TryRemove(new(request, channel));
                 // Kept for the next registration unless another connection is current (a replayed registration's second close keeps it too).
                 if (!current && channels.TryGetValue(request, out var other) && !ReferenceEquals(other, channel)) { unreported.TryRemove(new(request, channel)); }
             }

@@ -258,21 +258,29 @@ public sealed partial class HeadlessLauncherTests
         var (back, gone, other, paused) = (await Connected(before, "t7"), await Connected(before, "t9"), await Connected(before, "t3"), await Connected(before, "t5"));
         var (idleGone, idleBack) = (await Connected(before, null), await Connected(before, null));
         var (ended, quiet, failed) = (await Connected(before, "t2"), await Connected(before, "t4"), await Connected(before, "t6"));
+        var (silent, loading) = (await Connected(before, "t8"), await Connected(before, "t1"));
         Assert.True((await before.SuspendForUpdateAsync(await before.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)))!.Complete);
         var started = spawned.Count;
-        // `other` is recorded as another process than the one that registers below; `paused` was suspended for the update.
-        UpdateTurns.Write(root, [.. UpdateTurns.Take(root, _ => { })!.Select(t => t.Request == other.Key ? t with { Keeper = "1:1" } : t)], _ => { });
+        // `other` is recorded as another process than the one that registers below, `silent` as one whose end cannot be proven; `paused`
+        // was suspended for the update.
+        UpdateTurns.Write(root, [.. UpdateTurns.Take(root, _ => { })!.Select(t => t.Request == other.Key ? t with { Keeper = "1:1" } : t.Request == silent.Key ? t with { Keeper = "77:1" } : t)], _ => { });
         Assert.Equal(paused.Key, Assert.Single(Store()!.SuspendAll([(paused.Key, Store()!.Launch(paused.Key)!.Keeper!)], overTurns: true).Suspended).Request);
         Assert.Single(Store()!.SuspendAll([(failed.Key, Store()!.Launch(failed.Key)!.Keeper!)], overTurns: true).Suspended);
         var fresh = Guid.NewGuid();
         Assert.True(Store()!.Resume(failed.Key, fresh) && Store()!.FailResume(failed.Key, fresh));
+        // A loading row (registered at its resume nonce, its session not yet committed) is not yet resumed, though its keeper is connected.
+        Assert.Single(Store()!.SuspendAll([(loading.Key, Store()!.Launch(loading.Key)!.Keeper!)], overTurns: true).Suspended);
+        var resumedAt = Guid.NewGuid();
+        Assert.True(Store()!.Resume(loading.Key, resumedAt));
+        Assert.Null(Store()!.Register(loading.Key, resumedAt, "88:1"));
 
         var lines = new List<string>();
         var said = new List<(UpdateTurn Turn, KeeperFate Fate, string What)>();
         var after = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add)
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add, exited: k => k.Pid == Keeper.Pid ? true : null)
         { KeeperCheck = TimeSpan.FromMilliseconds(10), CameBackWithin = TimeSpan.FromMilliseconds(200) });
         after.TurnsAcrossUpdate = said.AddRange;
+        after.Channels.Registered(loading.Key, new KeeperChannelsTests.Chan());
         foreach (var again in new[] { back, other, idleBack, ended, quiet })
         {
             Assert.Null(await after.Registration()!.RegisterAsync(again.Key, again.Nonce, Keeper));
@@ -287,13 +295,16 @@ public sealed partial class HeadlessLauncherTests
         await after.ReportUpdateTurnsAsync(CancellationToken.None);
 
         Assert.Equal(new[] { (back.Session, KeeperFate.Same), (ended.Session, KeeperFate.Same), (quiet.Session, KeeperFate.Same), (gone.Session, KeeperFate.Gone), (other.Session, KeeperFate.Resumed),
-            (paused.Session, KeeperFate.Resuming), (failed.Session, KeeperFate.Failed), (idleGone.Session, KeeperFate.Gone) }.Order(), said.Select(t => (t.Turn.Session, t.Fate)).Order());
+            (paused.Session, KeeperFate.Resuming), (failed.Session, KeeperFate.Failed), (idleGone.Session, KeeperFate.Gone), (silent.Session, KeeperFate.Silent),
+            (loading.Session, KeeperFate.Resuming) }.Order(), said.Select(t => (t.Turn.Session, t.Fate)).Order());
         string Line(string session, string turn) => Assert.Single(lines, l => l.StartsWith($"[keeper-update-turn] session {session[..8]} had turn {turn} running when the host restarted for the update: ", StringComparison.Ordinal));
         Assert.EndsWith(": its keeper is connected again; the turn that was running is still open", Line(back.Session, "t7"), StringComparison.Ordinal);
         Assert.EndsWith(": its keeper is connected again; the turn that was running has since ended", Line(ended.Session, "t2"), StringComparison.Ordinal);
         Assert.EndsWith(": its keeper is connected again; it has not yet reported whether the turn that was running is still open", Line(quiet.Session, "t4"), StringComparison.Ordinal);
         Assert.EndsWith(": the session was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown", Line(other.Session, "t3"), StringComparison.Ordinal);
         Assert.EndsWith(": its session has not been resumed yet; the turn that was running did not carry over, and its outcome is unknown", Line(paused.Session, "t5"), StringComparison.Ordinal);
+        Assert.EndsWith(": its session has not been resumed yet; the turn that was running did not carry over, and its outcome is unknown", Line(loading.Session, "t1"), StringComparison.Ordinal);
+        Assert.EndsWith(": its keeper has not connected again in 0 s and may still be running; its turn's outcome is unknown", Line(silent.Session, "t8"), StringComparison.Ordinal);
         Assert.EndsWith(": its session could not be resumed; the turn's outcome is unknown", Line(failed.Session, "t6"), StringComparison.Ordinal);
         Assert.EndsWith("the session is not running, the turn's outcome is unknown; resume it from Launch", Line(gone.Session, "t9"), StringComparison.Ordinal);
         Assert.Contains(lines, l => l.Contains($"session {idleGone.Session[..8]} had no turn running", StringComparison.Ordinal) && l.EndsWith("the session is not running; resume it from Launch", StringComparison.Ordinal));
@@ -330,6 +341,11 @@ public sealed partial class HeadlessLauncherTests
         File.WriteAllText(path, JsonSerializer.Serialize(new object[] { new { Request = id, Session = "s-1\r\n[keeper-turn] forged", Turn = "t7\u001b[31m " + new string('x', 200) }, new { Request = id, Session = "\n", Turn = "t" } }));
         var read = Assert.Single(UpdateTurns.Take(root, _ => { })!);
         Assert.Equal(("s-1keeper-turnforged", "t731m" + new string('x', 59)), (read.Session, read.Turn));
+        Assert.False(File.Exists(path));
+        // #8396 review: a record that cannot be read for an IO failure is deleted all the same, so no later host tries it again.
+        if (!OperatingSystem.IsWindows()) { return; }
+        File.WriteAllText(path, "[]");
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete)) { Assert.Null(UpdateTurns.Take(root, _ => { })); }
         Assert.False(File.Exists(path));
     }
     // Review of #8396: what an update replaces is every payload of the installation (<root>\current and all of <root>\slots), not the rest
