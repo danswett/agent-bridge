@@ -5,7 +5,7 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-public enum DeliveryState { Enqueued, Handoff, Typed, Delivered, Acked, Dropped, Unconfirmed, Demoted, Priority, Refused }
+public enum DeliveryState { Enqueued, Handoff, Typed, Delivered, Acked, Dropped, Unconfirmed, Demoted, Priority, Refused, Promoted }
 public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header, string State,
     DateTimeOffset RecordedAt, string Hmac, int? InjectorResult = null, bool? BoxClear = null, string? Reason = null)
 {
@@ -31,6 +31,7 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly Action<byte[]> append;
     readonly Action<string> log;
     readonly TimeProvider time;
+    readonly bool readOnly;
     readonly IDictionary<(string, string), DeliveryJournalRecord> latest;
     readonly Dictionary<(string, string), DeliveryJournalRecord> handoffs = [];
     readonly HashSet<(string, string)> handoffHistory = [];
@@ -49,9 +50,13 @@ public sealed partial class DeliveryJournal : IDisposable
     bool scratchEpoch, scratchModern, scratchDamaged;
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
-        : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time)
+        : this(diagnosticsFile, log, time, null, readOnly: false) { }
+
+    internal DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time, Action<byte[]>? appendRecord, bool readOnly)
+        : this(HostKey(diagnosticsFile), appendRecord ?? (b => Append(JournalFile(diagnosticsFile), b)), log,
+            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time, readOnly: readOnly)
     {
+        if (readOnly && tail.Torn != 0) { Dispose(); throw new InvalidDataException("Retired priority evidence has a torn tail."); }
         // Cut only after replay accepted every complete record: a replay refusal must leave the tail for review too.
         CutTornTail(JournalFile(diagnosticsFile), tail, log);
         ScratchHistoryAvailable = File.Exists(JournalFile(diagnosticsFile));
@@ -64,9 +69,10 @@ public sealed partial class DeliveryJournal : IDisposable
 
     internal DeliveryJournal(byte[] key, Action<byte[]> append, Action<string> log,
         IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null,
-        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null, TimeProvider? time = null)
+        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null, TimeProvider? time = null, bool readOnly = false)
     {
         this.time = time ?? TimeProvider.System;
+        this.readOnly = readOnly;
         latest = latestRecords ?? new Dictionary<(string, string), DeliveryJournalRecord>();
         this.anchor = anchor;
         hmac = new HMACSHA256(key);
@@ -79,6 +85,8 @@ public sealed partial class DeliveryJournal : IDisposable
         };
         this.log = log;
         var records = (reservations ?? []).ToArray();
+        if (records.Any(r => r is null || r.Header is null || r.Header.Id is null || r.Header.From is null || r.Session is null))
+        { throw new InvalidDataException("Delivery journal record is incomplete."); }
         ScratchHistoryAvailable = reservations is not null;
         var stateCounts = new Dictionary<DeliveryState, int>();
         var invalidStates = 0;
@@ -117,7 +125,9 @@ public sealed partial class DeliveryJournal : IDisposable
                 if (state == DeliveryState.Handoff && r.Reason == KeysMarked && Advancing(r) &&
                     r.Header == chain.Prior.Header with { Seq = r.Header.Seq }) { chain.Handoffs.Add(r); }
                 else if (state == DeliveryState.Demoted && chain.Prior.State == "enqueued" && r.Reason is not null &&
-                    r.Header == chain.Prior.Header with { Priority = "normal" })
+                    r.Header == chain.Prior.Header with { Priority = "normal" } ||
+                    state == DeliveryState.Promoted && chain.Prior.State is "enqueued" or "demoted" && r.Reason is not null &&
+                    r.Header == chain.Prior.Header with { Priority = "urgent" })
                 {
                     chain.Handoffs.Add(r);
                     beforeHandoff[id] = chain with { Prior = r, Order = position + 1 };
@@ -125,7 +135,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 else { beforeHandoff.Remove(id); }
             }
             else if (validState && state == DeliveryState.Handoff && r.Reason == KeysMarked && !handoffHistory.Contains(id) &&
-                latest.TryGetValue(id, out var prior) && prior.State is "enqueued" or "demoted" && Advancing(r) &&
+                latest.TryGetValue(id, out var prior) && prior.State is "enqueued" or "demoted" or "promoted" && Advancing(r) &&
                 r.Header == prior.Header with { Seq = r.Header.Seq })
             { beforeHandoff[id] = (prior, unverified.Contains(id), laneOrder.GetValueOrDefault(id), firstEnqueue.GetValueOrDefault(id), [prior, r]); }
             // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
@@ -141,7 +151,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 throw new InvalidDataException("Delivery journal evidence cannot enter legacy replay.");
             }
             if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
-            if (r.Header.N != 0 && (refused || state is not (DeliveryState.Enqueued or DeliveryState.Demoted)))
+            if (r.Header.N != 0 && (refused || state is not (DeliveryState.Enqueued or DeliveryState.Demoted or DeliveryState.Promoted)))
             { unverified.Add(id); unavailableBodies++; }
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
@@ -401,13 +411,16 @@ public sealed partial class DeliveryJournal : IDisposable
             if (!Enum.IsDefined(state) || state == DeliveryState.Priority || state == DeliveryState.Enqueued && prior is not null ||
                 prior?.State is "delivered" or "acked" or "dropped" or "refused" &&
                     !(state == DeliveryState.Acked && prior.State == "delivered") ||
-                state == DeliveryState.Dropped && (prior?.State is not ("enqueued" or "demoted") ||
+                state == DeliveryState.Dropped && (prior?.State is not ("enqueued" or "demoted" or "promoted") ||
                     prior.Header != header || !Matches(prior, body)) ||
                 state is DeliveryState.Dropped or DeliveryState.Refused && (handoffs.ContainsKey(id) || handoffHistory.Contains(id)) ||
-                state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted") ||
+                state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted" or "promoted") ||
                     prior.Header != header with { Seq = prior.Header.Seq } || !Matches(prior, body)) ||
                 state == DeliveryState.Demoted && (prior?.State != "enqueued" || reason is null ||
                     prior.Header != header with { Priority = prior.Header.Priority } || !Matches(prior, body)) ||
+                // #4891: a person moves one waiting item to urgent; only its priority changes, and replay keeps its pre-key lineage.
+                state == DeliveryState.Promoted && (prior?.State is not ("enqueued" or "demoted") || reason is null ||
+                    header.Priority != "urgent" || prior.Header != header with { Priority = prior.Header.Priority } || !Matches(prior, body)) ||
                 state is DeliveryState.Typed or DeliveryState.Delivered or DeliveryState.Acked or DeliveryState.Unconfirmed &&
                     !VerifyHandoff(session, header, body) ||
                 state == DeliveryState.Acked && prior?.State != "delivered")
@@ -490,7 +503,7 @@ public sealed partial class DeliveryJournal : IDisposable
         hmac.ComputeHash(StrictUtf8.GetBytes((scratch ? ScratchDomain + "\0" : "") +
             JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
 
-    static void Append(string file, byte[] bytes)
+    internal static void Append(string file, byte[] bytes)
     {
         using var stream = new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
         if (stream.Length > 0)

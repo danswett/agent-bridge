@@ -113,13 +113,13 @@ public sealed class ProfileAppsTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         using var quit = new EventWaitHandle(false, EventResetMode.AutoReset, ProfileApps.QuitEventName(profile));
         running = true;
-        var apps = new ProfileApps(() => "AgentBridge.exe", () => [profile]) { AnswerWait = TimeSpan.FromSeconds(1), Poll = TimeSpan.FromMilliseconds(20) };
+        var apps = new ProfileApps(() => "AgentBridge.exe", () => [profile]) { AnswerWait = TimeSpan.FromSeconds(4), Poll = TimeSpan.FromMilliseconds(20) };
         var asking = apps.QuitForUpdateAsync(profile, folder, CancellationToken.None);
         Assert.True(quit.WaitOne(TimeSpan.FromSeconds(5)));
         var request = ProfileApps.TakeRequest(folder);
         Assert.NotNull(request);
 
-        Assert.Equal("it did not answer within 1 seconds", await asking);
+        Assert.Equal("it did not answer within 4 seconds", await asking);
         // Its deadline checked in time, then held up past the asker's: its acceptance still cannot land.
         Assert.Equal("the update stopped waiting for its answer", ProfileApps.Answer(folder, request, null, request.AnswerBy.AddSeconds(-1)));
     }
@@ -164,7 +164,7 @@ public sealed class ProfileAppsTests : IDisposable
         using var quit = new EventWaitHandle(false, EventResetMode.AutoReset, ProfileApps.QuitEventName(profile));
         running = true;
         var apps = new ProfileApps(() => "AgentBridge.exe", () => running ? [profile] : [])
-        { AnswerWait = TimeSpan.FromSeconds(1), ExitWait = TimeSpan.FromSeconds(1), Poll = TimeSpan.FromMilliseconds(20) };
+        { AnswerWait = TimeSpan.FromSeconds(4), ExitWait = TimeSpan.FromSeconds(1), Poll = TimeSpan.FromMilliseconds(20) };
         var asking = apps.QuitForUpdateAsync(profile, folder, CancellationToken.None);
         Assert.True(quit.WaitOne(TimeSpan.FromSeconds(5)));
         Assert.NotNull(ProfileApps.TakeRequest(folder));
@@ -191,7 +191,7 @@ public sealed class ProfileAppsTests : IDisposable
         using var quit = new EventWaitHandle(false, EventResetMode.AutoReset, ProfileApps.QuitEventName(profile));
         running = true;
         var apps = new ProfileApps(() => "AgentBridge.exe", () => running ? [profile] : [])
-        { AnswerWait = TimeSpan.FromSeconds(1), ExitWait = TimeSpan.FromSeconds(1), Poll = TimeSpan.FromMilliseconds(20) };
+        { AnswerWait = TimeSpan.FromSeconds(4), ExitWait = TimeSpan.FromSeconds(1), Poll = TimeSpan.FromMilliseconds(20) };
         var asking = apps.QuitForUpdateAsync(profile, folder, CancellationToken.None);
         Assert.True(quit.WaitOne(TimeSpan.FromSeconds(5)));
         var request = ProfileApps.TakeRequest(folder)!;

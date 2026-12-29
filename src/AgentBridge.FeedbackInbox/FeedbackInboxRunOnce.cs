@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using Azure;
 using System.Text.RegularExpressions;
 using NSec.Cryptography;
 
@@ -12,7 +13,7 @@ namespace AgentBridge.FeedbackInbox;
 // exception message.
 public static partial class FeedbackInboxRunOnce
 {
-    public const int Done = 0, Failed = 1, Usage = 2, Paused = 3, Retry = 4;
+    public const int Done = 0, Failed = 1, Usage = 2, Paused = 3, Retry = 4, Denied = 5;
     public const string UsageText = "feedback-inbox-run --container <https container URL> --vault <https vault URL> --key <key id> "
         + "--secret <secret name> [--secret-version <32 hex>] --public-key <base64url X25519 public key>; GITHUB_TOKEN in the environment";
 
@@ -42,15 +43,23 @@ public static partial class FeedbackInboxRunOnce
     {
         var secrets = new FeedbackSecretKeyProvider(new Dictionary<string, string> { [settings.KeyId] = settings.SecretName }, async (name, ct) =>
         {
-            if (await readSecret(name, settings.SecretVersion, ct) is not { } secret) { return null; }
+            VaultSecret? secret;
+            try { secret = await readSecret(name, settings.SecretVersion, ct); }
+            catch (RequestFailedException e) when (e.Status == 404) { secret = null; }
+            // Denied stays denied until someone grants access, so it is a configuration error, never a retry.
+            catch (RequestFailedException e) when (e.Status == 403) { throw new KeyAccessDeniedException(e); }
+            catch (RequestFailedException e) { throw new FeedbackInboxTransientException("The feedback recipient key could not be read.", e); }
+            if (secret is null) { return null; }
             return secret.ContentType == FeedbackSecretKeyProvider.ContentType ? secret.Value
                 : throw new InvalidOperationException("The configured feedback recipient key is invalid.");
         });
-        var keys = new PinnedKeys(secrets, FeedbackSecretKeyProvider.Decode(settings.PublicKey));
+        using var keys = new PinnedKeys(secrets, settings.KeyId, FeedbackSecretKeyProvider.Decode(settings.PublicKey));
         var processor = new FeedbackInboxProcessor(new() { Enabled = true }, new FeedbackBlobSource(blobs, NoReceipts.Instance), keys,
             new FeedbackEnvelopeV1Decryptor(), privateStore, NoPublicIssues.Instance);
         try
         {
+            // Checked once before any bundle is listed, so a misconfigured key fails the run even when the container is empty.
+            await keys.LoadAsync(cancellationToken);
             await processor.ProcessAsync(cancellationToken);
             output.WriteLine("feedback inbox: sweep complete");
             return Done;
@@ -64,6 +73,11 @@ public static partial class FeedbackInboxRunOnce
         {
             output.WriteLine("feedback inbox: unavailable for now; pending bundles are retried at the next run");
             return Retry;
+        }
+        catch (KeyAccessDeniedException)
+        {
+            output.WriteLine("feedback inbox: denied, this worker's identity may not read the recipient key; grant it access (not retried)");
+            return Denied;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -81,12 +95,28 @@ public static partial class FeedbackInboxRunOnce
         catch (InvalidOperationException) { return false; }
     }
 
-    // The key read must be the one whose public half was recorded (docs/feedback-custody.md): any other key stops the run.
-    sealed class PinnedKeys(IFeedbackPrivateKeyProvider inner, byte[] expected) : IFeedbackPrivateKeyProvider
+    // The key read must be the one whose public half was recorded (docs/feedback-custody.md): any other key stops the run. It is
+    // read and checked once per run (LoadAsync); each bundle then gets its own copy, which the decryptor zeroes after use.
+    sealed class PinnedKeys(IFeedbackPrivateKeyProvider inner, string keyId, byte[] expected) : IFeedbackPrivateKeyProvider, IDisposable
     {
-        public async Task<FeedbackPrivateKey> GetAsync(string keyId, CancellationToken cancellationToken)
+        byte[]? loaded;
+
+        public async Task LoadAsync(CancellationToken cancellationToken)
         {
-            var key = await inner.GetAsync(keyId, cancellationToken);
+            using var key = Checked(await inner.GetAsync(keyId, cancellationToken));
+            loaded = key.Bytes.ToArray();
+        }
+
+        public async Task<FeedbackPrivateKey> GetAsync(string id, CancellationToken cancellationToken) =>
+            id == keyId && loaded is { } bytes ? new((byte[])bytes.Clone()) : Checked(await inner.GetAsync(id, cancellationToken));
+
+        public void Dispose()
+        {
+            if (loaded is { } bytes) { CryptographicOperations.ZeroMemory(bytes); }
+        }
+
+        FeedbackPrivateKey Checked(FeedbackPrivateKey key)
+        {
             try
             {
                 using var imported = Key.Import(KeyAgreementAlgorithm.X25519, key.Bytes, KeyBlobFormat.RawPrivateKey);
@@ -97,6 +127,8 @@ public static partial class FeedbackInboxRunOnce
             throw new InvalidOperationException("The configured feedback recipient key does not match its recorded public key.");
         }
     }
+
+    sealed class KeyAccessDeniedException(Exception inner) : Exception("Access to the feedback recipient key was denied.", inner);
 
     // No receipts for beta: every run lists every bundle, and the private store files each one once.
     sealed class NoReceipts : IFeedbackProcessedReceipts

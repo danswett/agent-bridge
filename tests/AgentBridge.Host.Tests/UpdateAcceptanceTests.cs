@@ -105,6 +105,12 @@ public sealed class UpdateAcceptanceTests
         Assert.Equal(request, Assert.Single(updates.Asks).Request);
         accepted = true;
         if (!duringDeparture) { StartTurn(); }
+        var reply = Guid.NewGuid();
+        var replyLines = new List<byte[]>();
+        using (var journal = new DeliveryJournal(new byte[32], replyLines.Add, _ => { }))
+        {
+            journal.Write(session.Id, new DeliveryHeader("agent:peer", reply.ToString("D"), null, Now, "normal", 0), "the accepted reply", DeliveryState.Enqueued);
+        }
 
         var result = await updates.DepartAsync(request);
 
@@ -120,6 +126,16 @@ public sealed class UpdateAcceptanceTests
         }
         Assert.Equal(UpdateDepartureOutcome.Committed, result.Outcome);
         Assert.NotNull(result.Transition);
+        // #8945 (a): once committed, nothing more is delivered, and the app's stop for it asks no turn wait, so it is
+        // ready at once rather than waiting on a turn no delivery can finish: the departure watchdog never fires.
+        Assert.Null(delivery.TryEnterDelivery());
+        var stops = new PlannedStops(delivery, TimeSpan.FromSeconds(15), _ => { });
+        var stopping = stops.PrepareUpdateStopAsync(null, null);
+        Assert.True(stopping.IsCompleted);
+        using (var stop = await stopping) { Assert.NotNull(stop); }
+        time.Advance(DepartureWatchdog.DefaultBound - TimeSpan.FromSeconds(1));
+        Assert.Equal(DepartureState.Committed, composed.Lifecycle.Departure.State);
+        Assert.Null(delivery.TryEnterDelivery());
         Assert.Same(session, Assert.Single(sessions.Snapshot()));
         Assert.Equal(SessionStatus.Working, session.Status);
         Assert.Equal("the turn is still running", session.Activity!.Response);
@@ -129,6 +145,13 @@ public sealed class UpdateAcceptanceTests
         Assert.Equal(session.Id, restored.Id);
         Assert.Equal(session.Status, restored.Status);
         Assert.Equal(session.Activity.Response, restored.Activity!.Response);
+        // A reply accepted for the interrupted session before the commit is journalled, never handed off, so it resumes after the restart.
+        var replies = replyLines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!).ToArray();
+        using (var reopened = new DeliveryJournal(new byte[32], _ => { }, _ => { }, replies))
+        {
+            Assert.True(reopened.RecoverPending(session.Id, reply, "the accepted reply", out var recovered));
+            Assert.NotNull(recovered);
+        }
         Assert.True(new UpdateNowRecord(f.Root, Now, _ => { }).Find(request, Now)!.Done);
         Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
     }

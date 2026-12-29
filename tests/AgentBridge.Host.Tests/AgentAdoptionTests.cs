@@ -105,6 +105,8 @@ public sealed class AgentAdoptionTests : IDisposable
         await Assert.ThrowsAsync<HostErrorException>(() => channel.CallAsync(AgentProtocol.Adopt, new { session = "missing" }));
         var wider = await channel.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, new AgentAdoptRequest { Session = id, Scope = AgentProtocol.ScopeReadReply });
         Assert.Equal(AgentProtocol.ScopeReadReply, wider.Scope);
+        var launch = await channel.CallAsync<AgentAdoptResult>(AgentProtocol.Adopt, new AgentAdoptRequest { Session = id, Scope = AgentProtocol.ScopeReadReplyLaunch });
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, launch.Scope);
         foreach (var invalid in new[] { "../invalid", "", new string('a', 37) })
         {
             var error = await Assert.ThrowsAsync<HostErrorException>(() => channel.CallAsync(AgentProtocol.Revoke, new { session = invalid }));
@@ -319,10 +321,9 @@ public sealed class AgentAdoptionTests : IDisposable
     }
 
     [Fact]
-    public void Scopes_beyond_read_and_reply_cannot_be_adopted()
+    public void Scopes_beyond_read_reply_launch_cannot_be_adopted()
     {
         var store = Store();
-        Assert.Throws<ArgumentException>(() => store.Adopt("sess-1", 100, Started, AgentProtocol.ScopeReadReplyLaunch));
         Assert.Throws<ArgumentException>(() => store.Adopt("sess-1", 100, Started, "admin"));
     }
 

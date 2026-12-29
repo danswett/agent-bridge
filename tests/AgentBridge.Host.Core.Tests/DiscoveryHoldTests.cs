@@ -45,6 +45,26 @@ public class DiscoveryHoldTests
         Assert.Contains("session discovery complete again", log);
     }
 
+    // #7697: the launch service's resumable list follows Held, so a hold and its end are raised, and a pass that keeps it is not.
+    [Fact]
+    public async Task A_hold_and_its_end_are_each_raised_once()
+    {
+        using var f = new Fixture();
+        await using var source = f.Source();
+        var raised = 0;
+        ((ISessionSource)source).HeldChanged += () => raised++;
+        await source.RefreshAsync();
+
+        f.Processes.Unreadable(AgentKind.Copilot);
+        await source.RefreshAsync();
+        await source.RefreshAsync();
+        Assert.Equal(1, raised);
+
+        f.Processes.Unreadable(AgentKind.Copilot, false);
+        await source.RefreshAsync();
+        Assert.Equal(2, raised);
+    }
+
     [Fact]
     public async Task A_session_kept_by_a_hold_goes_on_being_read()
     {
@@ -746,6 +766,17 @@ public class DiscoveryHoldTests
     public void Scouts_embedded_CLI_is_told_by_its_own_headless_argument_not_a_prompts_words(string commandLine, bool embedded)
     {
         Assert.Equal(embedded, CommandLine.IsEmbedded(commandLine));
+    }
+
+    [Theory]
+    [InlineData("copilot --acp --model gpt-5", true)]
+    [InlineData("node C:/npm/node_modules/@github/copilot/index.js --acp", true)]
+    [InlineData("copilot -p \"--acp\"", false)]
+    [InlineData("copilot --prompt=--acp", false)]
+    [InlineData("copilot -- --acp", false)]
+    public void A_keepers_acp_runtime_is_told_by_its_own_acp_argument_not_a_prompts_words(string commandLine, bool acp)
+    {
+        Assert.Equal(acp, CommandLine.IsCopilotAcp(commandLine));
     }
 
     [Fact]

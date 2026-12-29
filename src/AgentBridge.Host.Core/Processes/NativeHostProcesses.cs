@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Diagnostics;
 
 namespace AgentBridge.Host.Core.Processes;
@@ -66,17 +65,8 @@ public static class NativeHostProcesses
         {
             using (p)
             {
-                string? image;
-                DateTimeOffset? started = null;
-                try
-                {
-                    _ = p.SafeHandle;
-                    started = new DateTimeOffset(p.StartTime.ToUniversalTime(), TimeSpan.Zero);
-                    image = p.MainModule?.FileName;
-                }
-                catch (InvalidOperationException) { continue; }
-                catch (Exception e) when (e is Win32Exception or NotSupportedException) { image = null; }
-                yield return new(p.Id, image, SystemProcessInspector.ReadCommandLine(p.Id), started);
+                // Query-limited access only, which an elevated process of the same user grants (#9013).
+                if (SystemProcessInspector.Identify(p) is { } seen) { yield return new(p.Id, seen.Image, seen.CommandLine, seen.StartedAt); }
             }
         }
     }

@@ -203,6 +203,17 @@ public sealed class SubmitKeyTests
         Assert.All(ConsoleKeyInput.Submit(SubmitKey.Enter), r => Assert.Equal((ushort)13, r.VirtualKeyCode));
     }
 
+    // #8354 review: the host's own Ctrl+E/Ctrl+U go as real Ctrl key events (Codex ignores them as characters); nothing else gains Ctrl,
+    // and the interrupt character never becomes a Ctrl+C key.
+    [Fact]
+    public void The_line_clear_keys_go_as_Ctrl_key_events_and_nothing_else_does()
+    {
+        var records = ConsoleKeyInput.Text("\u0005\u0015a\u0003\t");
+        Assert.Equal(new (char, ushort, uint, int)[] { ('\u0005', 0x45, 8, 1), ('\u0005', 0x45, 8, 0), ('\u0015', 0x55, 8, 1), ('\u0015', 0x55, 8, 0) },
+            records[..4].Select(r => (r.UnicodeChar, r.VirtualKeyCode, r.ControlKeyState, r.KeyDown)));
+        Assert.All(records[4..], r => Assert.Equal(((ushort)0, 0u), (r.VirtualKeyCode, r.ControlKeyState)));
+    }
+
     [Fact]
     public void Every_unqualified_terminal_waits_while_working_then_submits_only_when_idle()
     {

@@ -257,11 +257,13 @@ public sealed partial class HostManager
             // Before the ask: a stop the host may have accepted is waited out and restored.
             lock (recovery.Left) { recovery.Left[name] = held; }
             any = true;
-            try { await ch.CallAsync(HostOps.Stop, new HostStopRequest(abandonUsageProbes, PlannedReplacement: true), timeout: ParticipantStopCall, ct: ct); }
+            // A person's Update lets its turns finish, bounded as this profile's own stop (#8888).
+            var turnWait = HostStopRequest.TurnWaitFor(recovery.TurnWait);
+            try { await ch.CallAsync(HostOps.Stop, new HostStopRequest(abandonUsageProbes, PlannedReplacement: true, turnWait, recovery.OverTurns), timeout: ParticipantStopCall + (turnWait ?? TimeSpan.Zero), ct: ct); }
             catch (HostErrorException e)
             {
                 lock (recovery.Left) { recovery.Left.Remove(name); }
-                throw new HostRefusedException(e.Message);
+                throw new HostRefusedException(e.Message, e.InTurn);
             }
             catch (Exception e) when (e is IOException or TimeoutException) { }
             var deadline = Time.GetUtcNow() + StopTimeout;

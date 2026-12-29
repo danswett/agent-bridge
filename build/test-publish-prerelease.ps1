@@ -138,9 +138,10 @@ function global:New-PpExe([string]$path, [string]$machine) {
 # is published long ago unless a test says when; GitHub gives a draft no publication time.
 $global:PpNow = $null
 function global:Get-Date { if ($global:PpNow) { $global:PpNow.UtcDateTime } else { Microsoft.PowerShell.Utility\Get-Date @args } }
-function global:New-PpRelease([string]$tag, [bool]$prerelease = $true, [bool]$draft = $false, [object]$publishedAt = '2026-01-01T00:00:00Z') {
+# A release carries both channels' feeds unless a test says which.
+function global:New-PpRelease([string]$tag, [bool]$prerelease = $true, [bool]$draft = $false, [object]$publishedAt = '2026-01-01T00:00:00Z', [string[]]$feeds = @('releases.win.json', 'releases.win-arm64.json')) {
     $global:PpNextId++
-    $global:PpReleases.Add([pscustomobject]@{ id = $global:PpNextId; tag_name = $tag; draft = $draft; prerelease = $prerelease; published_at = $(if (-not $draft) { $publishedAt }) })
+    $global:PpReleases.Add([pscustomobject]@{ id = $global:PpNextId; tag_name = $tag; draft = $draft; prerelease = $prerelease; published_at = $(if (-not $draft) { $publishedAt }); feeds = @($feeds) })
     if (-not $draft) { $global:PpTags.Add("refs/tags/$tag") }
 }
 
@@ -201,6 +202,9 @@ function global:gh {
         $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
         $from = [array]::IndexOf($global:PpMain, $base); $to = [array]::IndexOf($global:PpMain, $head)
         if ($from -lt 0 -or $to -lt 0) { 'diverged' } elseif ($to -gt $from) { 'ahead' } elseif ($to -eq $from) { 'identical' } else { 'behind' }
+    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/compare/*" -and $a -contains '.ahead_by') {
+        $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
+        [Math]::Max(0, [array]::IndexOf($global:PpMain, $head) - [array]::IndexOf($global:PpMain, $base))
     } else { throw "stand-in gh: unexpected $($a -join ' ')" }
 }
 
@@ -214,10 +218,12 @@ function global:vpk {
         # As vpk does: without --merge a release already tagged is refused; with it, joined.
         $existing = $global:PpReleases | Where-Object tag_name -EQ (Arg '--tag')
         if ($existing -and -not $merge) { $global:LASTEXITCODE = 1; return }
-        if (-not $existing) { New-PpRelease (Arg '--tag') $true $true }
+        if (-not $existing) { New-PpRelease (Arg '--tag') $true $true -feeds @() }
         # The assets go up as vpk sends them, with a releases.<channel>.json of their versions,
         # types, hashes and sizes, as Velopack's VelopackAsset writes them.
         $channel = Arg '--channel'
+        $release = $global:PpReleases | Where-Object tag_name -EQ (Arg '--tag')
+        $release.feeds = @($release.feeds) + "releases.$channel.json"
         $store = Join-Path $scratch 'uploaded' (Arg '--tag')
         New-Item -ItemType Directory -Force $store | Out-Null
         $entries = foreach ($asset in @(Get-Content (Join-Path (Arg '--outputDir') "assets.$channel.json") -Raw | ConvertFrom-Json)) {
@@ -406,11 +412,13 @@ function New-Folder([string]$version, [string]$DeltaFrom, [string[]]$Skip = @(),
 }
 
 # Both architectures' folders, as the publish job downloads them, unless -Only names one.
-function Invoke-Publish([string]$version, [switch]$DryRun, [string]$DeltaFrom, [string[]]$Skip = @(), [switch]$DevBuild, [string[]]$Only = @('win', 'win-arm64'), [hashtable]$Machine = @{}, [switch]$Plan, [switch]$Sign, [string]$Head = $commit, [switch]$SkipSpacing, [string]$Reason = 'the relay drops every message') {
+function Invoke-Publish([string]$version, [switch]$DryRun, [string]$DeltaFrom, [string[]]$Skip = @(), [switch]$DevBuild, [string[]]$Only = @('win', 'win-arm64'), [hashtable]$Machine = @{}, [switch]$Plan, [switch]$Sign, [string]$Head = $commit, [switch]$SkipSpacing, [string]$Reason = 'the relay drops every message', [string[]]$Omit = @(), [string]$OmitReason) {
     $dirs = @(foreach ($channel in $Only) { New-Folder $version -DeltaFrom $DeltaFrom -Skip $Skip -DevBuild:$DevBuild -Channel $channel -Machine $Machine[$channel] })
     # -Sign: as CI publishes once APP_SIGNING is on. -SkipSpacing: the critical-fix override.
     $signing = if ($Sign) { @{ RequireSignature = $true; SignerEku = $global:PpEku } } else { @{} }
     if ($SkipSpacing) { $signing.SkipSpacing = $true; $signing.SkipSpacingReason = $Reason }
+    # -Omit: as CI publishes once a channel's installed self-test failed (#8412).
+    if ($Omit) { $signing.Omit = $Omit; $signing.OmitReason = $OmitReason }
     # -Plan: what it says it does, rather than nothing. -Head: main's head as publish reads it.
     if ($Plan) { & $publishScript -Version $version -ReleasesDir $dirs -Repository $repo -Commit $commit -MainHead $Head -MainRepo $scratch -DryRun:$DryRun @signing 6>&1 | Out-String }
     else { & $publishScript -Version $version -ReleasesDir $dirs -Repository $repo -Commit $commit -MainHead $Head -MainRepo $scratch -DryRun:$DryRun @signing 6>$null }
@@ -534,6 +542,57 @@ Check 'A release without the Arm64 folder is refused before anything is uploaded
     Assert ($global:PpCalls.Count -eq 0) "calls: $($global:PpCalls -join '; ')"
 }
 
+# --- #8412: an Arm64 package whose installed self-test failed is not published.
+Check 'With -Omit win-arm64, x64 publishes alone, the notes and run say why, and no Beta manifest points at it' {
+    Reset 3
+    $out = Join-Path $scratch '..' 'test-publish-prerelease-omit'
+    Set-Content $out ''
+    $env:GITHUB_OUTPUT = $out
+    try { $plan = Invoke-Publish '0.1.600' -Only 'win' -Omit 'win-arm64' -OmitReason 'its installed self-test failed in run 42' -Plan }
+    finally { Remove-Item Env:GITHUB_OUTPUT }
+    $said = (Get-Content $out -Raw).Trim(); Remove-Item $out
+    Assert (@(Uploads).Count -eq 1 -and @(Uploads)[0] -like '*--channel win *merge=False') "uploads: $(Uploads)"
+    $r = $global:PpReleases | Where-Object tag_name -EQ 'v0.1.600'
+    Assert ($r -and -not $r.draft) "release: $($r | ConvertTo-Json -Compress)"
+    Assert ($global:PpPublishedBody -like '*No Arm64 (win-arm64) package in this release: its installed self-test failed in run 42.*') "notes: $global:PpPublishedBody"
+    Assert ($global:PpPublishedBody -notlike '*Windows on Arm PC*') "notes offer an Arm64 installer: $global:PpPublishedBody"
+    Assert ($plan -like '*without win-arm64: its installed self-test failed in run 42*') "plan: $plan"
+    # The newest release carries the halt list whichever architectures it has (audit H81).
+    Assert ((CallIndex 'gh release upload v0.1.600 *halts.json*') -ge 0) "no halts.json upload"
+    # The site shows the newest release with both installers; this one has one, so it is left alone.
+    Assert (($said -replace "`r", '') -ceq 'published=true') "said: '$said'"
+}
+
+Check 'Omitting x64, omitting without a reason, or omitting a channel whose folder is given is refused before anything is uploaded' {
+    foreach ($case in @(
+            @{ Only = @('win-arm64'); Omit = 'win'; Why = 'a reason'; Says = "*x64's win channel is never left out*" },
+            @{ Only = @('win'); Omit = 'win-arm64'; Why = ''; Says = '*-Omit needs -OmitReason*' },
+            @{ Only = @('win', 'win-arm64'); Omit = 'win-arm64'; Why = 'a reason'; Says = '*win-arm64 is both given and left out*' })) {
+        Reset 3
+        $threw = $null
+        try { Invoke-Publish '0.1.600' -Only $case.Only -Omit $case.Omit -OmitReason $case.Why } catch { $threw = $_.Exception.Message }
+        Assert ($threw -like $case.Says) "omitting $($case.Omit) from $($case.Only -join ', '): $threw"
+        Assert ($global:PpCalls.Count -eq 0) "calls: $($global:PpCalls -join '; ')"
+    }
+}
+
+Check "Arm64's next delta is from the newest release that carries Arm64, not a later x64-only one" {
+    Reset 3
+    New-PpRelease 'v0.1.504' -feeds @('releases.win.json')
+    Invoke-Publish '0.1.600' -DeltaFrom '0.1.503'
+    Assert ((Get-Delta 'win-arm64') -eq 'delta 0.1.503->0.1.600') "arm64 delta: $(Get-Delta 'win-arm64')"
+    Assert ($global:PpPublishedBody -notlike '*No Arm64*') "a whole release says Arm64 was left out: $global:PpPublishedBody"
+}
+
+Check 'Pruning keeps the newest release that carries Arm64, however many x64-only releases follow it' {
+    Reset 1
+    for ($i = 2; $i -le 21; $i++) { New-PpRelease "v0.1.$(500 + $i)" -feeds @('releases.win.json') }
+    Invoke-Publish '0.1.600' -Only 'win' -Omit 'win-arm64' -OmitReason 'its installed self-test failed'
+    $left = @($global:PpReleases | ForEach-Object tag_name)
+    Assert ('v0.1.501' -in $left) 'the last release with Arm64 was deleted'
+    Assert ('v0.1.502' -notin $left -and @(Deletes).Count -eq 1) "deletes: $(Deletes)"
+}
+
 Check "An Arm64 package in x64's channel is refused before anything is uploaded" {
     Reset 3
     $threw = $false
@@ -617,6 +676,8 @@ Check "A commit publishes even after main's later commits changed the app, and t
     Assert (-not ($global:PpCalls | Where-Object { $_ -like 'selector*' })) "the selector was read: $($global:PpCalls -join '; ')"
     Assert (@(Uploads).Count -eq 2 -and -not (Uploads | Where-Object { $_ -notlike "*--tag v0.1.600 --targetCommitish $commit *" })) "uploads: $(Uploads)"
     Assert ($plan -notlike '*main has moved on*') "plan: $plan"
+    # The train may release a commit behind main's head (Fable plan 6.1): the notes say how far.
+    Assert ($global:PpPublishedBody -like "*built from main at $commit, 1 commits behind main's head $descendant*") "notes: $global:PpPublishedBody"
     # Then B's run, 40 minutes on (past the release spacing), publishes its higher version over A's
     # release: B follows A's commit.
     $global:PpTagSha['v0.1.600'] = $commit
@@ -852,6 +913,9 @@ Check "Only a run that uploads the release tells CI's attest job so, never a re-
     Assert (($said -replace "`r", '') -ceq "published=true`nmanifest-tag=v0.1.600") "a run that published said: '$said'"
     $said = Get-Said { New-PpRelease 'v0.1.600'; Invoke-Publish '0.1.600' }
     Assert ($said -eq 'manifest-tag=v0.1.600') "a re-run must repair the manifest without attesting rebuilt packages: '$said'"
+    # #8797: published without Arm64 (-Omit), a re-run that has Arm64 must not point the manifest at a release without its installer.
+    $said = Get-Said { New-PpRelease 'v0.1.600' -feeds @('releases.win.json'); Invoke-Publish '0.1.600' }
+    Assert ($said -eq '') "a re-run of a version published without Arm64 must not request a manifest: '$said'"
     $said = Get-Said { New-PpRelease 'v0.1.600'; Invoke-Publish '0.1.600' -DryRun }
     Assert ($said -eq '') "a dry run of a published version must not request a manifest upload: '$said'"
     $said = Get-Said { New-PpRelease 'v0.1.601'; Invoke-Publish '0.1.600' }
