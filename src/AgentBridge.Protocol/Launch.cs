@@ -56,8 +56,9 @@ public static partial class LaunchProtocol
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
         if (launch.Headless == true && launch.Attachments is { Count: > 0 } && launch.Agent is { } kind && !HeadlessAttachments.Contains(kind, StringComparer.Ordinal))
         { return NoHeadlessAttachments(kind); }
-        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true))
-        { return "headless is only for an explicit new copilot session, without oneShot"; }
+        // A headless resume (ruling A) reopens an ended headless session; the host checks that it is one.
+        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Transfer is not null || launch.OneShot == true))
+        { return "headless is only for a copilot session, new or resumed, without transfer or oneShot"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
         {
             if (value is null) { continue; }

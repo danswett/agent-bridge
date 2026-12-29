@@ -217,6 +217,26 @@ test('a listed device whose wrap the relay refused to read reports why, not that
   assert.equal((await b.ring.pull()).state, 'ready');
 });
 
+test('a pending device whose wrap the relay refuses is dropped, while one that only failed for now is retried', async () => {
+  const records = relayRecords();
+  const a = await device(records), b = await device(records);
+  await a.ring.pull(); await b.ring.pull();
+  const put = records.put;
+  let fail = 'conflict';
+  records.put = async (kind, id, expected, body) => {
+    if (kind === 'keywrap' && id === b.deviceId && fail) { return { error: fail, version: 0, body: null }; }
+    return put(kind, id, expected, body);
+  };
+  await a.ring.pull();
+  assert.deepEqual((await manifestOf(records)).pending.map((p) => p.id), [b.deviceId]);
+  fail = 'bad-request';
+  await a.ring.pull();
+  const m = await manifestOf(records);
+  assert.equal(m.pending.length, 0);
+  assert.deepEqual(m.holders, [a.deviceId]);
+  assert.equal(records.rows.has(`keywrap/${b.deviceId}`), false);
+});
+
 test('a record result decodes its base64 body and keeps the relay outcome', () => {
   assert.deepEqual(recordResult({ t: 'records.get-result', error: null, version: 3, body: base64(Uint8Array.of(1, 2, 255)) }),
     { error: null, version: 3, body: Uint8Array.of(1, 2, 255) });

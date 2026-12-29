@@ -217,7 +217,8 @@ public sealed class LaunchServiceOptions
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
     // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
     public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
-    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle.
+    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle,
+    // as is a resumable store's change or discovery's hold (#7697).
     public string? ConfigFolder { get; init; }
     public TimeSpan ConfigSettle { get; init; } = TimeSpan.FromSeconds(1);
 
@@ -404,11 +405,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (versionGate)
             {
                 source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+                source.HeldChanged += () => ResumableMoved(null);
                 var (revision, sessions) = source.RevisedSnapshot();
                 seeded = revision;
                 foreach (var live in sessions) { models[live.Id] = live.Model; }
             }
         }
+        resumable.Touched = ResumableMoved;
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
@@ -449,7 +452,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumes between their request and their launch's end, counted per session and held by file for other host processes
-    // (ResumableHold): ResumableRetention leaves them alone.
+    // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
     // How long a resume waits out a move before it is refused (tests shorten it).
@@ -930,6 +933,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }, null, (at - options.Time.GetUtcNow()).Add(TimeSpan.FromMilliseconds(1)) is { Ticks: > 0 } wait ? wait : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
             due.Add(timer);
         }
+    }
+
+    // #7697: a resumable store's change, or discovery's hold, rechecks the options soon after while a channel watches, and the
+    // recheck tells a notice when the answer moved (a write can change nothing offered). Not a write of a session still live here
+    // (by discovery, or a launch's process still running): a live transcript changes every few seconds, and Moved tells its end.
+    void ResumableMoved(string? id)
+    {
+        lock (versionGate) { if (!watching || id is not null && models.ContainsKey(id)) { return; } }
+        if (id is not null) { lock (pendingGate) { if (launchedOn.TryGetValue(id, out var started) && starter.Running(started)) { return; } } }
+        Settle();
     }
 
     // A session that came, went or changed model: the resumable list and each agent's models follow the live sessions.
@@ -1521,6 +1534,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 ? HeadlessReplayAsync(key, named, peer, null, request.Workspace ?? "its folder")
                 : Task.FromResult(Refused("that launch request already resumed a different session; send a new request id"));
         }
+        // #10373 review: a keeper that could not be spawned, a refusal or a busy answer (discovery held) leaves the adopted resume suspended;
+        // a retry runs the live checks and its resume again rather than being answered with that remembered outcome.
+        if (keeper.ResumeOwned(key))
+        { requests.Retire(key, new LaunchOwner(peer, RequestBinding(request)), r => r.Outcome is LaunchOutcome.Failed or LaunchOutcome.Refused or LaunchOutcome.Busy); }
         return LaunchOnceAsync(request, peer, null, dispatch: dispatch, worker: worker, audited: true);
     }
 

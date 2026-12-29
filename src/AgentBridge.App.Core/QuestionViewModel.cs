@@ -194,6 +194,7 @@ public sealed partial class QuestionViewModel : Observable
             Id = sessionId, Question = Question.Id, Request = "00000000-0000-4000-8000-000000000000", Whole = Whole,
             Fields = new Dictionary<string, JsonElement> { [field.Name] = JsonSerializer.SerializeToElement("approve") },
         };
+        answer = WithInputShown(answer);
         var data = EscapedData(answer, e.Shown, pressed);
         // Held (the machine gone since CanAnswer was read): nothing is sent or kept, so the sheet must
         // not close as if it went. It stays open saying so, its button the Try again (#836 review
@@ -271,6 +272,28 @@ public sealed partial class QuestionViewModel : Observable
     // What the approval's escapes stand for, in words above it (ui.md §6.4): "Contains hidden
     // characters", "Contains right-to-left text".
     public IReadOnlyList<string> Notes => Approval ? ShownText.Notes(Question.Message) : [];
+
+    // The call an approval lets run, as the agent sent it (Question.Input, P9a): drawn as an approval's
+    // text is, its hidden characters and right-to-left letters as escapes, with notes saying so.
+    public string? Input => Approval && Question.Input is { } input ? ShownText.Reveal(input.Replace("\r\n", "\n"), rightToLeft: true) : null;
+    public IReadOnlyList<string> InputNotes => Approval && Question.Input is { } input ? ShownText.Notes(input) : [];
+
+    // The Input as the escaped-approval sheet draws it, as the card does: labelled, its notes, then the call.
+    // Approve names this Input (inputShown), so the sheet, which stands in front of the card and is read
+    // to the end before its confirm, shows it too: the message need not hold the call (#8516 review).
+    public sealed record Drawn(string Text, bool Call);
+    public IReadOnlyList<Drawn> EscapedSheetInput => Input is { } input ? [new("It runs:", false), .. InputNotes.Select(n => new Drawn(n, false)), new(input, true)] : [];
+
+    static bool Approves(AnswerRequest answer) =>
+        answer.Fields?.Values.Any(v => v.ValueKind == JsonValueKind.String && v.GetString() == "approve") == true;
+
+    // Approve of an approval with Input names the Input this card drew (InputShown, v1-sessions.md), to a
+    // host that asks for it (sessions.approveInput). Deny, and a question without Input, send none.
+    internal AnswerRequest WithInputShown(AnswerRequest answer) =>
+        Approval && Question.Input is { } input && capabilities.Contains(QuestionInputs.Capability) && Approves(answer)
+            ? answer with { InputShown = QuestionInputs.Shown(input) }
+            : answer;
+
     public bool Answerable { get; }
     public string? Why { get; }
     public bool Tap { get; }
@@ -537,11 +560,12 @@ public sealed partial class QuestionViewModel : Observable
             field = problem is null ? null : ProblemField(problem);
         }
         if (problem is not null) { Fail(problem, field); return; }
-        if (EscapedMode is not null && answer.Fields?.Values.Any(v => v.ValueKind == JsonValueKind.String && v.GetString() == "approve") == true)
+        if (EscapedMode is not null && Approves(answer))
         {
             RequestEscapedConfirm();
             return;
         }
+        answer = WithInputShown(answer);
         Error = null;
         escapedAnswer = null;
         // The words chosen, as this question shows them now (Delivery.Chosen).
@@ -731,6 +755,8 @@ public sealed partial class QuestionViewModel : Observable
     public static bool SaysTheSame(Question a, Question b) =>
         a.Kind == b.Kind && a.Message == b.Message && a.Truncated == b.Truncated && a.AnswerAtMachine == b.AnswerAtMachine && a.Agent == b.Agent
         && a.AnswerAtMachineReason == b.AnswerAtMachineReason
+        // A changed Input is a changed question: the card draws it again, and its Approve names the new one.
+        && a.Input == b.Input
         && SameEscaped(a.Escaped, b.Escaped)
         && a.Fields.Count == b.Fields.Count && a.Fields.Zip(b.Fields).All(p => SameField(p.First, p.Second));
 
