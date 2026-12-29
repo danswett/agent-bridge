@@ -75,9 +75,9 @@ export class MakeChief {
       // The sheet was confirmed for the card as it was: one that went stale, unoffered or onto another session meanwhile sends nothing.
       if ((this.key() ?? null) !== key) { this.#unknown = false; this.#say('Not made Chief: the card moved to another session; nothing was sent.', 'warn'); return; }
       if (!this.#available) { this.#unsent('Not made Chief: the card changed while you confirmed; nothing was sent.', 'warn'); return; }
-      this.#unknown = false;
       this.#say(`Making Chief on ${this.machineName}...`, 'progress');
       const r = await this.make();
+      this.#unknown = false;
       if (r?.outcome === 'done' || r?.outcome === 'unchanged') { this.#say(`Chief on ${this.machineName}.`, 'ok'); }
       else { this.#say(`Not made Chief on ${this.machineName}: ${r?.detail ?? r?.reason ?? 'the machine refused'}.`, 'warn'); }
     } catch (error) {
@@ -85,7 +85,9 @@ export class MakeChief {
       // No answer came back (a timeout or a closed channel), so the machine may have seated it: never told as not made. A press
       // again is answered unchanged once it is.
       if (error?.fromHost === false) { this.#unknown = true; this.#say(`Not confirmed: ${why}; this session may now be Chief on ${this.machineName}. Make Chief again to check.`, 'warn'); }
-      else { this.#say(`Not made Chief on ${this.machineName}: ${why}.`, 'bad'); }
+      // A failure before anything was sent (signing, or the route gone stale meanwhile) leaves an earlier lost reply unknown (r5082037511).
+      else if (error?.fromHost !== true && this.#unknown) { this.#say(`Not sent: ${why}. The earlier press may have made this session Chief on ${this.machineName}; Make Chief again to check.`, 'warn'); }
+      else { this.#unknown = false; this.#say(`Not made Chief on ${this.machineName}: ${why}.`, 'bad'); }
     } finally {
       this.#pending = false;
       this.#draw();
