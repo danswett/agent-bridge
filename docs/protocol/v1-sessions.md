@@ -2819,14 +2819,15 @@ A woken agent is the same entry working again, never a new one.
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | The agent's tool call id |
-| `name` | string | Tool name, e.g. `powershell`, `edit`, `Bash` |
-| `summary` | string? | One line for display: the tool's `description` argument if it has one, else a short form of its main argument. At most 200 bytes |
+| `name` | string | Tool name, e.g. `powershell`, `edit`, `Bash`. A headless session's call (read over ACP) has no tool name, so it is the call's ACP `kind`, e.g. `execute`, `read`, `edit` |
+| `summary` | string? | One line for display: the tool's `description` argument if it has one, else a short form of its main argument. At most 200 bytes. A headless session's call has one only from its `description` argument, never its command (#10499) |
+| `detail` | string? | The call as its agent titled it (a headless session's ACP `title`, often the whole command), shown only when a person expands the row. At most 1024 bytes; line breaks are kept. Older hosts omit it, and readers ignore what they don't know (#10499) |
 | `status` | `"running"` \| `"done"` \| `"failed"` | |
 | `startedAt` | time | |
 | `endedAt` | time? | |
 
-Tool arguments and results are **not** sent in this slice. They can be large and
-sensitive, and no client view needs them yet.
+Tool arguments and results are **not** sent in this slice, beyond the agent's own title in
+`detail`. They can be large and sensitive, and no client view needs them yet.
 
 ### Question
 
