@@ -34,7 +34,7 @@ public sealed class FleetLaunchBindingTests : IDisposable
         Assert.Equal(AssignmentWrite.Written, FleetLaunchBinding.Bind(store, [Launched()], Own, Session, StartedAt(-1.5), Activation));
         Assert.Equal(new FleetAssignment("slipgates", "danswett/agent-bridge", [9062], []), store.Read(Activation)!.Assignment,
             new AssignmentComparer());
-        Assert.Equal(Activation, store.Read(Activation)!.By);
+        Assert.Equal(FleetAssignments.Launch, store.Read(Activation)!.By);
         Assert.Equal(AssignmentWrite.AlreadyBound, FleetLaunchBinding.Bind(store, [Launched()], Own, Session, StartedAt(-1.5), Activation));
     }
 

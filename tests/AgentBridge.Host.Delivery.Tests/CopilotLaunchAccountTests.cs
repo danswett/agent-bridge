@@ -30,7 +30,7 @@ public sealed class CopilotLaunchAccountTests
     // cli is the CLI's lastLoggedInUser login; stored is the token its /login stored, under that login only.
     static CopilotLaunchAccount Account(Http http, string? token = Token, List<string>? log = null, string? cli = null, string? host = "https://github.com",
         string? stored = Stored, Func<string?>? read = null) =>
-        new(http, read ?? (() => token), log is null ? null : log.Add, () => cli is null ? null : (cli, host), login => login == cli ? stored : null);
+        new(http, read ?? (() => token), log is null ? null : log.Add, () => cli is null ? null : (cli, host), login => login == cli ? stored : null, machine: "Lab");
 
     // #6893: auto spends the PAT when it is set and the CLI's own sign-in when it is not; cli ignores the PAT. Either token
     // is checked with GitHub the same way and handed to the child as COPILOT_GITHUB_TOKEN; neither is logged.
@@ -73,7 +73,7 @@ public sealed class CopilotLaunchAccountTests
 
         var result = await Account(http, cli: "octo-pat").CheckAsync(null, CopilotAuth.Auto, CancellationToken.None);
 
-        Assert.Contains("GitHub refused COPILOT_GITHUB_TOKEN (401)", result.Refusal);
+        Assert.Contains("COPILOT_GITHUB_TOKEN on Lab was rejected by GitHub (401)", result.Refusal);
         Assert.All(http.Calls, c => Assert.Equal($"token {Token}", c.Authorization));
     }
 
@@ -106,6 +106,21 @@ public sealed class CopilotLaunchAccountTests
         Assert.Equal("the Copilot CLI's sign-in belongs to someone-else, not the account this host is set to launch with (octo-pat); no Copilot session was started", result.Refusal);
     }
 
+    // #9624 review: a token pasted into launch.copilotAccount is login-shaped yet never echoed in the refusal or the log.
+    [Theory]
+    [InlineData("sk-short1")]
+    [InlineData("a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6")]
+    public async Task A_secret_shaped_pin_is_withheld_from_the_refusal_and_the_log(string pin)
+    {
+        var log = new List<string>();
+
+        var pat = await Account(Answers("octo-pat", "{}"), log: log).CheckAsync(pin, CopilotAuth.Pat, CancellationToken.None);
+        var cli = await Account(Answers("octo-pat", "{}"), token: null, log: log, cli: "octo-pat").CheckAsync(pin, CopilotAuth.Cli, CancellationToken.None);
+
+        Assert.All(new[] { pat.Refusal, cli.Refusal }, r => { Assert.Contains("(not a GitHub login,", r); Assert.DoesNotContain(pin, r); });
+        Assert.DoesNotContain(log, l => l.Contains(pin, StringComparison.Ordinal));
+    }
+
     // A stored sign-in that is missing or not a token refuses, never falls back to the PAT, and asks GitHub nothing; one
     // GitHub refuses is named as the sign-in.
     [Theory]
@@ -120,7 +135,7 @@ public sealed class CopilotLaunchAccountTests
         Assert.Contains(said, result.Refusal);
         Assert.Empty(http.Calls);
         var refused = await Account(new Http(_ => new(401, "{}")), token: null, cli: "octo-pat").CheckAsync(null, CopilotAuth.Auto, CancellationToken.None);
-        Assert.Contains("GitHub refused the Copilot CLI's sign-in (401)", refused.Refusal);
+        Assert.Contains("the Copilot CLI's sign-in on Lab was rejected by GitHub (401)", refused.Refusal);
     }
 
     // Q6: the pin names a github.com account. A GHE sign-in with the same login, or one whose host is not named, is refused
@@ -209,10 +224,14 @@ public sealed class CopilotLaunchAccountTests
     public async Task A_rejected_token_refuses_and_never_falls_back(int status)
     {
         var http = new Http(_ => new UsageHttpResponse(status, ""));
+        var log = new List<string>();
 
-        var result = await Account(http).CheckAsync(null, CancellationToken.None);
+        var result = await Account(http, log: log).CheckAsync(null, CancellationToken.None);
 
-        Assert.Contains("GitHub refused COPILOT_GITHUB_TOKEN", result.Refusal);
+        // #9088: the refusal names the credential, the host and GitHub's answer, so the sender knows what to fix; never the token.
+        Assert.Contains($"COPILOT_GITHUB_TOKEN on Lab was rejected by GitHub ({status})", result.Refusal);
+        Assert.DoesNotContain(Token, result.Refusal);
+        Assert.DoesNotContain(log, l => l.Contains(Token));
         Assert.Single(http.Calls);
     }
 
@@ -229,6 +248,25 @@ public sealed class CopilotLaunchAccountTests
         Assert.StartsWith("could not check the account", b.Refusal);
     }
 
+    // #9088: a token pasted into launch.copilotAccount, or a CLI login or host that is not one, is never echoed in a refusal.
+    [Fact]
+    public async Task A_token_pasted_as_the_pin_login_or_host_is_described_never_echoed()
+    {
+        const string Pasted = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+
+        var refusals = new[]
+        {
+            (await Account(Answers("danswett", "{}")).CheckAsync(Pasted, CancellationToken.None)).Refusal,
+            (await Account(Answers("octo-pat", "{}"), token: null, cli: "octo-pat").CheckAsync(Pasted, CopilotAuth.Cli, CancellationToken.None)).Refusal,
+            (await Account(Answers("octo-pat", "{}"), token: null, cli: Pasted).CheckAsync("octo-pat", CopilotAuth.Cli, CancellationToken.None)).Refusal,
+            (await Account(Answers("octo-pat", "{}"), token: null, cli: "octo-pat", host: Pasted).CheckAsync(null, CopilotAuth.Cli, CancellationToken.None)).Refusal,
+        };
+
+        Assert.All(refusals, r => Assert.DoesNotContain(Pasted, r));
+        Assert.All(refusals, r => Assert.Contains($"{Pasted.Length} characters", r));
+        Assert.Contains("(not a host URL", refusals[3]);
+    }
+
     [Fact]
     public async Task Neither_the_log_nor_a_refusal_ever_contains_the_token()
     {
@@ -243,5 +281,85 @@ public sealed class CopilotLaunchAccountTests
         Assert.DoesNotContain(log, l => l.Contains(Token));
         Assert.DoesNotContain(results, r => r.Refusal?.Contains(Token) == true);
         Assert.Contains(log, l => l.Contains("octo-pat") && l.Contains($"{Token.Length} characters"));
+    }
+
+    [Fact]
+    public async Task A_named_token_is_checked_as_given_and_its_refusals_name_it_never_the_value_nor_the_environment_variable()
+    {
+        const string Named = "fake-named-pat-not-a-secret";
+        var quota = """{"quota_snapshots":{"premium_interactions":{"remaining":5}}}""";
+        var http = Answers("dswett", quota);
+
+        var ok = await Account(http, token: null).CheckTokenAsync("work", Named, "dswett", CancellationToken.None);
+        var wrong = await Account(Answers("danswett", quota), token: null).CheckTokenAsync("work", Named, "dswett", CancellationToken.None);
+        var junk = await Account(http, token: null).CheckTokenAsync("work", "not a token", null, CancellationToken.None);
+
+        Assert.Equal(Named, ok.Token);
+        Assert.All(http.Calls, c => Assert.Equal($"token {Named}", c.Authorization));
+        Assert.Contains("token 'work' belongs to danswett", wrong.Refusal);
+        Assert.Contains("token 'work'", junk.Refusal);
+        Assert.Equal(2, http.Calls.Count);
+        foreach (var refusal in new[] { wrong.Refusal!, junk.Refusal! })
+        {
+            Assert.DoesNotContain(Named, refusal);
+            Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", refusal);
+        }
+    }
+
+    [Fact]
+    public async Task A_token_shaped_name_is_withheld_from_every_refusal_and_log_line()
+    {
+        var pasted = "ghp_" + new string('a', 18) + new string('1', 18);
+        var log = new List<string>();
+        var quota = """{"quota_snapshots":{"premium_interactions":{"remaining":5}}}""";
+
+        var results = new[]
+        {
+            await Account(Answers("dswett", quota), token: null, log: log).CheckTokenAsync(pasted, "fake-named-pat-not-a-secret", null, CancellationToken.None),
+            await Account(Answers("danswett", quota), token: null, log: log).CheckTokenAsync(pasted, "fake-named-pat-not-a-secret", "dswett", CancellationToken.None),
+            await Account(Answers("dswett", quota), token: null, log: log).CheckTokenAsync(pasted, "not a token", null, CancellationToken.None),
+            await Account(new Http(_ => new UsageHttpResponse(502, "")), token: null, log: log).CheckTokenAsync(pasted, "fake-named-pat-not-a-secret", null, CancellationToken.None),
+        };
+
+        Assert.DoesNotContain(log, l => l.Contains(pasted));
+        Assert.DoesNotContain(results, r => r.Refusal?.Contains(pasted) == true);
+        Assert.Contains(results, r => r.Refusal?.Contains("(withheld: not a token name)") == true);
+    }
+
+    // Q35 P1 on #10115: a token pasted into expectedLogin is withheld from the mismatch refusal and the log, never repeated.
+    [Theory]
+    [InlineData("ghp_aaaaaaaaaaaaaaaaaa111111111111111111")]
+    [InlineData("sk-short1")]
+    public async Task A_token_shaped_expected_login_is_withheld_from_the_mismatch_refusal(string pasted)
+    {
+        var log = new List<string>();
+        var quota = """{"quota_snapshots":{"premium_interactions":{"remaining":5}}}""";
+        var result = await Account(Answers("danswett", quota), token: null, log: log).CheckTokenAsync("work", "fake-named-pat-not-a-secret", pasted, CancellationToken.None);
+
+        Assert.Contains("token 'work' belongs to danswett", result.Refusal);
+        Assert.Contains($"(not a GitHub login, {pasted.Length} characters)", result.Refusal);
+        Assert.DoesNotContain(pasted, result.Refusal);
+        Assert.DoesNotContain(log, l => l.Contains(pasted));
+    }
+
+    [Fact]
+    public async Task A_named_token_check_that_cannot_complete_names_the_token()
+    {
+        const string Named = "fake-named-pat-not-a-secret";
+        var checks = new[]
+        {
+            new Http(_ => throw new TaskCanceledException("timed out")),
+            new Http(_ => new UsageHttpResponse(502, "")),
+            new Http(_ => Json("""{"id":1}""")),
+            new Http(_ => Json("not json")),
+        };
+
+        foreach (var http in checks)
+        {
+            var result = await Account(http, token: null).CheckTokenAsync("work", Named, null, CancellationToken.None);
+
+            Assert.StartsWith("could not check the account for token 'work'", result.Refusal);
+            Assert.DoesNotContain(Named, result.Refusal);
+        }
     }
 }

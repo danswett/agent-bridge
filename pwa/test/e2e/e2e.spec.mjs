@@ -416,7 +416,8 @@ test('a phone replies to a session through the relay, and a reply in flight when
   await reply.getByRole('button', { name: 'Send' }).click();
   await expect(reply).toHaveAttribute('data-reply', 'delivered', { timeout: 15000 });
   await expect(input).toHaveValue('');
-  expect(sentFor('reply-1')).toEqual([{ id: 'reply-1', request: expect.stringMatching(UUID), text: 'Ship it.\nThen tag v0.2 – 🚀' }]);
+  // A reply queues behind the session's turn unless Urgent is ticked (#6850).
+  expect(sentFor('reply-1')).toEqual([{ id: 'reply-1', request: expect.stringMatching(UUID), text: 'Ship it.\nThen tag v0.2 – 🚀', mode: 'queue' }]);
   expect(typedFor('reply-1').map((r) => r.said)).toEqual(['Ship it. Then tag v0.2 – 🚀']);
   await expect(card(page, 'reply-1')).toHaveAttribute('data-status', 'working');
 
@@ -431,6 +432,7 @@ test('a phone replies to a session through the relay, and a reply in flight when
   const sent = sentFor('reply-1');
   expect(sent).toHaveLength(3);
   expect(sent[2].request).toBe(sent[1].request);
+  expect(sent[2].mode).toBe(sent[1].mode);
   expect(typedFor('reply-1')).toHaveLength(2);
 
   // A question arrives: the box is held, and the host refuses a reply sent anyway.
