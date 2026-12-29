@@ -17,11 +17,22 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 10271, head: 795ef7d972096f27dc3f4c558dcc41d53c9c15ec, reason: "Chief S58 grant cap 750: 740 WHOLE sensitive (src 262, tests 478; +706/-34) at 795ef7d9, plain commits on e35156fe (716, rebased onto main 3b39fbea): the r5082180867 P2 fix and its red race test, then the r5082458556 P3 WindowsFact/WindowsTheory attribute fix; needs CLEAN DELTA x2 from e35156fe at this head; exact head only, void on growth" }
+    - { pr: 10267, head: e7b24feffd59450851aff3866f0071ef3a250b1a, reason: "Chief S58 grant: 677 WHOLE sensitive; CLEAN FULL x2 at this head (claude-opus-5.5 independent-review-2; Q35 GPT 8160642724, CLEAN per Eng R8 Dec 28 ruling: pre-existing P1 frozen as #10463, P2s frozen as #10464, body narrowed); exact head only, void on growth" }
+    - { pr: 9858, head: 553ea6364bf1c95f38456d67c62cbf4b8f7e145e, reason: "Chief S58 Dec 28 09:54 PT grant: 568 WHOLE sensitive, no growth (review-thread fix +104/-21 stays with the code it repairs); merged main 84438eb9 at 566 (+511/-55, 7 files), Eng R8 go 10:15 PT; FULL x2 ordered after the row; exact head only, void on growth" }
+    - { pr: 10515, head: fddd008a653a17bdc1eb72704c606f446a30fda0, reason: "Chief S58 grant cap 780 (owner one-PR grant): 765 WHOLE sensitive (own +742/-23) at fddd008a, P0 roster S2a seat redesign (#10503) with the r5082045160 P1 fix and its red test; main merged in after S1 #10511 squash; needs CLEAN x2 at this head; exact head only, void on growth" }
+    - { pr: 8200, head: bcf8b1c45d49878f69b9004efb9ce8dffdf69fb9, reason: "owner #759 session-list exception (no split; size row after CLEAN FULL x2), relayed by Chief S58 Dec 27: 901 WHOLE sensitive Windows W2 roaming (restacked onto main 7418ea93, own patch-id 5af5c68d unchanged); CLEAN FULL x2 at this head (Q38 gpt-6.1-sol 8144386431, Q34 R2 claude-opus-5.5 8145236756); exact head only, void on growth" }
+    - { pr: 8242, head: a0aa5c3cf5d73357a9b4ddb02af9b0363496bc8a, reason: "owner #759 session-list exception (no split; size row after CLEAN FULL x2), Chief S58 Dec 28 14:33 PT grant: 906 WHOLE sensitive Windows W5 (GitHub native restack onto main after #8227 squash 6a484e3b; own patch-id 884c89b8 unchanged from reviewed 4738d935, +24 vs prior 882 grant is restack only); CLEAN FULL x2 carried (gpt-6.1-sol 8146040499, Q37 R1 claude-opus-5.5 8146665413; carry 8166340383); exact head only, void on growth" }
+    - { pr: 10461, head: 13bea8ce79abda504acb6cd74b0fad0c017deeb0, reason: "owner #759 session-list exception (no split; size row after CLEAN FULL x2), relayed by Chief S58: 602 WHOLE sensitive Apple A4a account keyring and relay record get/put; CLEAN FULL x2 at this head (Q38 gpt-6.1-sol 8164014016; Q34 R2 claude-opus-5.5 #8259 FULL 8159903815 carried by patch-id 713f344c plus a reviewed SwiftFormat-only delta, accepted by Eng R8 Dec 28 13:06 PT); exact head only, void on growth" }
+    - { pr: 9561, head: a30e151ac4d1745eff0c68e8724fc3888e8ade62, reason: "owner #759 session-list exception (no split; size row after CLEAN FULL x2), relayed by Chief S58 Dec 27: 992 WHOLE non-sensitive PWA, real delta vs main 97 (rest is #9559/#9560 already squashed on main); CLEAN FULL x2 at this head (Q34 R2 claude-opus-5.5 8143580674, Q36 gpt-6.1-sol 8143609596); exact head only, void on growth" }
+    - { pr: 8730, head: b12db93aeb813af19a1f9f968829cb64cf194814, reason: "Chief S58 Dec 27 19:49 PT grant (632 WHOLE sensitive, 591+41), carried by S58 Dec 27 21:37 PT to the rebase onto main 0c7b34f2 over #10128 at unchanged WHOLE with no new behavior; CLEAN FULL x2 at this head (Q34 R2 claude-opus-5.5 8141216937, Q36 gpt-6.1-sol 8142671776); exact head only, void on growth" }
+    - { pr: 9498, head: 565c8299be665bbe0ee9aab48f4c63e2a74aeddd, reason: "Chief S58 Dec 27 size grant carried by Eng R8: 583 WHOLE sensitive (392+191) after restack (own diff identical to a53f4367); CLEAN FULL x2 at this head (Q35 gpt-6.1-terra 8136835480, Q34 claude-opus-5.5 8136840598); exact head only, void on growth" }
+    - { pr: 8458, head: ccf72a4ad736890dc6a824e4b00e2cc972416139, reason: "Eng R7b Dec 25 08:45 PT, under Chief S56 standing 1123 split grant (16:40; 21:10 FINAL): part 1, 848 WHOLE sensitive (Host.Delivery Launch) after main merge (own 827 unchanged) plus a 27-line Resuspend fix for main #8257 Loading state; DELTA 24e6b567..ccf72a4a two-family reads, exact head only, void on growth" }
+    - { pr: 9893, head: 923867c7bd7514e39ac3aba79449dd1dc43aa19f, reason: "Chief S56 Dec 24 21:10 FINAL, under the standing 1123 split grant (16:40): part 2 of #8458, 1031 WHOLE sensitive own layer over #8458, no further split, two-family reads, exact head only, void on growth" }
     - { pr: 9890, head: 2825782d01879004bdd0b9155e6436c53389769b, reason: "Eng R7b Dec 24, split part 2 of #8824 (S56 standing split rule): 472 WHOLE sensitive, over 400 soft and under 520 hard; CLEAN FULL x2 at this head (Sonnet, gpt-6.1-sol); exact head only, void on growth" }
     - { pr: 9856, head: c403b6fb44086aad1a2f35d4b93471853ee8eca0, reason: "Eng R7b Dec 24 19:13 PT, Chief S56 informed: 473 WHOLE sensitive (243 src + 230 tests), over 400 soft and under 520 hard, only because of four mandated P1 fixes (consent, rotate, race, re-entrancy); CLEAN FULL x2 at this head (Q21 Sonnet, Q25 GPT); exact head only, void on growth" }
     - { pr: 9599, head: bc0c79cd9a22cee77d5741ae2531dff02529ac00, reason: "owner A 2026-12-23 14:33 PT; 683 test lines; no split (Chief S56 GO 15:10 PT): non-sensitive Inbox/Keeper, 1039 WHOLE, both families CLEAN, exact head only, void on growth" }
     - { pr: 8495, head: 2c1d0bcfb4d52c35c24ac215077130f8b303b61f, reason: "Chief S55 Dec 21 size grant for the exact head (HA update path removal 1/7): 786 WHOLE, exact head only, void on growth" }
-    - { pr: 8458, head: 78b1c2702325d8f7c822bea666529e33d944a185, reason: "QL R11b Dec 21 regrant: +29 real Copilot thread fix (stuck-turn keeper spawn), 1364 WHOLE, two-family reads, exact head only, void on growth" }
     - { pr: 8508, head: 6d7eff315a73df6e50c9c0e302d04595cab156e9, reason: "QL R11b Dec 21 grant: real-bug fixes for 6 review threads, 620 WHOLE sensitive, two-family reads, exact head only, void on growth" }
     - { pr: 8316, head: e830907774d931cfffe2d9df2162454a52c4215c, reason: "Chief S55 Dec 21 size grant (m3925) for the exact head (native N16a: headless keeper transcript served via session.history): 599 WHOLE, exact head only, void on growth" }
     - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
@@ -102,7 +113,6 @@ size_cap:
     - { pr: 8023, head: 5fa9f640a159e510e66472cdab61e5f786271d17, reason: "QL R11b Dec 22 size grant for the exact head: 605 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8529, head: 3bd0798764f6f1130adf24b51327175a6d0ef62e, reason: "QL R11b Dec 22 size grant for the exact head: 534 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7291, head: fbd8becb9e4b63c46091bf01949ee6d0e22fe38e, reason: "Chief S56 Dec 22 size grant for the exact head: 1838 WHOLE sensitive (vs its stacked base), needs two-family security reads, exact head only, void on growth" }
-    - { pr: 8458, head: 199e35c26f9cd96e39d4015fad4d0925f99fffc8, reason: "Chief S56 Dec 22 size grant for the exact head: 1704 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8832, head: 6a6a46c8369c5184a69ce23d77b9a1e01545cefb, reason: "QL R11b Dec 22 size grant for the exact head: 684 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8193, head: 64faf2eb8e6e7dcf36115760a5bfe275995151f9, reason: "QL R11b Dec 22 size grant for the exact head: 732 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7279, head: 6ef889a8e0f4669743bfc3a0c28e4866923c6073, reason: "QL R11b Dec 21 size grant (sensitive; merge growth, stacked on #7276; 556 own), 1077 WHOLE, exact head only, void on growth" }
@@ -116,7 +126,7 @@ size_cap:
     - { pr: 8593, head: 10553db6e71584908ddce1343f6e3ed8bf18a8b3, reason: "QL R11b Dec 22 size grant for the exact head: 520 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7183, head: cc020a6daae523dca84fdd65f904b8816252b886, reason: "QL R11b Dec 22 size grant for the exact head: 620 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7202, head: 67cb3f3f5a2dc58f5b3ad924c3084c97fefb83f4, reason: "QL R11b Dec 22 size grant for the exact head: 510 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
-    - { pr: 6190, head: 50cbc20d7136595236f4c3ae25871e285f25d1dd, reason: "QL R11b Dec 22 size grant for the exact head: 722 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 6190, head: 9910e49be70b3b8da0075a428cb9040530a48f73, reason: "Eng R7b Dec 25 size grant for the P1-fix head (QL 12/24 P1s + red tests, +721/-56, 12 files): 777 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8837, head: 75da6309dc68b234e0d14677d67d537520cbbcfa, reason: "QL R11b Dec 22 size grant for the exact head: 685 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7723, head: 159ea4e72be9baaa1bc603accc976be25621e08a, reason: "S56 Dec 22 size grant for the exact head: 1526 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7343, head: 790dff7086d7adfe789232c4a87da16bbffffc61, reason: "QL R11b Dec 22 size grant for the exact head: 611 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
@@ -157,7 +167,7 @@ hold_labels: [hold, do-not-merge]
 # Mechanical arming's decision (agent-bridge-quality arm-check, quality/README.md): a pull request
 # with a closing reference arms only with this label. A receipt is clean only when its description
 # starts with its context's prefix, the model's version, then "CLEAN FULL" at the head (any sha
-# named must match it; a PARTIAL or other qualified read, Opus and Copilot never count). A "CLEAN DELTA"
+# named must match it; a PARTIAL or other qualified read, Haiku and Copilot never count; claude- admits only claude-sonnet-* and claude-opus-*). A "CLEAN DELTA"
 # (or "DELTA CLEAN") at the head counts only after a CLEAN FULL pair (both contexts) on one earlier
 # commit of the pull request's own commit list; one naming OLD..HEAD needs OLD itself clean there,
 # chained back to that pair (#9875); a sensitive change needs both. The prefixes may only restate
@@ -166,7 +176,7 @@ auto_arm:
   last_slice_label: last-slice
   receipt_prefixes:
     independent-review: gpt-
-    independent-review-2: claude-sonnet-
+    independent-review-2: claude-
 
 # The independent review's receipt: a commit status with this context on the exact head, whose
 # latest from one of these accounts is success (AGENTS.md says how to post it). A status binds to
@@ -360,6 +370,10 @@ sensitive_paths:
   - src/AgentBridge.Relay/**
   - src/AgentBridge.Local/**
   - src/AgentBridge.Injector/**
+  # The standing rules every fleet launch types into a session, and their composer
+  # (docs/design/shared-launch-brief.md).
+  - blueprints/fleet/briefs/**
+  - src/AgentBridge.Blueprint/Briefs/**
   # Who may call the host, and what it does for a remote device: typing, answering, launching.
   - src/AgentBridge.Host/CallerGuard.cs
   - src/AgentBridge.Host/LocalApi.cs

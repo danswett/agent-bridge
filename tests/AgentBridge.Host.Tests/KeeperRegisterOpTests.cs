@@ -171,9 +171,12 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Same(failed, attentions.Get(Session));
         Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-prompt-stalled")), "result"));
         Assert.Equal("keeper:acp-prompt-stalled", attentions.Get(Session)!.Code);
+        // #8493: a turn with no runtime activity (TurnSettle), report-only.
+        Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-turn-silent")), "result"));
+        Assert.Equal(("keeper:acp-turn-silent", "This session's turn has shown no activity for a while."), (attentions.Get(Session)!.Code, attentions.Get(Session)!.Message));
         Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, null)), "result"));
         Assert.Null(attentions.Get(Session));
-        Assert.Equal([Session, Session, Session], changed);
+        Assert.Equal([Session, Session, Session, Session], changed);
 
         // A session no longer inbox-owned (ended, or back at the console) takes none, as keeper.session names none for it.
         Assert.Null(store!.SetOwner(Session, InputOwner.Inbox, InputOwner.Legacy));
