@@ -502,6 +502,21 @@ suites:
     where: ci.yml product
     status: exists
 
+  # #2924: neither a PWA spec nor a Home Assistant test selects quality-tool, and ha-callsite-guard leaves this class out. This
+  # focused suite runs only the spec machine-name guard on those changes (#9629's review).
+  - id: spec-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['pwa/test/**/*.spec.mjs', 'tests/AgentBridge.HomeAssistant.Tests/**/*.cs', tests/AgentBridge.Quality.Tests/SpecMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~SpecMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
   - id: product-crash-diagnostics
     validation_plan: native
     kind: unit
