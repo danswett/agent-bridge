@@ -308,6 +308,18 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.False(Written!.PipeAnswered);
     }
 
+    // An answer that comes once the budget has run out came too late, even one the probe had ready (Q35 on #10559).
+    [Fact]
+    public async Task A_pipe_answer_after_the_budget_is_not_an_answer()
+    {
+        Baseline();
+        probe = _ => { time.Advance(TimeSpan.FromSeconds(21)); return Task.FromResult(true); };
+
+        await Drive(Report());
+
+        Assert.False(Written!.PipeAnswered);
+    }
+
     // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline,
     // however slowly it finishes after it.
     [Theory]

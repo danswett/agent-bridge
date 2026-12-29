@@ -95,6 +95,8 @@ static class SwitchHealthReport
                 try { answers = await pipeAnswers(bounded.Token).WaitAsync(bounded.Token); }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested) { answers = false; }
             }
+            // An answer the probe returned only once the budget had run out came too late, cancellation or not.
+            answers &= time.GetUtcNow() < until;
             var result = new SwitchHealthFiles.Result(baseline.Transaction, baseline.Generation, "slots/" + Path.GetFileName(folder), pid, started,
                 answers, relay() == RelayState.Connected, Restored: pass is not null && unsettled is null, Replayed: true, listed, unresolved);
             SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile, result);
