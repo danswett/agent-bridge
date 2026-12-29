@@ -30,15 +30,17 @@ static class SwitchBaseline
         if (sessions.CaptureStopSafety() is not { } pass) { return "discovery has no complete pass"; }
         if (pass.Held is { } held) { return $"discovery cannot account for every session ({held})"; }
         var listed = new List<SwitchHealthFiles.Session>();
-        foreach (var (session, process, _, _, _) in pass.Sessions)
+        foreach (var entry in pass.Sessions)
         {
+            var (session, process, _, _, _) = entry;
             if (string.IsNullOrEmpty(session.Id)) { return "a session without an id"; }
             if (process is not { Id: > 0 } bound || bound.StartedAt is not { UtcTicks: > 0 } started)
             {
                 return $"session {session.Id}: its process is unknown";
             }
             var ticks = started.UtcTicks;
-            listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, ticks), bound.Id, ticks));
+            // How much of its transcript there was, so the new host can tell one that shrank or vanished since.
+            listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, ticks), bound.Id, ticks) { TranscriptLength = entry.TranscriptLength });
         }
         SwitchHealthFiles.Write(root, SwitchHealthFiles.BaselineFile, new SwitchHealthFiles.Baseline(transaction, generation, listed));
         // Recovery or the deadline may have overtaken the switch while discovery was read: then the host does not leave
