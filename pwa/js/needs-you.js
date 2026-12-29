@@ -205,7 +205,8 @@ export function needsYou(entries, { capabilities = () => [], nameOf = () => '', 
     const able = answerability(q, capabilities(hostId) ?? [], s.agent);
     const pair = decisions(q);
     const whole = q.kind === 'approval' && wholePrompt(q);
-    const mode = q.answerAtMachine ? 'atMachine' : pair && able.ok && whole && INLINE_AGENTS.has(s.agent) ? 'approve' : 'open';
+    // An approval with Input opens its card, which shows what runs (P9a): the lane shows the message alone.
+    const mode = q.answerAtMachine ? 'atMachine' : pair && able.ok && whole && q.input == null && INLINE_AGENTS.has(s.agent) ? 'approve' : 'open';
     out.push({
       key: `${hostId}\n${s.id}`,
       hostId,
