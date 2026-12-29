@@ -11,9 +11,9 @@ namespace AgentBridge.Host;
 // accept it and for a complete discovery pass after the restored boundaries (RestoreRecorder, then the source's first
 // pass), then writes the result once: its slot, its own pid and start, whether its own pipe answers a request, every
 // session with its instance id, and anything it could not settle as unresolved (discovery held, a session whose process
-// is unknown or whose transcript was not read, as stop safety counts it, or lost a record; restore not settled). A transcript read
-// only in its tail (the source's bounded cold read of a long one) is read: its session is restored as the old host had it; one
-// whose oversized record was dropped while parsing is not. The pipe probe shares the budget. A budget that runs out still
+// is unknown or whose transcript was not read, as stop safety counts it, dropped or held a malformed record, or is gone or
+// shorter than the baseline recorded; restore not settled). A transcript read only in its tail (the source's bounded cold read
+// of a long one) has dropped what it skimmed, so its session is unresolved until #10563. The pipe probe shares the budget. A budget that runs out still
 // writes what holds, so the gate fails by name rather than by silence. U4 queues no registrations, so there is nothing to
 // replay yet (U5 adds the queue and its replay).
 static class SwitchHealthReport
