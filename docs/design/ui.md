@@ -2049,6 +2049,8 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   `sessions.approveInput`; Deny never does. A changed `input` under the same question is a changed
   question: the card draws it again. Such an approval is never answered in the Needs you lane,
   only on its card. A refusal (`inputNotShown`, `inputChanged`) shows on the question as any other.
+  Where Approve opens the escaped-approval sheet, the sheet scrolls through the Input too, labelled
+  and with its notes, after the command and before its confirm.
 - **Escaped approvals** (#803; copy and layout by the creative director, the token signed off by
   the owner): an approval with `escaped` (v1-sessions.md, "Escaped approvals").
   - **The card** (PWA and app): Approve becomes **"Approve once…"**; the ellipsis says it opens

@@ -278,6 +278,12 @@ public sealed partial class QuestionViewModel : Observable
     public string? Input => Approval && Question.Input is { } input ? ShownText.Reveal(input.Replace("\r\n", "\n"), rightToLeft: true) : null;
     public IReadOnlyList<string> InputNotes => Approval && Question.Input is { } input ? ShownText.Notes(input) : [];
 
+    // The Input as the escaped-approval sheet draws it, as the card does: labelled, its notes, then the call.
+    // Approve names this Input (inputShown), so the sheet, which stands in front of the card and is read
+    // to the end before its confirm, shows it too: the message need not hold the call (#8516 review).
+    public sealed record Drawn(string Text, bool Call);
+    public IReadOnlyList<Drawn> EscapedSheetInput => Input is { } input ? [new("It runs:", false), .. InputNotes.Select(n => new Drawn(n, false)), new(input, true)] : [];
+
     static bool Approves(AnswerRequest answer) =>
         answer.Fields?.Values.Any(v => v.ValueKind == JsonValueKind.String && v.GetString() == "approve") == true;
 

@@ -200,6 +200,14 @@ public sealed class QuestionView : StackPanel
         var problem = new TextBlock { Foreground = Ui.Brush("AbDangerText"), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         var inner = new StackPanel { Spacing = 4 };
         inner.Children.Add(command);
+        // The Input Approve names (inputShown), in the scrolled text read to the end (#8516 review).
+        foreach (var part in vm.EscapedSheetInput)
+        {
+            if (!part.Call) { inner.Children.Add(new TextBlock { Text = part.Text, Style = Muted(), TextWrapping = TextWrapping.Wrap }); continue; }
+            var call = new MarkdownView { Approval = true, Markdown = part.Text };
+            AutomationId(call, "EscapedInput");
+            inner.Children.Add(call);
+        }
         inner.Children.Add(confirm);
         inner.Children.Add(problem);
         var scroll = new ScrollViewer { Content = inner, MaxHeight = 360, IsTabStop = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };

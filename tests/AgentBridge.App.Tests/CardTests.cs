@@ -1184,6 +1184,21 @@ public sealed class CardTests : IAsyncLifetime
         };
 
     [Fact]
+    public void Approve_once_on_an_escaped_approval_with_input_shows_the_input_and_its_notes_in_the_sheet()
+    {
+        // Approve names the Input (inputShown), so the sheet that stands in front of the card shows it
+        // too, read to the end before its confirm (#8516 review): the message need not hold the call.
+        var q = EscapedQuestion(Escaped() with { Input = "rm -rf ./caf\u200Be" }, offered: true);
+        var opened = 0;
+        q.EscapedConfirmRequested += () => opened++;
+
+        q.Choose(q.Fields[0].Options.Single(o => o.Value == "approve"));
+
+        Assert.Equal(1, opened);
+        Assert.Equal<QuestionViewModel.Drawn>([new("It runs:", false), new("Contains hidden characters", false), new("rm -rf ./caf\\u200Be", true)], q.EscapedSheetInput);
+    }
+
+    [Fact]
     public void A_mark_covering_more_than_one_escape_never_offers_the_confirmation_and_every_character_is_drawn()
     {
         // The mark covers "\u202E; rm -rf work": drawn as tokens alone, the sheet showed "\u202E"
