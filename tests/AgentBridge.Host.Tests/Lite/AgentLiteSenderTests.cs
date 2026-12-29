@@ -116,6 +116,33 @@ public partial class AgentLiteSenderTests
         Assert.Equal(0, r.Link.Opened);
     }
 
+    // #6894 P2c: the host's review-sweeper caller sends through the real sender and its production liveness check, signed as its own
+    // agent principal; a copy of it (all a pipe or relay caller could present) is not live and signs nothing.
+    [Fact]
+    public async Task The_host_review_sweeper_sends_as_itself_and_a_copy_of_it_is_refused_before_signing()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "host-caller-send-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var r = new Rig();
+            Receiving(r);
+            var credentials = new AgentCredentials(folder, Self);
+            var host = credentials.HostCaller(ReviewClaimHostActions.Principal);
+            AgentLiteSender Sender() => new(r.Mode, r.Link, credentials.IsLive, () => { r.Signed++; return r.Signer; }, OwnStatic, null,
+                TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+
+            Assert.Equal(LiteKind.Delivered, (await Sender().SendAsync(host, new LiteSendInput(Other, "agent-b2", "A reader is needed."), default)).Kind);
+            Assert.Equal(("agent", ReviewClaimHostActions.Principal), (r.Deliver.Envelope!.Body.Principal.Kind, r.Deliver.Envelope.Body.Principal.Session));
+            var (signed, opened) = (r.Signed, r.Link.Opened);
+
+            var copy = await Sender().SendAsync(host with { }, new LiteSendInput(Other, "agent-b2", "A reader is needed."), default);
+            Assert.Equal((LiteKind.Refused, AgentLiteSender.NoCredential), (copy.Kind, copy.Code));
+            Assert.Equal((signed, opened), (r.Signed, r.Link.Opened));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // #4435: the time of the FIRST request travels beside the envelope (whose signed lifetime is two minutes), so a busy retry minutes
     // later still says when the order was first asked for. Unsigned, so the receiver believes it only within a day before issuedAt.
     [Fact]
