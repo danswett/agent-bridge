@@ -302,6 +302,26 @@ public sealed partial class LaunchFlowTests
         Assert.DoesNotContain(Newest, (await launcher.OptionsAsync()).Resumable.Select(r => r.Id));
     }
 
+    // r5085251599: a live session's model is offered from what discovery lists, which moves before its Changed is told, so a held
+    // read moves with it, also with no resumable list asked for.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    public async Task While_watched_a_live_model_that_changed_before_its_event_is_offered_on_the_next_ask(int resumeCount)
+    {
+        const string id = "99999999-9999-4999-8999-999999999999";
+        Live(id, 905);
+        var late = new LateSource(source);
+        late.Also = [source.Get(id)! with { Id = Newest, Model = "model-before" }];
+        var launcher = Launcher(Config(c => c with { ResumeCount = resumeCount }), time: new FakeTimeProvider(DateTimeOffset.UtcNow), discovery: late);
+        launcher.Watched(1);
+        Assert.Contains("model-before", (await launcher.OptionsAsync()).Agents.Single(a => a.Id == "copilot").Models);
+
+        late.Also = [source.Get(id)! with { Id = Newest, Model = "model-after" }];
+
+        Assert.Contains("model-after", (await launcher.OptionsAsync()).Agents.Single(a => a.Id == "copilot").Models);
+    }
+
     // The fixture's source, its Changed held back until the test delivers one.
     sealed class LateSource(ISessionSource inner) : ISessionSource
     {

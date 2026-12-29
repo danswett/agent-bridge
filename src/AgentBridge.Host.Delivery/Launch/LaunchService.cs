@@ -728,6 +728,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var physical = Folders.Physical(w.Path);
             mark.Append(w.Label).Append('|').Append(w.Path).Append('|').Append(w.Isolate).Append('|').Append(physical).Append('|').Append(physical is not null && options.IsSystemDirectory(physical)).Append('\n');
         }
+        // r5085251599: and each one's agent and model, which the agents' model choices are taken from, resumable list or not.
+        foreach (var s in source.Snapshot().OrderBy(s => s.Id, StringComparer.OrdinalIgnoreCase)) { mark.Append("live ").Append(s.Id).Append('|').Append(s.Agent).Append('|').Append(s.Model).Append('\n'); }
         if (Config.ResumeCount > 0)
         {
             var folders = new HashSet<string>(StringComparer.Ordinal);
@@ -736,7 +738,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             foreach (var e in candidates) { if (e.Folder is { } folder) { folders.Add(folder); } }
             // A start folder (Folders.StartFolder) is approved only once it exists.
             foreach (var folder in folders.Order(StringComparer.Ordinal)) { mark.Append("folder ").Append(folder).Append('|').Append(Folders.Physical(folder)).Append('\n'); }
-            foreach (var id in source.Snapshot().Select(s => s.Id).Order(StringComparer.OrdinalIgnoreCase)) { mark.Append("live ").Append(id).Append('\n'); }
             List<string> running;
             lock (pendingGate) { running = [.. launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)]; }
             foreach (var id in running.Order(StringComparer.OrdinalIgnoreCase)) { mark.Append("running ").Append(id).Append('\n'); }
