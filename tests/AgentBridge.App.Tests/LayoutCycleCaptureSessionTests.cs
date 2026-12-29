@@ -205,7 +205,7 @@ public sealed class LayoutCycleCaptureSessionTests
         Assert.Empty(rig.Writes);
 
         rig.ResetDone.TrySetResult();
-        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5)));
         var write = Assert.Single(rig.Writes);
         Assert.DoesNotContain(write, l => l.Contains("reader stop not confirmed", StringComparison.Ordinal));
         Assert.Equal("layout cycle trace: disarmed (#7529)", write[^1]);
@@ -293,7 +293,7 @@ public sealed class LayoutCycleCaptureSessionTests
         rig.RunPosted();
         await Task.Delay(50);
         rig.Time.Advance(TimeSpan.FromSeconds(10));
-        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5)));
         var lines = rig.Writes.SelectMany(w => w).ToList();
         Assert.DoesNotContain("layout cycle trace: disarmed (#7529)", lines);
         Assert.Equal("layout cycle trace: level reset not confirmed; tracing may still be on (#7529)", lines[^1]);
@@ -307,7 +307,7 @@ public sealed class LayoutCycleCaptureSessionTests
         rig.Session.Stop();
         rig.ResetDone.TrySetException(new InvalidOperationException("queue shut down"));
         rig.RunPosted();
-        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5)));
         var lines = rig.Writes.SelectMany(w => w).ToList();
         Assert.DoesNotContain("layout cycle trace: disarmed (#7529)", lines);
         Assert.Equal("layout cycle trace: level reset not confirmed; tracing may still be on (#7529)", lines[^1]);

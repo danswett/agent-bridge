@@ -24,13 +24,14 @@ static class LayoutCycleCapture
     // For the self-test: completes when the capture's queued flushes are written.
     internal static Task WhenIdle() => session?.WhenIdle() ?? Task.CompletedTask;
 
-    // The self-test's cleanup: stops the capture, lets a later cycle arm it again, and completes once it is disarmed.
-    internal static Task Disarm()
+    // The self-test's cleanup: stops the capture, lets a later cycle arm it again, and completes once it is disarmed:
+    // true only if the tracing level reset was confirmed (CCR on #8530).
+    internal static Task<bool> Disarm()
     {
         var stopping = session;
         stopping?.Stop();
         armed = false;
-        return stopping?.Stopped ?? Task.CompletedTask;
+        return stopping?.Stopped ?? Task.FromResult(true);
     }
 
     // On the UI thread, after a layout cycle was caught. Returns at once; the flush runs on the thread pool.

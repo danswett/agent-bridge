@@ -7,7 +7,8 @@ namespace AgentBridge.App.Core;
 // reader to go quiet (up to 1s) and then, separately, for the level to be reset (up to 10s), so it drains everything the
 // reader handed on and "disarmed" means the level is off. A reset that throws, fails or times out ends in "not
 // confirmed" instead (CCR on #8530); a reader that does not stop in time adds a note that the drain may be incomplete
-// (CCR on #8530). A failed requested flush does not skip either wait (CCR on #8530). A cycle's flush
+// (CCR on #8530). A failed requested flush does not skip either wait (CCR on #8530). Stopped says whether the reset was
+// confirmed, so the self-test can fail an unconfirmed one (CCR on #8530). A cycle's flush
 // summarizes the lines held when it asked (CCR on #8530), so newer lines cannot evict them before the worker runs.
 // Cycles flush at most once per flushEvery (Q17 on #8466); the rest stay in the trace for the next flush.
 public sealed class LayoutCycleCaptureSession
@@ -34,12 +35,13 @@ public sealed class LayoutCycleCaptureSession
     readonly LayoutCycleTrace.Pace pace;
     readonly ITimer expiry;
     readonly object gate = new();
-    readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource<bool> stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     TaskCompletionSource idle = Completed();
     bool running, flushWanted, finalWanted, stopping;
     LayoutCycleTrace.Batch? pending;
     Task levelReset = Task.CompletedTask;
     int flushes;
+    bool resetConfirmed;
     volatile IReadOnlyList<string> lastSummary = [];
 
     public LayoutCycleCaptureSession(LayoutCycleTrace trace, IReader reader, Action<IReadOnlyList<string>> write, Func<Task> resetLevel,
@@ -59,8 +61,8 @@ public sealed class LayoutCycleCaptureSession
     // What the last flush wrote (for the self-test).
     public IReadOnlyList<string> LastSummary => lastSummary;
 
-    // Completes once the final flush and "disarmed" are written.
-    public Task Stopped => stopped.Task;
+    // Completes once the final flush is written: true only if the level reset was confirmed ("disarmed").
+    public Task<bool> Stopped => stopped.Task;
 
     // Completes when no flush is queued or running.
     public Task WhenIdle()
@@ -149,7 +151,7 @@ public sealed class LayoutCycleCaptureSession
                 else { Flush(batch); }
             }
             catch (Exception error) { Log($"layout cycle trace flush failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
-            if (final) { stopped.TrySetResult(); }
+            if (final) { stopped.TrySetResult(resetConfirmed); }
         }
     }
 
@@ -176,7 +178,7 @@ public sealed class LayoutCycleCaptureSession
             catch (Exception error) { Log($"layout cycle trace flush failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
         }
         var drained = await Wait(reader.Stopped, ReaderStopWait, "reader stop").ConfigureAwait(false);
-        var off = await Wait(reset, ResetWait, "level reset").ConfigureAwait(false);
+        var off = resetConfirmed = await Wait(reset, ResetWait, "level reset").ConfigureAwait(false);
         var summary = trace.Drain();
         if (summary.Count > 0) { lastSummary = summary; }
         write([.. summary, .. drained ? Array.Empty<string>() : [ReaderNotConfirmed], off ? Disarmed : NotConfirmed]);

@@ -42,7 +42,9 @@ static partial class SelfTest
         {
             probe.SizeChanged -= Toggle;
             root.Children.Remove(probe);
-            await Settled(LayoutCycleCapture.Disarm());
+            var disarm = LayoutCycleCapture.Disarm();
+            var settled = await Settled(disarm);
+            check(settled && disarm.Result, $"layout cycle trace: cleanup confirms WinUI tracing was turned off (settled {settled}; confirmed {settled && disarm.Result})");
         }
     }
 
