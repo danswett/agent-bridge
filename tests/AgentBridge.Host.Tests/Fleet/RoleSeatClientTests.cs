@@ -143,7 +143,7 @@ public sealed class RoleSeatClientTests
         public Task? HoldRenew;
         // Held once: the next seat-read waits for it (keeping its caller's role gate taken).
         public Task? HoldRead;
-        public bool RenewUnanswered;
+        public bool RenewUnanswered, ClaimUnanswered;
         // seat-read shows the holder's binding pending (quiescing), as after a lapse.
         public bool Pending;
         public int RenewsDone;
@@ -179,6 +179,7 @@ public sealed class RoleSeatClientTests
             }
             var epoch = Epochs.GetValueOrDefault(role);
             if (t == "seat-claim") { Pending = false; Epochs[role] = ++epoch; Holders[role] = (m.GetProperty("holderSessionId").GetString()!, m.GetProperty("activationId").GetString()!); }
+            if (t == "seat-claim" && ClaimUnanswered) { ClaimUnanswered = false; return null; }
             if (t == "seat-read" && Holders.TryGetValue(role, out var h))
             { return JsonSerializer.SerializeToElement(new { error = (string?)null, seat = new { holderEpoch = epoch, binding = new { state = Pending ? "quiescing" : "active", holderSessionId = h.Session, activationId = h.Activation } } }); }
             if (t == "seat-end")
@@ -223,6 +224,29 @@ public sealed class RoleSeatClientTests
         reply = new { error = (string?)null, seats = new[] { new { roleId = "r1" } } };
         var unreadable = await client.ReadAllAsync();
         Assert.Equal(("unavailable", 0), (unreadable.Error, unreadable.Seats.Count));
+    }
+
+    // r5092206176 (#9246): a claim whose reply was lost may have committed. The launch hook's retry adopts it, or claims at the
+    // epoch the lost claim named, but never retakes a seat a kill vacated (and an unkill reopened) meanwhile; a deliberate claim may.
+    [Theory]
+    [InlineData("committed", null)]
+    [InlineData("committed-then-killed", "stale")]
+    [InlineData("not-committed", null)]
+    public async Task A_retry_after_a_lost_claim_reply_never_retakes_a_seat_a_kill_cleared(string mode, string? retried)
+    {
+        var (_, relay, client) = Fake();
+        using var _c = client;
+        var roleId = RoleSeatId.For(Role);
+        if (mode == "not-committed") { relay.ClaimError = "unavailable"; } else { relay.ClaimUnanswered = true; }
+        Assert.Equal("unavailable", (await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.ClaimError = null;
+        if (mode == "committed-then-killed") { relay.Holders.Remove(roleId); relay.Epochs[roleId]++; }
+
+        var retry = await client.ClaimAsync(Role, "builder", Session, Activation, retry: true);
+
+        Assert.Equal(retried, retry.Error);
+        Assert.Equal(mode != "committed-then-killed", relay.Holders.ContainsKey(roleId));
+        if (mode == "committed-then-killed") { Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error); }
     }
 
     static (FakeTimeProvider Time, FakeRelay Relay, RoleSeatClient Client) Fake()

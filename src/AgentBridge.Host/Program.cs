@@ -1491,8 +1491,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteMode, () => identity.Account?.AccountId, samePcPin.AccountGate,
         recentFleetActivity, displayRoster: liteRegistry);
     // Owner S54: a lead launch takes its role seat once its session registers; the claim never fails or delays the launch.
-    var seatHook = new AgentBridge.Host.Fleet.RoleSeatLaunchHook(launcher, async (role, kind, session, activation, ct) =>
-    { var c = await roleSeats.ClaimAsync(role, kind, session, activation, ct); return (c.Error, c.Epoch); }, Log,
+    var seatHook = new AgentBridge.Host.Fleet.RoleSeatLaunchHook(launcher, async (role, kind, session, activation, retry, ct) =>
+    { var c = await roleSeats.ClaimAsync(role, kind, session, activation, retry, ct); return (c.Error, c.Epoch); }, Log,
         end: roleSeats.EndAsync, processOf: id => AgentBridge.Host.Lite.LiteComposition.LiveProcess(source, id), processEnded: AgentBridge.Host.Lite.LiteComposition.ProcessEnded);
     var namedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log);
     launcher.NamedLaunch = seatHook.Wrap(namedLaunch.RunAsync);
