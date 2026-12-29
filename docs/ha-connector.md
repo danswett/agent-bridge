@@ -70,15 +70,14 @@ returns null; serve removes its config section and token), so a migrated machine
 Assistant status; only machines still on agent-ha-bridge's daemon do. Native answer, reply, end and launch
 are unchanged. Stages 2-5 are history, and the connector described below is that contract as it stood before H1.
 
-A machine moved off agent-ha-bridge's PowerShell daemon onto `agent-bridge-host` stays on the
-existing Home Assistant dashboard for status: its cards, usage, fleet status, update buttons and
+Before H1, a machine moved off agent-ha-bridge's PowerShell daemon onto `agent-bridge-host` stayed on
+the existing Home Assistant dashboard for status: its cards, usage, fleet status, update buttons and
 phone notifications (decided 2026-10-29; design doc §2, §9, §10 "Path to migration", stage 1b, and
-§0.1 G5–G9). Since H3 (#7686) the card is status only: answering, replies, attachments,
-launch and stop happen natively, not from Home Assistant. The connector is the host module that
-publishes it, by speaking agent-ha-bridge's **existing per-machine contract exactly**: the same MQTT
+§0.1 G5–G9). None of that is published now. The connector was the host module that
+published it, by speaking agent-ha-bridge's **existing per-machine contract exactly**: the same MQTT
 discovery configs, state and attribute topics, retained messages and pinned entity ids. The
-publication writer, still on agent-ha-bridge, goes on generating the dashboard from every machine's
-retained session list, and a migrated machine's cards render unchanged.
+publication writer, still on agent-ha-bridge, generated the dashboard from every machine's
+retained session list, and a migrated machine's cards rendered unchanged.
 
 **Historical plan (before H3).** It was built in stages. **Stage 1 is read-only status; stage 2 adds answering questions from the
 card**, and a read-only shadow that compares the connector with a daemon still running; **stage

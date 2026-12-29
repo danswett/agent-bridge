@@ -8,17 +8,11 @@ public sealed class HaAuditedPathGuardTests
     static readonly (string What, Regex Pattern)[] Forbidden =
     [
         ("a plain AnswerAsync", new(@"\.AnswerAsync\(")),
-        ("a stop that is not StopAudit.StopAsync", new(@"(?<!StopAudit)\.StopAsync\(")),
-        ("a launch that is not GateLaunchAudit.LaunchAsync", new(@"(?<!GateLaunchAudit)\.LaunchAsync\(")),
+        // No audited wrapper is exempt any more (#7686 review): the connector has no stop or launch path at all.
+        ("a stop", new(@"\.StopAsync\(")),
+        ("a launch", new(@"\.LaunchAsync\(")),
         ("another launch entry", new(@"\b(?:LaunchGateAsync|LaunchFleetAsync|LaunchAuditedAsync)\b")),
         ("a SessionService start", new(@"\bSessionService\s*\.\s*Start|\bnew\s+SessionService\b")),
-    ];
-
-    // Owner decision (b): a host with no audit log at all still performs the action; this line in HaRunning.cs, by its exact
-    // trimmed text, is the only plain call the scan allows. Anything else, with or without a comment, is red.
-    static readonly string[] AllowedNoAuditLines =
-    [
-        "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)",
     ];
 
     static string Strip(string text) => Regex.Replace(Regex.Replace(text, @"/\*.*?\*/", "", RegexOptions.Singleline), @"//[^\r\n]*", "");
@@ -26,8 +20,6 @@ public sealed class HaAuditedPathGuardTests
     // The problems in one source file. No HA file names a sender any more (#7686).
     internal static List<string> Check(string path, string text)
     {
-        if (path.EndsWith("HaRunning.cs", StringComparison.Ordinal))
-        { text = string.Join('\n', text.Split('\n').Where(l => !AllowedNoAuditLines.Contains(l.Trim()))); }
         var code = Strip(text);
         var problems = Forbidden.Where(f => f.Pattern.IsMatch(code)).Select(f => $"{path}: {f.What}").ToList();
         if (Regex.IsMatch(code, @"\bsender:")) { problems.Add($"{path}: a direct sender"); }
@@ -63,6 +55,9 @@ public sealed class HaAuditedPathGuardTests
     [InlineData("return launcher.LaunchGateAsync(request, peer, prepare, ct);")]
     [InlineData("var s = new SessionService(source, machine);")]
     [InlineData("SessionService.StartSomething();")]
+    [InlineData("return StopAudit.StopAsync(stops, audit, request, ct);")]
+    [InlineData("return GateLaunchAudit.LaunchAsync(launcher, audit, request, ct);")]
+    [InlineData("return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)")]
     public void A_planted_direct_call_in_HaRunning_turns_the_guard_red(string planted)
     {
         var real = File.ReadAllText(Path.Combine(SourceRoot(), "AgentBridge.Host", "HaRunning.cs"));
