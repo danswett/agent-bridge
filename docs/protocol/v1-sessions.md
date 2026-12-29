@@ -1711,7 +1711,8 @@ capped at 200 characters including the `<action>: ` prefix, so a reason near the
 `session.window.show`: the unscoped local app, or a relay peer with a current `person` pin; an
 agent is always refused.
 
-The host appends an audit row (`principal` `person:local` or `person:<device id>`, `request`,
+Two refusals come first and write no audit row: a host that cannot act on queued messages, and a
+session it does not know. Otherwise the host appends an audit row (`principal` `person:local` or `person:<device id>`, `request`,
 `target` the session, `reason` "<action>" or "<action>: <why>", outcome `attempted`) before the
 lane sees the request, and a second row with the result. An `attempted` row that cannot be written
 refuses the action. The result row is written after the action has happened, so failing to write it
@@ -1726,7 +1727,9 @@ action is refused while the delivery journal is uncertain.
   of the same class already waiting, or one of a higher class at any time, goes first. It stays urgent
   across a host restart; an entry already urgent is `done`.
 - `deliver` promotes the named entry and every entry waiting before it, in lane order, skipping any
-  being handed off now; later arrivals wait.
+  being handed off now. A named entry already urgent is `done` at once, and the entries before it
+  are not promoted. Later arrivals stay queued, though later urgent work of a higher class still
+  goes first, as for `promote`.
 
 `done` for `promote` and `deliver` means promoted, not delivered: delivery follows on the lane as usual.
 
