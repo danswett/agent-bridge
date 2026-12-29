@@ -1506,9 +1506,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     // #8742 P1 (Q17): a Codex box is read back only within what its interrupted send wrote, as Claude's is: a person's matching
     // characters past that count are not the host's, so the real Clear key is never pressed; exactly that count comes out.
     // #8537 review: nor is a person's trailing non-ASCII space after it, which a Unicode trim would read as padding.
+    // #10593 review (Q40): nor an ASCII one, which the row's padding trim hides; only the console's cursor shows it.
     [Theory]
     [InlineData("journal ", false)]
     [InlineData("journ", true)]
+    [InlineData("journ ", false)]
     [InlineData("journ\u00A0", false)]
     [InlineData("journ\u3000", false)]
     public async Task A_stopped_Codex_lane_handoff_takes_out_only_what_its_interrupted_send_wrote(string shown, bool cleared)
@@ -1525,6 +1527,24 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal)
             && l.Contains(cleared ? "withdraw cleared" : "withdraw foreign-draft", StringComparison.Ordinal));
         Assert.Equal(cleared, console.Plans.Any(p => Clears(p.Plan)));
+    }
+
+    // #10593 review (Q40): "? for shortcuts" is not probed to hide whenever anything is typed, so a Codex box still showing
+    // words other than its placeholder never counts as emptied, whatever its footer says: the send is not offered again.
+    [Fact]
+    public async Task A_stopped_Codex_lane_handoff_whose_box_still_shows_words_under_an_empty_footer_is_not_offered_again()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        console.OnInject = plan => console.Rows = Withdrawing(plan) ? [.. CodexIdle("journ")[..^1], CodexIdle()[^1]] : CodexIdle("journ");
+        console.Result = plan => Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
@@ -2330,7 +2350,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         }
 
         // The one cursor both a read and the worker's checks at the keys see, as the worker reads it with the rows.
-        ScreenCell? At(List<string> rows) => Cursor ?? (NoCursor ? null : ClaudeCaret(rows));
+        ScreenCell? At(List<string> rows) => Cursor ?? (NoCursor ? null : ClaudeCaret(rows) ?? CodexCaret(rows));
 
         // The console cursor the worker reports with the rows; none by default, as a host before #8003.
         public ScreenCell? Cursor;
@@ -2352,5 +2372,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             return rows[top + 1][2..] is "Press up to edit queued messages" or ['T', 'r', 'y', ' ', '"', ..] ? null : new ScreenCell(rows[bottom - 1].Length, bottom - 1);
             static bool IsRule(string row) => row.Length >= 10 && row.All(c => c == '─');
         }
+
+        // Codex's, as it draws its own: on the placeholder's first cell, or just past a typed row's last character, padding included.
+        static ScreenCell? CodexCaret(List<string> rows) => rows.FindLastIndex(r => r.StartsWith("› ", StringComparison.Ordinal)) is var at and >= 0
+            ? new ScreenCell(rows[at] == "› Ask Codex to do anything" ? 2 : rows[at].Length, at) : null;
     }
 }
