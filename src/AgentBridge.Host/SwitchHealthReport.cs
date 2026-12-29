@@ -87,14 +87,18 @@ static class SwitchHealthReport
             }
             var unsettled = restore();
             if (unsettled is not null) { unresolved.Add($"restore: {unsettled}"); }
-            // The probe has what is left of the budget, so the report keeps its deadline; one past it did not answer.
-            bool answers;
-            using (var left = new CancellationTokenSource(until - time.GetUtcNow() is var rest && rest > TimeSpan.Zero ? rest : TimeSpan.Zero, time))
-            using (var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, left.Token))
+            // The probe has what is left of the budget, so the report keeps its deadline; one past it did not answer, and with none left
+            // it is not asked at all, since a probe with an answer ready would return it past an already cancelled token.
+            var answers = false;
+            if (until - time.GetUtcNow() is var rest && rest > TimeSpan.Zero)
             {
+                using var left = new CancellationTokenSource(rest, time);
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, left.Token);
                 try { answers = await pipeAnswers(bounded.Token).WaitAsync(bounded.Token); }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested) { answers = false; }
             }
+            // WaitAsync hands back a task that had already finished even with ct cancelled, and a cancelled report writes nothing.
+            ct.ThrowIfCancellationRequested();
             // An answer the probe returned only once the budget had run out came too late, cancellation or not.
             answers &= time.GetUtcNow() < until;
             var result = new SwitchHealthFiles.Result(baseline.Transaction, baseline.Generation, "slots/" + Path.GetFileName(folder), pid, started,

@@ -377,6 +377,34 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.False(Written!.PipeAnswered);
     }
 
+    // A wait that used the whole budget leaves the probe none: it is not asked, so nothing it has ready can count (Copilot on #10559).
+    [Fact]
+    public async Task A_budget_spent_waiting_asks_the_pipe_nothing()
+    {
+        Baseline();
+        relay = RelayState.Connecting;
+        var asked = false;
+        probe = _ => { asked = true; return Task.FromResult(true); };
+
+        await Drive(Report());
+
+        Assert.False(asked);
+        Assert.False(Written!.PipeAnswered);
+    }
+
+    // A report cancelled while the probe answered is cancelled: the answer it had ready does not write a result (Copilot on #10559).
+    [Fact]
+    public async Task A_report_cancelled_as_the_pipe_answers_writes_nothing()
+    {
+        Baseline();
+        using var cancel = new CancellationTokenSource();
+        var report = SwitchHealthReport.RunAsync(Slot, Profile, 300, 400, Machine, sessions, _ => { cancel.Cancel(); return Task.FromResult(true); }, Relay,
+            () => unsettled, clock, _ => { }, TimeSpan.FromSeconds(20), cancel.Token);
+
+        Assert.Null(await Drive(report));
+        Assert.Null(Written);
+    }
+
     // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline,
     // however slowly it finishes after it.
     [Theory]
