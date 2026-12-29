@@ -166,7 +166,8 @@ public sealed partial class NeedsYouEntry : Observable
             && vm.Fields[0].Options.Any(o => o.Value == "approve") && vm.Fields[0].Options.Any(o => o.Value == "deny") ? NeedsYouMode.Approve
         : NeedsYouMode.Open;
 
-    internal static bool WholeApproval(Question q) => q.Kind == QuestionKind.Approval && WholePrompt(q);
+    // One with Input (the call it lets run) is approved on its card, which draws it, never in the lane.
+    internal static bool WholeApproval(Question q) => q.Kind == QuestionKind.Approval && q.Input is null && WholePrompt(q);
 
     // A table scrolls sideways, so a prompt with one is not whole on screen; nor is one not shaped as
     // a host writes a permission (LiteralShape).

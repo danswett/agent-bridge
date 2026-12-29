@@ -110,6 +110,26 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         Assert.Equal(0, injector.Calls);
     }
 
+    // #8104 review (r5083764121): a reply whose caller's authority lapsed (a lane send that found the session inbox-owned only after its
+    // last check) is not handed to the inbox, which takes a sender-less reply for a person's and so urgent.
+    [Fact]
+    public async Task An_inbox_owned_sessions_reply_no_longer_current_is_not_handed_to_the_inbox()
+    {
+        var session = Guid.NewGuid().ToString();
+        f.CopilotSession(session, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var routed = new List<ReplyRequest>();
+        var replies = new ReplyService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), new Untouched(),
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = new Owners(session),
+                InboxReply = (r, _, _) => { routed.Add(r); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); } });
+        var request = new ReplyRequest { Id = session, Request = Guid.NewGuid().ToString(), Text = "hello", StillCurrent = () => false };
+
+        Assert.Equal(AnswerOutcome.Stale, (await replies.ReplyAsync(request, "phone")).Outcome);
+        Assert.Empty(routed);
+    }
+
     sealed class Converted : IInputOwnership { public bool Inbox; public bool InboxOwns(string sessionId) => Inbox; }
 
     // A session that converts to headless after the reply is checked, before its delivery runs, is never typed into (#8082 review).

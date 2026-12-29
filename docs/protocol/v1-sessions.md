@@ -344,6 +344,9 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.queue.discard` | `session.queue.action` with `action: "discard"`: drop one queued message ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.window.show` wherever the host wires its delivery lanes, even with lane delivery off; the action is then refused (`the delivery lane is not running`) |
+| `sessions.queue.promote` | `session.queue.action` with `action: "promote"`: move one queued message to the urgent lane ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
+| `sessions.queue.deliver` | `session.queue.action` with `action: "deliver"`: deliver one queued message and every one listed before it now ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
 | `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
@@ -417,7 +420,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-`session.queue.action` (`sessions.queue.discard`/`promote`/`deliver`, for the person in the app only) takes `{id, request, action, reason?}` and returns `{outcome: done|gone|refused|failed, reason?}`. `discard` removes one entry. `promote` moves one entry to the urgent lane. `deliver` promotes the named entry and every entry listed before it (the cutoff), in listed order. `done` means promoted, not delivered: delivery follows on the lane as usual. Agents get `refused`. No push updates are offered.
+A person acts on one entry with [`session.queue.action`](#sessionqueueaction) (`discard`, `promote` or `deliver`). No push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.
@@ -1696,6 +1699,42 @@ that Windows kept another window in front. `refused` means no verified current
 console can be shown or the host does not support it; `failed` means the attempt
 failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
 read as `failed`. This changes no keystroke delivery and launches no new session.
+
+### `session.queue.action`
+
+A person acts on one message waiting in a session's host lane (#4891). Request `data` is
+`{ "id": "<session id>", "request": "<request UUID>", "action": "<action>", "reason": "<why>" }`
+(`QueueActionRequest`). Each action has its own capability: `discard` (`sessions.queue.discard`),
+`promote` (`sessions.queue.promote`) and `deliver` (`sessions.queue.deliver`). `reason` is at most
+200 characters, required and nonblank for `discard`, optional otherwise; the audit row's reason is
+capped at 200 characters including the `<action>: ` prefix, so a reason near the limit is cut short there. Callers are those of
+`session.window.show`: the unscoped local app, or a relay peer with a current `person` pin; an
+agent is always refused.
+
+Two refusals come first and write no audit row: a host that cannot act on queued messages, and a
+session it does not know. Otherwise the host appends an audit row (`principal` `person:local` or `person:<device id>`, `request`,
+`target` the session, `reason` "<action>" or "<action>: <why>", outcome `attempted`) before the
+lane sees the request, and a second row with the result. An `attempted` row that cannot be written
+refuses the action. The result row is written after the action has happened, so failing to write it
+does not change the outcome; an `attempted` row with no result row shows that gap. An entry being handed off now is refused, one no longer waiting is `gone`, and every
+action is refused while the delivery journal is uncertain.
+
+- `discard` drops the entry. The sender's status then reads `Dropped` with code `discarded`, and its
+  lane notice says `reason=discarded by the person`; the person's reason never reaches the sender
+  or the target, and the target's typed drop summary does not count it.
+- `promote` moves the entry to the urgent lane. That does not mean typed next: urgent entries go by
+  sender class (owner, then system, then agent), in arrival order within a class, so an urgent entry
+  of the same class already waiting, or one of a higher class at any time, goes first. It stays urgent
+  across a host restart; an entry already urgent is `done`.
+- `deliver` promotes the named entry and every entry waiting before it, in lane order, skipping any
+  being handed off now. A named entry already urgent is `done` at once, and the entries before it
+  are not promoted. Later arrivals stay queued, though later urgent work of a higher class still
+  goes first, as for `promote`.
+
+`done` for `promote` and `deliver` means promoted, not delivered: delivery follows on the lane as usual.
+
+Result is `{ "outcome", "reason"? }` (`QueueActionResult`): `done`, `gone`, `refused` (nothing
+changed) or `failed` (the action could not be recorded; read the queue again). Unknown outcomes read as `failed`.
 
 ### `session.input.clear`
 
