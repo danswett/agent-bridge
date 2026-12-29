@@ -234,12 +234,14 @@ public sealed partial class HeadlessLauncherTests
         var headless = Open();
         headless.InPackage = _ => false;
         var (working, idle) = (await Connected(headless, "t7"), await Connected(headless, null));
-        UpdateTurns.Write(root, [new(Guid.NewGuid(), "left-by-an-earlier-stop", "t1")], _ => { });
+        UpdateTurns.Write(root, account, [new(Guid.NewGuid(), "left-by-an-earlier-stop", "t1")], _ => { });
         await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         Assert.False(File.Exists(path));
 
         Assert.True((await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)))!.Complete);
-        var kept = JsonSerializer.Deserialize<List<UpdateTurn>>(File.ReadAllText(path))!;
+        var record = JsonSerializer.Deserialize<UpdateTurns.Kept>(File.ReadAllText(path))!;
+        Assert.Equal(account, record.Account);
+        var kept = record.Turns;
         Assert.Equal(new[] { (working.Key, working.Session, (string?)"t7", Store()!.Launch(working.Key)!.Keeper), (idle.Key, idle.Session, null, Store()!.Launch(idle.Key)!.Keeper) }.OrderBy(t => t.Key),
             kept.Select(t => (t.Request, t.Session, t.Turn, t.Keeper)).OrderBy(t => t.Request));
         headless.UpdateAbandoned();
@@ -263,7 +265,7 @@ public sealed partial class HeadlessLauncherTests
         var started = spawned.Count;
         // `other` is recorded as another process than the one that registers below, `silent` as one whose end cannot be proven; `paused`
         // was suspended for the update.
-        UpdateTurns.Write(root, [.. UpdateTurns.Take(root, _ => { })!.Select(t => t.Request == other.Key ? t with { Keeper = "1:1" } : t.Request == silent.Key ? t with { Keeper = "77:1" } : t)], _ => { });
+        UpdateTurns.Write(root, account, [.. UpdateTurns.Take(root, account, _ => { })!.Select(t => t.Request == other.Key ? t with { Keeper = "1:1" } : t.Request == silent.Key ? t with { Keeper = "77:1" } : t)], _ => { });
         Assert.Equal(paused.Key, Assert.Single(Store()!.SuspendAll([(paused.Key, Store()!.Launch(paused.Key)!.Keeper!)], overTurns: true).Suspended).Request);
         Assert.Single(Store()!.SuspendAll([(failed.Key, Store()!.Launch(failed.Key)!.Keeper!)], overTurns: true).Suspended);
         var fresh = Guid.NewGuid();
@@ -334,20 +336,99 @@ public sealed partial class HeadlessLauncherTests
         foreach (var bad in new[] { "{ not json", "[" + new string(' ', UpdateTurns.MaxBytes) + "]" })
         {
             File.WriteAllText(path, bad);
-            Assert.Null(UpdateTurns.Take(root, _ => { }));
+            Assert.Null(UpdateTurns.Take(root, account, _ => { }));
             Assert.False(File.Exists(path));
         }
         var id = Guid.NewGuid();
-        File.WriteAllText(path, JsonSerializer.Serialize(new object[] { new { Request = id, Session = "s-1\r\n[keeper-turn] forged", Turn = "t7\u001b[31m " + new string('x', 200) }, new { Request = id, Session = "\n", Turn = "t" } }));
-        var read = Assert.Single(UpdateTurns.Take(root, _ => { })!);
+        File.WriteAllText(path, JsonSerializer.Serialize(new { Account = account, Turns = new object[] { new { Request = id, Session = "s-1\r\n[keeper-turn] forged", Turn = "t7\u001b[31m " + new string('x', 200) }, new { Request = id, Session = "\n", Turn = "t" } } }));
+        var read = Assert.Single(UpdateTurns.Take(root, account, _ => { })!);
         Assert.Equal(("s-1keeper-turnforged", "t731m" + new string('x', 59)), (read.Session, read.Turn));
         Assert.False(File.Exists(path));
         // #8396 review: a record that cannot be read for an IO failure is deleted all the same, so no later host tries it again.
         if (!OperatingSystem.IsWindows()) { return; }
         File.WriteAllText(path, "[]");
-        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete)) { Assert.Null(UpdateTurns.Take(root, _ => { })); }
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete)) { Assert.Null(UpdateTurns.Take(root, account, _ => { })); }
         Assert.False(File.Exists(path));
     }
+
+    // Review of #8396: the record is profile-wide, so the turns one account's host kept are said to no other account: not to one signed in
+    // when the next host reads them, not when either account is unknown, and not when the account changes while the next host waits.
+    [Fact]
+    public async Task The_turns_kept_for_one_account_are_never_said_to_another_even_if_it_changes_during_the_wait()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var before = Open();
+        var working = await Connected(before, "t7");
+        var turn = new UpdateTurn(working.Key, working.Session, "t7", "1:1");
+        var (lines, said, flip, ticks) = (new List<string>(), new List<(UpdateTurn Turn, KeeperFate Fate, string What)>(), false, 0);
+        var after = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper,
+            clock: () => { if (flip && ++ticks == 2) { account = "other"; } return DateTimeOffset.UtcNow; }, log: lines.Add, exited: _ => null)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), CameBackWithin = TimeSpan.FromMilliseconds(200) });
+        after.TurnsAcrossUpdate = said.AddRange;
+
+        foreach (var kept in new[] { "other", null })
+        {
+            UpdateTurns.Write(root, kept, [turn], _ => { });
+            await after.ReportUpdateTurnsAsync(CancellationToken.None);
+            Assert.Empty(said);
+            Assert.False(File.Exists(Path.Combine(root, UpdateTurns.FileName)));
+        }
+        Assert.Equal(2, lines.Count(l => l == UpdateTurns.OtherAccount));
+        Assert.DoesNotContain(lines, l => l.StartsWith("[keeper-update-turn]", StringComparison.Ordinal));
+
+        UpdateTurns.Write(root, account, [turn], _ => { });
+        flip = true;
+        await after.ReportUpdateTurnsAsync(CancellationToken.None);
+        Assert.Equal("other", account);
+        Assert.Empty(said);
+        Assert.Equal(3, lines.Count(l => l == UpdateTurns.OtherAccount));
+        Assert.DoesNotContain(lines, l => l.StartsWith("[keeper-update-turn]", StringComparison.Ordinal));
+        account = "acct";
+    }
+
+    // Review of #8396: a session resumed under another keeper that is not connected at the moment is not gone, even once the keeper the
+    // record names has exited: it may still be running.
+    [Fact]
+    public async Task A_session_resumed_under_a_replacement_keeper_not_connected_is_said_silent_never_gone()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var before = Open();
+        var working = await Connected(before, "t7");
+        UpdateTurns.Write(root, account, [new(working.Key, working.Session, "t7", "1:1")], _ => { });
+        var said = new List<(UpdateTurn Turn, KeeperFate Fate, string What)>();
+        var after = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper, exited: _ => true)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), CameBackWithin = TimeSpan.FromMilliseconds(100) });
+        after.TurnsAcrossUpdate = said.AddRange;
+
+        await after.ReportUpdateTurnsAsync(CancellationToken.None);
+
+        Assert.Equal(Keeper.Identity, Store()!.Launch(working.Key)!.Keeper);
+        var (_, fate, what) = Assert.Single(said);
+        Assert.Equal(KeeperFate.Silent, fate);
+        Assert.DoesNotContain("resume it from Launch", what, StringComparison.Ordinal);
+    }
+
+    // Review of #8396: a session resumed from Launch during the wait moves to a new request; it is followed there, said resumed, never gone.
+    [Fact]
+    public async Task A_session_resumed_from_Launch_under_a_new_request_is_said_resumed_never_gone()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var working = await Connected(Open(), "t7");
+        UpdateTurns.Write(root, account, [new(working.Key, working.Session, "t7", Keeper.Identity)], _ => { });
+        Assert.Single(Store()!.SuspendAll([(working.Key, Store()!.Launch(working.Key)!.Keeper!)], overTurns: true).Suspended);
+        var (moved, nonce, said) = (Guid.NewGuid(), Guid.NewGuid(), new List<(UpdateTurn Turn, KeeperFate Fate, string What)>());
+        Assert.Null(Store()!.Adopt(moved, Guid.NewGuid(), working.Session, new AgentBridge.Inbox.Store.AdoptSource(working.Key, "* " + working.Session)));
+        Assert.True(Store()!.Resume(moved, nonce));
+        Assert.Null(Store()!.Register(moved, nonce, "88:1"));
+        var after = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper, exited: _ => true)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), CameBackWithin = TimeSpan.FromMilliseconds(100) });
+        Assert.Null(after.Launch()!.CommitSession(moved, "88:1", working.Session));
+        after.TurnsAcrossUpdate = said.AddRange;
+        after.Channels.Registered(moved, new KeeperChannelsTests.Chan());
+        await after.ReportUpdateTurnsAsync(CancellationToken.None);
+        Assert.Equal(KeeperFate.Resumed, Assert.Single(said).Fate);
+    }
+
     // Review of #8396: what an update replaces is every payload of the installation (<root>\current and all of <root>\slots), not the rest
     // of <root>, where the runtime copy may sit. With no such layout, the host's own folder alone.
     [Theory]

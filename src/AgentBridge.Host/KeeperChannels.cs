@@ -139,7 +139,6 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
             if (data.TryGetProperty("ends", out var ends) && ends.ValueKind == JsonValueKind.String && ends.GetString() == KeeperEndIfBetween.Ends) { between[request] = channel; }
             else { between.TryRemove(new(request, channel)); }
             unreported.TryRemove(new(request, channel));
-            heard[request] = channel;
             // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
             // informs a display, so it never costs the turn report its hold and cancel rest on.
             if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
@@ -159,11 +158,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
             {
                 if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
                 Forget(request);
+                // Review of #8396: heard only once the turn state it vouches for is in place, as Heard reads without the lock.
+                heard[request] = channel;
                 return new { result = "reported" };
             }
             var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch,
                 o.ValueKind == JsonValueKind.Object ? (oldest, queued) : null);
             turns[request] = (turn, now);
+            heard[request] = channel;
             claim = Claim(request, now);
             if (was.Turn?.Turn != id)
             {
