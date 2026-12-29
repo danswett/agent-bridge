@@ -8,7 +8,13 @@ public sealed partial class UsageView : UserControl
 {
     UsageViewModel viewModel = new();
 
-    public UsageView() => InitializeComponent();
+    readonly ShownBindings bindings;
+
+    public UsageView()
+    {
+        InitializeComponent();
+        bindings = new(() => Bindings.Update(), () => Bindings.StopTracking());
+    }
 
     public UsageViewModel ViewModel
     {
@@ -16,9 +22,12 @@ public sealed partial class UsageView : UserControl
         set
         {
             viewModel = value;
-            Bindings.Update();
+            bindings.Update();
         }
     }
+
+    // The Usage page chosen in a window on screen (MainWindow.SyncSessionsOnScreen).
+    internal bool Shown { set => bindings.Shown = value; }
 
     public static Brush SeverityBrush(string severity) => severity switch
     {

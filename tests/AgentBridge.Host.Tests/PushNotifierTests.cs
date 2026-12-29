@@ -25,6 +25,7 @@ public sealed class PushNotifierTests : IDisposable
     readonly string folder = Path.Combine(Path.GetTempPath(), "abpush-" + Guid.NewGuid().ToString("N"));
     PushNotifier notifier = null!;
     PushStore store = null!;
+    ApnsStore apns = null!;
     RemoteAuthorization? trust;
 
     public PushNotifierTests() => Directory.CreateDirectory(folder);
@@ -42,7 +43,8 @@ public sealed class PushNotifierTests : IDisposable
     {
         source.Sessions.AddRange(existing);
         store = PushStore.Load(StorePath, Account);
-        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, options, logs.Add, time, trust);
+        apns = ApnsStore.Load(ApnsPath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, options, logs.Add, time, trust, apns);
         if (trust is not null) { trust.Changed += notifier.RevalidateTrust; notifier.RevalidateTrust(); }
         notifier.Attach(sender);
         return notifier;
@@ -1148,9 +1150,14 @@ public sealed class PushNotifierTests : IDisposable
         await QueueFinishedWatch(sessions);
         await notifier.PumpAsync();
 
-        var notice = Assert.Single(Received()).Notification;
-        Assert.Equal("150 sessions need you", notice.GetProperty("title").GetString());
-        Assert.Equal("150 finished and idle (end them?): " +
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: an all-finished digest is news, not a call: silent, done, normal urgency.
+        Assert.Equal("150 sessions finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("finished", Kind(notice));
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
+        Assert.Equal("150 finished and idle: " +
             string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.GetProperty("body").GetString());
         Assert.Equal($"https://danswett.github.io/agent-bridge/app/?{kept}host={Machine}&session={sessions[0].Id}", notice.GetProperty("navigate").GetString());
         Assert.DoesNotContain("private", notice.GetRawText());
@@ -1249,9 +1256,13 @@ public sealed class PushNotifierTests : IDisposable
         sender.Connected = true;
         await notifier.PumpAsync();
 
-        var notice = Assert.Single(Received()).Notification;
-        Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
-        Assert.Equal("1 finished and idle (end them?): aaaaaaaa", notice.GetProperty("body").GetString());
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: with the prompt gone the refreshed digest is passive and goes quiet.
+        Assert.Equal("1 session finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("1 finished and idle: aaaaaaaa", notice.GetProperty("body").GetString());
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
         Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, finished.Id, null), notice.GetProperty("navigate").GetString());
     }
 
@@ -1390,6 +1401,74 @@ public sealed class PushNotifierTests : IDisposable
         notifier.NotifyWatch("This host needs you", "Host CPU high.",
             [new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high.", Condition = "cpu" }]);
         notifier.HostStillTrue = _ => false;
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // #10081: each device gets the watch notices its own filters want: a prompt as a question, an idle, missing or finished
+    // session as that session's finished turn. One pass gives two devices with different filters different digests.
+    [Fact]
+    public async Task Each_device_gets_only_the_watch_notices_its_filters_want()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        Subscribe(Laptop, notify: Filters(questions: false, pins: [b.Id]));
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+
+        var received = Received().ToDictionary(r => r.Device, r => r.Notification.GetProperty("body").GetString());
+        Assert.Equal("1 waiting at a prompt: aaaaaaaa", received[Phone]);
+        Assert.Equal("1 idle with work: bbbbbbbb", received[Laptop]);
+    }
+
+    [Fact]
+    public async Task A_device_that_wants_none_of_a_watch_digest_gets_no_push()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters());
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // A queued digest is refreshed against the device's filters too: once the one notice it wants clears, nothing is sent.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_once_the_notices_the_device_wants_have_cleared()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        sender.Connected = false;
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        source.Sessions.Remove(a);
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // A queued digest is refreshed against the device's current filters: a still-true notice the device stopped wanting is dropped.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_when_the_device_stops_wanting_its_still_current_notice()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters(pins: [b.Id]));
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        Subscribe(Phone, notify: Filters());
         sender.Connected = true;
         notifier.Attach(sender);
         await notifier.PumpAsync();
@@ -2513,6 +2592,133 @@ public sealed class PushNotifierTests : IDisposable
     }
 
     static PushPeer PinnedPeer(P256KeyPair key) => new(Wire.DeviceId(key.Public), "Person", Account, true, key.Public);
+
+    string ApnsPath => Path.Combine(folder, "apns-subscriptions.json");
+
+    // push.apns.* as an iPhone sends it (#2439): an OS token for a configured target and its extension's keys.
+    object? Native(string op, PushPeer? peer = null, string target = "ios-prod", string token = "0a0a", string? name = null)
+    {
+        using var key = P256KeyPair.Generate();
+        object data = op == ApnsPushRequest.Subscribe
+            ? new { token, target, keyId = B64Url.Encode(new byte[32]), keys = new { p256dh = B64Url.Encode(key.Public), auth = B64Url.Encode(new byte[16]) }, device = name }
+            : op == ApnsPushRequest.Unsubscribe ? new { target } : new { };
+        return notifier.Handle(peer ?? Peer(Phone), op, JsonSerializer.SerializeToElement(data));
+    }
+
+    [Fact]
+    public void A_native_registration_is_one_per_device_and_target_and_is_listed_without_its_token_or_keys()
+    {
+        Start();
+        Assert.Equal(new PushSubscribeResult(true, 1), Native(ApnsPushRequest.Subscribe, token: "c0ffee01"));
+        Assert.Equal(new PushSubscribeResult(true, 1), Native(ApnsPushRequest.Subscribe, token: "c0ffee02", name: "iPad"));
+        Assert.Equal(new PushSubscribeResult(true, 2), Native(ApnsPushRequest.Subscribe, target: "ios-dev", token: "c0ffee03"));
+        // The same OS token sent again from another device is the same phone: it is not notified twice.
+        Assert.Equal(new PushSubscribeResult(true, 2), Native(ApnsPushRequest.Subscribe, Peer(Laptop), token: "c0ffee02"));
+        var list = Assert.IsType<PushListResult>(Native(ApnsPushRequest.List));
+        Assert.Equal(new[] { (Phone, "apns:ios-dev", true), (Laptop, "apns:ios-prod", false) }, list.Devices.Select(d => (d.Device, d.Service, d.Current)).Order());
+        var json = JsonSerializer.Serialize(list, ProtocolJson.Options);
+        Assert.DoesNotContain("c0ffee", json);
+        Assert.DoesNotContain("keyId", json);
+        Assert.Empty(store.All);
+        Assert.Empty(Assert.IsType<PushListResult>(notifier.Handle(Peer(Phone), Ops.PushList, JsonSerializer.SerializeToElement(new { })))!.Devices);
+    }
+
+    [Fact]
+    public void A_renewal_survives_a_late_failure_of_the_registration_it_replaced_and_a_restart()
+    {
+        Start();
+        Native(ApnsPushRequest.Subscribe, token: "0a0a");
+        var old = Assert.Single(apns.All);
+        Native(ApnsPushRequest.Subscribe, token: "0b0b");
+        var renewed = Assert.Single(apns.All);
+        Assert.True(renewed.Generation > old.Generation);
+        Assert.False(apns.RemoveIfGeneration(Phone, "ios-prod", old.Generation));
+        var reloaded = ApnsStore.Load(ApnsPath, Account);
+        var saved = Assert.Single(reloaded.All);
+        Assert.Equal(("0b0b", renewed.Generation), (saved.Token, saved.Generation));
+        if (!OperatingSystem.IsWindows()) { Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(ApnsPath)); }
+        // Generations never repeat across a restart, so a failure from before it cannot match a renewal after.
+        Assert.True(reloaded.Put(saved with { Token = "0c0c" }, Account)!.Generation > renewed.Generation);
+        Assert.True(reloaded.RemoveIfGeneration(Phone, "ios-prod", Assert.Single(reloaded.All).Generation));
+        Assert.Empty(ApnsStore.Load(ApnsPath, Account).All);
+        Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
+    }
+
+    [Fact]
+    public void Only_this_accounts_devices_may_register_list_or_remove_native_push_and_only_their_own()
+    {
+        Start();
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.Subscribe, Peer(Phone, account: "2")));
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.List, Peer(Phone, inAccount: false)));
+        Assert.Throws<ArgumentException>(() => Native(ApnsPushRequest.Subscribe, token: "xyz"));
+        Assert.Empty(apns.All);
+        Native(ApnsPushRequest.Subscribe);
+        Assert.Equal(new PushUnsubscribeResult(false), Native(ApnsPushRequest.Unsubscribe, Peer(Laptop)));
+        Assert.Equal(new PushUnsubscribeResult(false), Native(ApnsPushRequest.Unsubscribe, target: "ios-dev"));
+        Assert.Equal(new PushUnsubscribeResult(true), Native(ApnsPushRequest.Unsubscribe));
+        Assert.Empty(ApnsStore.Load(ApnsPath, Account).All);
+        Native(ApnsPushRequest.Subscribe);
+        notifier.Attach(new FakeSender("2"));
+        Assert.Empty(apns.All);
+        Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
+    }
+
+    // Holds the first clock read after Arm until Release: a request paused between its account
+    // check and its commit.
+    sealed class PausingTime(DateTimeOffset now) : TimeProvider
+    {
+        readonly ManualResetEventSlim paused = new(), release = new();
+        volatile bool armed;
+        public void Arm() => armed = true;
+        public void WaitPaused() => Assert.True(paused.Wait(TimeSpan.FromSeconds(30)));
+        public void Release() => release.Set();
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (armed) { armed = false; paused.Set(); release.Wait(TimeSpan.FromSeconds(30)); }
+            return now;
+        }
+    }
+
+    [Fact]
+    public async Task A_native_registration_authorized_before_a_switch_to_another_account_is_not_kept_for_it()
+    {
+        var clock = new PausingTime(T);
+        store = PushStore.Load(StorePath, Account);
+        apns = ApnsStore.Load(ApnsPath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, log: logs.Add, time: clock, apns: apns);
+        notifier.Attach(sender);
+        clock.Arm();
+        var request = Task.Run(() => Native(ApnsPushRequest.Subscribe));
+        clock.WaitPaused();
+        notifier.Attach(new FakeSender("2"));
+        clock.Release();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => request);
+        Assert.Equal("2", apns.Account);
+        Assert.Empty(apns.All);
+        Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
+    }
+
+    [Fact]
+    public void Enforcing_hosts_take_native_registrations_only_from_a_pinned_person_and_keep_its_grant()
+    {
+        using var host = P256KeyPair.Generate();
+        using var person = P256KeyPair.Generate();
+        Enforce(host, person);
+        Start();
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.Subscribe));
+        Native(ApnsPushRequest.Subscribe, PinnedPeer(person));
+        Assert.Equal(B64Url.Encode(person.Public), Assert.Single(ApnsStore.Load(ApnsPath, Account).All).Grant!.PublicKey);
+    }
+
+    [Fact]
+    public void A_host_without_native_push_refuses_it_rather_than_taking_it_as_web_push()
+    {
+        store = PushStore.Load(StorePath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, time: time);
+        notifier.Attach(sender);
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.Subscribe));
+        Assert.Empty(store.All);
+    }
 
     [Fact]
     public async Task Enforcing_restart_drops_legacy_subscriptions_even_for_a_currently_pinned_device()

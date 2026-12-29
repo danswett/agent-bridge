@@ -1496,6 +1496,65 @@
       ],
       "refused": []
     },
+    "QueueActionRequest": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "discard",
+          "json": {
+            "id": "session-1",
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "action": "discard",
+            "reason": "sent to the wrong session"
+          }
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42,
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "action": "discard",
+            "reason": "sent to the wrong session"
+          },
+          "reads": {
+            "id": "",
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "action": "discard",
+            "reason": "sent to the wrong session"
+          }
+        }
+      ],
+      "refused": []
+    },
+    "QueueActionResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "done",
+          "json": {
+            "outcome": "done"
+          }
+        },
+        {
+          "name": "refused",
+          "json": {
+            "outcome": "refused",
+            "reason": "the message is being delivered now"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "outcome": "done",
+            "reason": 42
+          },
+          "reads": {
+            "outcome": "done"
+          }
+        }
+      ],
+      "refused": []
+    },
     "QueueDeferral": {
       "direction": "host",
       "valid": [
@@ -1595,6 +1654,55 @@
             "reason": "",
             "held": 2,
             "since": "2026-10-28T04:10:43.182Z"
+          }
+        }
+      ],
+      "refused": []
+    },
+    "CompactionCap": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "reached",
+          "json": {
+            "count": 16,
+            "cap": 15,
+            "action": "reached",
+            "at": "2026-10-28T04:19:43.182Z"
+          }
+        },
+        {
+          "name": "alerted-not-yet-told",
+          "json": {
+            "count": 15,
+            "cap": 15,
+            "action": "alerted",
+            "at": "2026-10-28T04:22:43.182Z",
+            "told": false
+          }
+        },
+        {
+          "name": "unknown-action-from-a-newer-host",
+          "json": {
+            "count": 15,
+            "cap": 15,
+            "action": "future-action",
+            "at": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "wrong-type-action",
+          "json": {
+            "count": 16,
+            "cap": 15,
+            "action": 42,
+            "at": "2026-10-28T04:19:43.182Z"
+          },
+          "reads": {
+            "count": 16,
+            "cap": 15,
+            "action": "",
+            "at": "2026-10-28T04:19:43.182Z"
           }
         }
       ],
@@ -4362,6 +4470,23 @@
               "reason": "reader-unproven",
               "held": 2,
               "since": "2026-10-28T04:10:43.182Z"
+            }
+          }
+        },
+        {
+          "name": "compaction-cap",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "compactionCap": {
+              "count": 16,
+              "cap": 15,
+              "action": "reached",
+              "at": "2026-10-28T04:19:43.182Z"
             }
           }
         },

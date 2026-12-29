@@ -409,6 +409,8 @@ public sealed class DelegatesViewModel : Observable
         Raise(nameof(SelectedId));
         Raise(nameof(Selected));
         Raise(nameof(HasSelected));
+        // Chosen, its detail polls and its time counts up from now: the timer is armed for that (#7700).
+        ctx.TimesMoved();
     }
 
     // A strip item pressed: the fold opens or closes; the selected delegate is let go, back to the
@@ -480,6 +482,27 @@ public sealed class DelegatesViewModel : Observable
 
         if (was != (groups is not null)) { Raise(nameof(Listed)); }
         foreach (var p in new[] { nameof(HasActive), nameof(HasFinished), nameof(FinishedText), nameof(More), nameof(HasMore), nameof(MoreText), nameof(HasEvents) }) { Raise(p); }
+    }
+
+    // When RefreshTimes next has something to draw or load (#7700): now while one runs or the detail is open
+    // (its time counts up, and it polls), else when a "finished 3m ago", or an event's "· 42s" since it reported
+    // back or started, next reads differently.
+    internal DateTimeOffset? NextChange(DateTimeOffset now)
+    {
+        if (selectedId is not null) { return now; }
+        DateTimeOffset? next = null;
+        void Sooner(DateTimeOffset at) { if (next is not { } n || at < n) { next = at; } }
+        foreach (var a in session.Subagents ?? [])
+        {
+            if (a.Status is SubagentStatus.Working or SubagentStatus.Waiting) { return now; }
+            if (a.EndedAt is { } e)
+            {
+                Sooner(Words.NextChange(e, now));
+                Sooner(Words.NextDurationChange(e, now));
+            }
+            else if (a.StartedAt is { } s) { Sooner(Words.NextDurationChange(s, now)); }
+        }
+        return next;
     }
 
     internal void RefreshTimes(DateTimeOffset now)

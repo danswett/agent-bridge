@@ -228,7 +228,7 @@ public class WatchOwnersTests
         rig.Pass(loop);
         rig.Now = T.AddMinutes(21);
         rig.Pass(loop);
-        Assert.Equal(["1 session needs you|1 idle with work: aaaaaaaa"], rig.Sent);
+        Assert.Equal(["1 session finished/idle|1 idle with work: aaaaaaaa"], rig.Sent);
     }
 
     [Fact]

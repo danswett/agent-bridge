@@ -180,4 +180,24 @@ public sealed partial class AuditStorageBoundTests
         if (rejectedMailboxRow) { Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(retained, "delivery.jsonl"))); return; }
         Assert.Single(Directory.GetDirectories(Path.Combine(root, "priority")));
     }
+
+    // #8104 review: inbox mail never reaches the delivery journal or the lane mailbox, so its decision's run must not wait on either.
+    [WindowsFact("priority run keys use DPAPI")]
+    public void An_inbox_priority_decision_lets_its_run_retire_and_a_retry_gets_the_same_decision()
+    {
+        var request = Guid.NewGuid();
+        string retained;
+        using (var lane = Lane(root))
+        {
+            var scheduler = lane.Resolve().Scheduler!;
+            var first = scheduler.DecideInboxPriority(request, "target", new("agent"), "body", new("urgent", "fixture"), null);
+            Assert.Equal(new PriorityDecision(true, "normal", "no-capability"), first);
+            Assert.Equal(first, scheduler.DecideInboxPriority(request, "target", new("agent"), "body", new("urgent", "fixture"), null));
+            retained = Assert.Single(Directory.GetDirectories(Path.Combine(root, "priority")));
+        }
+        using var restarted = Lane(root);
+        Assert.Equal(LaneStatus.Ready, restarted.Resolve().Status);
+        Assert.False(Directory.Exists(retained));
+        Assert.Single(Directory.GetDirectories(Path.Combine(root, "priority")));
+    }
 }

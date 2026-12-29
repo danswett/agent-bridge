@@ -5,6 +5,8 @@ using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Local;
 using AgentBridge.Transport;
 using Backlog = (int Count, int Urgent, System.Guid? Oldest, System.DateTimeOffset? Since);
@@ -23,6 +25,8 @@ public static class KeeperCommand
     // F25 #7807: a `copilot --acp` that never answers initialize or session/new ends this keeper (and its runtime) rather than living forever
     // unnamed. Under the host's own give-up (HeadlessLauncher CommitWait + KeeperGiveUp), so the keeper's own exit is normally what the host sees.
     internal static readonly TimeSpan NegotiateWithin = TimeSpan.FromMinutes(3);
+    // #9043: inside the host's ResumeWait (2 min), so a refused claim is the keeper's answer, not the host's timeout.
+    internal static readonly TimeSpan ResumeClaimWithin = TimeSpan.FromSeconds(60), ResumeClaimPoll = TimeSpan.FromMilliseconds(500);
     static KeeperRuntimeJob? Job;
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter error)
@@ -63,6 +67,9 @@ public static class KeeperCommand
         KeeperHostDetails? host = null;
         AcpRuntime? runtime = null;
         Task? linking = null;
+        // #8616: held for as long as this keeper runs its session, so no host's resumable retention archives it from under the runtime.
+        var keep = new KeeperSessionHold(SessionSourceOptions.ForCurrentUser().CopilotHome);
+        FileStream? claimed = null;
         KeeperSchedules? schedules = null;
         try
         {
@@ -75,9 +82,20 @@ public static class KeeperCommand
                 },
                 async (info, ct) =>
                 {
+                    if (await HoldResumeAsync(keep, launch.Resume, error.WriteLine, ct) is { } unheld) { return unheld; }
+                    // #9043: a resume claims its session's drain lock before it loads the session, so it never loads alongside a keeper an
+                    // update left alive (that one holds the lock until it exits). Still held past the bound, the resume fails closed.
+                    if (launch.Resume is { } resuming)
+                    {
+                        claimed = await KeeperDrain.ClaimAsync(Path.Combine(host!.Store, "drain-locks"), host.Account, resuming, ResumeClaimWithin, ResumeClaimPoll, ct);
+                        if (claimed is null) { return NotLoaded("drain-lock-held: another keeper still holds this session"); }
+                    }
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
+                    // #8600: the ACP transport closing with the runtime alive halts the keeper instead of wedging it with a prompt held.
+                    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    acp.Closed += () => closed.TrySetResult();
                     // Headless ask_user Q3: forms are offered unless the person turned agents.headless.forms off (L1; the ack's forms, on when absent),
                     // and each one opened is reported to the host (keeper.question) to be answered through the inbox.
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: host!.Forms)
@@ -113,8 +131,12 @@ public static class KeeperCommand
                         () => adapter.Usage is { Used: { } used, Size: { } size } u ? new KeeperUsage(used, size, u.LastCall, u.Total) : null,
                         // N2b (#8288 row 2): and the session's slash commands, once the runtime lists them.
                         () => KeeperTurnReport.Commands(adapter.Commands),
+                        // N9 (#8288 row 9): and the background work the session still runs.
+                        () => adapter.BackgroundWork,
+                        // N6b (#8288 row 6): and the form it has open, none said as Guid.Empty.
+                        () => adapter.OpenForm ?? Guid.Empty,
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, u, l, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l), ct: c), "reported"),
+                        async (t, u, l, b, q, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l, b, q), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released. #9337: only once
                     // the session is named and its drain owned (the drain's start), since a rearm may send a prompt at once.
@@ -124,7 +146,7 @@ public static class KeeperCommand
                     }
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
-                        (session, c) => link.NameAsync(async (over, c2) =>
+                        async (session, c) => await HoldNamedAsync(keep, session, error.WriteLine, c) ?? await link.NameAsync(async (over, c2) =>
                         {
                             var ack = await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2);
                             if (Refusal(ack, "committed") is { } refused) { return refused; }
@@ -132,14 +154,19 @@ public static class KeeperCommand
                             await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack));
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d))?.Before(c => Rearm(session, c)),
+                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d), Take(ref claimed, session == launch.Resume))?.Before(c => Rearm(session, c)),
                         link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"),
                         // #9148: the Copilot adapter ends between turns on request (ends: if-between in each report above), decided under its prompt gate.
                         c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
-                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c));
+                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c), closed: closed.Task);
+                    if (code == KeeperServe.TransportClosed)
+                    {
+                        error.WriteLine($"{KeeperServe.TransportClosedCode} keeper: the ACP transport closed with the runtime still running; the runtime was ended so the host can resume it");
+                        return code;
+                    }
                     if (code == KeeperServe.NoSession && adapter.ModeRefusal is { } mode)
                     {
                         error.WriteLine($"{KeeperServe.ModeRefusedCode} keeper: launch ended before its first prompt: {Plain(mode)}");
@@ -162,6 +189,7 @@ public static class KeeperCommand
         }
         finally
         {
+            claimed?.Dispose();
             // Cleanup never masks the keeper's exit code: a failure here is logged, and the code (or the exception) above stands.
             try { if (runtime is not null) { await runtime.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the runtime failed: {e.GetType().Name}"); }
@@ -170,9 +198,26 @@ public static class KeeperCommand
             catch (Exception e) { error.WriteLine($"keeper: recording schedules failed: {e.GetType().Name}"); }
             // The link's last connection goes with it.
             linked.Cancel();
+            keep.Dispose();
             try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
+    }
+
+    // #8678 review (fail closed): a resume whose session cannot be held is not loaded (§7.6: exit 9 and its line), never run unheld.
+    internal static async Task<int?> HoldResumeAsync(KeeperSessionHold keep, string? resume, Action<string> error, CancellationToken ct)
+    {
+        if (resume is null || await keep.TakeAsync(resume, ct) is not { } why) { return null; }
+        error($"{KeeperServe.ResumeFailedCode} keeper: session {resume} was not loaded: {Plain(why)}");
+        return KeeperServe.ResumeFailed;
+    }
+
+    // #9593 review: a new session the keeper cannot hold is refused its naming (fail closed), and why is said in the host log.
+    internal static async Task<string?> HoldNamedAsync(KeeperSessionHold keep, string session, Action<string> error, CancellationToken ct)
+    {
+        if (await keep.TakeAsync(session, ct) is not { } why) { return null; }
+        error($"keeper: session {session} was not held: {Plain(why)}");
+        return why;
     }
 
     // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
@@ -222,10 +267,20 @@ public static class KeeperCommand
     internal static (string Turn, DateTimeOffset Since, int Held)? Behind((string Turn, DateTimeOffset Since, int Held)? running, Func<Backlog?> backlog) =>
         running is { Held: > 0 } r && backlog() is { } b ? r with { Held = Math.Max(r.Held, b.Count) } : running;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error, Action<KeeperDrain> opened)
+    // The resume's claim passes to the drain for the session it was taken for; for any other session it is let go.
+    static FileStream? Take(ref FileStream? claimed, bool same)
+    {
+        var taken = claimed;
+        claimed = null;
+        if (same) { return taken; }
+        taken?.Dispose();
+        return null;
+    }
+
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error, Action<KeeperDrain> opened, FileStream? claimed)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
-        var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
+        var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow, claimed);
         if (drain is null) { store.Dispose(); return null; }
         opened(drain);
         return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
