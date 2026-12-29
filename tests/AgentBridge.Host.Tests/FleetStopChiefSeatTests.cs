@@ -7,12 +7,13 @@ using AgentBridge.Protocol;
 using Xunit;
 
 // #10503 S2 (owner ruling A): the Chief seat. A Chief an agent launched (S57 -> S58) records no role, so it is the Chief only while
-// the host-local seat names its own session for the role agents.chiefRole names, and it runs as a live lead. One holder; the seat fails closed.
+// the host-local seat names its own session for the role agents.chiefRole names, as the launch-recorded incarnation the seat was given,
+// and never one-shot. One holder; the seat fails closed.
 public sealed partial class FleetStopTests
 {
     string SeatFile => Path.Combine(Folder, ChiefSeat.FileName);
-    void Seat(string session, string role = "chief") =>
-        Assert.True(ChiefSeat.Write(Folder, new(1, role, session, started, "person")));
+    void Seat(string session, string role = "chief", int pid = 100) =>
+        Assert.True(ChiefSeat.Write(Folder, new(1, role, session, started, "person", pid, started)));
     FleetStopCommands Seated() => ChiefHandler(asked: null, by: $"agent:{Device}/{Guid.NewGuid()}");
 
     [Fact]
@@ -66,7 +67,8 @@ public sealed partial class FleetStopTests
     [Theory]
     [InlineData("{not json")]
     [InlineData("""{"version":2,"role":"chief","session":"SESSION","since":"2026-01-01T00:00:00Z","from":"person"}""")]
-    [InlineData("""{"version":1,"role":"chief","session":"not-a-session","since":"2026-01-01T00:00:00Z","from":"person"}""")]
+    [InlineData("""{"version":1,"role":"chief","session":"not-a-session","since":"2026-01-01T00:00:00Z","from":"person","pid":100,"started":"2026-01-01T00:00:00Z"}""")]
+    [InlineData("""{"version":1,"role":"chief","session":"SESSION","since":"2026-01-01T00:00:00Z","from":"person"}""")]   // no incarnation
     public async Task A_malformed_seat_seats_nobody_and_is_never_overwritten(string text)
     {
         ChiefRole("chief");
@@ -74,7 +76,7 @@ public sealed partial class FleetStopTests
         File.WriteAllText(SeatFile, text);
         var receipt = await Seated().HandleAsync(ChiefCaller(depth: 1), EndBody());
         Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
-        Assert.False(ChiefSeat.Write(Folder, new(1, "chief", chiefSession, started, "person")));
+        Assert.False(ChiefSeat.Write(Folder, new(1, "chief", chiefSession, started, "person", 100, started)));
         Assert.Equal(text, File.ReadAllText(SeatFile));
     }
 
@@ -98,8 +100,70 @@ public sealed partial class FleetStopTests
         Seat(chiefSession);
         Seat(next);
         Assert.Equal(next, ChiefSeat.Read(Folder).Seat!.Session);
-        Assert.False(ChiefSeat.Write(Folder, new(1, "chief", "not-a-session", started, "person")));
-        Assert.False(ChiefSeat.Write(Folder, new(1, new string('a', 65), next, started, "person")));
+        Assert.False(ChiefSeat.Write(Folder, new(1, "chief", "not-a-session", started, "person", 100, started)));
+        Assert.False(ChiefSeat.Write(Folder, new(1, new string('a', 65), next, started, "person", 100, started)));
         Assert.Equal(next, JsonDocument.Parse(File.ReadAllText(SeatFile)).RootElement.GetProperty("session").GetString());
+    }
+
+    // r5080630975: an agent's --role chief launch is recorded as production records it (FleetGrantLaunch sends no session role, RoleFor
+    // keeps no role), so it is no lead. Seated, it is the Chief as that recorded incarnation; a one-shot launch is never the Chief.
+    [Theory]
+    [InlineData(null, "ended")]
+    [InlineData(SessionRoles.OneShot, "policy")]
+    public async Task A_seated_chief_an_agent_launched_as_production_records_it_is_the_chief_and_never_one_shot(string? sessionRole, string expected)
+    {
+        ChiefRole("chief");
+        Seat(chiefSession);
+        var receipt = await ChiefHandler(asked: "chief", by: $"agent:{Device}/{Guid.NewGuid()}", sessionRole: sessionRole).HandleAsync(ChiefCaller(depth: 1), EndBody());
+        Assert.Equal(expected, receipt.Reason ?? receipt.Outcome);
+    }
+
+    // Q37: the seat binds the incarnation it was given. An agent's resume of an ended seated Chief, even one recorded as a lead, is a new
+    // incarnation: not the Chief until a person's press (or the Chief's handoff) seats it.
+    [Theory]
+    [InlineData(false, "policy")]
+    [InlineData(true, "ended")]
+    public async Task An_agent_resuming_an_ended_seated_chief_is_not_the_chief_until_it_is_seated_again(bool reseated, string expected)
+    {
+        ChiefRole("chief");
+        Seat(chiefSession);
+        ChiefHandler(asked: null, by: $"agent:{Device}/{Guid.NewGuid()}");
+        var resumed = ChiefHandler(asked: null, by: $"agent:{Device}/{Guid.NewGuid()}", sessionRole: SessionRoles.Lead, bound: new(101, started));
+        if (reseated) { Seat(chiefSession, pid: 101); }
+        var receipt = await resumed.HandleAsync(ChiefCaller(depth: 1, pid: 101), EndBody());
+        Assert.Equal(expected, receipt.Reason ?? receipt.Outcome);
+    }
+
+    // r5080630945: only a missing file is no seat; a seat path that cannot be read as a file (a directory, an access error) seats no one.
+    [Fact]
+    public async Task A_seat_path_that_is_not_a_readable_file_is_unreadable_not_absent()
+    {
+        ChiefRole("chief");
+        Directory.CreateDirectory(SeatFile);
+        Assert.Equal((null, false), ChiefSeat.Read(Folder));
+        var receipt = await ChiefHandler().HandleAsync(ChiefCaller(), EndBody());
+        Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+
+    sealed class FlushRecording(string path, List<string> events, string published) : FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
+    {
+        public override void Flush(bool flushToDisk)
+        {
+            events.Add($"flush:{flushToDisk} published:{(File.Exists(published) ? File.ReadAllText(published) : "")}");
+            base.Flush(flushToDisk);
+        }
+    }
+
+    // r5080630996: as config.json (DurableText, #7809), the new seat is on disk before the rename that publishes it.
+    [Fact]
+    public void A_new_seat_is_flushed_to_disk_while_the_old_one_still_stands()
+    {
+        Seat(chiefSession);
+        var next = Guid.NewGuid().ToString();
+        var events = new List<string>();
+        Assert.True(ChiefSeat.Write(Folder, new(1, "chief", next, started, "person", 100, started), open: file => new FlushRecording(file, events, SeatFile)));
+        Assert.Contains(events, e => e.StartsWith("flush:True", StringComparison.Ordinal) && e.Contains(chiefSession, StringComparison.Ordinal));
+        Assert.Equal(next, ChiefSeat.Read(Folder).Seat!.Session);
+        Assert.Empty(Directory.GetFiles(Folder, ChiefSeat.FileName + "*.tmp"));
     }
 }

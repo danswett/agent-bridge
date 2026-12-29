@@ -91,6 +91,8 @@ public sealed class ManageService
     internal Func<bool> Enabled { get; set; } = () => false;
     // Why this machine acts on nothing from another device now (delivery.readOnly, agent-ha-bridge).
     public Func<string?> ReadOnly { get; init; } = () => null;
+    internal Func<string, AgentBridge.Host.Core.SessionProcess?>? SeatProcess { get; set; }
+    internal Func<AgentAuditEntry, bool>? SeatAudit { get; set; }
     // The same, perhaps a moment old, for what hello offers only.
     public Func<string?>? OfferedReadOnly { get; init; }
     public LifecycleCoordinator? Lifecycle { get; init; }

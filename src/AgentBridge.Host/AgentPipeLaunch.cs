@@ -92,6 +92,7 @@ public sealed class AgentPipeLaunch
     internal Func<FleetLaunchContext, Func<string?>, CancellationToken, Task<SlotProof>>? RemoteSlotProof { get; set; }
     // #10503 S2: FleetStopCommands.Chief; unset, no launch hands the Chief seat on.
     internal Func<AgentCredential, bool>? IsChief { get; set; }
+    internal Func<string, AgentBridge.Host.Core.SessionProcess?>? SeatProcess { get; set; }
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
@@ -364,7 +365,7 @@ public sealed class AgentPipeLaunch
         AgentAuditEntry Row(string outcome) => new("local", id.ToString("D"), h.Principal, h.From.Chain, "fleet.chief.handoff", session, outcome, h.From.Session);
         var (settings, problem) = HostSettings.Load(folder);
         var moved = problem is null && settings.Agents.ChiefRole == h.Role && IsChief?.Invoke(h.From) == true && audit.Append(Row("attempted"))
-            && ChiefSeat.Write(folder, new(ChiefSeat.Version, h.Role, session, DateTimeOffset.UtcNow, $"handoff:{h.From.Session}"));
+            && ChiefSeat.Write(folder, new(ChiefSeat.Version, h.Role, session, DateTimeOffset.UtcNow, $"handoff:{h.From.Session}", SeatProcess?.Invoke(session)?.Id ?? 0, SeatProcess?.Invoke(session)?.StartedAt ?? default));
         audit.Append(Row(moved ? "done" : "refused"));
         Write(Log, $"chief handoff to {session}: {(moved ? "done" : "refused; the seat is unchanged")}");
     }

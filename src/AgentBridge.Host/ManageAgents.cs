@@ -153,7 +153,7 @@ internal static class ManageAgents
     static (ManageOutcome Outcome, string? Reason, string Detail) Seat(string folder, AgentsChange change, string? role)
     {
         if (change.ChiefSession is null) { ChiefSeat.Clear(folder); }
-        else if (!ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person")))
+        else if (!ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person", 0, default)))
         { return (ManageOutcome.Failed, ManageReason.Unavailable, "the Chief seat is unreadable or could not be written; clear it (chiefSession null) first"); }
         return (ManageOutcome.Done, null, Summary(change));
     }

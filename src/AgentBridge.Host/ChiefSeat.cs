@@ -11,7 +11,7 @@ internal static class ChiefSeat
     internal const string FileName = "chief-seat.json";
     internal const int Version = 1;
     static readonly Lock gate = new();
-    internal sealed record Holder(int Version, string Role, string Session, DateTimeOffset Since, string From);
+    internal sealed record Holder(int Version, string Role, string Session, DateTimeOffset Since, string From, int Pid, DateTimeOffset Started);
 
     // Readable is false when the file exists but is not a whole, valid seat; Seat is null then, and when there is no file.
     internal static (Holder? Seat, bool Readable) Read(string folder)
@@ -30,7 +30,7 @@ internal static class ChiefSeat
     }
 
     // Written whole to a temporary file and moved over the old one; refused for a seat it cannot name or over a seat it cannot read.
-    internal static bool Write(string folder, Holder seat)
+    internal static bool Write(string folder, Holder seat, Func<Holder?, bool>? still = null, Func<string, FileStream>? open = null)
     {
         lock (gate)
         {

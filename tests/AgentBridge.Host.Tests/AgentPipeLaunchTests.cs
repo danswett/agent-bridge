@@ -355,8 +355,28 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
     }
 
-    // #10503 S2 (owner ruling A): the Chief hands its seat to the Chief it launches, a fleet launch into the role agents.chiefRole names.
-    // Transfer only: the seat moves at bind, only if the launcher is still the Chief then, and is audited; nobody else's launch moves it.
+    // #10503 S2 (owner ruling A): a Chief holding the seat (as a person seated it) and the body of its fleet launch into role.
+    (Pipe Pipe, string Holder, string Next, JsonElement Body) SeatedChiefLaunching(string role = "chief")
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(config))!;
+        root["agents"]!["chiefRole"] = "chief";
+        File.WriteAllText(config, root.ToJsonString());
+        var key = P256KeyPair.Generate();
+        var (pipe, _, _) = Granted(key, grantOnly: true);
+        var holder = pipe.Credentials.Of(pipe.Channel)!.Session;
+        Assert.True(ChiefSeat.Write(folder, new(1, "chief", holder, DateTimeOffset.UtcNow, "person", 100, DateTimeOffset.UtcNow)));
+        var next = launcher.RegisteredSession = Guid.NewGuid().ToString();
+        pipe.Launch.SeatProcess = s => s == next ? new(200, SuccessorStarted) : null;
+        var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { DisplayRole = "lead", SeatRole = role };
+        return (pipe, holder, next, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+    }
+    static readonly DateTimeOffset SuccessorStarted = new(2026, 12, 28, 18, 0, 0, TimeSpan.Zero);
+    List<string> HandoffRows() => [.. Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "*.jsonl").SelectMany(File.ReadAllLines)
+        .Where(l => l.Contains("fleet.chief.handoff"))];
+
+    // Transfer only: the seat moves at bind to the successor's launch-recorded incarnation, only if the launcher is still the Chief then,
+    // and is audited; nobody else's launch moves it.
     [Theory]
     [InlineData(true, true, "chief", true)]
     [InlineData(false, false, "chief", false)]   // a non-Chief launching into the Chief role grants nothing
@@ -364,25 +384,69 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData(true, false, "chief", false)]    // revoked before the successor bound
     public async Task The_chief_hands_its_seat_to_the_chief_it_launches_and_no_one_else_moves_it(bool chiefAtLaunch, bool chiefAtBind, string role, bool moves)
     {
-        var config = Path.Combine(folder, HostSettings.FileName);
-        var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(config))!;
-        root["agents"]!["chiefRole"] = "chief";
-        File.WriteAllText(config, root.ToJsonString());
-        using var key = P256KeyPair.Generate();
-        var (pipe, _, _) = Granted(key, grantOnly: true);
-        var holder = pipe.Credentials.Of(pipe.Channel)!.Session;
-        Assert.True(ChiefSeat.Write(folder, new(1, "chief", holder, DateTimeOffset.UtcNow, "person")));
+        var (pipe, holder, next, body) = SeatedChiefLaunching(role);
         var asked = 0;
         pipe.Launch.IsChief = c => c.Session == holder && (++asked == 1 ? chiefAtLaunch : chiefAtBind);
-        var next = launcher.RegisteredSession = Guid.NewGuid().ToString();
-        var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { DisplayRole = "lead", SeatRole = role };
 
-        Assert.True((await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options))).Registered);
+        Assert.True((await GrantedLaunch(pipe, body)).Registered);
 
         var seat = ChiefSeat.Read(folder).Seat!;
-        Assert.Equal(moves ? (next, $"handoff:{holder}") : (holder, "person"), (seat.Session, seat.From));
-        var rows = Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "*.jsonl").SelectMany(File.ReadAllLines).Where(l => l.Contains("fleet.chief.handoff")).ToList();
-        if (moves) { Assert.Contains(rows, l => l.Contains(next) && l.Contains("\"done\"")); } else { Assert.DoesNotContain(rows, l => l.Contains("\"done\"")); }
+        Assert.Equal(moves ? (next, $"handoff:{holder}", 200, SuccessorStarted) : (holder, "person", 100, seat.Started), (seat.Session, seat.From, seat.Pid, seat.Started));
+        if (moves) { Assert.Contains(HandoffRows(), l => l.Contains(next) && l.Contains("\"done\"")); } else { Assert.DoesNotContain(HandoffRows(), l => l.Contains("\"done\"")); }
+    }
+
+    // A successor this host holds no launch-recorded process for is given no seat: the seat binds an incarnation, never a bare session id.
+    [Fact]
+    public async Task A_successor_with_no_recorded_process_is_not_handed_the_seat()
+    {
+        var (pipe, holder, _, body) = SeatedChiefLaunching();
+        pipe.Launch.IsChief = c => c.Session == holder;
+        pipe.Launch.SeatProcess = _ => null;
+
+        Assert.True((await GrantedLaunch(pipe, body)).Registered);
+
+        Assert.Equal((holder, "person"), (ChiefSeat.Read(folder).Seat!.Session, ChiefSeat.Read(folder).Seat!.From));
+        Assert.Contains(HandoffRows(), l => l.Contains("\"refused\""));
+    }
+
+    // r5080630882: a start the launcher answers with no registration told first is the audit's replay of an earlier one (perhaps long
+    // ended), not a successor binding now, so it hands nothing over.
+    [Fact]
+    public async Task A_replayed_start_hands_the_seat_to_no_one()
+    {
+        var (pipe, holder, next, body) = SeatedChiefLaunching();
+        pipe.Launch.IsChief = c => c.Session == holder;
+        launcher.Answer = new(LaunchOutcome.Started) { Session = next };
+
+        await GrantedLaunch(pipe, body);
+
+        Assert.Equal((holder, "person"), (ChiefSeat.Read(folder).Seat!.Session, ChiefSeat.Read(folder).Seat!.From));
+        Assert.Empty(HandoffRows());
+    }
+
+    // r5080630915: the handoff's last Chief check and its seat write are one step: a person's clear arriving between them waits, and wins.
+    [Fact]
+    public async Task A_person_clearing_the_seat_during_the_handoff_check_waits_and_wins()
+    {
+        var (pipe, holder, _, body) = SeatedChiefLaunching();
+        var asked = 0;
+        Task<bool>? clear = null;
+        var clearedDuringCheck = false;
+        pipe.Launch.IsChief = c =>
+        {
+            if (++asked == 2)
+            {
+                clear = Task.Run(() => ChiefSeat.Clear(folder));
+                clearedDuringCheck = clear.Wait(TimeSpan.FromMilliseconds(300));
+            }
+            return c.Session == holder;
+        };
+
+        Assert.True((await GrantedLaunch(pipe, body)).Registered);
+        Assert.True(await clear!);
+
+        Assert.False(clearedDuringCheck);
+        Assert.Equal((null, true), ChiefSeat.Read(folder));
     }
 
     [Fact]
