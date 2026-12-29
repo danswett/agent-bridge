@@ -220,8 +220,8 @@ internal sealed class SessionTracker
             }
         }
         // None named yet (Claude names it at the first message): nothing written, so nothing to restore, when
-        // the search proved none (SessionSource.SearchFailed). One gone since a switch's baseline is caught once S2 #10560
-        // records its length there.
+        // the search proved none (SessionSource.SearchFailed). One gone since a switch's baseline is caught by the health report,
+        // against the length the baseline recorded (SwitchHealthReport).
         else { TranscriptMissing = true; }
         FinishMainText();
         if (discovered.StateDirectory is { } dir)
