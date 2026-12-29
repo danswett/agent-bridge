@@ -180,6 +180,28 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal("c1", Assert.Single(Written.Sessions).SessionId);
     }
 
+    // Only a search that proves there is no transcript means nothing to restore: one that could not look (the projects
+    // folder unreadable, something there that is not a file) may have missed it (Q35 R1 on #10559).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_claude_session_whose_transcript_search_could_not_look_is_unresolved(bool projectsUnreadable)
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(f.ClaudeHome);
+        if (projectsUnreadable) { File.WriteAllText(Path.Combine(f.ClaudeHome, "projects"), ""); }
+        else { Directory.CreateDirectory(f.ClaudeTranscript("c1")); }
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: its transcript was not read"], Written!.Unresolved);
+    }
+
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
