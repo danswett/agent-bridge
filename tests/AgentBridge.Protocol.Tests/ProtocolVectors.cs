@@ -367,6 +367,11 @@ public static class ProtocolVectors
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
+        f.Record<QueueActionRequest>(Host)
+            .Valid("discard", new QueueActionRequest("session-1", Request, SessionQueueActions.Discard, "sent to the wrong session"));
+        f.Record<QueueActionResult>(Host)
+            .Valid("done", new QueueActionResult(QueueActionOutcome.Done))
+            .Valid("refused", new QueueActionResult(QueueActionOutcome.Refused, "the message is being delivered now"));
         var draftDeferral = new QueueDeferral("composerNotEmpty", T0, T0.AddSeconds(-30), 150, true);
         f.Record<QueueDeferral>(Host)
             .Valid("draft-blocked", draftDeferral)
@@ -378,6 +383,11 @@ public static class ProtocolVectors
             .Valid("probe-unfit", new("probe-unfit", 1, T0))
             .Valid("mailbox-unfiled", new("mailbox-unfiled", int.MaxValue, T0))
             .Valid("unknown-reason-from-a-newer-host", new("future-reason", 1, T0));
+        var capped = new CompactionCap(16, 15, "reached", T0.AddMinutes(-3));
+        f.Record<CompactionCap>(Host)
+            .Valid("reached", capped)
+            .Valid("alerted-not-yet-told", new(15, 15, "alerted", T0) { Told = false })
+            .Valid("unknown-action-from-a-newer-host", new(15, 15, "future-action", T0));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -511,6 +521,7 @@ public static class ProtocolVectors
             .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
             .Valid("mail-stuck", MinimalSession with { MailboxStuck = stuck })
+            .Valid("compaction-cap", MinimalSession with { CompactionCap = capped })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })

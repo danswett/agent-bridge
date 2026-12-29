@@ -11,7 +11,8 @@ namespace AgentBridge.App.Core.FleetView
     public sealed class FleetCardViewModel : Observable
     {
         FleetCard card;
-        bool runningOpen, canRunOpen, showAll;
+        bool runningOpen, canRunOpen, showAll, together;
+        string? turnLine;
         FleetHealthLines health = FleetHealthLines.None;
         MachineRowViewModel? actions;
         readonly ObservableCollection<FleetSessionRow> rows = [];
@@ -53,6 +54,10 @@ namespace AgentBridge.App.Core.FleetView
         public string? Updates => card.Updates;
         public bool UpdateOffered => card.UpdateOffered;
         public string? LaunchWhy => card.LaunchWhy;
+        // Update all machines is shown in place of this card's Update now; and this machine's place in a run, kept once it ended.
+        public bool Together { get => together; internal set { if (Set(ref together, value)) { Raise(nameof(UpdateNowAlone)); } } }
+        public bool UpdateNowAlone => card.UpdateOffered && !together;
+        public string? TurnLine { get => turnLine; internal set => Set(ref turnLine, value); }
 
         // A disclosure, closed by default under 760 px (rule 10); its state is kept while the page is shown, never saved.
         public bool RunningOpen
@@ -151,16 +156,15 @@ namespace AgentBridge.App.Core
         readonly Lock rosterLock = new();
         bool fleetShown;
 
-        // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery ticks.
+        // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery.
         public bool FleetShown
         {
             get => fleetShown;
-            set { if (Set(ref fleetShown, value)) { if (value) { _ = ReadRosterAsync(); } else { SyncFleetLoads(); } } }
+            set { if (Set(ref fleetShown, value)) { if (value) { rosterAt = null; _ = ReadRosterAsync(); Due(); } else { SyncFleetLoads(); } } }
         }
 
         // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
         public bool FleetNarrow { get; set; }
-        internal const int RosterEvery = 15;
         internal const int MaxRosterPages = 64;
 
         // The page's only source (owner rule, Dec 15): fleet.list from this machine's host, every page of one snapshot.
@@ -258,6 +262,7 @@ namespace AgentBridge.App.Core
                 else if (at != i) { FleetCards.Move(at, i); }
             }
             if (FleetPageSummary != page.Summary) { FleetPageSummary = page.Summary; Raise(nameof(FleetPageSummary)); }
+            DrawUpdateAll();
             SyncFleetLoads();
         }
     }

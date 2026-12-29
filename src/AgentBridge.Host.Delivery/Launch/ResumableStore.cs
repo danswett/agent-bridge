@@ -43,6 +43,8 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
 
     internal Action<string>? Scanned { get; set; }
     internal Action<string, FileSystemWatcher[]>? Watching { get; set; }
+    // #7697: each change a watcher reports or a Forget makes, with the session it is of when its path names one.
+    internal Action<string?>? Touched { get; set; }
 
     internal int Scans(string agent) => Volatile.Read(ref kept[agent].Scans);
 
@@ -111,10 +113,10 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 };
                 watchers.Add(w);
-                w.Changed += (_, _) => Changed(agent);
-                w.Created += (_, _) => Changed(agent);
-                w.Deleted += (_, _) => Changed(agent);
-                w.Renamed += (_, _) => Changed(agent);
+                w.Changed += (_, e) => Changed(agent, e.FullPath);
+                w.Created += (_, e) => Changed(agent, e.FullPath);
+                w.Deleted += (_, e) => Changed(agent, e.FullPath);
+                w.Renamed += (_, e) => Changed(agent, e.FullPath);
                 w.Error += (_, _) => Lost(agent);
                 w.EnableRaisingEvents = true;
             }
@@ -133,18 +135,44 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
         lock (gate) { return !disposed && k.Watchers is not null; }
     }
 
-    internal void Changed(string agent)
+    internal void Changed(string agent, string? path = null)
     {
         var k = kept[agent];
-        lock (gate) { k.Version++; k.Entries = null; }
+        bool open;
+        lock (gate) { k.Version++; k.Entries = null; open = !disposed; }
+        if (open) { Touched?.Invoke(path is null ? null : SessionOf(agent, path)); }
     }
 
     internal void Lost(string agent)
     {
         var k = kept[agent];
         FileSystemWatcher[]? watchers;
-        lock (gate) { k.Version++; k.Losses++; k.Entries = null; watchers = k.Watchers; k.Watchers = null; }
+        bool open;
+        lock (gate) { k.Version++; k.Losses++; k.Entries = null; watchers = k.Watchers; k.Watchers = null; open = !disposed; }
         foreach (var w in watchers ?? []) { w.Dispose(); }
+        if (open) { Touched?.Invoke(null); }
+    }
+
+    // The session a store path is of: session-state/<id>/..., projects/<folder>/<id>.jsonl (or <id>/...), rollout-...-<id>.jsonl.
+    // Null for anything else (codex's session_index.jsonl, a dated folder), which may be of any session.
+    string? SessionOf(string agent, string path)
+    {
+        var root = agent switch
+        {
+            "claude" => Path.Combine(claudeHome, "projects"),
+            "codex" => Path.Combine(codexHome, "sessions"),
+            _ => Path.Combine(copilotHome, "session-state"),
+        };
+        var relative = Path.GetRelativePath(root, path);
+        if (Path.IsPathRooted(relative) || relative.StartsWith("..", StringComparison.Ordinal)) { return null; }
+        var parts = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var name = agent switch
+        {
+            "copilot" => parts[0],
+            "claude" => parts.Length > 1 ? Path.GetFileNameWithoutExtension(parts[1]) : null,
+            _ => Path.GetFileNameWithoutExtension(parts[^1]) is { Length: > 36 } file && file.StartsWith("rollout-", StringComparison.Ordinal) ? file[^36..] : null,
+        };
+        return Guid.TryParseExact(name, "D", out _) ? name : null;
     }
 
     public void Forget()

@@ -163,7 +163,8 @@ suites:
     runner: local
     project: tests/AgentBridge.Transport.Tests
     command: dotnet test tests/AgentBridge.Transport.Tests -c Release
-    where: ci.yml product
+    # relay.yml relay-tests runs this whole suite as the relay's own deploy gate (#10355).
+    where: ci.yml product; relay.yml relay-tests
     baseline: { tests: 122, skipped: 2, seconds: 13 }
     status: exists
 
@@ -191,6 +192,21 @@ suites:
     project: tests/AgentBridge.Inbox.Tests
     command: dotnet test tests/AgentBridge.Inbox.Tests -c Release
     where: ci.yml product
+    status: exists
+
+  - id: blueprint
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Blueprint.Tests
+    triggers: [blueprints/fleet/briefs/*.txt]
+    # The fleet launch brief composer and its pinned standing rules (docs/design/shared-launch-brief.md).
+    command: dotnet test tests/AgentBridge.Blueprint.Tests -c Release
+    where: ci.yml product
+    baseline: { tests: 24, seconds: 1 }
     status: exists
 
   - id: roster

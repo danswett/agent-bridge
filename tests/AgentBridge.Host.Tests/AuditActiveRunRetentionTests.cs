@@ -142,4 +142,23 @@ public sealed class AuditActiveRunRetentionTests : IDisposable
         Assert.Contains("2 active gate run(s), 1 abandoned", error);
         Assert.True(File.Exists(Day(Older)));
     }
+
+    // Copilot review on #10090: a person's queue discard is classified evidence, so its day retires like a stop's.
+    [Theory]
+    [InlineData("session.stop")]
+    [InlineData(AgentBridge.Protocol.SessionQueueActions.Op)]
+    public void Automatic_retention_retires_an_old_day_of_classified_person_actions(string action)
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(new DateTimeOffset(2026, 11, 1, 12, 0, 0, TimeSpan.Zero));
+        AgentAuditLog Writer() => new(Profile, clock);
+        Assert.True(Writer().Append(Seal(Guid.NewGuid())));   // anchors the audit, so retention classifies each day
+        Assert.True(Writer().Append(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "person:local", [], action, "session", "done", "discard: stale")));
+        var first = Directory.GetFiles(Audit, "agents-*.jsonl").Single();
+        for (var day = 0; day <= AgentAuditLog.KeepDays; day++)
+        {
+            clock.Advance(TimeSpan.FromDays(1));
+            Assert.True(Writer().Append(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "agent:fixture/session", [], "agent.reply", "target", "delivered")));
+        }
+        Assert.False(File.Exists(first));
+    }
 }

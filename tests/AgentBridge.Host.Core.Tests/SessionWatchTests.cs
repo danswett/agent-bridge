@@ -118,8 +118,8 @@ public class SessionWatchTests
         var w = Watch(null, "s1");
         w.Evaluate([S(SessionStatus.Working, T.AddHours(-3))], T.AddHours(-2));
         w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done, PR is open.")], T.AddHours(-2));
-        // Delivered, so it is never R2; after two idle hours it is R4: an offer to end, not idle-with-work.
-        Assert.Equal(WatchRule.Finished, Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done, PR is open.")], T)).Rule);
+        // Delivered, so it is never R2; and owned, so it is a fleet session between tasks, not R4 finished (#10326).
+        Assert.Empty(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done, PR is open.")], T));
     }
 
     [Fact]
@@ -175,7 +175,7 @@ public class SessionWatchTests
     [InlineData(SessionStatus.Working)]
     public void A_delivery_from_a_prompt_or_a_turn_counts_and_a_blank_response_does_not(SessionStatus before)
     {
-        var w = Watch(null, "s1");
+        var w = Watch();
         w.Evaluate([S(before, T.AddHours(-3))], T.AddHours(-3));
         w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done.")], T.AddHours(-2));
         Assert.Equal(WatchRule.Finished, Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done.")], T)).Rule);
@@ -286,12 +286,23 @@ public class SessionWatchTests
     }
 
     [Fact]
-    public void A_finished_offer_names_the_owner_when_there_is_one_and_is_not_repeated_within_thirty_minutes()
+    public void A_finished_offer_is_not_repeated_within_thirty_minutes()
     {
-        var w = Watch(null, "s1");
+        var w = Watch();
         Delivered(w);
-        Assert.Equal(Boss, Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done.")], T)).Owner);
+        Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done.")], T));
         Assert.Empty(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), response: "Done.")], T.AddMinutes(29)));
+    }
+
+    // #10326: an owned session that delivered and went idle is a fleet session between tasks; only an unowned one is finished.
+    [Fact]
+    public void An_owned_delivered_idle_session_is_not_offered_for_ending_and_an_unowned_one_is()
+    {
+        var w = Watch(null, "owned");
+        w.Evaluate([S(SessionStatus.Working, T.AddHours(-3), "owned"), S(SessionStatus.Working, T.AddHours(-3), "free")], T.AddHours(-3));
+        w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), "owned", "Done."), S(SessionStatus.Idle, T.AddHours(-2), "free", "Done.")], T.AddHours(-2));
+        var n = Assert.Single(w.Evaluate([S(SessionStatus.Idle, T.AddHours(-2), "owned", "Done."), S(SessionStatus.Idle, T.AddHours(-2), "free", "Done.")], T));
+        Assert.Equal((WatchRule.Finished, "free", null), (n.Rule, n.Session, n.Owner));
     }
 
     [Fact]
