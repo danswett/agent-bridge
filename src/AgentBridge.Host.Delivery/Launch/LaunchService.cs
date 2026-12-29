@@ -2399,7 +2399,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         var depth = agentPrincipal is not null ? 1 : kept.Depth;
         var (role, sessionRole, displayRole, agentOrigin) = (provenance.RoleKept(id), provenance.SessionRoleKept(id), provenance.DisplayRoleKept(id), provenance.AgentOriginKept(id));
-        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent, fresh: true); }
+        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent, fresh: true, takesOver: kept.Key); }
         catch (InvalidOperationException e) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({e.Message})"); return Refused("the launch record could not be written"); }
         string? adoptHolder = null;
         reopening[key] = 0; // recovery must not resume a reopen its live caller owns

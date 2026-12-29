@@ -503,7 +503,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         public bool Composed => true; public bool AnswersPermissions { get; init; }
         public string? Refusal, ReopenAnswer, ResumeAnswer; public Action? AtReopen, AtResume; public bool ResumeThrows, Stale, Commits, DeferCommit; public HeadlessSuspended? Source;
-        public HeadlessStart? Deferred;
+        public HeadlessStart? Deferred; public SessionProcess? Ran;
         public readonly List<string> Asked = [], GivenUp = []; public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
@@ -515,7 +515,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Resumed.Add((start, session)); AtResume?.Invoke();
             if (ResumeThrows) { throw new InvalidOperationException("resume threw (test)"); }
             if ((start.Holder?.Invoke() ?? (Stale ? start.StillFresh?.Invoke() : null)) is { } refused) { return Task.FromResult<string?>(refused); }
-            if (ResumeAnswer is null) { var started = DateTimeOffset.UtcNow; f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1)); f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started); if (Commits) { start.Committed?.Invoke(session); } if (DeferCommit) { Deferred = start; } }
+            if (ResumeAnswer is null) { var started = DateTimeOffset.UtcNow; f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1)); f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started); Ran = new(7100, started); if (Commits) { start.Committed?.Invoke(session); } if (DeferCommit) { Deferred = start; } }
             return Task.FromResult(ResumeAnswer);
         }
         public bool Owns(Guid key, SessionProcess process) => Resumed is [.., var (start, _)] && start.Key == key && process.Id == 7100;
@@ -780,6 +780,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var r2 = await RecoverAsync(kept, key, () => true, agentLaunchOn);
         Assert.Equal(LaunchOutcome.Started, (await RetryAsync(r2, kept, key, () => true, agentLaunchOn)).Outcome);
         AssertTakenOver(r2, key);
+        // #10372 review (r5081532952): the retry keeps the agent lineage the stranded reopen recorded.
+        Assert.True(Records().AgentOriginKept(Session));
     }
 
     // #9858 review (Q33): the live retry that finishes an interrupted reopen tells its new process as resumed, so the delivery grant
@@ -798,25 +800,45 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         lock (resumed) { Assert.Equal(Session, Assert.Single(resumed)); }
     }
 
+    // #10372 review (r5081532952, r5081532972): a live retry taking over a stranded reopen keeps what the session's records said, as #9858's
+    // resume of that reopen did: a person's coordinator keeps its role and display role, and a fleet worker's retry supersedes its earlier
+    // fleet record, so the resumed process is a fleet worker.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_live_retry_of_a_stranded_reopen_keeps_the_sessions_recorded_role_and_fleet_lineage(bool worker)
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var key = await UnfinishedReopenAsync(kept, worker ? (s, k) => s.Preparing(k, Session, grant: "fleet") : (s, k) => s.Preparing(k, Session, role: "coord", displayRole: "lead"), worker);
+        var r2 = await RecoverAsync(kept, key, () => true, agentLaunchOn: true);
+        Assert.Equal(LaunchOutcome.Started, (await RetryAsync(r2, kept, key, () => true, agentLaunchOn: true, worker: worker)).Outcome);
+        AssertTakenOver(r2, key);
+        var records = Records();
+        if (worker) { Assert.True(records.IsFleetWorker(Session, r2.Ran)); Assert.True(records.IsAgentLaunched(Session, r2.Ran)); }
+        else { Assert.Equal(("coord", "lead"), (records.RoleKept(Session), records.DisplayRoleKept(Session))); }
+    }
+
     // Leaves a person's reopen of Session unfinished (its slot went stale), and returns its launch key. agentLineage: Session was first
     // launched by an agent, so its kept lineage is agent-origin.
-    async Task<Guid> UnfinishedPersonReopenAsync(HeadlessSuspended kept, bool agentLineage)
+    Task<Guid> UnfinishedPersonReopenAsync(HeadlessSuspended kept, bool agentLineage) =>
+        UnfinishedReopenAsync(kept, agentLineage ? (s, k) => s.Preparing(k, Session, agentOrigin: true) : null);
+
+    // seed: Session's first launch record, bound to an ended process before the reopen; worker: a fleet worker's reopen, not a person's.
+    async Task<Guid> UnfinishedReopenAsync(HeadlessSuspended kept, Action<LaunchProvenance, Guid>? seed, bool worker = false)
     {
         var records = Path.Combine(f.Root, "profile", "launch-provenance.json");
-        if (agentLineage)
+        if (seed is not null)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(records)!);
-            var seed = new LaunchProvenance(records, _ => { });
+            var seeded = new LaunchProvenance(records, _ => { });
             var first = Guid.NewGuid();
-            seed.Preparing(first, Session, agentOrigin: true);
-            seed.Bound(first, Session, new SessionProcess(4100, DateTimeOffset.UtcNow.AddHours(-1)));
-            Assert.True(seed.AgentOriginKept(Session));
+            seed(seeded, first);
+            seeded.Bound(first, Session, new SessionProcess(4100, DateTimeOffset.UtcNow.AddHours(-1)));
         }
         var reopening = new Reopening(kept, f) { Stale = true };
         var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, agentLaunchOn: true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
         var request = Guid.NewGuid();
         Assert.True(launcher.RequireSlotProof(request, _ => Task.FromResult(new SlotProof(null, () => "refused: the source's slot went stale"))));
-        await launcher.LaunchAsync(new() { Request = request.ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        var ask = new LaunchRequest { Request = request.ToString("D"), Agent = "copilot", Resume = Session };
+        await (worker ? launcher.LaunchWorkerAuditedAsync(ask, "agent:worker", _ => _ => { }, () => null) : launcher.LaunchAsync(ask, "phone"));
         var key = Assert.Single(reopening.Reopened).Key;
         Assert.True(new LaunchProvenance(records, _ => { }).Unfinished(key));
         return key;
@@ -838,12 +860,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // A live caller's retry of Session, offered the stranded row as Reopenable offers it (#10372 Jvzvx).
-    async Task<LaunchResult> RetryAsync(Reopening r, HeadlessSuspended kept, Guid key, Func<bool>? headlessOn, bool? agentLaunchOn, Action<LaunchService>? wire = null)
+    async Task<LaunchResult> RetryAsync(Reopening r, HeadlessSuspended kept, Guid key, Func<bool>? headlessOn, bool? agentLaunchOn, Action<LaunchService>? wire = null, bool worker = false)
     {
         r.Source = kept with { Key = key };
         var live = Launcher(Config(), headless: r, headlessOn: headlessOn, agentLaunchOn: agentLaunchOn, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
         wire?.Invoke(live);
-        return await live.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        var ask = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session };
+        return await (worker ? live.LaunchWorkerAuditedAsync(ask, "agent:worker", _ => _ => { }, () => null) : live.LaunchAsync(ask, "phone"));
     }
 
     // The retry adopted the stranded row and bound its own record; the stranded record is abandoned, so it reaches no later adopt.
