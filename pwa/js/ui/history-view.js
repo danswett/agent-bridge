@@ -60,21 +60,22 @@ function originView(origin, at = null) {
 
 const TOOL_GLYPH = { running: 'working', done: 'done', failed: 'failed' };
 
-// The tool rows a person opened, by call id, so a turn drawn again as new messages arrive keeps each
-// row's choice (#10499). Only the newest are kept: a long session's ids never pile up.
-const openTools = new Set();
+// A view keeps the tool rows a person opened in its own set, keyed by turn and part (a call id can repeat
+// across sessions), so a turn drawn again as new messages arrive keeps each row's choice (#10499). Only
+// the newest are kept: a long session's rows never pile up.
 const OPEN_TOOLS_KEPT = 200;
 let toolIds = 0;
 
 // One collapsed line per call (#10499): its status and description, else its name, never its
 // command; a tap shows the name and the call as its agent wrote it, and another hides them.
-function toolView(tool, at) {
-  const key = tool.id || null;
+// key: the row's stable identity, or null; openTools: the view's set of opened rows, or null.
+function toolView(tool, at, key, openTools) {
+  if (!openTools) { key = null; }
   const open = key !== null && openTools.has(key);
   const full = h('div', { class: 'history-tool-full', id: `history-tool-${++toolIds}`, hidden: !open },
     h('p', { class: 'history-tool-name' }, tool.name), h('p', { class: 'history-tool-detail' }, tool.detail ?? tool.summary ?? ''));
   const label = tool.summary ?? tool.name;
-  const toggle = h('button', { type: 'button', class: 'history-tool-toggle', 'aria-expanded': String(open), 'aria-controls': full.id, 'aria-label': `${label}, ${tool.status}` },
+  const toggle = h('button', { type: 'button', class: 'history-tool-toggle', dataset: key === null ? undefined : { toolKey: key }, 'aria-expanded': String(open), 'aria-controls': full.id, 'aria-label': `${label}, ${tool.status}` },
     glyph(TOOL_GLYPH[tool.status] ?? 'done', { size: 12, label: tool.status }), h('span', { class: 'history-tool-label' }, label));
   const root = h('div', { class: 'history-tool', dataset: { status: tool.status } }, toggle, timeButton(at), full);
   root.toggleAttribute('data-open', open);
@@ -145,7 +146,8 @@ function resolvedView(question) {
 }
 
 // reply(text): the element a paced reply is drawn in (PacedReplies), or null to draw it here.
-function part(p, inline = null, reply = null) {
+// tools: { key, open } — the row's stable identity and the view's set of opened tool rows (toolView).
+function part(p, inline = null, reply = null, tools = null) {
   if (p.kind === 'question' && inline?.kept && p.question?.id !== inline.activeId && !inline.kept.has(p.question?.id)) { return null; }
   if (p.kind === 'question' && inline?.records?.has(p.question?.id)) { return inline.records.get(p.question.id); }
   if (inline && p.kind === 'question' && p.question?.id === inline.questionId) { return inline.slot; }
@@ -156,7 +158,7 @@ function part(p, inline = null, reply = null) {
     return h('div', null, h('details', { class: 'history-reasoning' }, h('summary', null, 'Show reasoning'), h('p', { class: 'plain' }, p.text)), when(p.at));
   }
   if (p.kind === 'tool' && p.tool) {
-    return toolView(p.tool, p.at);
+    return toolView(p.tool, p.at, tools?.key ?? null, tools?.open ?? null);
   }
   if (p.kind === 'delegate' && p.delegate) {
     const d = p.delegate;
@@ -237,7 +239,8 @@ export function replyKey(turnId, partId, index) {
 
 // machineName(id) -> a known machine's name, or null: an agent's prompt names the machine it came from.
 // reply(key, text): see part(); key names the reply within the turn.
-export function turnView(t, inline = null, machineName = null, reply = null) {
+// openTools: the drawing view's set of opened tool rows, or null to draw every row shut (toolView).
+export function turnView(t, inline = null, machineName = null, reply = null, openTools = null) {
   if (t.unreadable) { return h('section', { class: 'history-turn', dataset: { turn: t.id } }, h('p', { class: 'history-meta' }, WORDS.unreadable)); }
   const from = t.kind === 'notification' ? 'notification' : t.kind === 'scheduled' ? 'schedule' : t.prompt?.from ?? 'person';
   // A relay message is stored as the person's, so the origin is read before the layout is chosen.
@@ -247,7 +250,7 @@ export function turnView(t, inline = null, machineName = null, reply = null) {
       : from === 'person'
         ? h('div', { class: 'history-prompt' }, sentMessage(t.prompt.text ?? '', 'history-bubble'), timeRow(t.at, 'msg-time-owner'))
         : null;
-  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p, i) => part(p, inline, reply && ((text) => reply(replyKey(t.id, p.id, i), text)))), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
+  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p, i) => part(p, inline, reply && ((text) => reply(replyKey(t.id, p.id, i), text)), { key: replyKey(t.id, p.id, i), open: openTools })), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
 }
 
 // The replies of the latest turn, which the history draws when it holds a question (#8869). That
@@ -350,6 +353,8 @@ export class HistoryView {
   #replies;
   #inline = null;
   #records = new Map();
+  // The tool rows a person opened in this view (toolView).
+  #openTools = new Set();
 
   // machineName(id) -> a known machine's name, or null (turnView).
   machineName = null;
@@ -434,7 +439,14 @@ export class HistoryView {
     const root = [inline?.slot, ...(inline?.records?.values() ?? []), ...(this.#inline?.records?.values() ?? [])].find((p) => p?.contains(focused));
     const parent = root?.parentNode;
     const caret = root && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection ?? 'none'] : null;
+    // A rebuilt turn replaces its tool rows; a focused one hands focus to its replacement (#10499).
+    const toolKey = this.element.contains(focused) && focused.classList?.contains('history-tool-toggle') ? focused.dataset.toolKey ?? null : null;
     const result = change();
+    if (toolKey !== null && !focused.isConnected) {
+      const next = [...this.element.querySelectorAll('.history-tool-toggle')].find((b) => b.dataset.toolKey === toolKey);
+      next?.focus({ preventScroll: true });
+      return result;
+    }
     const displaced = !doc.activeElement || doc.activeElement === doc.body || (doc.activeElement === focused && root?.parentNode !== parent);
     if (root && focused.isConnected && displaced && focused.getClientRects().length) {
       focused.focus({ preventScroll: true });
@@ -491,7 +503,7 @@ export class HistoryView {
         // Build around placeholders so a live question is never detached while its turn updates.
         rebuiltLatest ||= t === this.latest;
         const holders = new Map(placements.map((p) => [p, h('span')]));
-        const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) }, this.machineName, t === this.latest ? reply : null);
+        const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) }, this.machineName, t === this.latest ? reply : null, this.#openTools);
         const originals = new Map([...holders].map(([p, placeholder]) => [placeholder, p]));
         const previousPrompt = node?.querySelector(':scope > .prompt-origin');
         const nextPrompt = fresh.querySelector(':scope > .prompt-origin');

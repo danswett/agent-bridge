@@ -1379,7 +1379,8 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .history-reply > :last-child { margin-bottom: 0; }
 .history-tool { margin: var(--ab-space-2) 0 0; display: flex; flex-wrap: wrap; column-gap: var(--ab-space-2); align-items: center; min-width: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); }
 /* #10499: one line per call, its description cut with an ellipsis; a tap shows the whole call below. */
-.history-tool-toggle { display: flex; flex: 1 1 0; gap: var(--ab-space-2); align-items: center; min-width: 0; min-height: 24px; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.history-tool-toggle { display: flex; flex: 1 1 0; gap: var(--ab-space-2); align-items: center; min-width: 0; min-height: 32px; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+@media (pointer: coarse) and (not (any-pointer: fine)) { .history-tool-toggle { min-height: var(--tap); } }
 .history-tool-label { color: var(--ab-text2); font-family: var(--ab-font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .history-tool-full { flex: 1 0 100%; min-width: 0; }
 .history-tool-full[hidden] { display: none; }

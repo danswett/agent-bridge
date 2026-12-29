@@ -17,8 +17,9 @@ async function draw(page, tools) {
     host.id = 'tool-host';
     host.style.width = '360px';
     document.body.replaceChildren(host);
-    host.append(turnView(turn));
-    window.redraw = () => host.replaceChildren(turnView(turn));
+    const opened = new Set();
+    host.append(turnView(turn, null, null, null, opened));
+    window.redraw = () => host.replaceChildren(turnView(turn, null, null, null, opened));
   }, tools);
   return page.locator('#tool-host .history-tool');
 }
@@ -65,4 +66,52 @@ test('an expanded row stays open, and the others shut, when the turn is drawn ag
   await expect(rows.nth(0).locator('.history-tool-full')).toBeVisible();
   await expect(rows.nth(1).locator('.history-tool-toggle')).toHaveAttribute('aria-expanded', 'false');
   await expect(rows.nth(1).locator('.history-tool-full')).toBeHidden();
+});
+
+test('a tool row is at least 32px tall, so a dense list is easy to tap (ui.md targets)', async ({ page }) => {
+  const row = (await draw(page, [{ id: 't1', name: 'execute', summary: 'List open PRs', detail: COMMAND, status: 'done' }])).first();
+  const height = await row.locator('.history-tool-toggle').evaluate((el) => el.getBoundingClientRect().height);
+  expect(height).toBeGreaterThanOrEqual(32);
+});
+
+test('two sessions with the same call id keep their own open rows', async ({ page }) => {
+  await page.goto('/?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const shown = await page.evaluate(async () => {
+    const { HistoryView } = await import('/js/ui/history-view.js');
+    const at = '2026-12-28T22:00:00Z';
+    const turn = { id: 'turn-1', at, prompt: null, parts: [{ id: 't1', kind: 'tool', at, tool: { id: 't1', name: 'execute', summary: 'Same id', status: 'done', startedAt: at } }] };
+    const snapshot = (t) => ({ phase: 'ready', turns: [t], complete: true });
+    const a = new HistoryView();
+    const b = new HistoryView();
+    document.body.replaceChildren(a.element, b.element);
+    a.render(snapshot(turn));
+    b.render(snapshot(turn));
+    a.element.querySelector('.history-tool-toggle').click();
+    a.render(snapshot({ ...turn }));
+    b.render(snapshot({ ...turn }));
+    return [a, b].map((v) => v.element.querySelector('.history-tool-toggle').getAttribute('aria-expanded'));
+  });
+  expect(shown).toEqual(['true', 'false']);
+});
+
+test('a focused tool row keeps keyboard focus when its turn is drawn again', async ({ page }) => {
+  await page.goto('/?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const focus = await page.evaluate(async () => {
+    const { HistoryView } = await import('/js/ui/history-view.js');
+    const at = '2026-12-28T22:00:00Z';
+    const tool = (status) => ({ id: 't1', name: 'execute', summary: 'Run it', status, startedAt: at });
+    const turn = (status) => ({ id: 'turn-1', at, prompt: null, parts: [{ id: 't1', kind: 'tool', at, tool: tool(status) }] });
+    const v = new HistoryView();
+    document.body.replaceChildren(v.element);
+    v.render({ phase: 'ready', turns: [turn('running')], complete: true });
+    const before = v.element.querySelector('.history-tool-toggle');
+    before.click();
+    before.focus();
+    v.render({ phase: 'ready', turns: [turn('done')], complete: true });
+    const after = document.activeElement;
+    return { replaced: after !== before, isToggle: after.classList.contains('history-tool-toggle'), expanded: after.getAttribute('aria-expanded'), status: after.closest('.history-tool')?.dataset.status };
+  });
+  expect(focus).toEqual({ replaced: true, isToggle: true, expanded: 'true', status: 'done' });
 });
