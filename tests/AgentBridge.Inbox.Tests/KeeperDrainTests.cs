@@ -272,6 +272,30 @@ public sealed class KeeperDrainTests : IDisposable
         await WaitUntil(() => host.Outcome(normal)!.Value.Receipt.State == S.ProviderAdmitted);
     }
 
+    // #8104 review (r5084437509): urgent mail sent in a wake resumes the ordered pass, but a refused answer is still tried once per wake,
+    // so a transient refusal does not spend its retries in one wake.
+    [Fact]
+    public async Task One_wake_tries_a_refused_answer_once_beside_sent_urgent_mail()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var q = Guid.NewGuid();
+        runtime.Query = true;
+        runtime.Open.Add(q);
+        var answer = Admit(host, Answer(q));
+        runtime.Refuse.Add(answer);
+        var urgent = Admit(host, E(cls: MessageClass.Urgent));
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(urgent) >= 1 && runtime.Answered.Count >= 1);
+        await Task.Delay(300);
+        Assert.Equal(1, runtime.Answered.Count(id => id == answer));
+        Assert.StartsWith("no-effect 1/", host.Outcome(answer)!.Value.Receipt.Reason);
+        runtime.Refuse.Remove(answer);
+        await drain.DrainAsync();
+        await WaitUntil(() => host.Outcome(answer)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
     {
@@ -1241,6 +1265,7 @@ public sealed class KeeperDrainTests : IDisposable
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
         {
             lock (sends) { Answered.Add(e.Fields.OperationId); }
+            if (Refuse.Contains(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
             return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
         }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();

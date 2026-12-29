@@ -26,7 +26,7 @@ public sealed class KeeperDrain : IDisposable
     readonly Func<DateTimeOffset> clock;
     readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1);
     readonly Sweep answering = new(Kind.Control), urging = new(Kind.Urgent);
-    int urgeWanted, woken;
+    int urgeWanted, answerWanted, woken;
     int again;
     // #8104 review: the ordered mail whose own retry stopped the last pass; a redrain after urgent progress is not a wake, so it is not retried.
     Guid? retried;
@@ -108,14 +108,14 @@ public sealed class KeeperDrain : IDisposable
     // sweep's refused mail is retried at the next independent wake, not again and again within this one.
     async Task DrainAsync(bool urge, CancellationToken ct)
     {
-        if (urge) { Volatile.Write(ref urgeWanted, 1); Volatile.Write(ref woken, 1); }
+        if (urge) { Volatile.Write(ref urgeWanted, 1); Volatile.Write(ref answerWanted, 1); Volatile.Write(ref woken, 1); }
         Volatile.Write(ref again, 1);
         // #7218 F1: a running pass can wait long on one admission (ACP holds a prompt until the running turn ends), so a call meanwhile persists
         // the progress of work already handed off now; the pass's own claim is live and skipped. Headless ask_user Q2: that call also dispatches
         // queued answers, since the turn holding the prompt may be waiting on one of them (contract §2: answers go ahead of blocked next-turn appends).
         // Answers never wait on reconciliation: each is fenced to its own open question, and a retained uncertain claim is never queued.
         // Urgent mail likewise never waits behind the pass: an adapter that can steer takes it into the running turn (CopilotAcpAdapter).
-        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await SweepAsync(answering, ct); if (urge && Interlocked.Exchange(ref urgeWanted, 0) == 1) { Urge(ct); } }
+        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await Answer(ct); if (urge && Interlocked.Exchange(ref urgeWanted, 0) == 1) { Urge(ct); } }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
@@ -126,7 +126,7 @@ public sealed class KeeperDrain : IDisposable
                 // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
                 // hands nothing off this pass, so a later pass retries both.
                 var reconciled = await ReconcileAsync(ct);
-                await SweepAsync(answering, ct);
+                await Answer(ct);
                 if (!reconciled) { continue; }
                 if (Interlocked.Exchange(ref urgeWanted, 0) == 1) { Urge(ct); }
                 foreach (var id in Queued(Kind.Ordered))
@@ -139,6 +139,10 @@ public sealed class KeeperDrain : IDisposable
             finally { pass.Release(); }
         }
     }
+
+    // #8104 review (r5084437509): answers are swept once per wake, as urgent mail is; the ordered pass an urgent sweep resumes takes none, so a
+    // refused answer is retried at the next wake rather than spending its retries in this one.
+    Task Answer(CancellationToken ct) => Interlocked.Exchange(ref answerWanted, 0) == 1 ? SweepAsync(answering, ct) : Task.CompletedTask;
 
     // One reconciliation at a time; one already running answers for this call (its own negotiation decides that pass).
     async Task<bool> ReconcileAsync(CancellationToken ct)
