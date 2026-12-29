@@ -1630,8 +1630,7 @@ async Task<int> ServeAsync(HostHandover handover)
             if (route.Session == capped) { return (null, "its holder is the capped session"); }
             var caller = agentCredentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
             var sent = await liteSender.SendAsync(caller, new(route.Machine, route.Session, text, Request: Guid.NewGuid().ToString("D")) { Seat = route.Seat }, stop.Token);
-            return sent.Kind is AgentBridge.Host.Lite.LiteKind.Delivered or AgentBridge.Host.Lite.LiteKind.Queued or AgentBridge.Host.Lite.LiteKind.Pending
-                ? (true, "") : (false, $"{sent.Kind.ToString().ToLowerInvariant()}{(sent.Code is { } code ? $": {code}" : "")}");
+            return CompactionCapWatch.RemoteTaken(sent);
         };
     }
     compactionCap.Ready = true;
