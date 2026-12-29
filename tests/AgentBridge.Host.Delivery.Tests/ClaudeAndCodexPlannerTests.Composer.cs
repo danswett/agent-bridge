@@ -139,7 +139,7 @@ public partial class ClaudeAndCodexPlannerTests
         var lines = input.Split('\n');
         string[] rows = ["• Done.", "", "› " + lines[0] + "   ", .. lines.Skip(1).Select(line => "  " + line), "", "  gpt · ~\\p", "  tab to queue"];
         var box = CodexComposer.Find(rows, reserved: words)!;
-        Assert.Equal((holds, begins), (box.HoldsExactly(AgentKind.Codex, words), box.BeginsExactly(AgentKind.Codex, words, words.Length)));
+        Assert.Equal((holds, begins), (box.HoldsExactly(AgentKind.Codex, words), box.BeginsExactly(AgentKind.Codex, words, words.Length, null)));
     }
 
     [Theory]
