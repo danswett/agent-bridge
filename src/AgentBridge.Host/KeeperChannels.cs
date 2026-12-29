@@ -37,6 +37,15 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public Action<string> Log { get; init; } = _ => { };
     // N8 (#8288 row 8): a keeper's open form changed (opened, closed, or became unknown), with its launch request, so the list is made again.
     public Action<Guid>? OpenQuestionChanged { get; set; }
+
+    // #10017 Q37 (r5055642219): the rebuild is the host's (its store lookup can fail); a failure is logged, never thrown into a keeper's report
+    // or into a registration before its close handler is attached.
+    void SayOpenQuestionChanged(Guid request)
+    {
+        try { OpenQuestionChanged?.Invoke(request); }
+        catch (Exception e) { Log($"[keeper-question] launch {request:D}: rebuilding its list failed: {e.GetType().Name}: {e.Message}"); }
+    }
+
     // Test seam: runs after a report's registration check, before its writes, so a test can land a close in between.
     internal Action? ReportChecked { get; init; }
 
@@ -77,7 +86,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
             releases[request] = release;
         }
         // #10017 review: the old connection's open form is forgotten with it; the new one reports its own.
-        if (replaced) { OpenQuestionChanged?.Invoke(request); }
+        if (replaced) { SayOpenQuestionChanged(request); }
         _ = channel.Closed.ContinueWith(_ =>
         {
             var forgot = false;
@@ -90,7 +99,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
                 // Kept for the next registration unless another connection is current (a replayed registration's second close keeps it too).
                 if (!current && channels.TryGetValue(request, out var other) && !ReferenceEquals(other, channel)) { unreported.TryRemove(new(request, channel)); }
             }
-            if (forgot) { OpenQuestionChanged?.Invoke(request); }
+            if (forgot) { SayOpenQuestionChanged(request); }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
@@ -182,7 +191,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         }
         finally
         {
-            if (changed) { OpenQuestionChanged?.Invoke(request); }
+            if (changed) { SayOpenQuestionChanged(request); }
         }
         if (claim is not null) { Remember(request, claim, now); }
         return new { result = "reported" };

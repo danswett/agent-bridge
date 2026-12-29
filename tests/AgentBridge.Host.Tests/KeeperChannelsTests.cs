@@ -512,6 +512,30 @@ public sealed class KeeperChannelsTests
         Assert.Equal([request], changed);
     }
 
+    // #10017 Q37 (r5055642219): a failing list rebuild (the store behind SessionOf) is the host's, never the keeper's: a report is still taken,
+    // and a replacing registration still forgets its connection's state on close.
+    [Fact]
+    public void A_failing_open_form_change_handler_neither_refuses_a_report_nor_skips_the_close()
+    {
+        var logged = new List<string>();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { Log = logged.Add };
+        var old = new Chan();
+        channels.Registered(request, old);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var none = KeeperTurnReport.Payload(request, null);
+        none["openQuestion"] = null;
+        channels.OpenQuestionChanged = _ => throw new IOException("store");
+
+        Assert.Equal("reported", Result(channels.Report(old, JsonSerializer.SerializeToElement(none), now)));
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        channels.Report(keeper, JsonSerializer.SerializeToElement(none), now);
+        keeper.Closing.SetResult();
+
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+        Assert.Contains(logged, l => l.Contains("store", StringComparison.Ordinal));
+    }
+
     // #10009 CCR: a close landing between a report's registration check and its writes forgets the connection first, so the report is refused
     // and caches nothing a closed connection could leave behind.
     [Fact]
