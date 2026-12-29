@@ -147,6 +147,20 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         Assert.Equal((SessionStatus.Idle, (DateTimeOffset?)closed), (source.Get(Id)!.Status, source.Get(Id)!.StatusSince));
     }
 
+    // #10017 Q37: a form closed mid-turn shows the turn Working, then Idle from when that turn ended, not from the close.
+    [Fact]
+    public async Task A_headless_form_closed_mid_turn_is_idle_since_its_turn_ended()
+    {
+        var events = Path.Combine(fixture.CopilotHome, "session-state", Id, "events.jsonl");
+        Fixture.Append(events, Copilot.User("go", 5), Copilot.TurnStart(6), Copilot.ToolStart("q1", "ask_user", new { message = "Which?" }, 7));
+        source.KeeperFormOpen = (_, _) => (false, Fixture.T0.AddSeconds(8));
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Working, source.Get(Id)!.Status);
+        Fixture.Append(events, Copilot.TurnEnd(20));
+        await source.RefreshAsync();
+        Assert.Equal((SessionStatus.Idle, (DateTimeOffset?)Fixture.T0.AddSeconds(20)), (source.Get(Id)!.Status, source.Get(Id)!.StatusSince));
+    }
+
     // #10017 CCR: a form its keeper reports closed sets only that form aside; a delegate's approval still pending is listed, and needs a person.
     [Fact]
     public async Task A_headless_form_its_keeper_reports_closed_leaves_a_delegates_pending_approval_listed()

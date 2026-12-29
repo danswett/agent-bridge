@@ -77,6 +77,7 @@ internal sealed class SessionState
 
     public SessionStatus Status = SessionStatus.Idle;
     public DateTimeOffset? StatusSince;
+    SessionStatus statusSeen;
 
     public readonly ToolHistory Tools = new();
     // Work started in the background that outlives the turn (Copilot's agents and shells).
@@ -153,7 +154,7 @@ internal sealed class SessionState
         MainText = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;
-        Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null;
+        Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null; statusSeen = SessionStatus.Idle;
         Tools.Clear();
         Background.Clear();
         Pending.Clear();
@@ -174,6 +175,7 @@ internal sealed class SessionState
         if (!visible) { return; }
         if (at is { } t && (UpdatedAt is null || t > UpdatedAt)) { UpdatedAt = t; }
         if (Effective != before || EffectiveSince is null) { EffectiveSince = at ?? EffectiveSince; }
+        if (Status != statusSeen || StatusSince is null) { StatusSince = at ?? StatusSince; statusSeen = Status; }
     }
 
     public void SetStatus(SessionStatus status) => Status = status;

@@ -31,6 +31,7 @@ internal sealed class SessionTracker
     (DateTime, long) _workspaceStamp;
     SessionStatus? _lastStatus;
     DateTimeOffset _lastSince;
+    SessionStatus? _lastTurnStatus;
     string? _lastShown;
     DateTimeOffset? _lastUpdatedAt;
     IReadOnlyList<Subagent>? _lastSubagents;
@@ -458,6 +459,11 @@ internal sealed class SessionTracker
 
         var effective = question is not null ? SessionStatus.Waiting : status;
         TurnStatus = status;
+        if (_lastTurnStatus != status || (status == _state.Status && _state.StatusSince > TurnStatusSince))
+        {
+            _lastTurnStatus = status;
+            TurnStatusSince = status == _state.Status && _state.StatusSince is { } ss ? ss : hintAt ?? (TurnStatusSince is null ? _state.UpdatedAt ?? _firstSeen : now);
+        }
         BesideForm = question is { Kind: QuestionKind.Form } form ? Beside(pending, form.Id) : null;
         DateTimeOffset since;
         if (_lastStatus == effective)
@@ -671,6 +677,9 @@ internal sealed class SessionTracker
     // N8 (#10017 CCR): what the session would list with its shown form set aside (a keeper reports it closed): another pending question,
     // a delegate's approval often, which still needs a person. Chosen as the shown one is; answered at the machine whenever it is not alone.
     public Question? BesideForm { get; private set; }
+    // #10017 Q37: when TurnStatus last changed, by the transcript's own time for it (SessionState.StatusSince) where it has one: a form closed mid-turn
+    // shows Idle from the turn's end, not from the close.
+    public DateTimeOffset? TurnStatusSince { get; private set; }
 
     static Question? Beside(IReadOnlyCollection<Question> asking, string form)
     {

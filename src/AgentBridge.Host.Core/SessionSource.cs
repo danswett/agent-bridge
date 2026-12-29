@@ -1640,7 +1640,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         else if (formClosed)
         {
             shown = shown with { Question = null, WaitingOn = null, Status = turnStatus,
-                StatusSince = turnStatus == SessionStatus.Working ? shown.TurnStartedAt ?? shown.StatusSince : entry.FormClosedSince?.At ?? shown.StatusSince };
+                StatusSince = turnStatus == SessionStatus.Working ? shown.TurnStartedAt ?? shown.StatusSince
+                    : (entry.FormClosedSince?.At is { } closedSince && entry.Tracker.TurnStatusSince is { } ended && ended > closedSince ? ended : entry.FormClosedSince?.At) ?? shown.StatusSince };
         }
         entry.CommittedFormClosed = formClosed;
         entry.CommittedFleetTitle = fleetTitle;
