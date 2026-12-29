@@ -22,13 +22,14 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
     SessionSource source = null!;
     SessionService sessions = null!;
     LocalServer server = null!;
+    string events = "";
     const string Session = "88888888-8888-4888-8888-888888888888";
     static DateTimeOffset Started { get { using var p = Process.GetCurrentProcess(); return p.StartTime.ToUniversalTime(); } }
 
     public async Task InitializeAsync()
     {
         Directory.CreateDirectory(root);
-        fixture.CopilotSession(Session, Environment.ProcessId);
+        events = fixture.CopilotSession(Session, Environment.ProcessId);
         fixture.Processes.Run(AgentKind.Copilot, Environment.ProcessId);
         source = new SessionSource(fixture.Options(), fixture.Processes);
         await source.RefreshAsync();
@@ -208,6 +209,33 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
         Assert.Contains("for the person at this machine", error.Message);
         Assert.True(callers.Fresh);
         Assert.NotNull(store.Claim(Ancestry()).Token);
+    }
+
+    // #8477 review: an answer from a pipe that said hello with a credential goes under the untraced sender even after the credential
+    // was revoked and the caller classifies as the app or the host's command line, so a headless approval refuses it.
+    [Theory]
+    [InlineData(CallerKind.App)]
+    [InlineData(CallerKind.HostCli)]
+    public async Task A_formerly_credentialed_connection_answers_as_untraced_not_as_the_person(CallerKind kind)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        callers.Kind = kind;
+        Fixture.Append(events, AnswerAuditStub.Ask);
+        await source.RefreshAsync();
+        var answers = new AnswerAuditStub(source);
+        var at = Path.Combine(root, "answer");
+        Directory.CreateDirectory(at);
+        await using var answering = LocalServer.Start(LocalEndpoint.For(at), LocalApi.Handler(
+            new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0"), answers: answers), null!, callers, logs.Add, credentials: store));
+        var token = store.Mint("source-session", "launch1", Environment.ProcessId, Started, AgentProtocol.ScopeRead);
+        await using var agent = await LocalClient.ConnectAsync(LocalEndpoint.For(at));
+        await agent.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+        store.Revoke("source-session", "fixture");
+
+        await agent.CallAsync<AnswerResult>(Ops.SessionAnswer, new { id = Session, question = "q1", request = Guid.NewGuid().ToString(), text = "yes" });
+
+        var sender = Assert.Single(answers.Senders);
+        Assert.StartsWith("untraced:", sender);
     }
 
     [Fact]

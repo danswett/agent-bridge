@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
@@ -34,6 +34,7 @@ public partial class App : Application
     MainWindow? window;
     TrayIcon? tray;
     DispatcherTimer? timer;
+    ResumeNotifier? dueResume;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
     HostConnection? connection;
@@ -47,6 +48,9 @@ public partial class App : Application
     EventWaitHandle? updateQuit;
     LaunchViewModel? launch;
     RegisteredWaitHandle? updateQuitWait;
+    EventWaitHandle? takeOverReady;
+    RegisteredWaitHandle? takeOverWait;
+    bool tookOver = true;
     bool quitting;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
     readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
@@ -241,6 +245,14 @@ public partial class App : Application
         // demo's is a second pretend host). Remote folds are not kept across restarts.
         IFleetLink? link = null;
         DemoFleetLink? demoFleet = null;
+        // Timing reports go as turns settle; one held by the relay's once-a-minute gate wakes the app when it opens, and one
+        // settled before the relay link is made, or while it is not connected, goes once it connects.
+        var timingsDue = new DispatcherTimer();
+        var timings = new TimingReports(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray(),
+            () => main.AllCards.Any(c => c.Reply?.Turns.Pending == true),
+            due => { timingsDue.Stop(); if (due is { } d) { timingsDue.Interval = d + TimeSpan.FromMilliseconds(50); timingsDue.Start(); } }, ui.Post);
+        timingsDue.Tick += UiCallbacks.TimerTicks((_, _) => timings.Report());
+        main.TurnsSettled += timings.Report;
         Machine Remote(FleetHost h) =>
             Build(h.Id, new HostConnection(ct => link!.OpenAsync(h.Id, ct), ui, AppLog.Write) { RetryDelay = TimeSpan.FromSeconds(options.Demo ? 0.5 : 5), RefusedRetryDelay = Fleet.RefusedRetryDelay }, new FoldStore(null), () => null, link!.Blobs, link);
         if (options.Demo)
@@ -251,7 +263,7 @@ public partial class App : Application
             fleet = new Fleet(link, main, ui, Remote);
             fleet.Start();
         }
-        else { _ = StartFleetAsync(connection, ui, Remote, l => link = l); }
+        else { _ = StartFleetAsync(connection, ui, Remote, l => { link = l; if (l is ITimingsLink t) { timings.LinkMade(t); } }); }
         var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
@@ -372,21 +384,36 @@ public partial class App : Application
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
         main.TrayTipChanged += tip => tray?.SetTip(tip);
-        timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += UiCallbacks.TimerTicks((_, _) =>
+        // Due-time, not a fixed tick (#7700): every second while the window is on screen; off
+        // screen only when a toast is due, and not at all while none is.
+        var tick = timer = new DispatcherTimer();
+        var due = new DueTimerPolicy(TimeProvider.System, () => main.NextDue, () => tick.IsEnabled,
+            wait => { tick.Interval = wait; tick.Start(); }, tick.Stop);
+        void Arm() => due.Arm(force: true);
+        tick.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
-            main.Tick();
-            window.TryShowRecovery();
-            if (link is RelayFleetLink relay)
+            tick.Stop();
+            // Re-armed whatever the tick throws: the guard swallows it, and a stopped timer would stay stopped.
+            try
             {
-                _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
+                main.Tick();
+                window.TryShowRecovery();
             }
+            finally { Arm(); }
         });
-        timer.Start();
+        // Moved earlier only: off screen every session update says NextDue may have changed (Q24, #9888).
+        main.DueChanged += () => due.Arm(force: false);
+        // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
+        dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
+        // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
+        tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
+        // Shown or hidden, the wait changes from a second to a toast's due time or back: armed afresh.
+        window.OnScreenChanged += shown => { try { main.OnScreen = shown; } finally { Arm(); } };
+        main.OnScreen = window.IsOpen;
+        Arm();
 
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
@@ -395,7 +422,14 @@ public partial class App : Application
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
-        if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        if (options.TakeOver)
+        {
+            if (!TakeOver(appData)) { return; }
+        }
+        else if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        // Only once this app owns the window: a take-over still waiting must leave .show to the old app, which may yet keep it.
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        ListenForTakeOver(appData);
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
@@ -642,15 +676,62 @@ public partial class App : Application
         if (why is null) { Program.EndingForUpdate(); Quit(); }
     }
 
+    // #8404: started to replace this profile's window, this one loads hidden beside it and shows once it lets go,
+    // as it left it (placement, shown or in the tray). Any other outcome leaves the old window up and this app quits.
+    bool TakeOver(string appData)
+    {
+        using var signals = new NamedHandoverSignals(single.Name, single.Main);
+        var outcome = WindowHandover.TakeOver(signals, () => window is not null, () =>
+        {
+            window!.Place();
+            if (WindowView.Take(ViewFile(appData))?.Shown != false) { window.Activate(); }
+        }, AppLog.Write);
+        if (outcome == HandoverOutcome.Shown) { return true; }
+        tookOver = false;
+        Quit();
+        return false;
+    }
+
+    // The old window's side: once a take-over says it is ready, the window keeps its place and lets go, then quits.
+    // Heard each time until this window quits; it acts only on an offer it accepts, so a take-over that gave up
+    // meanwhile leaves this window as it is, and one that accepted cannot give up.
+    void ListenForTakeOver(string appData)
+    {
+        takeOverReady = new EventWaitHandle(false, EventResetMode.AutoReset, NamedHandoverSignals.ReadyName(single.Name));
+        var queue = window!.DispatcherQueue;
+        // Unguarded on purpose, as the update quit: a hand-over that fails midway must end this process, never strand two.
+        takeOverWait = ThreadPool.RegisterWaitForSingleObject(takeOverReady,
+            (_, _) => queue.TryEnqueue(() => AnswerTakeOver(appData)), null, Timeout.Infinite, executeOnlyOnce: false);
+    }
+
+    void AnswerTakeOver(string appData)
+    {
+        if (quitting || !NamedHandoverSignals.Accept(single.Name)) { return; }
+        AppLog.Write("window hand-over: a take-over is ready; letting go");
+        WindowHandover.HandOver(() =>
+        {
+            window?.SavePlacement();
+            new WindowView(window?.IsShown == true).Save(ViewFile(appData));
+        }, single.ReleaseMain, Quit, AppLog.Write);
+    }
+
+    string ViewFile(string appData)
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        return WindowView.PathFor(appData, options.Profile, self.SessionId);
+    }
+
     void Quit()
     {
         if (quitting) { return; }
         quitting = true;
         timer?.Stop();
+        dueResume?.Dispose();
         autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
-        window?.SavePlacement();
+        // A take-over that never showed keeps the old window's place, not its own hidden one's.
+        if (tookOver) { window?.SavePlacement(); }
         // Quit while an update stops the host, or before it is applied: the host comes back now, not
         // at the next sign-in, and no update stops it from here on. (Killed instead, the app's next
         // start does it.)
@@ -658,6 +739,8 @@ public partial class App : Application
         showWait?.Unregister(null);
         updateQuitWait?.Unregister(null);
         updateQuit?.Dispose();
+        takeOverWait?.Unregister(null);
+        takeOverReady?.Dispose();
         tray?.Dispose();
         tray = null;
         var c = connection;

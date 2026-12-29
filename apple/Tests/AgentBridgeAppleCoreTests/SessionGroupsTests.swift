@@ -84,8 +84,7 @@ private final class GroupStore: SessionOrderStorage {
         try order.setGroup(gKey(id), group)
     }
     _ = order.arrange(list)
-    #expect(order.canMove(gKey("a"), by: 1) && !order.canMove(gKey("b"), by: 1))
-    #expect(!order.canMove(gKey("c"), by: -1))
+    #expect(order.canMove(gKey("a"), by: 1) && !order.canMove(gKey("a"), by: -1))
     #expect(!order.place(gKey("c"), near: gKey("a")))
     #expect(order.move(gKey("d"), by: 1))
     #expect(shown(order.arrange(list).sessions) == ["a", "b", "c", "e", "d"])

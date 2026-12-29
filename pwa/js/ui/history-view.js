@@ -5,7 +5,7 @@ import { designIcon, drivenBadge, glyph } from './glyph.js';
 import { setFacts } from './meta.js';
 import { disclosureName, envelopeMachineName, historyPromptOrigin } from '../prompt-origin.js';
 import { renderMarkdown } from '../markdown.js';
-import { timeButton, timeRow, timeTicker } from './message-time-view.js';
+import { setTime, timeButton, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage } from './sent-message.js';
 import { renderResolved } from './question-view.js';
 import { closedQuestionIds } from '../history.js';
@@ -146,16 +146,55 @@ export function shownParts(t) {
   return [...t.parts, { kind: 'response', text: t.live.response, truncated: t.live.responseTruncated === true }];
 }
 
-export function currentReply(snapshot, session) {
+// The live turn's replies, each { id, text, at } (id and at null when not known).
+export function currentReplies(snapshot, session) {
   const voice = liveVoice(session);
-  if (!voice.response) { return ''; }
+  if (!voice.response) { return []; }
   const turn = snapshot?.turns.find((t) => t.id === session.activity.responseTurn);
-  if (!turn) { return voice.response; }
+  const only = [{ id: null, text: voice.response, at: null }];
+  if (!turn) { return only; }
+  const replies = (parts) => parts.filter((p) => p.kind === 'response' && p.text).map((p) => ({ id: p.id ?? null, text: p.text, at: p.at ?? null }));
   // Replies kept as parts by id read together. With no id (#3649) they read together only up to the last id-less live part the store held: a stored
   // part after it is deferred, and a lone id-less reply is just the live words.
-  if (session.activity.responseId) { return shownParts(turn).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n'); }
+  if (session.activity.responseId) { return replies(shownParts(turn)); }
   const live = turn.parts.findLastIndex((p) => p.live);
-  return live < 0 ? voice.response : turn.parts.slice(0, live + 1).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n');
+  return live < 0 ? only : replies(turn.parts.slice(0, live + 1));
+}
+
+export const currentReply = (snapshot, session) => currentReplies(snapshot, session).map((r) => r.text).join('\n\n');
+
+// The live replies, each earlier one ended by its time and a rule (#4581): a turn the agent went on
+// with after a notice, which is no prompt, would otherwise read as one reply. Drawn into parent in
+// place: a reply whose words are unchanged keeps its nodes, and a rule keeps its time button, so a
+// time the person focused while a later reply streams stays focused with its popover open. Both
+// follow a reply by its id, not its place: the oldest kept reply can drop (#8836 review).
+const drawnReplies = new WeakMap();
+const replyId = (r, i) => (r.id == null ? `#${i}` : `id:${r.id}`);
+export function drawReplies(parent, replies) {
+  const was = drawnReplies.get(parent) ?? [];
+  const texts = new Map(was.map((w) => [w.key, w]));
+  const rules = new Map(was.filter((w) => w.rule).map((w) => [w.after, w.rule]));
+  const now = replies.map((r, i) => {
+    const key = replyId(r, i);
+    const held = texts.get(key);
+    const nodes = held?.text === r.text ? held.nodes : [...renderMarkdown(r.text).childNodes];
+    let rule = null;
+    let after = null;
+    if (i) {
+      after = replyId(replies[i - 1], i - 1);
+      rule = rules.get(after) ?? h('div', { class: 'reply-break msg-time-row' });
+      setTime(rule, replies[i - 1].at);
+    }
+    return { key, text: r.text, nodes, rule, after };
+  });
+  drawnReplies.set(parent, now);
+  const nodes = now.flatMap((r) => (r.rule ? [r.rule, ...r.nodes] : r.nodes));
+  const wanted = new Set(nodes);
+  for (const n of [...parent.childNodes]) { if (!wanted.has(n)) { n.remove(); } }
+  let at = parent.firstChild;
+  for (const n of nodes) {
+    if (n === at) { at = at.nextSibling; } else { parent.insertBefore(n, at); }
+  }
 }
 
 // The key PacedReplies holds a reply under: its turn and its part's id, or its place when it has none. Encoded

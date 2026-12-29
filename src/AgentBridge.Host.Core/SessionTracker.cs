@@ -44,6 +44,8 @@ internal sealed class SessionTracker
     // time it found, if any.
     DateTimeOffset? _hookFrom;
     (DateTimeOffset At, string? Tool)? _staleHook;
+    // The id of the prompt the host held (#1003 C1) when last looked at.
+    string? _heldId;
     // The restore boundary the session last built set the interrupted run's questions aside by.
     public DateTimeOffset? BuiltFrom => _builtFrom;
     IReadOnlyList<ClaudeSubagents.Record> _nested = [];
@@ -80,6 +82,7 @@ internal sealed class SessionTracker
     public bool TranscriptDropped { get; private set; }
     // The transcript file does not exist yet (a Copilot session writes none before its first turn).
     public bool TranscriptMissing { get; private set; }
+    public DateTimeOffset? LastEventAt => _state.LastEventAt;
 
     // Tests: the transcript being followed.
     internal TranscriptTail? Tail => _tail;
@@ -267,6 +270,13 @@ internal sealed class SessionTracker
             }
             changed = true;
         }
+        // A prompt the host holds (#1003 C1) is listed, settled or let go with nothing written to the transcript.
+        var held = discovered.Agent == AgentKind.Claude ? _options.ClaudeApprovals?.Invoke(discovered.Id)?.Id : null;
+        if (held != _heldId)
+        {
+            _heldId = held;
+            changed = true;
+        }
         changed |= _builtFrom != _state.AskedFrom;
         _state.EndBacklog();
         if (!changed) { return _built!; }
@@ -405,6 +415,16 @@ internal sealed class SessionTracker
             hintAt = question.AskedAt;
         }
 
+        // A Claude permission prompt the host holds itself (#1003 C1): its own hook is waiting on the host for the answer, so it
+        // is the prompt on screen, answerable under the id made for it, in place of any form the transcript or the claude/ask hook
+        // lists (#9077 review, #9516), which its hook would otherwise time out behind; the form is listed again once it settles. The
+        // Notification hook's mirror below then lists nothing.
+        if (d.Agent == AgentKind.Claude && _options.ClaudeApprovals?.Invoke(d.Id) is { } held)
+        {
+            question = QuestionMapper.Approval(held.Id, held.Shown, held.At, approve: _options.EscapedApproval, marks: held.Marks);
+            hintAt = held.At;
+        }
+
         if (d.Agent == AgentKind.Claude && reg?.HookStatusAt is { } hookAt && (_state.LastActivityAt is not { } last || hookAt > last))
         {
             // agent-ha-bridge's hooks report turn ends and permission prompts the
@@ -499,6 +519,7 @@ internal sealed class SessionTracker
         {
             BackgroundUnaged = rawShells != shells ? Protocol.Background.Of(agents, rawShells) : null,
             TurnStartedAt = _state.TurnId is null ? null : _state.TurnStartedAt,
+            LastActivityAt = _state.LastActivityAt,
             Id = d.Id,
             Machine = _hostId,
             Owner = _hostId is null ? null : new(),

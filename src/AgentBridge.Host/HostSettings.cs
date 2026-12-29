@@ -121,11 +121,21 @@ public sealed record HostSettings(bool RemoteApproval)
 
     // The AP5-lite settings as config.json says now, for a caller that must not need a restart:
     // read afresh on each call, and off for anything that cannot be read with confidence.
+    // Restrictions read as an agent launch reads them (#6840): a typo never turns the Phase-2 gates back on.
     public static AgentMessagingSettings CurrentAgentMessaging(string folder)
     {
         var (settings, problem) = Load(folder);
-        return settings.AgentMessaging with { RestrictionsOff = problem is null && settings.AgentsProblems.Count == 0 && !settings.Agents.Restrictions };
+        return settings.AgentMessaging with { RestrictionsOff = ReadRestrictionsOff(folder, settings, problem) };
     }
+
+    // #6840 done-when 2: an unreadable file or a fatal agents problem keeps the last valid restrictions setting read for this folder, and
+    // with none yet the Phase-1 default "off": a parse problem never flips to restricted. The kill switches fail closed on their own.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> LastRestrictionsOff = new(StringComparer.OrdinalIgnoreCase);
+
+    static bool ReadRestrictionsOff(string folder, HostSettings settings, string? problem) =>
+        problem is not null || settings.AgentsProblems.Any(AgentPolicy.Fatal)
+            ? LastRestrictionsOff.GetValueOrDefault(Path.GetFullPath(folder), true)
+            : !settings.Agents.Restrictions;
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
     // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
@@ -151,13 +161,13 @@ public sealed record HostSettings(bool RemoteApproval)
         return (settings.Agents, problem ?? (blocking.Count == 0 ? null : string.Join("; ", blocking)));
     }
 
-    // Phase 1 (#6382): true only when the agents section reads cleanly and agents.restrictions is not "on". Any problem keeps them on.
+    // Phase 1 (#6382, #6840): true unless agents.restrictions is "on". An unknown key, a value read the narrower way or a bad restrictions
+    // value is said, and leaves them off; an unreadable file or a fatal agents problem keeps the last valid setting.
     public static bool RestrictionsOff(string folder) => CurrentAgentMessaging(folder).RestrictionsOff;
 
-    // #9075: restrictions off as an agent launch reads them: an unknown key or a narrower read no longer turns a grantless launch's
-    // restrictions back on; only a load problem, a fatal agents problem or agents.restrictions "on" does.
-    public static bool LaunchRestrictionsOff(string folder) =>
-        Load(folder) is var (s, problem) && problem is null && !s.Agents.Restrictions && Blocking(s).Count == 0;
+    // #9075: restrictions off as an agent launch reads them; since #6840 the same read as RestrictionsOff. A launch an unreadable or fatal
+    // agents section refuses is still refused "settings" (CurrentLaunchAgents).
+    public static bool LaunchRestrictionsOff(string folder) => RestrictionsOff(folder);
 
     // The problems that refuse an agent launch (#9067, owner u74): with restrictions on, every section's; with them off, only one that turns
     // agents, agent launch or the launch section off, or (#9075 review) drops a workspace entry while an exclusion is set, since a path left
@@ -175,6 +185,8 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public bool Push { get; init; } = true;
     public bool SessionWatch { get; init; } = true;
+    // sessionWatch.ownerRules (#6584): R2 (idle with work) and R3 (missing) for sessions with a durable owner record. Off until the owner says.
+    public bool SessionWatchOwnerRules { get; init; }
     public bool FleetShare { get; init; } = true;
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
@@ -197,6 +209,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool RestoreOnStart { get; init; } = true;
     // permissions.phoneSignIn: off unless set true.
     public bool PhoneSignIn { get; init; }
+    // permissions.claudeApproval (#1003 C1): a person's device answers a Claude permission prompt the host holds itself. Off unless set true.
+    public bool ClaudeApproval { get; init; }
     // replies.clearAndSend (#804): ReplyClear.Confirm or .Off. Off unless it is exactly confirm.
     public string ClearAndSend { get; init; } = AgentBridge.Protocol.ReplyClear.Off;
     // permissions.escapedApproval: EscapedApproval.Confirm or .Machine.
@@ -225,7 +239,25 @@ public sealed record HostSettings(bool RemoteApproval)
         AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
     };
 
+    // Test only: runs after a folder's file is read and before what it says is recorded, with the folder's full path.
+    internal static Action<string>? AfterReadForTest;
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> ReadLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    // Every successful read of the folder's file is recorded as its last valid restrictions setting, whichever reader made it (#9679 review).
+    // The read and its record are one step per folder, so two readers never record in the reverse of the order they read in.
     public static (HostSettings Settings, string? Problem) Load(string folder)
+    {
+        var key = Path.GetFullPath(folder);
+        lock (ReadLocks.GetOrAdd(key, _ => new object()))
+        {
+            var read = ReadFile(folder);
+            AfterReadForTest?.Invoke(key);
+            if (read.Problem is null && !read.Settings.AgentsProblems.Any(AgentPolicy.Fatal)) { LastRestrictionsOff[key] = !read.Settings.Agents.Restrictions; }
+            return read;
+        }
+    }
+
+    static (HostSettings Settings, string? Problem) ReadFile(string folder)
     {
         var path = Path.Combine(folder, FileName);
         string text;
@@ -362,6 +394,14 @@ public sealed record HostSettings(bool RemoteApproval)
                         _ => throw new JsonException("sessionWatch.enabled is not true or false"),
                     } };
                 }
+                if (sessionWatch.TryGetProperty("ownerRules", out var ownerRules) && ownerRules.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with { SessionWatchOwnerRules = ownerRules.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("sessionWatch.ownerRules is not true or false"),
+                    } };
+                }
             }
             if (root.TryGetProperty("sessions", out var sessions) && sessions.ValueKind != JsonValueKind.Null)
             {
@@ -445,6 +485,18 @@ public sealed record HostSettings(bool RemoteApproval)
                         JsonValueKind.True => true,
                         JsonValueKind.False => false,
                         _ => throw new JsonException("permissions.phoneSignIn is not true or false"),
+                    },
+                };
+            }
+            if (permissions.TryGetProperty("claudeApproval", out var claude) && claude.ValueKind != JsonValueKind.Null)
+            {
+                settings = settings with
+                {
+                    ClaudeApproval = claude.ValueKind switch
+                    {
+                        JsonValueKind.True => true,
+                        JsonValueKind.False => false,
+                        _ => throw new JsonException("permissions.claudeApproval is not true or false"),
                     },
                 };
             }

@@ -75,7 +75,7 @@ public class WaivedLegNotRedTests
             (Needs("publish-gate"), If("publish-gate")));
         Assert.Equal(("publish-gate", "${{ !cancelled() && needs.publish-gate.result == 'success' }}"), (Needs("sign"), If("sign")));
         Assert.Equal(("publish-gate,sign", "${{ !cancelled() && needs.publish-gate.result == 'success' && needs.sign.result == 'success' }}"), (Needs("publish"), If("publish")));
-        Assert.Equal(("publish", "${{ !cancelled() && needs.publish.outputs.published == 'true' }}"), (Needs("attest"), If("attest")));
+        Assert.Equal(("publish-gate,publish", "${{ !cancelled() && needs.publish.outputs.published == 'true' }}"), (Needs("attest"), If("attest")));
         // Both gates run the same steps, and the step that reads the run's raw jobs still runs on any failed need.
         Assert.Same(((YamlMappingNode)jobs["quality-gate"])["steps"], ((YamlMappingNode)jobs["app-gate"])["steps"]);
         Assert.Equal("${{ contains(needs.*.result, 'failure') }}", Steps("quality-gate").Single(s => Name(s).StartsWith("Waive the failed win-arm64 legs", StringComparison.Ordinal))["if"].ToString());

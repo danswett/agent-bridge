@@ -285,6 +285,12 @@ public sealed partial class SessionCardViewModel : Observable
     public string Response => !string.IsNullOrEmpty(session.Activity.ResponseId) && stored is not null
         ? (stored.RepliesFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Length: > 0 } replies ? replies : Voice.Response ?? "")
         : Voice.Response ?? HeldReply?.Text ?? "";
+    // The replies Response joins, each with when it was sent (none for words only the live session holds),
+    // so the live turn draws them apart (#4581).
+    public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies =>
+        !string.IsNullOrEmpty(session.Activity.ResponseId) && stored?.ReplyPartsFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Count: > 1 } parts
+            ? [.. parts.Select(p => (p.Text!, p.At == default ? null : (DateTimeOffset?)p.At))]
+            : [(Response, null)];
     public bool HasResponse => Response.Length > 0;
     public bool ResponseTruncated => Voice.Response is null ? HeldReply?.Truncated == true : Voice.ResponseTruncated;
     // The main agent had a response, but the session budget left it out to make room for its
@@ -475,13 +481,58 @@ public sealed partial class SessionCardViewModel : Observable
         Queue.RefreshAvailability();
         Stored?.Observe(next);
         RefreshPrompt();
+        var before = question?.Key ?? receiptKey;
         Sync();
+        RecheckAnswer(before);
         Delegates.Update(next, ctx.Time.GetUtcNow());
         // A new question opens a folded card: it waits on you, and must not stay folded away.
         if (ctx.Folds.NoteQuestion(next.Id, next.Question?.Id) || first) { Set(ref folded, ctx.Folds.IsFolded(next.Id), nameof(Folded)); }
         RefreshTimes();
         RaiseAll();
         if (HistoryOpen && lastHistoryAt != next.UpdatedAt.ToString("O")) { _ = LoadHistoryAsync(); }
+    }
+
+    // #8467: a queued answer (a headless session's inbox holds it) is taken at the session's next step and the host says nothing of
+    // it: each move of the session (its status, or its question) asks again with the same request, which the host answers from the
+    // outcome it retained and never types twice. Bounded by Deliveries.QueuedRecheckFor; once delivered nothing more is asked.
+    // The first update since it queued asks too, as the PWA does (#8489 Q12): a move while the answer was still being sent is not lost.
+    // Only an inbox's queued; the answer it last chased, or the question it answered before this update, though the session has
+    // since moved straight on to another (#8489).
+    void RecheckAnswer(string? before)
+    {
+        foreach (var key in (string?[])[queuedSeen?.Key, before, question?.Key, receiptKey])
+        {
+            if (key is null || ctx.Deliveries.Get(key) is not { State: DeliveryState.Done, Outcome: "queued", Payload: AnswerRequest asked, Reason: { } why }
+                || !why.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal)) { continue; }
+            var seen = (key, session.Status, session.Question?.Id);
+            if (queuedSeen == seen) { return; }
+            queuedSeen = seen;
+            _ = ChaseAsync(key, asked);
+            return;
+        }
+        queuedSeen = null;
+    }
+
+    (string Key, SessionStatus Status, string? Question)? queuedSeen;
+
+    // One re-ask at a time; a move while one is out asks once more after it settles (#8489).
+    readonly object chase = new();
+    bool chasing;
+    (string Key, AnswerRequest Asked)? chaseNext;
+
+    async Task ChaseAsync(string key, AnswerRequest asked)
+    {
+        lock (chase) { chaseNext = (key, asked); if (chasing) { return; } chasing = true; }
+        try
+        {
+            while (true)
+            {
+                (string Key, AnswerRequest Asked) next;
+                lock (chase) { if (chaseNext is not { } n) { chasing = false; return; } next = n; chaseNext = null; }
+                await ctx.Deliveries.RecheckAsync(next.Key, Ops.SessionAnswer, r => next.Asked with { Request = r }, inbox: true);
+            }
+        }
+        catch { lock (chase) { chasing = false; chaseNext = null; } }
     }
 
     void RefreshPrompt()

@@ -32,6 +32,34 @@ public sealed class DemoTests
 
     // A completed setup moves the demo's readiness on as a real host's does (it saves intake with the
     // owned record), so the row that showed "Hooks registered…" no longer offers Set up (#705 review).
+    // The self-test's Launch gallery (#7717) draws each outcome from a real request: the next launch gets the scripted one, once,
+    // and asking again with the same request still answers it.
+    [Fact]
+    public async Task A_scripted_launch_outcome_answers_the_next_launch_only()
+    {
+        await using var demo = DemoHost.Start();
+        await using var connection = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        connection.Start();
+        await Wait.UntilAsync(() => connection.Status is not null, "the demo's status");
+        var choices = await connection.CallAsync<LaunchOptions>(LaunchProtocol.Options);
+        LaunchRequest Request() => new()
+        {
+            Request = Guid.NewGuid().ToString(), Agent = "copilot", Permissions = LaunchProtocol.AllowAll,
+            Workspace = choices.Workspaces[0].Label, Prompt = "Draw the gallery",
+        };
+        var first = Request();
+        demo.NextLaunch = new LaunchResult(LaunchOutcome.Busy, "another session is still starting");
+
+        var scripted = await connection.CallAsync<LaunchResult>(LaunchProtocol.Launch, first);
+        var again = await connection.CallAsync<LaunchResult>(LaunchProtocol.Launch, first);
+        var next = await connection.CallAsync<LaunchResult>(LaunchProtocol.Launch, Request());
+
+        Assert.Equal((LaunchOutcome.Busy, "another session is still starting"), (scripted.Outcome, scripted.Reason));
+        Assert.Equal(LaunchOutcome.Busy, again.Outcome);
+        Assert.Equal(LaunchOutcome.Started, next.Outcome);
+        Assert.Null(demo.NextLaunch);
+    }
+
     [Fact]
     public async Task A_completed_demo_setup_moves_its_agent_on_so_its_row_offers_no_set_up()
     {

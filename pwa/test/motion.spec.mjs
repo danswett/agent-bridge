@@ -1169,15 +1169,46 @@ const typedAsItChanged = (page, change) => page.evaluate(async (change) => {
   });
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const question = slot.querySelector('.question:not(.resolved)');
-  return { moved: question.querySelector('button.send').getBoundingClientRect().top - top > 1, armed: question.hasAttribute('data-arriving') };
+  const shift = question.querySelector('button.send').getBoundingClientRect().top - top;
+  return { moved: shift > 1, armed: question.hasAttribute('data-arriving'), shift };
 }, change);
 const notes = (id) => ({ id, kind: 'form', message: 'Notes?', askedAt: new Date().toISOString(), fields: [{ name: 'n', title: 'Notes', type: 'text' }] });
 
-test('the same question drawn again, longer, as the person types in it still takes no click', async ({ page }) => {
+test('the same question drawn again, longer, as the person types in it still takes no click', async ({ page, browserName }) => {
   await openDemo(page);
   await askCodex(page, notes('q-reworded'));
   await open(page, CODEX);
-  expect(await typedAsItChanged(page, 'reword')).toEqual({ moved: true, armed: true });
+  const { moved, armed, shift } = await typedAsItChanged(page, 'reword');
+  if (browserName === 'webkit') {
+    // WebKit has no scroll anchoring, so a redraw at the bottom pins the view there
+    // (session-card.js #drawTurns, after(... || !browserAnchors), #9553): Send stays put.
+    expect({ still: Math.abs(shift) <= 1, armed }).toEqual({ still: true, armed: true });
+  } else {
+    expect({ moved, armed }).toEqual({ moved: true, armed: true });
+  }
+});
+
+test('webkit: something below an unchanged question grows and a redraw pins the view to the bottom: the question takes no click (#9554)', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'Only WebKit re-pins a placed view on redraw (session-card.js #drawTurns).');
+  await openDemo(page, { height: 700 });
+  await askCodex(page, notes('q-below-grows'));
+  const v = await open(page, CODEX);
+  await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
+  const after = await page.evaluate(async () => {
+    const view = document.querySelector('.session-view[data-id="019a1b2c-codex-example"]');
+    const send = view.querySelector('.question-slot button.send');
+    const top = send.getBoundingClientRect().top;
+    // Below the question, in the same task as a redraw that leaves the question as it was.
+    const grown = document.createElement('div');
+    grown.style.height = '200px';
+    view.querySelector('.question-slot').after(grown);
+    const d = window.agentBridgeDemo;
+    const s = d.host.get('019a1b2c-codex-example');
+    d.upsert({ ...s, updatedAt: new Date(Date.now() + 70_000).toISOString() });
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return { moved: Math.abs(send.getBoundingClientRect().top - top) > 1, armed: view.querySelector('.question-slot .question').hasAttribute('data-arriving') };
+  });
+  expect(after).toEqual({ moved: true, armed: true });
 });
 
 test('a receipt above a question whose words grow as the person types below it still holds the question\'s click', async ({ page }) => {
@@ -1194,7 +1225,8 @@ test('a receipt above a question whose words grow as the person types below it s
   await expect(v.locator('.question-slot .question[data-question="q-typed-under"]')).toHaveCount(1);
   await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
   // Its answer comes back: the receipt says more than "Sending…", on more lines.
-  expect(await typedAsItChanged(page, 'receipt')).toEqual({ moved: true, armed: true });
+  const { moved, armed } = await typedAsItChanged(page, 'receipt');
+  expect({ moved, armed }).toEqual({ moved: true, armed: true });
 });
 
 test('the person\'s own typing laid out as a read owed since a scroll comes is still theirs: the question takes their click', async ({ page }) => {
@@ -2022,9 +2054,9 @@ test('a question that arrives while another page is shown takes no click when Se
   const v = await open(page, CODEX);
   // Tools picked as a tab, then the inspector shown: Tools moves into it, and the conversation
   // is on screen again though Tools is still the tab picked.
-  await v.getByRole('button', { name: 'Hide inspector' }).click();
+  await v.getByRole('button', { name: 'Hide the inspector' }).click();
   await v.getByRole('tab', { name: 'Tools' }).click();
-  await v.getByRole('button', { name: 'Show inspector' }).click();
+  await v.getByRole('button', { name: 'Show the inspector' }).click();
   await expect(v.locator('.stream-scroll')).toBeVisible();
   await go(page, 'settings');
   await page.evaluate(() => {
@@ -2051,10 +2083,10 @@ test('a question that arrives while another page is shown takes no click when Se
   await page.waitForTimeout(100);
   expect(await answers()).toBe(before);
 });
-test('a question that came while Tools was shown takes no click for a moment when Show inspector brings the conversation back', async ({ page }) => {
+test('a question that came while Tools was shown takes no click for a moment when Show the inspector brings the conversation back', async ({ page }) => {
   await openDemo(page);
   const v = await open(page, CODEX);
-  await v.getByRole('button', { name: 'Hide inspector' }).click();
+  await v.getByRole('button', { name: 'Hide the inspector' }).click();
   await v.getByRole('tab', { name: 'Tools' }).click();
   await expect(v.locator('.stream-scroll')).toBeHidden();
   await page.evaluate(() => {
@@ -2070,11 +2102,11 @@ test('a question that came while Tools was shown takes no click for a moment whe
   await page.waitForTimeout(600);
   const answers = () => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length);
   const before = await answers();
-  // Show inspector, and a click where the question's first choice now is, in one go.
+  // Show the inspector, and a click where the question's first choice now is, in one go.
   const tapped = await page.evaluate(() => {
     const tap = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
     const view = document.querySelector('.session-view[data-id="019a1b2c-codex-example"]');
-    tap([...view.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === 'Show inspector'));
+    tap([...view.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === 'Show the inspector'));
     const choice = view.querySelector('.question-slot .choice');
     if (!choice || !choice.getClientRects().length) { return false; }
     tap(choice);

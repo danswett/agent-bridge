@@ -16,6 +16,14 @@ public sealed class QuestionInputFeedTests
         Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = $"git push https://{Secret}@example.test" },
     };
 
+    [Fact]
+    public void Offline_watch_json_strips_input()
+    {
+        var line = SessionCommands.OfflineWatchJson(new SessionEvent(Events.SessionUpsert, Waiting()));
+        Assert.Contains("\"question\"", line);
+        Assert.DoesNotContain(Secret, line);
+    }
+
     sealed class Capture : IProtocolChannel
     {
         public readonly List<string> Sent = [];
@@ -103,6 +111,26 @@ public sealed class QuestionInputFeedTests
         var sent = JsonSerializer.Serialize(result, ProtocolJson.Options);
         Assert.Contains("private question text", sent);
         Assert.Equal(person, sent.Contains(Secret, StringComparison.Ordinal));
+    }
+
+    // session.question (#1010) sends the whole question, so it strips the input for other readers as session.get does.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Whole_question_carries_input_only_to_the_person(bool person)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [Waiting()] };
+        var sessions = new SessionService(source, new MachineInfo("machine", "Test", "windows", "0.1.0"), answers: new AnswerAuditStub(source));
+        var data = JsonSerializer.SerializeToElement(new { id = Waiting().Id, question = Waiting().Question!.Id });
+
+        var result = Assert.IsType<QuestionResult>(person
+            ? await sessions.HandleAsync(new Capture(), QuestionProtocol.Op, data, null, null, null, null, person: true)
+            : await sessions.HandleAsync(new Capture(), QuestionProtocol.Op, data));
+
+        var sent = JsonSerializer.Serialize(result, ProtocolJson.Options);
+        Assert.Equal(person, sent.Contains(Secret, StringComparison.Ordinal));
+        // The answer is checked against the question as held, Input included, so only the person's digest could ever match it.
+        Assert.Equal(person ? QuestionProtocol.Digest(source.GetUnbudgeted(Waiting().Id)!.Question!) : null, result.Digest);
     }
 
     // The person is asked after the history read, not before it: a pipe that becomes credentialed (agent.hello) while the

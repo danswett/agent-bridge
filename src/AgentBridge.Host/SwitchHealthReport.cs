@@ -75,7 +75,7 @@ static class SwitchHealthReport
                 if (pass.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
                 foreach (var entry in pass.Sessions)
                 {
-                    var (session, process, transcriptRead, _) = entry;
+                    var (session, process, transcriptRead, _, _) = entry;
                     if (string.IsNullOrEmpty(session.Id)) { unresolved.Add("a session without an id"); continue; }
                     if (process is not { Id: > 0 } bound || bound.StartedAt is not { UtcTicks: > 0 } at) { unresolved.Add($"session {session.Id}: its process is unknown"); continue; }
                     // Re-adopted only once its transcript was read; listed under its ids either way, so the gate can tell.

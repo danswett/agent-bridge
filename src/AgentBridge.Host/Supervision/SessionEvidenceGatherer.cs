@@ -37,21 +37,6 @@ internal sealed class SessionEvidenceGatherer
 
     public int PendingReads => pending.Count;
 
-    public async Task RunAsync(TimeSpan interval, CancellationToken cancel)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(interval, budget);
-        using var timer = new PeriodicTimer(interval, clock);
-        try
-        {
-            while (await timer.WaitForNextTickAsync(cancel))
-                await TickAsync(cancel);
-        }
-        finally
-        {
-            InvalidateCurrent();
-        }
-    }
-
     public async Task<SessionEvidenceSnapshot> TickAsync(CancellationToken cancel)
     {
         if (Interlocked.Exchange(ref ticking, 1) != 0)
@@ -76,7 +61,8 @@ internal sealed class SessionEvidenceGatherer
             var states = ImmutableDictionary.CreateBuilder<SessionHealthIdentity, SessionHealthState>();
             for (var i = 0; i < targets.Length; i++)
                 states[targets[i]] = SessionHealthState.Reduce(targets[i],
-                    previous.Sessions.GetValueOrDefault(targets[i]), observed[i], clock);
+                    previous.Sessions.GetValueOrDefault(targets[i]) is { Evidence: SessionHealthEvidence.Current } prior ? prior : null,
+                    observed[i], clock);
             var snapshot = new SessionEvidenceSnapshot(previous.Tick + 1, clock.GetUtcNow(),
                 states.ToImmutable(), pending.Count);
             Volatile.Write(ref current, snapshot);
@@ -85,7 +71,7 @@ internal sealed class SessionEvidenceGatherer
         }
         finally
         {
-            if (!published) InvalidateCurrent();
+            if (!published) Invalidate();
             Volatile.Write(ref ticking, 0);
             if (timing is not null)
             {
@@ -95,7 +81,8 @@ internal sealed class SessionEvidenceGatherer
         }
     }
 
-    void InvalidateCurrent()
+    // A gap in evidence: keep last-known kinds, but no state age may cross it.
+    internal void Invalidate()
     {
         while (true)
         {

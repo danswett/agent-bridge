@@ -81,6 +81,26 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    // #9483: the host WAL counts every store, but a writer truncates only its own; another store's WAL over the cap must end the wait in
+    // bounded time even though this store's own checkpoint keeps succeeding.
+    public async Task Progress_gives_up_in_bounded_time_when_another_stores_wal_holds_the_host_cap()
+    {
+        var limits = StoreLimits.Default with { Wal = 1L << 20 };
+        using var s = Open(limits: limits);
+        var e = E(1);
+        Assert.Equal("ok", R(s, e));
+        var mine = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using var other = Open("other", StoreLimits.Default with { CheckpointAbove = 64L << 20 });
+        long OtherWal() => Directory.GetFiles(root, "inbox.db-wal", SearchOption.AllDirectories).Where(f => f != mine + "-wal").Sum(f => new FileInfo(f).Length);
+        for (var seq = 1L; OtherWal() <= limits.Wal; seq++) { Assert.Equal("ok", R(other, E(seq, Big(96), session: $"s{seq}", account: "other"))); }
+        s.ProgressWaitMs = 500;
+        var wait = Task.Run(() => s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+        var refused = await Assert.ThrowsAsync<StoreBackpressureException>(() => wait.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Equal("backpressure: wal-wait", refused.Message);
+        Assert.True(s.WalWaits > 0 && s.CheckpointBusy == 0);
+    }
+
+    [Fact]
     public void Protected_answer_bytes_are_reserved_against_the_host_caps_before_ordinary_work()
     {
         using var s = Open(limits: StoreLimits.Default with { Payload = 1L << 20 });
@@ -183,6 +203,7 @@ public sealed partial class InboxStoreTests
         using (var s = Open()) { s.Admit(E(1, origin: agent)); }
         var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
         var before = new FileInfo(file).Length;
+        long charged;
         using (var s = Open())
         {
             for (var i = 0; i < n; i++)
@@ -195,8 +216,32 @@ public sealed partial class InboxStoreTests
                 Assert.Null(s.Transition(id, InboxStore.MaxRevisions - 1, new Receipt(S.Processed, false, reason)));
                 Assert.Equal("illegal-transition", s.Transition(id, InboxStore.MaxRevisions, new Receipt(S.Processed, false, reason)));
             }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp; // #8568: the settled rows' real-size charge still covers their pages
         }
-        Assert.InRange(new FileInfo(file).Length - before, 1, n * InboxStore.MetaPerOp);
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
+    }
+
+    // #8568: the real-size charge covers the pages of short settled mail too, the common case it reprices.
+    [Fact]
+    public void The_real_size_charge_covers_the_pages_short_settled_mail_writes()
+    {
+        using (var s = Open()) { s.Admit(E(1)); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        var before = new FileInfo(file).Length;
+        long charged;
+        using (var s = Open(limits: StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30, SessionBytes = 64L << 20 }))
+        {
+            for (var i = 0; i < 600; i++)
+            {
+                var e = E(i + 2, session: $"s{i % 7}");
+                Assert.Equal("ok", R(s, e));
+                Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+                Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+            }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp;
+            s.Pragma("wal_checkpoint(TRUNCATE)");
+        }
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
     }
 
     [Fact]

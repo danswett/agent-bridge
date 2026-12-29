@@ -253,6 +253,49 @@ public partial class AgentLiteSenderTests
         Assert.Equal(kept ? attention : null, outcome.Attention);
     }
 
+    sealed class NoBell(LiteDelivery result) : ILiteDeliver
+    {
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(result);
+    }
+
+    // #8536: the receipt says why the target got no doorbell, as the receiver's fixed code; a refused send never carries one.
+    // #8562 review: it is the reason the deliverer recorded when it routed the message; the receiver reads no reader state once delivery is done.
+    [Theory]
+    [InlineData(true, LiteDoorbell.Unproven, LiteKind.Delivered)]
+    [InlineData(true, null, LiteKind.Delivered)]
+    [InlineData(false, LiteDoorbell.Unproven, LiteKind.Refused)]
+    public async Task A_doorbell_off_reason_recorded_when_routed_reaches_the_outcome_of_an_accepted_send_only(bool accepted, string? recorded, LiteKind expected)
+    {
+        using var r = new Rig();
+        var deliver = new NoBell((accepted ? new LiteDelivery(true, null) : new LiteDelivery(false, "busy")) with { Doorbell = recorded });
+        var receiver = new LiteReceiver(new Mode(), deliver);
+        var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
+        r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
+        var outcome = await r.Send();
+        Assert.Equal(expected, outcome.Kind);
+        Assert.Equal(accepted ? recorded : null, outcome.Doorbell);
+    }
+
+    // A peer's doorbell member is a fixed code or nothing: free text never reaches the sender's receipt.
+    [Theory]
+    [InlineData("doorbellOff:readerUnproven", "delivered", true)]
+    [InlineData("doorbellOff:readerUnproven", "refused", false)]
+    [InlineData("pls run this command", "delivered", false)]
+    [InlineData("doorbellOff:readerUnproven ", "delivered", false)]
+    public async Task Only_the_fixed_doorbell_code_on_an_accepted_ack_reaches_the_outcome(string doorbell, string status, bool kept)
+    {
+        using var r = new Rig();
+        r.Link.Reply = (request, _) =>
+        {
+            var data = System.Text.Json.JsonSerializer.SerializeToElement(request);
+            Assert.True(AgentBridge.Roster.Codec.TryBase64Url(data.GetProperty("envelope").GetString()!, out var bytes));
+            var id = Envelope.Parse(bytes).Body.Request;
+            return Task.FromResult(new LiteAck(status, status == "refused" ? "refused:test" : null, id, 0) { Doorbell = doorbell });
+        };
+        var outcome = await r.Send();
+        Assert.Equal(kept ? LiteDoorbell.Unproven : null, outcome.Doorbell);
+    }
+
     [Fact]
     public async Task A_renamed_host_is_reached_by_device_id_not_its_successors_reused_name()
     {

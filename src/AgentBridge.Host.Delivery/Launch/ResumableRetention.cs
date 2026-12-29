@@ -110,6 +110,7 @@ public sealed class CopilotResumableFolders(string copilotHome, Func<int, bool>?
         try
         {
             if (!Directory.Exists(from) || Directory.Exists(to)) { return false; }
+            Directory.CreateDirectory(root);
             Directory.Move(from, to);
             return true;
         }

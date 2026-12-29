@@ -24,6 +24,28 @@ export const MAX_PROMPT = 16 * 1024;
 export const approveRoute = (name, os) => (os === 'windows'
   ? `approve a folder at ${name}, in the ${BRAND.name} app's Settings`
   : `at ${name}, run: agent-bridge-host workspace add <folder>`);
+// ui.md 6.15 rule 8 (#7712): what a refusal is, read from the host's code where it gives one, else
+// its fixed phrasing; anything else is 'other', shown in the host's words. control: the picker named.
+// A workspace refusal names no value; any other always quotes one after the machine's name, which
+// may itself say " for ", so the value is required there, never optional.
+const NOT_OFFERED = /^(agent|profile|model|effort|context) not offered by .*: '([^']*)'(?: for [^;]*)?; it offers/;
+const NO_WORKSPACE = /^(workspace) not offered by [^;]*; it offers/;
+const UNKNOWN = /^Unknown (agent|workspace|profile|model|effort|context) '([^']*)'/;
+export function classifyRefusal(reason, code) {
+  if (code === 'kill-switch' || /^(launching is turned off|agent launch is off)/.test(reason ?? '')) { return { kind: 'off' }; }
+  if (!reason) { return { kind: 'other' }; }
+  if (reason.startsWith('no workspace is approved')) { return { kind: 'noFolder', control: 'workspace' }; }
+  const m = NOT_OFFERED.exec(reason) ?? NO_WORKSPACE.exec(reason) ?? UNKNOWN.exec(reason);
+  return m ? { kind: 'notOffered', control: m[1], value: m[1] === 'workspace' ? null : m[2] || null } : { kind: 'other' };
+}
+// ui.md 6.15 rule 5 (#7713): a fleet name suggested from the agent and workspace, in the host's characters only, with " 2", " 3" past
+// a name taken; room is kept for the number. Empty when nothing is left of them.
+export function suggestFleetName(agentLabel, workspace, taken) {
+  const base = `${agentLabel ?? ''} ${workspace ?? ''}`.replace(/[^A-Za-z0-9_.+()-]+/g, ' ').trim().slice(0, 61).trim();
+  if (!base || !agentLabel) { return ''; }
+  for (let i = 1; i < 100; i++) { const name = i === 1 ? base : `${base} ${i}`; if (!taken(name)) { return name; } }
+  return '';
+}
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
 const MAX_COMMAND_BODY = 2048;
@@ -42,6 +64,16 @@ const utf8 = (s) => new TextEncoder().encode(s).length;
 const cut = (s) => { let out = ''; for (const ch of s) { if (utf8(out + ch) > 64) { break; } out += ch; } return out; };
 const isControl = (c) => /[\u0000-\u001f\u007f-\u009f]/.test(c);
 const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^A-Za-z0-9_-]/.test(s);
+// LaunchProtocol.IsAssignment: ids only, never titles or other text (#9062).
+const MAX_ASSIGNMENT_REFERENCES = 4;
+const INT32_MAX = 2147483647; // the host reads the numbers as Int32
+const ASSIGNMENT_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+const ids = (n) => n == null || (Array.isArray(n) && n.every((i) => Number.isInteger(i) && i > 0 && i <= INT32_MAX) && new Set(n).size === n.length);
+const isAssignment = (a) => {
+  const repo = typeof a.repository === 'string' ? a.repository.split('/') : [];
+  return typeof a.project === 'string' && ASSIGNMENT_NAME.test(a.project) && repo.length === 2 && repo.every((s) => ASSIGNMENT_NAME.test(s))
+    && ids(a.workItems) && ids(a.prs) && (a.workItems?.length ?? 0) + (a.prs?.length ?? 0) <= MAX_ASSIGNMENT_REFERENCES;
+};
 
 // Null when the launch can be sent; otherwise why not, in the host's words.
 export function checkLaunch(l) {
@@ -79,6 +111,10 @@ export function checkLaunch(l) {
   if (attachments.length > MAX_ATTACHMENTS) { return `a launch carries at most ${MAX_ATTACHMENTS} attachments`; }
   if (attachments.some((a) => !a || typeof a.id !== 'string' || !UUID.test(a.id))) { return 'each attachment must be the UUID of one sent with attachment.start'; }
   if (new Set(attachments.map((a) => a.id.toLowerCase())).size !== attachments.length) { return 'the same attachment is in the launch twice'; }
+  if (l.assignment != null) {
+    if (l.claim == null) { return 'assignment requires claim'; }
+    if (!isAssignment(l.assignment)) { return `assignment holds ids only: a project, an owner/name repository and at most ${MAX_ASSIGNMENT_REFERENCES} distinct positive work item and PR numbers`; }
+  }
   const prompt = l.prompt ?? '';
   if (utf8(prompt) > MAX_PROMPT) { return `the prompt is longer than ${MAX_PROMPT / 1024} KiB; send the rest as an attachment or a reply once it has started`; }
   // Judged by its first visible character, as the host does (INVISIBLE, #448).
@@ -153,6 +189,9 @@ export function readLaunchOptions(raw) {
     // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick. Null when it
     // does not say, so agents[copilot].headless may; a stated false wins.
     headless: typeof o.headless === 'boolean' ? o.headless : null,
+    // L1b: false beside an offered Headless tick while the person's agents.headless.forms is off (that session's forms are cancelled);
+    // null otherwise, read as on.
+    headlessForms: o.headlessForms === false ? false : null,
     // #8558: with headless, the permissions a headless launch needs (allowAll: a headless session cannot answer permission prompts).
     headlessPermissions: str(o.headlessPermissions),
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
@@ -161,13 +200,14 @@ export function readLaunchOptions(raw) {
   };
 }
 
-// session.launch's result: { outcome, reason, session, launched, trust }.
+// session.launch's result: { outcome, reason, code, session, launched, trust }.
 export function readLaunchResult(raw) {
   const r = obj(raw) ?? {};
   const l = obj(r.launched);
   return {
     outcome: readLaunchOutcome(r.outcome),
     reason: str(r.reason),
+    code: str(r.code),
     session: str(r.session),
     launched: l ? {
       agent: str(l.agent), workspace: str(l.workspace), resume: str(l.resume), cwd: str(l.cwd), worktree: l.worktree === true, permissions: str(l.permissions),

@@ -210,7 +210,7 @@ public sealed class GrantStore
         // Grant-file authentication needs only the grant lock, not the shared audit lock.
         step("audit-lock");
         using var auditHeld = AgentAuditLog.Lock(readOnly ? Path.Combine(folder, "audit") :
-            PrivateFolder.Ensure(Path.Combine(folder, "audit"), "the agent audit folder", "agent actions are not recorded"), read: true);
+            PrivateFolder.Ensure(Path.Combine(folder, "audit"), "the agent audit folder", "agent actions are not recorded"), read: true, audit.LockTiming);
         long retained = 0;
         var adopted = false;
         string? rotation = null;

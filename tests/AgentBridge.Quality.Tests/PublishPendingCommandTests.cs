@@ -17,7 +17,7 @@ public sealed class PublishPendingCommandTests
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         var invoke = steps[^1];
         Assert.Equal("bash", invoke["shell"].ToString());
-        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\" --release-train \"$RELEASE_TRAIN\"",
+        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\" --release-train \"$RELEASE_TRAIN\" --train-pool \"$TRAIN_POOL\"",
             invoke["run"].ToString());
         var env = (YamlMappingNode)invoke["env"];
         Assert.Equal("${{ github.token }}", env["GH_TOKEN"].ToString());
@@ -25,6 +25,7 @@ public sealed class PublishPendingCommandTests
         // Woken by main's CI it waits for the window; the schedule and a run by hand check once.
         Assert.Equal("${{ github.event_name == 'workflow_run' && '16' || '0' }}", env["WAIT_MINUTES"].ToString());
         Assert.Equal("${{ vars.AB_CI_RELEASE_TRAIN == 'true' && 'true' || 'false' }}", env["RELEASE_TRAIN"].ToString());
+        Assert.Equal("${{ vars.AB_CI_TRAIN_POOL == 'hosted' && 'hosted' || 'release' }}", env["TRAIN_POOL"].ToString());
         var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
         Assert.Equal(["schedule", "workflow_run", "workflow_dispatch"], on.Children.Keys.Select(k => k.ToString()));
         var ciRun = (YamlMappingNode)on["workflow_run"];
@@ -276,19 +277,20 @@ public sealed class PublishPendingCommandTests
         // Main's line: Head, then Sha (the latest release, v0.1.19).
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = Ring(Head), Full = PublishPendingCommandTests.Full(Head),
             Daily = Whole(9, "success"), Rings = "", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
-            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6);
+            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "", Fresh = "-";
         public List<string[]> Calls = [];
-        public string Check(string train = "true")
+        public string Check(string train = "true", string? pool = null)
         {
             using var output = new StringWriter(CultureInfo.InvariantCulture);
-            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", train], output, Exec, Now));
+            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", train, .. pool is null ? Array.Empty<string>() : ["--train-pool", pool]], output, Exec, Now));
             return output.ToString().TrimEnd('\r', '\n');
         }
         (int, string) Exec(IReadOnlyList<string> args)
         {
             Calls.Add(args.ToArray());
             var path = args[1] == "-X" ? args[3] : args[1];
-            return (0, path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
+            return (0, args[^1] == PublishPendingCommand.WorkflowChanges ? (path.StartsWith($"repos/o/r/compare/{Fresh}...", StringComparison.Ordinal) ? "" : Workflows) :
+                path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
                 path.Contains("event=workflow_dispatch&status=completed", StringComparison.Ordinal) ? Rings :
                 path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
                 path.StartsWith("repos/o/r/actions/runs/7/jobs?", StringComparison.Ordinal) ? Plan :
@@ -356,6 +358,30 @@ public sealed class PublishPendingCommandTests
         new Train { Commits = Line(), R0 = rings, Full = full, Dispatches = Dispatch("Release train " + Older) }
             .Waits($"the train ran for {Older} already (run 7, failure); it waits for a newer green commit");
         new Train { Compare = "diverged" }.Waits($"{Head} doesn't follow v0.1.19's commit (diverged)");
+        // #9490: a train of a commit behind a workflow change runs main's workflow on older tools; it waits, and the head itself is never compared.
+        var skewed = new Train { Commits = Line(), R0 = rings, Full = full, Workflows = ".github/workflows/ci.yml" };
+        skewed.Waits($"the train waits: main's workflows changed after {Older} (.github/workflows/ci.yml), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them");
+        Assert.Contains(skewed.Calls, c => c.SequenceEqual(["api", $"repos/o/r/compare/{Older}...{Head}", "--jq", PublishPendingCommand.WorkflowChanges]));
+        // Q22 on #9546: a newer FAST-green commit after the change (its FULL cancelled) gets the #9170 FULL instead of the train waiting forever.
+        var recover = new Train { Commits = Line(), R0 = Ring(Middle) + "\n" + rings, Full = Full(Head) + "\n" + Full(Middle, "cancelled") + "\n" + Full(Older),
+            Workflows = ".github/workflows/ci.yml", Fresh = Middle };
+        Assert.Equal($"the train waits: main's workflows changed after {Older} (.github/workflows/ci.yml), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them; started FULL (R1) for {Middle} on train/{Middle}", recover.Check());
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/full.yml/dispatches", "-f", $"ref=train/{Middle}"], recover.Calls[^1]);
+        Assert.DoesNotContain(recover.Calls, c => c.Contains("inputs[release]=train"));
+        // That commit behind the change too: nothing to recover, it waits.
+        new Train { Commits = Line(), R0 = Ring(Middle) + "\n" + rings, Full = Full(Head) + "\n" + Full(Middle, "cancelled") + "\n" + Full(Older), Workflows = ".github/workflows/ci.yml" }
+            .Waits($"the train waits: main's workflows changed after {Older} (.github/workflows/ci.yml), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them");
+        var atHead = new Train { Workflows = ".github/workflows/ci.yml" };
+        Assert.StartsWith($"dispatched the release train for {Head}", atHead.Check());
+        Assert.DoesNotContain(atHead.Calls, c => c[^1] == PublishPendingCommand.WorkflowChanges);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void The_release_guard_reads_the_same_workflow_changes_as_the_train()
+    {
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains($"--jq '.status + \" \" + ({PublishPendingCommand.WorkflowChanges})'", ci, StringComparison.Ordinal);
     }
     // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
     [Fact]
@@ -430,6 +456,13 @@ public sealed class PublishPendingCommandTests
         new Train { Tagged = Head }.Waits($"{Head} is released already as v0.1.19");
         Assert.StartsWith("::warning::nothing re-run this time: main's head is 'main', not a commit", new Train { Main = "main" }.Check());
         Assert.StartsWith("::warning::nothing re-run this time: --release-train takes true or false", new Train().Check("yes"));
+        // The pool (AB_CI_TRAIN_POOL): hosted leaves use_ab_ci off, so nothing of the train waits for the release pool; release is the default.
+        foreach (var (pool, input) in new[] { ("hosted", "inputs[use_ab_ci]=false"), ("release", "inputs[use_ab_ci]=true") })
+        {
+            var t = new Train { Dispatches = Dispatch("Release dev " + Sha, conclusion: "success") }; t.Check(pool: pool);
+            Assert.Equal(input, t.Calls[^1][9]);
+        }
+        Assert.StartsWith("::warning::nothing re-run this time: --train-pool takes release or hosted", new Train().Check(pool: "ab-ci-pr"));
         // Off, the deferred-publish check runs as before and dispatches nothing.
         var off = new Train(); off.Check("false"); Assert.DoesNotContain(off.Calls, c => c.Any(a => a.Contains("dispatches", StringComparison.Ordinal)));
     }

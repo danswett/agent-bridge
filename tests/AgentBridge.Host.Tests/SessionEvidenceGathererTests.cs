@@ -223,6 +223,27 @@ public sealed class SessionEvidenceGathererTests
     }
 
     [Fact]
+    public async Task A_gap_in_evidence_restarts_the_state_age_instead_of_carrying_it_across()
+    {
+        var gatherer = Gatherer();
+        await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        special = (id, _) => id == listed[0] ? Task.FromResult<SessionHealthObservation?>(null) : null;
+        await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        special = (_, _) => null;
+        clock.Advance(TimeSpan.FromSeconds(5));
+
+        var resumed = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.Zero, resumed.Sessions[listed[0]].Age);
+        Assert.Equal(TimeSpan.FromSeconds(10), resumed.Sessions[listed[1]].Age);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        gatherer.Invalidate();
+        var invalidated = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.All(listed, id => Assert.Equal(TimeSpan.Zero, invalidated.Sessions[id].Age));
+    }
+
+    [Fact]
     public async Task An_empty_discovery_is_a_successful_roster_with_no_sessions()
     {
         var gatherer = Gatherer();
@@ -342,44 +363,5 @@ public sealed class SessionEvidenceGathererTests
             await WaitUntil(() => gatherer.PendingReads == 0);
         }
         Assert.All(listed, id => Assert.Equal(SessionHealthEvidence.Unknown, gatherer.Current.Sessions[id].Evidence));
-    }
-
-    [Fact]
-    public async Task Stopping_between_ticks_invalidates_health_without_starting_another_read()
-    {
-        var gatherer = Gatherer();
-        using var stop = new CancellationTokenSource();
-        var run = gatherer.RunAsync(Budget, stop.Token);
-        clock.Advance(Budget);
-        await WaitUntil(() => gatherer.Current.Tick == 1);
-        stop.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Wait));
-        Assert.Equal(1, gatherer.Current.Tick);
-        Assert.All(listed, id =>
-        {
-            Assert.Equal(1, reads[id]);
-            Assert.Equal(SessionHealthEvidence.Unknown, gatherer.Current.Sessions[id].Evidence);
-            Assert.Null(gatherer.Current.Sessions[id].Age);
-        });
-    }
-
-    [Fact]
-    public async Task The_run_loop_reads_every_session_once_per_shared_interval()
-    {
-        var gatherer = Gatherer();
-        using var stop = new CancellationTokenSource();
-        var run = gatherer.RunAsync(Budget, stop.Token);
-        Assert.Equal(0, gatherer.Current.Tick);
-        Assert.Empty(reads);
-        for (var tick = 1; tick <= 2; tick++)
-        {
-            clock.Advance(Budget);
-            await WaitUntil(() => gatherer.Current.Tick == tick);
-            Assert.All(listed, id => Assert.Equal(tick, reads[id]));
-        }
-        stop.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Wait));
-        Assert.Throws<ArgumentOutOfRangeException>(() =>
-            gatherer.RunAsync(Budget - TimeSpan.FromSeconds(1), CancellationToken.None).GetAwaiter().GetResult());
     }
 }

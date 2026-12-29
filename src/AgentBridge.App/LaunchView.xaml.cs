@@ -16,9 +16,10 @@ public sealed partial class LaunchView : UserControl
         get => viewModel!;
         set
         {
-            if (viewModel is not null) { viewModel.PropertyChanged -= OnChanged; }
+            if (viewModel is not null) { viewModel.PropertyChanged -= OnChanged; viewModel.FocusRequested -= OnFocusRequested; }
             viewModel = value;
             viewModel.PropertyChanged += OnChanged;
+            viewModel.FocusRequested += OnFocusRequested;
             WatchCards();
             Bindings.Update();
         }
@@ -74,6 +75,26 @@ public sealed partial class LaunchView : UserControl
     // The pickers' choices go to the view model by hand: a two-way x:Bind on SelectedItem cannot
     // cast object to Choice, and a picker whose items were just replaced says null, which the
     // view model ignores.
+    void OnApproveFolder(object sender, RoutedEventArgs e) => viewModel?.ApproveFolder();
+
+    // A refusal naming a choice the machine no longer offers: that picker, read again, takes focus.
+    // After layout: the expander holding it may only now be opening.
+    void OnFocusRequested(string field) => DispatcherQueue.TryEnqueueGuarded(() =>
+    {
+        if (FindTagged(this, field) is { IsEnabled: true } box) { box.StartBringIntoView(); box.Focus(FocusState.Programmatic); }
+    });
+
+    static ComboBox? FindTagged(DependencyObject root, string tag)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is ComboBox { Tag: string t } box && t == tag) { return box; }
+            if (FindTagged(child, tag) is { } found) { return found; }
+        }
+        return null;
+    }
+
     void OnPicked(object sender, SelectionChangedEventArgs e)
     {
         if (viewModel is null || sender is not ComboBox { SelectedItem: Choice choice, Tag: string field }) { return; }

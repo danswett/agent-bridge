@@ -3,7 +3,7 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Supervision;
 
-internal enum SupervisorActionKind { End, Recover, Probe, NotifySession }
+internal enum SupervisorActionKind { End, Recover, Probe, NotifySession, NotifyBacklog }
 internal enum SupervisorActionOutcome { Refused, Requested, Verified, Unknown }
 internal sealed record SupervisorActionIntent(Guid Request, SessionHealthIdentity Target, SupervisorActionKind Kind);
 internal sealed record SupervisorActionResult(SupervisorActionOutcome Outcome, string Reason, bool ReceiptWritten);
@@ -98,6 +98,7 @@ internal sealed class SupervisorActionAdapter
     {
         SupervisorActionKind.End => "supervisor.end", SupervisorActionKind.Recover => "supervisor.recover",
         SupervisorActionKind.Probe => "supervisor.probe", SupervisorActionKind.NotifySession => "supervisor.notify",
+        SupervisorActionKind.NotifyBacklog => "supervisor.notify-backlog",
         _ => "supervisor.invalid",
     };
 }

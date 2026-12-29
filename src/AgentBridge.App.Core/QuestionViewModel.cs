@@ -24,9 +24,13 @@ public sealed partial class QuestionViewModel : Observable
         ["stale"] = _ => "Already answered or gone: the session is no longer asking this.",
         ["busy"] = _ => "Another answer to this session is being delivered. Try again in a moment.",
         ["refused"] = _ => "The machine refused this answer.",
+        // #8467: taken by the session's queue (a headless session's inbox), not yet by the session; asked after as the session moves.
+        ["queued"] = _ => QueuedText,
         // Held by Deliveries (Machine.Current, #269): nothing went.
         ["offline"] = at => $"Not sent: the machine{at} is not connected now, or has not yet said whether it still asks this. Open the session once it is back.",
     };
+
+    public const string QueuedText = "Queued: the session takes your answer at its next step.";
 
     readonly Deliveries deliveries;
     readonly string sessionId;
@@ -567,7 +571,7 @@ public sealed partial class QuestionViewModel : Observable
             text = AnswerReasons.NotSent + AnswerReasons.Text(code);
         }
         if (outcome == "unconfirmed" && e.Reason is { } u) { text += $" ({u})"; }
-        return Said(outcome, text, outcome == "refused" ? Tone.Bad : Tone.Warn);
+        return Said(outcome, text, outcome == "refused" ? Tone.Bad : outcome == "queued" ? Tone.Progress : Tone.Warn);
     }
 
     // Whether a question still says what it said, as controls were built for: its words, kind, flags

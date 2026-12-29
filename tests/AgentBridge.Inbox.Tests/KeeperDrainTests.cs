@@ -209,7 +209,7 @@ public sealed class KeeperDrainTests : IDisposable
 
         var (idle, suspended) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, "keeper-x")]); // b: not that keeper's row
         Assert.Null(idle);
-        Assert.Equal(a.Request, Assert.Single(suspended));
+        Assert.Equal(a.Request, Assert.Single(suspended).Request);
         Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
         var o = store.Outcome(waiting)!.Value;
         Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
@@ -328,6 +328,29 @@ public sealed class KeeperDrainTests : IDisposable
         await drain.DrainAsync(); // mail admitted mid-pass goes on the next one
         Assert.Equal<(int, int, Guid?)>((0, 0, null), (drain.Backlog.Count, drain.Backlog.Urgent, drain.Backlog.Oldest));
         Assert.Equal(S.ProviderAdmitted, host.Outcome(b)!.Value.Receipt.State);
+    }
+
+    // #8692: the turn report's urgent has the same source as its held. Urgent mail behind the held admission is in the inbox backlog, not the
+    // runtime's FIFO, so the adapter counts it in neither; the report must not read "N held (0 urgent)" while it waits.
+    [Fact]
+    public async Task The_turn_report_counts_urgent_mail_in_the_backlog_that_the_runtime_does_not_hold()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Admit(host, E(cls: MessageClass.Urgent));
+        Admit(host, E());
+        Assert.Equal((3, 1), (drain.Backlog.Count, drain.Backlog.Urgent));
+        var runtimeOnly = new KeeperTurn("t1", now, Held: 1, Urgent: 0);
+        var reported = KeeperTurnReport.Merge(runtimeOnly, () => drain.Backlog)!;
+        Assert.Equal((3, 1, a), (reported.Held, reported.Urgent, reported.Oldest!.Value.Op));
+        Assert.Same(runtimeOnly, KeeperTurnReport.Merge(runtimeOnly, () => null)); // backlog unread: the runtime's own counts stand
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
@@ -680,6 +703,7 @@ public sealed class KeeperDrainTests : IDisposable
         using var drain = Drain(Store(), runtime: live)!;
         await drain.StartAsync(); // an empty store: start reconciles nothing
         using var replies = Store();
+        Assert.Null(replies.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox));
         var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
         var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
         Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);
