@@ -654,6 +654,55 @@ public sealed class ManageFlowTests : IAsyncLifetime
         Assert.Equal(before, File.ReadAllText(Config));
     }
 
+    // #10503 S2 (owner ruling A): Make Chief is the person's signed press naming the session that holds the Chief seat for the role
+    // agents.chiefRole names; a named null clears the seat. Only the person can press it (SignedPress), so no agent seats itself.
+    [Fact]
+    public async Task A_person_seats_the_chief_from_a_phone_and_clears_it()
+    {
+        WriteConfig(new { limits = LaunchLimits, chiefRole = "chief" });
+        var (phone, ch) = await OpenAsync();
+        var session = Guid.NewGuid().ToString();
+
+        var made = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefSession = session }));
+
+        Assert.Equal(ManageOutcome.Done, made.Outcome);
+        Assert.True(ChiefSeat.Read(folder).Seat is { Role: "chief", From: "person" } seat && seat.Session == session);
+        Assert.Contains(notices, n => n.Body.Contains($"chief seat {session}"));
+        Assert.Equal(ManageOutcome.Unchanged, (await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefSession = session }))).Outcome);
+
+        var cleared = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, JsonDocument.Parse("""{"chiefSession":null}""").RootElement));
+        Assert.Equal(ManageOutcome.Done, cleared.Outcome);
+        Assert.Equal((null, true), ChiefSeat.Read(folder));
+    }
+
+    [Theory]
+    [InlineData(null, "{\"chiefSession\":\"SESSION\"}", ManageReason.InvalidValue)]   // no chief role to seat
+    [InlineData("chief", "{\"chiefSession\":\"not-a-session\"}", ManageReason.InvalidValue)]
+    [InlineData("chief", "{\"chiefSession\":7}", ManageReason.InvalidValue)]
+    public async Task A_chief_seat_press_that_cannot_seat_anyone_is_refused_and_writes_nothing(string? role, string args, string reason)
+    {
+        WriteConfig(role is null ? new { limits = LaunchLimits } : new { limits = LaunchLimits, chiefRole = role });
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet,
+            JsonDocument.Parse(args.Replace("SESSION", Guid.NewGuid().ToString())).RootElement));
+
+        Assert.Equal((ManageOutcome.Refused, reason), (result.Outcome, result.Reason));
+        Assert.False(File.Exists(Path.Combine(folder, ChiefSeat.FileName)));
+    }
+
+    [Fact]
+    public async Task With_restrictions_on_the_chief_seat_stays_at_the_machine()
+    {
+        WriteConfig(new { restrictions = "on", chiefRole = "chief" });
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefSession = Guid.NewGuid().ToString() }));
+
+        Assert.Equal((ManageOutcome.Refused, ManageReason.NeedsRoster), (result.Outcome, result.Reason));
+        Assert.False(File.Exists(Path.Combine(folder, ChiefSeat.FileName)));
+    }
+
     [Fact]
     public async Task Turning_off_or_removing_what_is_absent_is_unchanged_and_writes_no_file()
     {
