@@ -34,6 +34,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     readonly Channel<SessionChange> _changes = Channel.CreateUnbounded<SessionChange>(new UnboundedChannelOptions { SingleReader = true });
     readonly Channel<bool> _wake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
     readonly Dictionary<string, (string? Path, bool Failed, DateTimeOffset At)> _transcriptSearch = new(StringComparer.Ordinal);
+    // Under _pass: SearchAfreshAsync's pass, which trusts no cached "none".
+    bool _searchAfresh;
     // Who holds each Codex thread lock, as the OS last said. Only touched under _pass.
     readonly Dictionary<string, CodexLockHolding> _codexLockHolders = new(StringComparer.OrdinalIgnoreCase);
     // Sessions the host is ending, and since when. Under _gate.
@@ -467,6 +469,21 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (_loop is not null && DiscoveryDelay() < before) { Wake(activity: false); }
         }
         finally { _pass.Release(); }
+    }
+
+    public async Task SearchAfreshAsync(CancellationToken cancellationToken = default)
+    {
+        await _pass.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _searchAfresh = true;
+            Pass(discover: true);
+        }
+        finally
+        {
+            _searchAfresh = false;
+            _pass.Release();
+        }
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -1392,7 +1409,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     string? Search(string key, Func<(string? Path, bool Failed)> search)
     {
         var now = _time.GetUtcNow();
-        if (_transcriptSearch.TryGetValue(key, out var known) && (known.Path is not null || now - known.At < TranscriptSearchCache)) { return known.Path; }
+        if (_transcriptSearch.TryGetValue(key, out var known) && (known.Path is not null || (!_searchAfresh && now - known.At < TranscriptSearchCache))) { return known.Path; }
         var (path, failed) = search();
         _transcriptSearch[key] = (path, failed, now);
         return path;

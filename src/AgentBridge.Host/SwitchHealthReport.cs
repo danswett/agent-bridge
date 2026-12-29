@@ -60,6 +60,9 @@ static class SwitchHealthReport
             if (baseline is null) { return null; }
             if (!Successor(profile, baseline)) { log($"switch health: this profile's host is not generation {baseline.Generation}'s successor; nothing reported"); return null; }
             var until = time.GetUtcNow() + budget;
+            // A cached "no transcript" predates the report and proves nothing now: search afresh first, so whichever pass is read
+            // below looked since the report began (Q35 R1 on #10559).
+            await sessions.SearchAfreshAsync(ct);
             SessionStopSafetySnapshot? pass;
             while (((pass = sessions.CaptureStopSafety()) is null || relay() != RelayState.Connected) && time.GetUtcNow() < until)
             {
