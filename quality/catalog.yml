@@ -512,7 +512,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: ['pwa/test/**/*.spec.mjs', 'tests/AgentBridge.HomeAssistant.Tests/**/*.cs', tests/AgentBridge.Quality.Tests/SpecMachineNameGuardTests.cs]
+    triggers: ['pwa/test/**/*.spec.mjs', 'tests/AgentBridge.Home*.Tests/**/*.cs', tests/AgentBridge.Quality.Tests/SpecMachineNameGuardTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~SpecMachineNameGuardTests"
     where: ci.yml product
     status: exists
