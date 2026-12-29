@@ -1,0 +1,72 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Delivery.Launch;
+using Xunit;
+
+// #10503 S2 (owner ruling A): the Chief seat. A Chief an agent launched (S57 -> S58) records no role, so it is the Chief only while
+// the host-local seat names its own session for the role agents.chiefRole names, and it runs as a live lead. One holder; the seat fails closed.
+public sealed partial class FleetStopTests
+{
+    string SeatFile => Path.Combine(Folder, ChiefSeat.FileName);
+    void Seat(string session, string role = "chief") =>
+        Assert.True(ChiefSeat.Write(Folder, new(1, role, session, started, "person")));
+    FleetStopCommands Seated() => ChiefHandler(asked: null, by: $"agent:{Device}/{Guid.NewGuid()}");
+
+    [Fact]
+    public async Task A_seated_chief_an_agent_launched_ends_a_session_at_read_reply_and_it_is_audited()
+    {
+        ChiefRole("chief");
+        Seat(chiefSession);
+        var receipt = await Seated().HandleAsync(ChiefCaller(depth: 1), EndBody());
+        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal("chief", Assert.Single(ChiefRows()).Reason);
+    }
+
+    [Theory]
+    [InlineData("other-role", false)]  // the seat's role is not the one agents.chiefRole names
+    [InlineData("chief", true)]        // the seat names another session
+    public async Task A_seat_that_does_not_name_this_session_for_this_role_is_no_chief(string seatRole, bool otherSession)
+    {
+        ChiefRole("chief");
+        Seat(otherSession ? Guid.NewGuid().ToString() : chiefSession, seatRole);
+        var receipt = await Seated().HandleAsync(ChiefCaller(depth: 1), EndBody());
+        Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+
+    [Fact]
+    public async Task Clearing_the_chief_role_makes_the_seat_inert()
+    {
+        ChiefRole(null);
+        Seat(chiefSession);
+        var receipt = await Seated().HandleAsync(ChiefCaller(depth: 1), EndBody());
+        Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+
+    // Fail closed, like FleetAssignments: an unreadable or malformed seat seats nobody and is never overwritten.
+    [Theory]
+    [InlineData("{not json")]
+    [InlineData("""{"version":2,"role":"chief","session":"SESSION","since":"2026-01-01T00:00:00Z","from":"person"}""")]
+    [InlineData("""{"version":1,"role":"chief","session":"not-a-session","since":"2026-01-01T00:00:00Z","from":"person"}""")]
+    public async Task A_malformed_seat_seats_nobody_and_is_never_overwritten(string text)
+    {
+        ChiefRole("chief");
+        text = text.Replace("SESSION", chiefSession);
+        File.WriteAllText(SeatFile, text);
+        var receipt = await Seated().HandleAsync(ChiefCaller(depth: 1), EndBody());
+        Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.False(ChiefSeat.Write(Folder, new(1, "chief", chiefSession, started, "person")));
+        Assert.Equal(text, File.ReadAllText(SeatFile));
+    }
+
+    [Fact]
+    public void The_seat_holds_one_session_and_refuses_what_it_cannot_name()
+    {
+        var next = Guid.NewGuid().ToString();
+        Seat(chiefSession);
+        Seat(next);
+        Assert.Equal(next, ChiefSeat.Read(Folder).Seat!.Session);
+        Assert.False(ChiefSeat.Write(Folder, new(1, "chief", "not-a-session", started, "person")));
+        Assert.False(ChiefSeat.Write(Folder, new(1, new string('a', 65), next, started, "person")));
+        Assert.Equal(next, JsonDocument.Parse(File.ReadAllText(SeatFile)).RootElement.GetProperty("session").GetString());
+    }
+}
