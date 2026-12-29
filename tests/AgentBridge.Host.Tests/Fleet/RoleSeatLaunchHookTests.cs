@@ -289,6 +289,70 @@ public sealed class RoleSeatLaunchHookTests
         finally { Directory.Delete(folder, recursive: true); }
     }
 
+    // #8634: a claim still uncertain after its Attempts (the relay down at startup) keeps its record and is retried with backoff while
+    // its exact process runs; retries stop once that process ends, and its end is still sent.
+    [Theory]
+    [InlineData(14, "claimed epoch=4 (settled late)", 15)]
+    [InlineData(99, "process ended before the claim settled", 15)]
+    public async Task An_uncertain_claim_is_retried_with_backoff_while_its_process_runs(int refusals, string logged, int claims)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+            var (seats, log, waits, ended, done) = (new Seats(), new List<string>(), new List<TimeSpan>(), new List<string>(), new TaskCompletionSource());
+            var (settled, answered) = (false, 0);
+            seats.Answer = () =>
+            {
+                if (++answered <= refusals) { return ("unavailable", 0); }
+                settled = true;
+                return (null, 4);
+            };
+            var hook = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } if (l.Contains("seat ended", StringComparison.Ordinal)) { done.TrySetResult(); } },
+                wait => { lock (waits) { waits.Add(wait); } return Task.CompletedTask; },
+                end: (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); },
+                processOf: id => id == Session ? bound : null,
+                // Runs until claimed; never claimed, it ends after the 15th claim.
+                processEnded: p => p != bound || settled || seats.Claims.Count >= 15,
+                records: new RoleSeatRecords(folder, _ => { }), device: "dev-a", scope: () => "acct-a relay");
+            await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+                () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(claims, seats.Claims.Count);
+            var activation = Assert.Single(seats.Claims.Select(c => c.Activation).Distinct());
+            Assert.Equal([activation], ended);
+            Assert.Empty(new RoleSeatRecords(folder, _ => { }).All());
+            var every = RoleSeatLaunchHook.RetryEvery;
+            lock (waits)
+            {
+                TimeSpan[] backoff = refusals == 14 ? [every * 2, every * 4, every * 8] : [every * 2, every * 4, every * 8, every * 16];
+                Assert.Equal([.. Enumerable.Repeat(every, 11), .. backoff], waits);
+            }
+            lock (log) { Assert.Contains(log, l => l.Contains(logged, StringComparison.Ordinal)); }
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // #8634: removing a record that is not there leaves the file untouched.
+    [Fact]
+    public void Records_skip_a_remove_that_changes_nothing()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var records = new RoleSeatRecords(folder, _ => { });
+            Assert.True(records.Put(new("role-0", "lead", Session, Guid.NewGuid().ToString("D"), "dev-a", 1, 4242, DateTimeOffset.UnixEpoch.AddDays(1), "acct-a relay")));
+            var file = Path.Combine(folder, RoleSeatRecords.FileName);
+            var old = DateTime.UtcNow.AddDays(-1);
+            File.SetLastWriteTimeUtc(file, old);
+            records.Remove("role-0", Session, Guid.NewGuid().ToString("D"));
+            Assert.Equal(old, File.GetLastWriteTimeUtc(file));
+            Assert.Single(records.All());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     // A sign-in to another account or relay mid-claim: that relay holds none of this binding, so the claim stops and its record stays.
     [Fact]
     public async Task A_claim_stops_retrying_once_the_host_signs_in_elsewhere()

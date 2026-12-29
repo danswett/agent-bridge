@@ -31,10 +31,11 @@ public sealed class RoleSeatRecords(string folder, Action<string> log)
         return true;
     });
 
-    public void Remove(string role, string session, string activation) => Change(list => list.RemoveAll(r => Same(r, role, session, activation)) >= 0);
+    public void Remove(string role, string session, string activation) => Change(list => list.RemoveAll(r => Same(r, role, session, activation)) > 0);
 
     static bool Same(RoleSeatRecord r, string role, string session, string activation) => r.Role == role && r.Session == session && r.Activation == activation;
 
+    // change answers whether it changed the list; an unchanged list is not written.
     bool Change(Func<List<RoleSeatRecord>, bool> change)
     {
         lock (gate)
