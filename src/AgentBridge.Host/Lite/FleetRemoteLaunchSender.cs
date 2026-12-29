@@ -241,7 +241,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         bool Open() => On() && machine?.Invoke() != false;
         if (!Open()) { return Refuse("kill-switch"); }
         // #10503: the Chief ends by record at whatever scope its launch gave it; stillChief re-reads the role before signing and after.
-        var chief = stillChief?.Invoke() == true;
+        // Only an end admitted for the Chief is sent as one: a role set after admission never promotes it (no Chief audit row was written).
+        var chief = admittedChief && stillChief?.Invoke() == true;
         if (admittedChief && !chief) { return Refuse("policy"); }
         var account = link.Account;
         var device = Resolve(input.Target);

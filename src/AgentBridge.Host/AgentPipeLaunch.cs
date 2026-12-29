@@ -92,6 +92,8 @@ public sealed class AgentPipeLaunch
     internal Func<FleetLaunchContext, Func<string?>, CancellationToken, Task<SlotProof>>? RemoteSlotProof { get; set; }
     // #10503 S2: FleetStopCommands.Chief; unset, no launch hands the Chief seat on.
     internal Func<AgentCredential, bool>? IsChief { get; set; }
+    // The successor's launch-recorded incarnation, which the seat it is handed binds (SessionService.SeatableProcess).
+    internal Func<string, AgentBridge.Host.Core.SessionProcess?>? SeatProcess { get; set; }
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
@@ -289,9 +291,10 @@ public sealed class AgentPipeLaunch
         {
             // A registration is told before its outcome, so one still pending here is the audit's replay of
             // an earlier start (perhaps long ended): nothing new is live, and its slot is let go.
+            // Nor does it hand the Chief seat to anyone (r5080630882): a registration has handed it over already.
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
+            lock (unconfirmed) { handoffs.Remove(id); }
             Save(() => store.Launched(key, session));
-            HandOff(id, session);
         }
         else if (result.Outcome is LaunchOutcome.Busy or LaunchOutcome.Refused)
         {
@@ -356,15 +359,25 @@ public sealed class AgentPipeLaunch
     }
 
     // #10503 S2 (owner ruling A): the seat moves to the session the Chief launched into agents.chiefRole when it binds, once, only while the
-    // launcher is still the Chief and the role unchanged, and only after its audit row: the predecessor stops being Chief at that write.
+    // launcher is still the Chief and the role unchanged, and only after its audit row: the predecessor stops being Chief at that write. It binds
+    // the successor's launch-recorded incarnation; with none, it does not move. The config's lock and the seat's own hold the last check and
+    // the write together (r5080630915), so a person's change of the role, seat or clear comes wholly before or after it.
     void HandOff(Guid id, string session)
     {
         (AgentCredential From, string Principal, string Role) h;
         lock (unconfirmed) { if (!handoffs.Remove(id, out h)) { return; } }
         AgentAuditEntry Row(string outcome) => new("local", id.ToString("D"), h.Principal, h.From.Chain, "fleet.chief.handoff", session, outcome, h.From.Session);
-        var (settings, problem) = HostSettings.Load(folder);
-        var moved = problem is null && settings.Agents.ChiefRole == h.Role && IsChief?.Invoke(h.From) == true && audit.Append(Row("attempted"))
-            && ChiefSeat.Write(folder, new(ChiefSeat.Version, h.Role, session, DateTimeOffset.UtcNow, $"handoff:{h.From.Session}"));
+        var moved = false;
+        try
+        {
+            using var held = HostConfigFile.Lock(folder);
+            var (settings, problem) = HostSettings.Load(folder);
+            moved = problem is null && settings.Agents.ChiefRole == h.Role && SeatProcess?.Invoke(session) is { StartedAt: { } started } process
+                && audit.Append(Row("attempted"))
+                && ChiefSeat.Write(folder, new(ChiefSeat.Version, h.Role, session, DateTimeOffset.UtcNow, $"handoff:{h.From.Session}", process.Id, started),
+                    still: _ => IsChief?.Invoke(h.From) == true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         audit.Append(Row(moved ? "done" : "refused"));
         Write(Log, $"chief handoff to {session}: {(moved ? "done" : "refused; the seat is unchanged")}");
     }

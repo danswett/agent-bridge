@@ -21,23 +21,24 @@ public sealed partial class FleetStopTests
     readonly string chiefSession = Guid.NewGuid().ToString();
     string ChiefProvenance => Path.Combine(f.Root, "chief-provenance.json");
 
-    // The Chief's own launch record: recorded through RoleFor, so an agent's launch (by) records no role whatever it asked for.
+    // The Chief's own launch record: recorded through RoleFor, so an agent's launch (by) records no role whatever it asked for, and,
+    // as FleetGrantLaunch sends none, no session role either (r5080630975) unless the agent asked for one-shot. bound is its process.
     FleetStopCommands ChiefHandler(string? asked = "chief", string? by = null, List<string>? logs = null,
-        Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, Func<int, ProcessAncestry>? ancestry = null)
+        Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, Func<int, ProcessAncestry>? ancestry = null,
+        string? sessionRole = null, SessionProcess? bound = null)
     {
         var record = new LaunchProvenance(ChiefProvenance, _ => { });
         var request = Guid.NewGuid();
-        // An agent's launch is a lead too (S57 -> S58), but records no role whatever it asked for.
         record.Preparing(request, chiefSession, null, record.RoleFor(asked, by), depth: by is null ? 0 : 1,
-            sessionRole: by is null ? null : SessionRoles.Lead, agentOrigin: by is not null);
-        record.Bound(request, chiefSession, new(100, started));
+            sessionRole: by is null ? null : sessionRole, agentOrigin: by is not null);
+        record.Bound(request, chiefSession, bound ?? new(100, started));
         var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
             new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ChiefProvenance });
         return Provenance((_, _) => false, launcher: launcher, logs: logs, remote: remote, ancestry: ancestry);
     }
     // A host-launched session's own credential: read+reply, the scope its launch gave it; adoption is refused for it.
-    AgentCredential ChiefCaller(int depth = 0) => credentials.Check(credentials.Mint(chiefSession, "person-launch", 100, started,
-        AgentProtocol.ScopeReadReply, depth, depth == 0 ? [] : ["s57"]), new([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
+    AgentCredential ChiefCaller(int depth = 0, int pid = 100) => credentials.Check(credentials.Mint(chiefSession, "person-launch", pid, started,
+        AgentProtocol.ScopeReadReply, depth, depth == 0 ? [] : ["s57"]), new([new PeerProcess(pid, started, "agent.exe")], true)).Accepted!;
     void ChiefRole(string? role, bool restrictions = true)
     {
         var path = Path.Combine(Folder, HostSettings.FileName);
@@ -145,7 +146,7 @@ public sealed partial class FleetStopTests
         var asked = 0;
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
-            .SendEndAsync(ChiefCaller(), input, () => true, default, () => false, machine: () => asked++ == 0);
+            .SendEndAsync(ChiefCaller(), input, () => true, default, () => false, machine: () => asked++ == 0, admittedChief: true);
         Assert.Equal(("kill-switch", 0), (receipt.Reason, sent));
     }
 
@@ -157,7 +158,7 @@ public sealed partial class FleetStopTests
         var asked = 0;
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
-            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ < 2, default, () => false);
+            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ < 2, default, () => false, admittedChief: true);
         Assert.Equal(("policy", 0), (receipt.Reason, sent));
     }
 
@@ -171,6 +172,17 @@ public sealed partial class FleetStopTests
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
             .SendEndAsync(top, input, () => false, default, () => false, admittedChief: true);
+        Assert.Equal(("policy", 0), (receipt.Reason, sent));
+    }
+
+    // #10511 (r5081108048): an end not admitted for the Chief is never promoted to one by a role set meanwhile; it keeps the caller's own standing.
+    [Fact]
+    public async Task An_end_not_admitted_for_the_chief_is_not_sent_as_the_chiefs_when_the_role_is_set_meanwhile()
+    {
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var sent = 0;
+        var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
+            .SendEndAsync(ChiefCaller(depth: 1), input, () => true, default, () => false);
         Assert.Equal(("policy", 0), (receipt.Reason, sent));
     }
 
@@ -213,7 +225,7 @@ public sealed partial class FleetStopTests
         var asked = 0;
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
-            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ == 0 ? before : after, default, () => false);
+            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ == 0 ? before : after, default, () => false, admittedChief: true);
         Assert.Equal((expected, sends), (receipt.Reason ?? receipt.Outcome, sent));
     }
 
