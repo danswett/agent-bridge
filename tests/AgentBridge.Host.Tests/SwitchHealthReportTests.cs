@@ -379,6 +379,18 @@ public sealed class SwitchHealthReportTests : IDisposable
             $"relay accepted with unresolved [{string.Join("; ", Written.Unresolved)}]");
     }
 
+    // Up when the report judged it is not enough: a relay that drops before the report is written is not accepted.
+    [Fact]
+    public async Task A_relay_lost_while_the_pipe_is_asked_is_not_accepted()
+    {
+        Baseline();
+        probe = _ => { relay = null; return Task.FromResult(true); };
+
+        await Drive(Report());
+
+        Assert.False(Written!.RelayAccepted);
+    }
+
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()

@@ -92,7 +92,10 @@ static class SwitchHealthReport
             }
             // A pass made before the relay wait is stale once the relay is up: a transcript written meanwhile is not in it, so the
             // verdict reads a pass searched after the wait, or none (Q35 R1 DELTA on #10559). A relay never up fails the switch anyway.
-            if (stale && Up(relay)) { pass = await FreshPassAsync(sessions, until, time, log, ct); }
+            // The relay is read once for both: one that flaps between two reads cannot skip the pass yet count as accepted
+            // (Q35 R1 DELTA on #10560). Still up at the end too, as only a live connection counts.
+            var accepted = Up(relay);
+            if (stale && accepted) { pass = await FreshPassAsync(sessions, until, time, log, ct); }
             var listed = new List<SwitchHealthFiles.Listed>();
             var unresolved = new List<string>();
             if (pass is null) { unresolved.Add("discovery has no complete pass"); }
@@ -134,7 +137,7 @@ static class SwitchHealthReport
             // An answer the probe returned only once the budget had run out came too late, cancellation or not.
             answers &= time.GetUtcNow() < until;
             var result = new SwitchHealthFiles.Result(baseline.Transaction, baseline.Generation, "slots/" + Path.GetFileName(folder), pid, started,
-                answers, Up(relay), Restored: pass is not null && unsettled is null, Replayed: true, listed, unresolved);
+                answers, accepted && Up(relay), Restored: pass is not null && unsettled is null, Replayed: true, listed, unresolved);
             SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile, result);
             log($"switch health: reported for generation {baseline.Generation} ({unresolved.Count} unresolved)");
             return result;
