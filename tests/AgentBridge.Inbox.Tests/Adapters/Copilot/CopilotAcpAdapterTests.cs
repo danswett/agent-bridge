@@ -2419,6 +2419,18 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(held.IsCompleted);
     }
 
+    [Fact]
+    public async Task A_question_opened_after_the_fault_clears_it()
+    {
+        await Silenced();
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal(TurnSettle.TurnSilent, adapter.TurnReport?.Fault);
+        AskPermission("7");
+        await Asked();
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal<(string?, string?)>((null, null), (await Silent(), adapter.TurnReport?.Fault));
+    }
+
     // A long synchronous tool streams nothing while it runs: the turn is not silent until the tool call says completed or failed.
     [Fact]
     public async Task A_running_tool_call_pauses_the_silent_bound()
