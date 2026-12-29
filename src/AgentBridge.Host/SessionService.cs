@@ -194,14 +194,19 @@ public sealed class SessionService
     {
         if (launcher is not { } l) { return false; }
         var incarnation = Incarnation(caller);
-        if (!incarnation.Is(pid, started.UtcTicks) || !l.LaunchedSession(caller.Session, incarnation)) { return false; }
-        var word = l.SessionRoleOf(caller.Session, incarnation);
-        return word != SessionRoles.OneShot && (l.LaunchRole(caller.Session) is null || word == SessionRoles.Lead);
+        return incarnation.Is(pid, started.UtcTicks) && Seatable(l, caller.Session, incarnation);
     }
-    // The incarnation a Make Chief press or a handoff seats: the session's live process, while its launch record binds it; else none.
+    static bool Seatable(ISessionLauncher l, string session, SessionProcess incarnation)
+    {
+        if (!l.LaunchedSession(session, incarnation)) { return false; }
+        var word = l.SessionRoleOf(session, incarnation);
+        return word != SessionRoles.OneShot && (l.LaunchRole(session) is null || word == SessionRoles.Lead);
+    }
+    // The incarnation a Make Chief press or a handoff seats: the session's live process, only while it could then hold the seat by
+    // HoldsSeat's own rule (r5081523497), so no press evicts the holder for a session that could not be the Chief; else none.
     internal SessionProcess? SeatableProcess(string session)
     {
-        try { return source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process && launcher?.LaunchedSession(session, process) == true ? process : null; }
+        try { return launcher is { } l && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process && Seatable(l, session, process) ? process : null; }
         catch (InvalidOperationException) { return null; }
     }
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
