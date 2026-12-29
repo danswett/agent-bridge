@@ -61,10 +61,13 @@ public sealed class SwitchHealthReportTests : IDisposable
         // A pass that cannot start (another holds the source's pass) until its token gives up; the token it was given.
         public bool PassBlocked;
         public CancellationToken PassToken;
+        // A pass that started and never ends, deaf to its token.
+        public bool PassHangs;
         public Task RefreshAsync(CancellationToken cancellationToken = default)
         {
             Refreshed?.Invoke();
             PassToken = cancellationToken;
+            if (PassHangs) { return new TaskCompletionSource().Task; }
             return PassBlocked ? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken) : Task.CompletedTask;
         }
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -604,6 +607,19 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(Report());
 
         Assert.True(sessions.PassToken.IsCancellationRequested);
+        Assert.Equal(["discovery has no complete pass"], Written!.Unresolved);
+        Assert.InRange(time.GetUtcNow(), Now.AddSeconds(20), Now.AddSeconds(20.25));
+    }
+
+    // Nor does one that started and never ends, whatever it does with its token (Q37 R1 DELTA P3 on #10560).
+    [Fact]
+    public async Task A_pass_that_never_ends_does_not_hold_the_report_past_its_budget()
+    {
+        Baseline();
+        sessions.PassHangs = true;
+
+        await Drive(Report());
+
         Assert.Equal(["discovery has no complete pass"], Written!.Unresolved);
         Assert.InRange(time.GetUtcNow(), Now.AddSeconds(20), Now.AddSeconds(20.25));
     }
