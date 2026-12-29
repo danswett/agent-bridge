@@ -164,19 +164,34 @@ public sealed class SwitchBaselineTests : IDisposable
         Assert.Equal(found ? root : null, SwitchBaseline.InstallRoot(Path.Combine([root, .. payload])));
     }
 
-    // A baseline is only for this installation's own pending switch: that transaction and generation, pending health.
-    [Theory]
-    [InlineData(null)]
-    [InlineData("{damaged")]
-    [InlineData("""{"Transaction":"00000000000000000000000000000000","Generation":7,"Phase":"pending-health"}""")]
-    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":8,"Phase":"pending-health"}""")]
-    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":7,"Phase":"recovering"}""")]
-    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":7}""")]
-    public void A_baseline_is_only_for_the_installations_pending_switch(string? pending)
-    {
-        if (pending is null) { File.Delete(Path.Combine(root, "update-txn.json")); } else { Pending(pending); }
+    // A recovery under way, as recovery writes it: a record the reader accepts, in another phase.
+    static string Recovering() => Txn7(phase: "recovering").Replace("\"UpdateDeadline\"", "\"RecoveryGeneration\":8,\"UpdateDeadline\"");
 
-        Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+    // A baseline is only for this installation's own pending switch: that transaction and generation, pending health. Each
+    // other record is complete, so only the binding refuses it, not the reader (Copilot on #10556).
+    [Theory]
+    [InlineData("none", "no pending switch")]
+    [InlineData("damaged", "the pending switch cannot be read")]
+    [InlineData("other-transaction", "not this installation's pending switch")]
+    [InlineData("other-generation", "not this installation's pending switch")]
+    [InlineData("aborting", "not this installation's pending switch")]
+    [InlineData("recovering", "not this installation's pending switch")]
+    public void A_baseline_is_only_for_the_installations_pending_switch(string pending, string refused)
+    {
+        if (pending == "none") { File.Delete(Path.Combine(root, "update-txn.json")); }
+        else
+        {
+            Pending(pending switch
+            {
+                "damaged" => "{damaged",
+                "other-transaction" => Txn7().Replace(Txn, "00000000000000000000000000000000"),
+                "other-generation" => Txn7().Replace("\"Generation\":7", "\"Generation\":8"),
+                "aborting" => Txn7(phase: "aborting"),
+                _ => Recovering(),
+            });
+        }
+
+        Assert.Equal(refused, SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
         Assert.Null(Written);
     }
 
@@ -213,9 +228,9 @@ public sealed class SwitchBaselineTests : IDisposable
     public void A_switch_overtaken_while_its_baseline_is_written_is_refused()
     {
         sessions.Live["s1"] = new(4242, Now);
-        sessions.DuringPass = () => Pending(Txn7(phase: "recovering"));
+        sessions.DuringPass = () => Pending(Recovering());
 
-        Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+        Assert.Equal("not this installation's pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
     }
 
     // Recovery replacing or clearing the record while the host reads it: the read shares delete, so neither fails.
