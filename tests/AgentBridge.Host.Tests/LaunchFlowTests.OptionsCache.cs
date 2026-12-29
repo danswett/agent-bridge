@@ -24,9 +24,13 @@ public sealed partial class LaunchFlowTests
         locator.Finding = () => { Interlocked.Increment(ref finds); entered.TrySetResult(); gate.Wait(Patience); };
         var first = Task.Run(() => launcher.OptionsAsync());
         await entered.Task.WaitAsync(Patience);
-        var others = Enumerable.Range(0, 3).Select(_ => Task.Run(() => launcher.OptionsAsync())).ToList();
+        // #10599 red: a busy runner's pool starts the Task.Run askers only after the first read is done.
+        var late = new TaskCompletionSource();
+        var others = Enumerable.Range(0, 3).Select(_ => Task.Run(async () => { await late.Task; return await launcher.OptionsAsync(); })).ToList();
         await Task.Delay(200);
         gate.Set();
+        await first.WaitAsync(Patience);
+        late.SetResult();
         var answers = await Task.WhenAll([first, .. others]).WaitAsync(Patience);
 
         Assert.Equal(perRead, finds);
