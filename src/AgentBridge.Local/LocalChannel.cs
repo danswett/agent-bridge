@@ -214,7 +214,10 @@ public sealed class LocalChannel : IClientChannel
         }
         catch (Exception e)
         {
-            reply = Serialize(new { re = id, ok = false, error = e.Message });
+            // #9044: a refusal naming sessions in a turn carries their ids beside the error; an older app reads only error.
+            reply = e is SessionsInTurnException { InTurn.Count: > 0 } named
+                ? Serialize(new { re = id, ok = false, error = e.Message, inTurn = named.InTurn })
+                : Serialize(new { re = id, ok = false, error = e.Message });
             then = null;
         }
         ServedRequest.Enter(null);
@@ -254,4 +257,10 @@ public sealed class LocalChannel : IClientChannel
         Fail(new IOException("the pipe was closed by this end"));
         try { await reader; } catch (Exception) { }
     }
+}
+
+// #9044: a refusal naming the sessions in a turn; the error response carries them as inTurn beside its error (local-pipe.md, Messages).
+public class SessionsInTurnException(string reason, IReadOnlyList<string> inTurn) : InvalidOperationException(reason)
+{
+    public IReadOnlyList<string> InTurn { get; } = inTurn;
 }

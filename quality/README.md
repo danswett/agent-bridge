@@ -258,7 +258,9 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - the silent-revert guard (#4465), a warning-only step of that job;
 - once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
   (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
-  and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
+  and GitHub's compare of main...head), which fails that step with merge-rule's own text and fails
+  quality-gate's `Within the size cap` step; the plan itself goes on, so an over-cap head still gets its product
+  selection and its product tests (#10412), and merge-rule, which judges the size cap itself, still blocks it. And
   `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too).
   A stack layer, a pull request into another pull request's branch, is sized on that branch...head, its own change:
   sized on main...head the whole stack under it counted, the plan failed and none of a layer's shards ran (Dec 18:
@@ -1030,9 +1032,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only** (a run still going counts only when green, above). While that run is re-run,
-     whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
-     until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
+     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **A run
+     still going or cancelled holds too, by what it has already failed (#10436).** It is never evidence (a run still going counts only
+     when green, above), so older evidence decides past it; but when that reads green, each run newer than the evidence that is still
+     going or was cancelled is read, and a required job (`plan` included) whose last real result, in any attempt, failed or was cancelled
+     holds main red and names the job and run. Infra-only failures and waived arm64 jobs hold nothing, as above. So a failed-jobs re-run
+     keeps the hold until the job passes: the re-run is queued or in progress, and the failure it re-runs is still the job's last real
+     result. (Before #10436 the hold was on a finished run only, so re-running a red run, or a run still going with a failed shard, let
+     older green evidence decide and #8248 merged onto a red main.) A finished run's hold ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
      included) succeed, or when a newer run with product evidence is judged instead. Passing a run over never makes it green: an older
      run with product evidence still has to be. A newer passed-over run that
@@ -2189,7 +2196,15 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
 
 The native publisher is `dotnet run --project tools/AgentBridge.Quality --
 post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
---receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
+--receipt independent-review=<model>,independent-review-2=<model> --tier FULL|DELTA --clean
+[--from <old-head>] --key-path <pinned-file>`.
+Since #10089, readers never type receipt text: the command writes exactly `<model>: CLEAN FULL <head>`,
+or `<model>: CLEAN DELTA <old-head>..<head>` for a DELTA (which needs `--from`; FULL refuses it).
+There is no free-text `--summary`. Each model must fit its context's arm-check allowlist
+(`independent-review` gpt-, `independent-review-2` claude-sonnet- or claude-opus-), and every
+description is checked against arm-check's own parser before any key or network use; anything
+it would not count as clean is refused. A read with findings is not a receipt: without `--clean`
+the command refuses, and findings go in the PR thread.
 `AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
