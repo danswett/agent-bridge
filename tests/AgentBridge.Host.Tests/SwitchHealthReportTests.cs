@@ -31,9 +31,10 @@ public sealed class SwitchHealthReportTests : IDisposable
         File.WriteAllText(Path.Combine(root, "Update.exe"), "");
         Directory.CreateDirectory(Slot);
         Directory.CreateDirectory(Profile);
-        // The old host (this process here) writes a baseline only for the installation's pending switch, before its deadline.
+        // The old host (this process here) writes a baseline only for the installation's pending switch, before its deadline: a complete record,
+        // since the baseline reads it with the observer's strict reader (#10556).
         using var self = System.Diagnostics.Process.GetCurrentProcess();
-        File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","OldPair":{"HostPid":{{self.Id}},"HostStarted":{{self.StartTime.ToUniversalTime().Ticks}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"2100-01-01T00:00:00+00:00"}""");
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","Release":"0.2.0","Next":{"Slot":{"RelativePath":"slots/0.2.0-abc","Version":"0.2.0","Digest":{"Algorithm":"SHA256","Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"ManifestIdentity":"identity"},"Package":"packages/0.2.0.nupkg"},"Previous":null,"OldPair":{"HostPid":{{self.Id}},"HostStarted":{{self.StartTime.ToUniversalTime().Ticks}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"2100-01-01T00:00:00+00:00"}""");
     }
 
     public void Dispose() => Directory.Delete(root, recursive: true);
