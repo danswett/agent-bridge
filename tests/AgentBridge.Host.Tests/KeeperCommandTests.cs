@@ -19,8 +19,19 @@ public sealed class KeeperCommandTests
         Assert.Equal((null, "version"), KeeperCommand.ReadAck(Json(new { result = "refused", reason = "version", message = "x" })));
     }
 
+    // L1 (Eng R5, Dec 18): forms is additive on the ack, with no version bump; an ack from a host before it means forms on.
+    [Fact]
+    public void An_ack_without_forms_means_forms_on_and_a_stated_false_turns_them_off()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.True(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe" })).Host!.Forms);
+        Assert.True(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = true })).Host!.Forms);
+        Assert.False(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = false })).Host!.Forms);
+    }
+
     public static TheoryData<object> BadAcks => new()
     {
+        new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = "false" },
         new { result = "registered" },
         new { result = "registered", account = "acct", store = "relative", copilot = @"C:\tools\copilot.exe" },
         new { result = "registered", account = "", store = @"C:\store", copilot = @"C:\tools\copilot.exe" },
@@ -86,4 +97,14 @@ public sealed class KeeperCommandTests
         Assert.Null(KeeperCommand.Read(() => throw new ObjectDisposedException("drain")));
         Assert.Equal(1, KeeperCommand.Behind(new KeeperTurn("t", since, 1, 1), () => KeeperCommand.Read(() => throw new IOException("locked")))?.Held);
     }
-}
+
+    // #10014 (Q28): a hand-resolved main merge once dropped these: the #9043 drain-lock claim and the #8600 transport-close halt.
+    [Fact]
+    public void Run_keeps_the_drain_lock_claim_and_the_transport_close_halt()
+    {
+        var source = File.ReadAllText(Path.Combine(AgentPipeLaunchTests.RepositoryRoot(), "src", "AgentBridge.Host", "KeeperCommand.cs"));
+        foreach (var wiring in new[] { "KeeperDrain.ClaimAsync(", "drain-lock-held", "acp.Closed +=", "KeeperServe.TransportClosed", "claimed?.Dispose()" })
+        {
+            Assert.Contains(wiring, source, StringComparison.Ordinal);
+        }
+    }}

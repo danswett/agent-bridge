@@ -104,9 +104,10 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     }
 
     // Who holds the role now, by the relay's store time; the holder's host is never shown (resolve it from the fleet registry).
-    public async Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default)
+    public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) => ReadIdAsync(RoleSeatId.For(roleName), ct);
+
+    public async Task<SeatHolder> ReadIdAsync(string roleId, CancellationToken ct = default)
     {
-        var roleId = RoleSeatId.For(roleName);
         var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
         if (Error(read) is { } refused) { return new(refused, roleId, null, 0); }
         try

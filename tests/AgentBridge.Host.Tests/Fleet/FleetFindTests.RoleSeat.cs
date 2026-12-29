@@ -19,6 +19,8 @@ public sealed partial class FleetFindTests
         public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) { Read.Add(roleName); return Task.FromResult(holder); }
         public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+        public readonly List<string> ReadIds = [];
+        public Task<SeatHolder> ReadIdAsync(string roleId, CancellationToken ct = default) { ReadIds.Add(roleId); return Task.FromResult(holder); }
     }
 
     FleetList WithSeats(IRoleSeatClient? seats, params FleetMachine[] machines) => new(store, new Roster(machines), audit: new AgentAuditLog(root))
@@ -38,6 +40,49 @@ public sealed partial class FleetFindTests
         Assert.Equal(["chief"], seats.Read);
         // R2b: the seat it was resolved through, for the send to carry.
         Assert.Equal((RoleSeatId.For("chief"), 3), (result.GetProperty("seat").GetProperty("roleId").GetString(), result.GetProperty("seat").GetProperty("epoch").GetInt32()));
+    }
+
+    // #10434: the host's own send to a role (the compaction-cap alert) routes as fleet.find { role } does: the seat's holder, its machine,
+    // and the seat it went through, so the relay admits the put only for that seat.
+    [Fact]
+    public async Task The_host_routes_a_role_to_its_seat_holders_machine_and_names_the_seat()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, RoleSeatId.For("chief"), Uuid, 3));
+        var row = new FleetSession(Node, "Chief", "idle", Started, SessionId: Uuid);
+
+        var route = await WithSeats(seats, DiscoveryMachine("other", row) with { Verified = true }).RouteRoleAsync("chief", default);
+
+        Assert.Equal(("other", Uuid, new AgentBridge.Host.Lite.RoleSeatPut(RoleSeatId.For("chief"), 3, Uuid)), route);
+    }
+
+    // Null only when the role provably has no holder: the cap's alert is then unrouted for good, so a seat or registry it cannot read
+    // now is refused instead, and the alert is tried again.
+    [Theory]
+    [InlineData(Uuid, 3, "ended")]
+    [InlineData(null, 0, "idle")]
+    public async Task The_host_routes_nowhere_a_role_whose_holder_is_gone_or_missing(string? holder, int epoch, string state)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, RoleSeatId.For("chief"), holder, epoch));
+        var row = new FleetSession(Node, "Chief", state, Started, SessionId: Uuid);
+
+        Assert.Null(await WithSeats(seats, DiscoveryMachine("other", row) with { Verified = true }).RouteRoleAsync("chief", default));
+    }
+
+    [Theory]
+    [InlineData("unavailable", true, "seat unavailable")]
+    [InlineData(null, false, FleetLookupOutcome.TargetUnreachable)]
+    public async Task A_role_the_host_cannot_route_now_is_refused_not_called_holderless(string? error, bool online, string says)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(error, RoleSeatId.For("chief"), Uuid, 3));
+        var row = new FleetSession(Node, "Chief", "idle", Started, SessionId: Uuid);
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            WithSeats(seats, DiscoveryMachine("other", row) with { Verified = true, Online = online }).RouteRoleAsync("chief", default));
+
+        Assert.Contains(says, refused.Message);
     }
 
     [Theory]
@@ -73,6 +118,62 @@ public sealed partial class FleetFindTests
         Assert.Empty(seats.Read);
         var none = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(null, machine), new { role = "chief" }));
         Assert.Equal("refused: fleet.find role: this host reads no role seats", none.Message);
+    }
+
+    // A seat named by its canonical ID finds its verified holder now, as a role does, and says the seat it went through.
+    [Fact]
+    public async Task A_role_id_finds_its_seat_holder_and_says_the_seat()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seatId = RoleSeatId.For("chief");
+        var seats = new Seats(new(null, seatId, Uuid, 4));
+        var row = new FleetSession(Node, "Chief", "idle", Started, SessionId: Uuid);
+
+        var result = await Find(WithSeats(seats, DiscoveryMachine("a", row) with { Verified = true }), new { roleId = seatId });
+
+        Assert.Equal("found", result.GetProperty("result").GetString());
+        Assert.Equal(Node, result.GetProperty("session").GetProperty("node").GetString());
+        Assert.Equal([seatId], seats.ReadIds);
+        Assert.Empty(seats.Read);
+        Assert.Equal((seatId, 4), (result.GetProperty("seat").GetProperty("roleId").GetString(), result.GetProperty("seat").GetProperty("epoch").GetInt32()));
+        // A holder whose row has ended is never routed to.
+        var ended = await Find(WithSeats(seats, DiscoveryMachine("a", row with { State = "ended" }) with { Verified = true }), new { roleId = seatId });
+        Assert.NotEqual("found", ended.GetProperty("result").GetString());
+    }
+
+    [Theory]
+    [InlineData("unavailable", null, 0, "seat unavailable")]
+    [InlineData(null, null, 0, "has no holder")]
+    [InlineData(null, Uuid, 0, "has no holder")]
+    public async Task A_role_id_with_no_current_holder_is_refused(string? error, string? holder, int epoch, string says)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seatId = RoleSeatId.For("chief");
+        var op = WithSeats(new Seats(new(error, seatId, holder, epoch)), DiscoveryMachine("a") with { Verified = true });
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { roleId = seatId }));
+
+        Assert.StartsWith($"refused: fleet.find roleId {seatId}", refused.Message);
+        Assert.Contains(says, refused.Message);
+    }
+
+    [Fact]
+    public async Task A_noncanonical_or_mixed_role_id_never_reads_a_seat()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seatId = RoleSeatId.For("chief");
+        var seats = new Seats(new(null, seatId, Uuid, 1));
+        var machine = DiscoveryMachine("a") with { Verified = true };
+        foreach (var data in new object[] { new { roleId = seatId.ToUpperInvariant() }, new { roleId = "{" + seatId + "}" }, new { roleId = seatId.Replace("-", "") },
+            new { roleId = "12345678-90ab-1def-8111-111111111111" }, new { roleId = "12345678-90ab-4def-c111-111111111111" }, new { roleId = (object)5 },
+            new { roleId = seatId, sessionId = Uuid }, new { roleId = seatId, role = "chief" }, new { roleId = seatId, name = "Chief" } })
+        {
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, machine), data));
+            Assert.StartsWith("refused: fleet.find roleId needs one canonical seat ID", refused.Message);
+        }
+        Assert.Empty(seats.ReadIds);
+        var none = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(null, machine), new { roleId = seatId }));
+        Assert.Equal("refused: fleet.find roleId: this host reads no role seats", none.Message);
     }
 
     // #6865 slice 4b: a class and a typed subject resolve the subject's custody holder, custody first, then find it by its ID.

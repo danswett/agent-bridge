@@ -538,8 +538,14 @@ public sealed class LiteDeliver(
             : delivery with { Code = delivery.Code is { Length: > 0 } code ? $"{demoted} {code}" : demoted };
     }
 
+    // An inbox that is busy answers pending having taken nothing, unlike a lane's pending or the sender's own hold (both keep the body), so
+    // its code says so and a sender that retries can tell them apart (#10507): its reasons are the store's own and vary.
+    internal const string InboxBusy = "inbox-busy: ";
+    internal static bool NothingTaken(LiteOutcome sent) => sent is { Kind: LiteKind.Pending, Code: { } code } && code.StartsWith(InboxBusy, StringComparison.Ordinal);
+
     // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.
-    internal static LiteDelivery FromInbox(ReplyResult result) => new(result.Outcome == AnswerOutcome.Delivered, result.Outcome == AnswerOutcome.Delivered ? null : result.Reason)
+    internal static LiteDelivery FromInbox(ReplyResult result) => new(result.Outcome == AnswerOutcome.Delivered,
+        result.Outcome == AnswerOutcome.Delivered ? null : result.Outcome == AnswerOutcome.Busy ? InboxBusy + result.Reason : result.Reason)
     {
         Outcome = result.Outcome switch
         {

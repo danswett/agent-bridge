@@ -209,7 +209,7 @@ Inventory: console-input-retirement.md.
 - **Replies:** `ReplyService.cs`, `ReplyService.Clear.cs`, `ReplyService.Handoff.cs` (typed path), `OwnerReplyQueue.cs`, and the
   mailbox-versus-typing fork in `PersonReplyMailbox.cs` (its `null` typed fallback) consumed by `SessionService` reply ingress.
 - **Clear and send:** the `sessions.replyClear` capability, `ReplyClearWiring` and composer clearing.
-- **Home Assistant ingress:** `HaReplies.cs` and the `HaRunning.cs` answerer call the old replier and answerer directly. They are
+- **Home Assistant ingress:** the `HaRunning.cs` answerer calls the old answerer directly (`HaReplies.cs` is gone, #7686). It is
   retired with the HA connector's reply and answer surface (Eng, condition d).
 - **Answers:** `AnswerService.cs` typed answers. Questions are answered through the runtime's own request (ACP
   `request_permission` and question callbacks).

@@ -170,6 +170,10 @@ public static class McpTools
         {
             answer["reason"] = reason;
             if (FleetEndCommands.Hint(reason) is { } next) { answer["next"] = next; }
+            // end is listed for any session.launch scope (#10155), but the host only accepts it at read+reply+launch (#10240) or from the Chief
+            // (#10503). A session the host launched cannot be adopted, so adoption is never the advice.
+            else if (reason == "policy" && host is IMcpConnection c && !c.Has("sessions.launch"))
+            { answer["next"] = "ending another session needs read+reply+launch or the Chief role (agents.chiefRole): ask the Chief to end it"; }
         }
         return answer;
     }
@@ -230,12 +234,15 @@ public static class McpTools
         void Apply(FleetLaunchReceipt receipt)
         {
             answer.Remove("reason");
+            answer.Remove("detail");
             answer["outcome"] = receipt.Result!.Outcome.ToString().ToLowerInvariant();
             answer["registered"] = receipt.Registered;
             answer["permissions"] = receipt.Permissions;
             // #7524: on a started, registered launch the audit reason is a note that its proof is pending, not a refusal.
             if (receipt.Registered && receipt.Reason == FleetGrantLaunch.AuditPending) { answer["audit"] = "pending"; }
             else if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
+            // #9088: a Copilot account refusal's validated cause, beside its code, as the CLI receipt shows it.
+            if (FleetLaunchCommands.Detail(receipt.Reason, receipt.Result.Reason) is { } detail) { answer["detail"] = detail; }
             if (receipt.Result.Session is { } session) { answer["session"] = session; }
         }
         try
@@ -282,21 +289,22 @@ public static class McpTools
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
     // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
     public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string? session, string text, CancellationToken ct = default,
-        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null, IReadOnlyList<string>? attachments = null,
+        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null, string? roleId = null, IReadOnlyList<string>? attachments = null,
         string? requestId = null, string? replyTo = null)
     {
         // As CLI send --reply-to (#8970): a malformed correlation becomes Guid.Empty, which the shared send refuses as invalidArgument.
         Guid? thread = replyTo is null ? null : AgentLiteSender.ValidRequest(replyTo) ? Guid.Parse(replyTo) : Guid.Empty;
         // By role (R2, #6866) the target is the role's seat holder, resolved like an ID; the typed send checks the role.
-        var byId = role is not null || machine is null || expectsReply || session!.Length != 29;
+        var byId = role is not null || roleId is not null || machine is null || expectsReply || session!.Length != 29;
         using var error = new StringWriter();
-        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, RequestId: requestId, ReplyTo: thread, Role: role, Attachments: attachments)
+        var result = await SendCommands.ExecuteAsync(role is not null || roleId is not null ? new(machine, null, null, text, priority, reason, expectsReply, RequestId: requestId, ReplyTo: thread, Role: role, RoleId: roleId, Attachments: attachments)
             : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply, RequestId: requestId, ReplyTo: thread, Attachments: attachments),
             "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
         var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
         answer["machine"] = machine;
         answer["session_id"] = session;
         if (role is not null) { answer["role"] = role; }
+        if (roleId is not null) { answer["role_id"] = roleId; }
         answer["exit_code"] = result.Exit;
         if (error.GetStringBuilder().Length > 0) { answer["reason"] = error.ToString().TrimEnd(); }
         return answer;
