@@ -53,7 +53,8 @@ public sealed class AgentSwitchesPipeTests : IAsyncLifetime
             var refused = await Assert.ThrowsAnyAsync<Exception>(() => ch.CallAsync(HostOps.AgentSwitches, new { args }));
             Assert.Contains("person-only", refused.Message);
         }
-        Assert.False(HostSettings.Load(folder).Settings.Agents.Enabled);
+        // #10503: the Chief can end any session of the account, so no agent may name itself Chief: only the person sets chiefRole.
+        Assert.True(HostSettings.Load(folder).Settings.Agents is { Enabled: false, ChiefRole: null });
 
         callers.Kind = CallerKind.App;
         var done = await ch.CallAsync(HostOps.AgentSwitches, new { args });
