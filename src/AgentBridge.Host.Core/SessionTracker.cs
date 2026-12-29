@@ -215,6 +215,9 @@ internal sealed class SessionTracker
                 if (!nested.SequenceEqual(_nested)) { (_nested, changed) = (nested, true); }
             }
         }
+        // None named yet (Claude names it at the first message): nothing written, so nothing to restore. One that
+        // vanished since a switch's baseline still fails it there (its recorded length).
+        else { TranscriptMissing = true; }
         FinishMainText();
         if (discovered.StateDirectory is { } dir)
         {

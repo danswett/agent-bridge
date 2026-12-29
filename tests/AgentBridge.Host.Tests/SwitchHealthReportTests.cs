@@ -163,6 +163,23 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal("s1", Assert.Single(Written.Sessions).SessionId);
     }
 
+    // Claude names no transcript until its first message: such a session has nothing to restore either (Q35 on #10559).
+    [Fact]
+    public async Task A_claude_session_before_its_first_message_is_restored()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Empty(Written!.Unresolved);
+        Assert.Equal("c1", Assert.Single(Written.Sessions).SessionId);
+    }
+
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
