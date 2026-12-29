@@ -34,10 +34,15 @@ static class MergeStepCommand
     internal const string Open = """
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
-            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt }
+            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt } labels(first: 100) { nodes { name } }
             commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state description } } } } } } } } }
         """;
-    internal const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.headRefName | startswith("landing/") | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
+    internal const string OpenJq = OpenSelect + " | .number";
+    const string OpenSelect = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.headRefName | startswith("landing/") | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$"))))))""";
+    // #10451 (b): the step's own list, each number marked " P0" when labelled so. A run merges one pull request, so P0s go
+    // first (Dec 28: P0s #10424 and #10408 waited behind older ones). jq orders only within a page, so Run sorts. landing-plan
+    // keeps OpenJq: numbers only, in created order.
+    internal const string RankedJq = OpenSelect + """ | "\(.number)\(if any(.labels.nodes[]?.name; IN(["P0", "priority:P0"][])) then " P0" else "" end)" """;
     // A run reads about 1 GraphQL point a page of 50 open pull requests and about 2 a candidate (its snapshot). Below this
     // many points left this hour it reads nothing, as merge-rule-sweep's floor does, so a busy hour can't spend the budget.
     internal const int MinRate = 500;
@@ -95,6 +100,10 @@ static class MergeStepCommand
         $"The merge step did not merge this pull request at {head}: arm-check refused it.\n\n```text\n"
         + string.Join('\n', said.Split('\n').Where(l => l.StartsWith("arm: no reason=", StringComparison.Ordinal)).Select(l => l["arm: no reason=".Length..].Replace('`', '\'')))
         + $"\n```\n\nNothing more is posted for this head; this comment is edited if the reasons change. {RefusalMarker(head)}";
+
+    // #10451 (a): the job summary's reasons, each in a code span it can't close (as Told's fence), so none renders or mentions.
+    internal static string Refused(string said) => "arm-check refused it: " + string.Join("; ",
+        said.Split('\n').Where(l => l.StartsWith("arm: no reason=", StringComparison.Ordinal)).Select(l => $"`{l["arm: no reason=".Length..].Replace('`', '\'')}`"));
 
     internal static string RefusalMarker(string head) => $"<!-- merge-step-refusal head={head} -->";
 
@@ -225,16 +234,19 @@ static class MergeStepCommand
             output.WriteLine($"::warning::merge-step: only {left} GraphQL points left this hour (under {MinRate}); nothing was judged");
             return 0;
         }
-        var open = Gh(["api", "graphql", "--paginate", .. repo, "-f", "query=" + Open, "--jq", OpenJq]);
+        var open = Gh(["api", "graphql", "--paginate", .. repo, "-f", "query=" + Open, "--jq", RankedJq]);
         if (open.Exit != 0) return 1;
         var merged = new JsonArray();
         var failed = 0;
         var stop = false;
-        foreach (var pr in open.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        var lines = open.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        // OrderBy is stable: each group keeps the list's created order.
+        foreach (var line in lines.OrderBy(l => l.EndsWith(" P0", StringComparison.Ordinal) ? 0 : 1))
         {
+            var pr = line.EndsWith(" P0", StringComparison.Ordinal) ? line[..^3] : line;
             if (!Regex.IsMatch(pr, @"\A[0-9]+\z"))
             {
-                output.WriteLine($"::error::not a pull request number: {pr}");
+                output.WriteLine($"::error::not a pull request number: {line}");
                 return 1;
             }
             if (cancelled())
@@ -250,9 +262,12 @@ static class MergeStepCommand
             File.AppendAllText(outputs, $"merged={merged.ToJsonString()}\n" + string.Concat((merged.Count == 1 ? merged[0]!.AsObject() : []).Select(fact => $"{fact.Key}={fact.Value}\n")));
         return failed;
 
+        // The snapshot's unresolved review threads; 0 when it doesn't carry them.
+        static int Unresolved(JsonNode? pull) => pull?["reviewThreads"]?["nodes"] is JsonArray nodes ? nodes.Count(t => t?["isResolved"]?.GetValue<bool>() == false) : 0;
+
         // One pull request: its snapshot and main's arm-check on it (Judge), then the act and the D6 refresh.
         bool One(string pr) => Judge(gh, repository, dir, pr, output, variable) is { } j
-            && Act(pr, j.Id, j.Armed, j.State, j.Rc, j.Said, j.Oid, j.Main, j.Generation) && Refresh(pr, j.Pull!, j.Said);
+            && Act(pr, j.Id, j.Armed, j.State, j.Rc, j.Said, j.Oid, j.Main, j.Generation, j.Pull) && Refresh(pr, j.Pull!, j.Said);
 
         // Only on arm-check's stale-only line. Failing to close is a failed run; closed and not reopened is an error naming it.
         static Match StaleOnly(string said) => Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
@@ -399,7 +414,7 @@ static class MergeStepCommand
         // Barrier slice 4 (Engineering, Dec 14): this step merges and GitHub's auto-merge never does, since it would merge on a
         // success main has since left. Residuals as auto-arm.yml states them: a merge outside this step between the read of
         // main and GitHub's merge, and main's CI evidence changing before a sweep records the new generation.
-        bool Act(string pr, string id, bool armed, string state, int rc, string said, string oid, string main, string generation)
+        bool Act(string pr, string id, bool armed, string state, int rc, string said, string oid, string main, string generation, JsonNode? pull = null)
         {
             var head = Regex.Match(said, @"^arm: yes head=([0-9a-f]{40})$", RegexOptions.Multiline).Groups[1].Value;
             if (armed)
@@ -409,14 +424,22 @@ static class MergeStepCommand
             }
             if (rc != 0 || head.Length == 0)
             {
-                if (rc == 1 && !StaleOnly(said).Success && Regex.IsMatch(oid, @"\A[0-9a-f]{40}\z")) Tell(pr, oid, said);
+                // #10451 (a): every refusal is named in the summary, a stale-only one too, refreshed or not (Copilot on #10492:
+                // one not refreshed was in the log only). Only a stale-only one is not told on the pull request: Refresh says it.
+                if (rc == 1 && Regex.IsMatch(oid, @"\A[0-9a-f]{40}\z"))
+                {
+                    Summary($"- #{pr} was not merged at {oid}: {Refused(said)}\n");
+                    if (!StaleOnly(said).Success) Tell(pr, oid, said);
+                }
                 return true;
             }
             if (state is not ("CLEAN" or "UNSTABLE"))
             {
                 // UNKNOWN is GitHub still computing. Any other state waits on a person, and nothing arms to merge it later.
-                output.WriteLine(state == "DIRTY" ? $"::warning::#{pr} not merged at {head}: it conflicts with main (DIRTY)" : $"#{pr} waiting at {head}: {state}");
-                if (state != "UNKNOWN") Unmerged(pr, head, $"GitHub's merge state is {state}");
+                // BLOCKED with unresolved review threads names them: the ruleset requires every thread resolved.
+                var why = state == "BLOCKED" && Unresolved(pull) is > 0 and var n ? $"{state}: {n} unresolved review thread{(n == 1 ? "" : "s")}" : state;
+                output.WriteLine(state == "DIRTY" ? $"::warning::#{pr} not merged at {head}: it conflicts with main (DIRTY)" : $"#{pr} waiting at {head}: {why}");
+                if (state != "UNKNOWN") Unmerged(pr, head, $"GitHub's merge state is {why}");
                 return true;
             }
             if (!Regex.IsMatch(main, @"\A[0-9a-f]{40}\z") || !Regex.IsMatch(generation, @"\A[0-9a-f]{64}\z"))

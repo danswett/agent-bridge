@@ -120,7 +120,7 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question asked by itself, of one option (`choice`) or several (`multi`, beside any ticks; #42) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
 | Claude Code | Free text in any other `AskUserQuestion` (several questions) | Refused: no field offers `allowOther` (below) |
 | Claude Code | More than four questions, a question without options, two questions with the same text, a multi-select past its ninth option, input the host cannot read | Refused, `answerAtMachine`. Claude Code refuses every one of these shapes itself before drawing a prompt (#1001, below), so only a damaged transcript reaches them |
-| Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
+| Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort. With `permissions.claudeApproval` on: approve or deny from a person's device through the relay only ([below](#claude-permission-prompts-1003)) |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
 | Codex | An approval seen only in the rollout, or one agent-ha-bridge has already typed into | Refused, `answerAtMachine` |
 | Codex | Its blocking question, `request_user_input` (Plan mode) | Listed, and refused: `answerAtMachine` for now (#7947). As captured on codex-cli 0.172.0 a digit selects that option and submits at once, and the list wraps, so nothing is typed into it until each key is held to the screen. Its free text is "None of the above" with notes behind Tab |
@@ -766,6 +766,31 @@ permission prompts from another device is turned off on this machine".
 console) as through a classic console is to be checked on a real session before relying
 on it; if it cannot be read, approvals are refused and nothing is typed.
 
+## Claude permission prompts (#1003)
+
+Off by default. With `permissions.claudeApproval` on in [config.json](host-config.md) (Windows,
+not on a read-only host), `agent-bridge-host hooks install claude` (add `--profile <name>` on a host
+running a profile other than `default`) registers Claude's `PermissionRequest` hook;
+run setup again after changing the setting, and it removes the hook once the setting is off. A
+setup migrated from agent-ha-bridge refuses `hooks install`; its hooks come from migration. The
+hook needs the live credential the host issues to a session it launches (`AGENT_BRIDGE_TOKEN`,
+inherited by Claude from that launch): a Claude session started on its own asks nobody, and its
+prompt stays at the machine. The
+hook proves the pipe it reaches is this host, then waits on it (`approval.wait`) for up to 100 s,
+and the prompt is listed as the session's approval and pushed as any question is. The PWA offers
+Approve or Deny on any held prompt. The Windows app and Home Assistant offer them only when the
+message is drawn as written (no misleading reference, and a shape they draw as is); otherwise, as
+with `Bash: echo hi | cat`, it shows there as answered at the machine. Nothing is typed into
+Claude: the hook prints the verdict.
+
+Only an answer from a person's device through the relay settles it. One on this machine's pipe,
+from Home Assistant or from an agent is refused, and the prompt keeps waiting. A prompt whose
+shown message (`tool: command`, tool name and escapes included) is longer than 300 characters, or
+one that changed since it was listed, is answered at the machine. Approve
+on a prompt with escapes takes the #803 confirmation. No answer within the wait, or any failure,
+prints nothing, and Claude shows its own prompt at the machine: nothing is ever allowed by default,
+and nothing is remembered. Design: [claude-approval-channel.md](design/claude-approval-channel.md).
+
 ## The keys (Claude Code)
 
 Ported from agent-ha-bridge (`Get-BridgeFormPayloads`, `Send-CopilotSessionForm`,
@@ -792,7 +817,9 @@ order, committed with its own Enter:
   that row, the footer). Then three sends, each held to the screen by the worker just
   before its first key: Down once per option, while every row from the question to the
   footer still reads as it was read; the words, once that row is the selected one and the
-  footer offers to submit; Enter, once the row reads as exactly the words. A send whose
+  footer offers to submit; Enter, once the row reads as exactly the words. The words and
+  the Enter are each held to the question's own row too, so a question in the same layout
+  asked in its place is not answered. A send whose
   rows do not hold types nothing more: the answer is refused if no key had gone, and
   unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
   a long answer wraps or scrolls has not been captured), and any character not proved to be
@@ -821,7 +848,9 @@ order, committed with its own Enter:
   and the footer offers "enter to confirm"; Enter, once that row reads ticked with exactly
   the words, which moves to Submit; Enter on Submit, held also to every option and the
   free-text row reading ticked or not as answered (a tick changed at the machine in the
-  gap is never sent), which sends with no review screen.
+  gap is never sent), which sends with no review screen. The words and both Enters are
+  each held to the question's own row too, so a list in the same layout asked in its
+  place is not answered.
   Claude records the ticked labels in list order and then the words, joined by ", ", so
   words holding a comma, or reading as one of the options, are refused before any key.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
