@@ -183,8 +183,33 @@ public sealed class SessionService
     // started; that runtime is the session's process only when its own ancestry proves the keeper (#7509), else the credential's root.
     SessionProcess Incarnation(AgentCredential caller) => Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, Ancestry);
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
-    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
+    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole && RunsAsLead(caller);
+    // This credential's own live process is a lead, by its proven incarnation (Jz-6U).
+    internal bool RunsAsLead(AgentCredential caller) => launcher is { } l
         && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
+    // #10503 S2 (r5080630975, Q37): the Chief seat's holder is this credential only as the incarnation the seat was given, proven (Jz-6U) and
+    // still its session's launch record; never a one-shot launch, and a person-launched holder (a recorded role) still runs as a lead. An
+    // agent's --role chief launch records neither role nor session role, so the seat, not a lead check, is what makes it the Chief.
+    internal bool HoldsSeat(AgentCredential caller, int pid, DateTimeOffset started)
+    {
+        if (launcher is not { } l) { return false; }
+        var incarnation = Incarnation(caller);
+        return incarnation.Is(pid, started.UtcTicks) && Seatable(l, caller.Session, incarnation);
+    }
+    static bool Seatable(ISessionLauncher l, string session, SessionProcess incarnation)
+    {
+        if (!l.LaunchedSession(session, incarnation)) { return false; }
+        var word = l.SessionRoleOf(session, incarnation);
+        // Role evidence from this incarnation's own records, so another launch still naming its session cannot drop the seat (r5082045160).
+        return word != SessionRoles.OneShot && (l.LaunchRoleOf(session, incarnation) is null || word == SessionRoles.Lead);
+    }
+    // The incarnation a Make Chief press or a handoff seats: the session's live process, only while it could then hold the seat by
+    // HoldsSeat's own rule (r5081523497), so no press evicts the holder for a session that could not be the Chief; else none.
+    internal SessionProcess? SeatableProcess(string session)
+    {
+        try { return launcher is { } l && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process && Seatable(l, session, process) ? process : null; }
+        catch (InvalidOperationException) { return null; }
+    }
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
         && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;

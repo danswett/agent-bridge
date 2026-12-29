@@ -1312,6 +1312,9 @@ async Task<int> ServeAsync(HostHandover handover)
             UsageOptions.ClaudeAccountFor(agentHomes.Claude, agentHomes.ClaudeConfigDirExplicit), Path.Combine(agentHomes.Codex, "config.toml")], Log);
     }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
+    // #10503 S2: Make Chief seats a session's launch-recorded incarnation, audited first in the agent audit log.
+    manage.SeatProcess = service.SeatableProcess;
+    manage.SeatAudit = row => agentAudit.Append(row);
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));
     void CheckAgentMutation(string agent)
@@ -1559,6 +1562,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input with { ChiefOverride = null },
                     () => fleetStop!.Chief(caller), CancellationToken.None, () => HostSettings.RestrictionsOff(identity.Folder),
                     () => fleetStop!.MachineOff() is null, input.ChiefOverride == true) };
+            // #10503 S2: the Chief's launch into agents.chiefRole hands it the Chief seat at bind.
+            grantPipe.IsChief = fleetStop.Chief;
+            grantPipe.SeatProcess = service.SeatableProcess;
             // Serve fleet.end from another host of this account, gated by the same lite kill as remote launch.
             service.FleetRemoteEnd = new FleetRemoteEnd(fleetStop, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
             var idleEligible = EndWhenIdleService.Eligible(session => FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)),

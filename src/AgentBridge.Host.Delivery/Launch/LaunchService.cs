@@ -62,6 +62,8 @@ public interface ISessionLauncher
     bool WasFleetLaunched(string session) => false;
     bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
+    // The role the records of this one incarnation carry; a launcher without per-incarnation records answers LaunchRole.
+    string? LaunchRoleOf(string session, SessionProcess process) => LaunchRole(session);
     string? SessionRoleOf(string session, SessionProcess? process) => null;
     LaunchConfig? FleetConfig => null;
     IReadOnlyList<LaunchStatus> LaunchStatuses() => [];
@@ -1561,6 +1563,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
+    public string? LaunchRoleOf(string session, SessionProcess process) => provenance.RoleOf(session, process);
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);

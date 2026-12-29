@@ -388,6 +388,20 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // The one role this incarnation's own records carry (r5082045160): another launch not yet bound to a session never refuses it; an
+    // unbound record of this session still does, and an unreadable record throws, fail closed.
+    public string? RoleOf(string session, SessionProcess process)
+    {
+        lock (gate)
+        {
+            Check();
+            var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (mine.Any(o => o.Process is null)) { throw new InvalidOperationException("refused: an unfinished launch has no durable process binding"); }
+            var roles = mine.Where(o => Same(o.Process, process)).Select(o => o.Role).Distinct().ToArray();
+            return roles is [{ } role] ? role : null;
+        }
+    }
+
     // The role a launch may record (#4318): only a person's launch (no agent principal) records what it names. Owner decision of
     // Nov 23, about 19:52 PT, item 2: NEW coordinator sessions still need the owner's direct approval, so an agent's launch of a
     // new session records no role at all, even its own: a coordinator is never minted by an agent. A role survives an agent's
