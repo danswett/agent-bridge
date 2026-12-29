@@ -110,6 +110,20 @@ public sealed class CiAppJobTests
         Assert.Null(Field(steps[build], "continue-on-error"));
     }
 
+    [Theory]
+    [InlineData("app-pack")]
+    [InlineData("app")]
+    public void Only_the_build_server_cleanup_may_fail_without_failing_the_job(string job)
+    {
+        var steps = JobSteps(job);
+        var cleanup = Assert.Single(steps, s => Field(s, "name") == "Stop this job's build servers");
+        Assert.Equal("dotnet build-server shutdown", Field(cleanup, "run"));
+        Assert.Equal("always()", Field(cleanup, "if"));
+        Assert.Equal("true", Field(cleanup, "continue-on-error"));
+        Assert.All(steps.Where(s => Field(s, "run") is { } run && (run.Contains("dotnet build ", StringComparison.Ordinal) || run.Contains("dotnet test ", StringComparison.Ordinal) || run.Contains("dotnet publish ", StringComparison.Ordinal))),
+            s => Assert.Null(Field(s, "continue-on-error")));
+    }
+
     [Fact]
     public void App_checks_both_host_flavors_natively_with_the_same_paths_and_fail_closed_comparisons()
     {
