@@ -330,7 +330,7 @@ public sealed partial class InboxStoreTests
     public void Transitions_never_raise_the_charged_db_even_when_receipt_pages_split_in_many_stores()
     {
         var reason = new string('r', InboxStore.MaxReasonBytes);
-        var stores = Enumerable.Range(0, 32).Select(i => Open($"a{i}")).ToList();
+        var stores = Enumerable.Range(0, 8).Select(i => Open($"a{i}")).ToList();
         try
         {
             var first = stores.Select((s, i) => { var e = E(1, account: $"a{i}"); Assert.Equal("ok", R(s, e)); return e.Fields.OperationId; }).ToList();

@@ -1148,9 +1148,14 @@ public sealed class PushNotifierTests : IDisposable
         await QueueFinishedWatch(sessions);
         await notifier.PumpAsync();
 
-        var notice = Assert.Single(Received()).Notification;
-        Assert.Equal("150 sessions need you", notice.GetProperty("title").GetString());
-        Assert.Equal("150 finished and idle (end them?): " +
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: an all-finished digest is news, not a call: silent, done, normal urgency.
+        Assert.Equal("150 sessions finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("finished", Kind(notice));
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
+        Assert.Equal("150 finished and idle: " +
             string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.GetProperty("body").GetString());
         Assert.Equal($"https://danswett.github.io/agent-bridge/app/?{kept}host={Machine}&session={sessions[0].Id}", notice.GetProperty("navigate").GetString());
         Assert.DoesNotContain("private", notice.GetRawText());
@@ -1249,9 +1254,13 @@ public sealed class PushNotifierTests : IDisposable
         sender.Connected = true;
         await notifier.PumpAsync();
 
-        var notice = Assert.Single(Received()).Notification;
-        Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
-        Assert.Equal("1 finished and idle (end them?): aaaaaaaa", notice.GetProperty("body").GetString());
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: with the prompt gone the refreshed digest is passive and goes quiet.
+        Assert.Equal("1 session finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("1 finished and idle: aaaaaaaa", notice.GetProperty("body").GetString());
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
         Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, finished.Id, null), notice.GetProperty("navigate").GetString());
     }
 
@@ -1380,6 +1389,90 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(Received());
     }
 
+    // #9712 review: a host warning queued while offline is not sent on reconnect once its condition has cleared.
+    [Fact]
+    public async Task A_queued_host_notice_whose_condition_cleared_is_not_sent()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("This host needs you", "Host CPU high.",
+            [new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high.", Condition = "cpu" }]);
+        notifier.HostStillTrue = _ => false;
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // #10081: each device gets the watch notices its own filters want: a prompt as a question, an idle, missing or finished
+    // session as that session's finished turn. One pass gives two devices with different filters different digests.
+    [Fact]
+    public async Task Each_device_gets_only_the_watch_notices_its_filters_want()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        Subscribe(Laptop, notify: Filters(questions: false, pins: [b.Id]));
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+
+        var received = Received().ToDictionary(r => r.Device, r => r.Notification.GetProperty("body").GetString());
+        Assert.Equal("1 waiting at a prompt: aaaaaaaa", received[Phone]);
+        Assert.Equal("1 idle with work: bbbbbbbb", received[Laptop]);
+    }
+
+    [Fact]
+    public async Task A_device_that_wants_none_of_a_watch_digest_gets_no_push()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters());
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // A queued digest is refreshed against the device's filters too: once the one notice it wants clears, nothing is sent.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_once_the_notices_the_device_wants_have_cleared()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        sender.Connected = false;
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        source.Sessions.Remove(a);
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // A queued digest is refreshed against the device's current filters: a still-true notice the device stopped wanting is dropped.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_when_the_device_stops_wanting_its_still_current_notice()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters(pins: [b.Id]));
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        Subscribe(Phone, notify: Filters());
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {
@@ -1397,6 +1490,24 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
         Assert.Equal("1 waiting at a prompt: bbbbbbbb", notice.GetProperty("body").GetString());
         Assert.DoesNotContain("secret", notice.GetRawText());
+    }
+    // #6579 (S5c): a host notice is not about a session, so a rebuilt digest keeps it even after every session part has gone.
+    [Fact]
+    public async Task A_queued_watch_keeps_its_host_notice_when_the_session_part_has_gone()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "x", [new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false),
+            new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high." }]);
+        source.Sessions.Add(S("bbbbbbbb-2222", SessionStatus.Working));
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        var shown = Assert.Single(Received()).Notification;
+        Assert.Equal("This host needs you", shown.GetProperty("title").GetString());
+        Assert.Equal("Host CPU high.", shown.GetProperty("body").GetString());
     }
 
     [Fact]

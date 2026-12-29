@@ -8,6 +8,7 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 **Status: S1 runs R1 and R4 (person only) in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes and offers delivered sessions idle at least 30 minutes for ending, with the existing dedupe and episode caps. It reads the roster only and ends nothing. R2, R3, R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
 With `sessionWatch.ownerRules` on (off by default, #6584), the same loop also raises R2 and R3 to the person, never to an agent, for sessions
 whose exact process has an owner record.
+Since #6579 the same pass also runs R5 (host CPU, an update left pending, unconfirmed replies) and adds its lines to the same digest, for the person only.
 
 The later [session supervisor proposal](session-supervisor.md) places this
 notification-only work alongside role lifecycle policies, with the dry-run
@@ -72,7 +73,7 @@ re-arm R3: the watch must see the session live with an owner again. Any live obs
 | R1 | At a prompt | `Status == Waiting` (a `Question` is pending) for N min | person; owner agent if any | 5 min |
 | R2 | Idle with work | `Status == Idle` for N min, session has an owner record, and it has NOT delivered (see below) | owner | 20 min |
 | R3 | Missing | an owner record exists, the session is absent from the snapshot, `Held` is false, and no end source explains it (below) | owner | next pass |
-| R4 | Finished and idle | the session has DELIVERED (see below) and has been idle past the limit | person and owner (offer only) | 30 min |
+| R4 | Finished and idle | the session has DELIVERED (see below), has no owner and was not launched by an agent (#10326: a fleet session between tasks is not finished; fleet membership comes from the always-on launch owner log, so this holds with `sessionWatch.ownerRules` off) and has been idle past the limit | person and owner (offer only) | 30 min |
 | R5 | Host health | CPU over a limit, an update pending, or online-but-not-receiving | person | CPU 85% for 5 min; update pending 60 min |
 
 `Attention` (for example a sign-in need) is not R1: it does not set `Waiting`, and it already has its own notice.
@@ -110,6 +111,11 @@ no agent's grant.
 - Pending update: `IHostUpdates` (`Host.Core/Updates`); one notice per pending version.
 - Online but not receiving (#4248): no host-level signal exists today (only session-level `DeafSessionWatch`). **Default taken:** notify when
   the host's own delivery counters (`PushNotifier.NoteDeliveryFailure`, `ReplyService.Measured`) show 3 unconfirmed replies in 10 min (S5).
+- Wiring (#6579): HostHealthNotices runs both decisions in the watch pass and returns person-only WatchRule.Host notices; the digest puts
+  their text after the session part, and a queued digest keeps each only while its condition (cpu, update, receive) still held at the last pass, so a host that recovered while the relay was down sends no stale warning on reconnect. While the watch runs it is a sampling consumer, so samples stay at the 5 s cadence it needs (it treats one older than 30 s as unknown). The pending release comes from
+  UpdateChecks: the pass starts `IHostUpdates.CheckAsync` every 30 min without waiting on it, one in flight, with no Home Assistant
+  dependency; a failed check means unknown (never a notice), and stopping the host cancels it. The reply counts come from
+  ReplyService.Measured only.
 
 ## Delivery
 
@@ -125,6 +131,7 @@ An observed failure invalidates its idle episode even after attention clears, in
 A finished or mixed digest opens its first still-current finished session through the existing session link, clearing search and Needs you
 filters that hide it, with the existing Details > End session control and confirmation unchanged. Its link replaces subscription routing,
 including Needs-you and sign-in flags. Prompt-only digests still open Needs you.
+A passive digest (#10326: every notice finished or idle with work, and no host notice) is titled "N sessions finished/idle" without "(end them?)", and goes silent, class done, kind inished, urgency normal, on first send and on every rebuild. A digest with any prompt, missing or host notice keeps the Needs-you title, sound and high urgency.
 A digest carries no session, so the app's stale-question cleanup on a roster update leaves it shown: it is no one session's question.
 The separate "Session watch stopped" notice is not tied to a prompt.
 
@@ -203,7 +210,7 @@ session; S3 cap raised, fallback removed, 2 min gap dropped; S4 end called by th
 | S3b | Agent digest over `agent.send`: caps, 2 min gap, retry, person fallback |
 | S4 | R3 missing and R4 offer, loop failure notice and heartbeat |
 | #6584 | R2 and R3 to the person behind `sessionWatch.ownerRules`: owner store wired, host-end and clean-exit end sources |
-| S5 | R5 host health |
+| S5 | R5 host health (#6579 wires it into the watch pass and the one digest) |
 
 ## Defaults taken, and the owner decision still needed
 

@@ -704,6 +704,23 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             ? credential.Principal ?? throw new ArgumentException("script credential has no principal", nameof(credential))
             : SessionPrincipal(credential.Session);
 
+    // #6894 P2b: this host's own caller (review-sweeper): agent:<machine>/<name>, depth 0, the launch scope. Made here and held only in
+    // memory: it has no token, is never written to the file and never crosses the pipe or relay, so only this instance is live.
+    // #10434: one per name. A single cached caller answered every name as the first one asked.
+    readonly Dictionary<string, AgentCredential> hosts = new(StringComparer.Ordinal);
+    public AgentCredential HostCaller(string name, string scope = AgentProtocol.ScopeReadReplyLaunch)
+    {
+        lock (gate)
+        {
+            if (hosts.TryGetValue(name, out var made))
+            {
+                return made.Scope == scope ? made : throw new InvalidOperationException($"host caller {name} was made with scope {made.Scope}");
+            }
+            return hosts[name] = new AgentCredential($"host-{name}", name, "host", Environment.ProcessId, default, scope, 0, [],
+                time.GetUtcNow(), DateTimeOffset.MaxValue);
+        }
+    }
+
     internal string SessionPrincipal(string session) => AgentProtocol.Principal(machine, session);
 
     // The credential behind this channel's agent connection, or null when it has none or it has
@@ -726,7 +743,12 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     public bool IsLive(AgentCredential credential)
     {
         var now = time.GetUtcNow();
-        lock (gate) { if (problem is not null || !records.Any(r => r.Credential.Id == credential.Id && r.Credential.ExpiresAt > now)) { return false; } }
+        lock (gate)
+        {
+            // P2b: the host caller is live as this very instance only; an equal copy (what a pipe or relay caller could present) is not.
+            if (hosts.TryGetValue(credential.Session, out var host) && ReferenceEquals(credential, host)) { return problem is null; }
+            if (problem is not null || !records.Any(r => r.Credential.Id == credential.Id && r.Credential.ExpiresAt > now)) { return false; }
+        }
         return credential.Kind == "script" || rootAlive(credential.RootPid, credential.RootStartUtc);
     }
 

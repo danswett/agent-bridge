@@ -18,6 +18,21 @@ public interface ISessionSource : IAsyncDisposable
     // All live sessions in list form (no history), most recently updated first.
     IReadOnlyList<Session> Snapshot();
 
+    // Snapshot() and the Revision it was taken at, read together: no change can commit between them.
+    // This default retries until Revision holds still across the snapshot; after a few tries it gives
+    // revision 0, which claims nothing, so a caller skips no change on it.
+    (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()
+    {
+        IReadOnlyList<Session> sessions = [];
+        for (var i = 0; i < 4; i++)
+        {
+            var before = Revision;
+            sessions = Snapshot();
+            if (Revision == before) { return (before, sessions); }
+        }
+        return (0, sessions);
+    }
+
     // One sessions.list page: { sessions, revision, next? }. Pass the previous page's
     // Next to continue; null for the first page.
     SessionList List(string? cursor = null);
@@ -152,7 +167,9 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
         || StartedAt is { } started && startedTicks is { } ticks && SameStart(started.UtcTicks, ticks));
 }
 
-public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
+// LastEventAt: the transcript's last record of any kind, including model and hook records that show no activity.
+public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete,
+    DateTimeOffset? LastEventAt = null);
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }
