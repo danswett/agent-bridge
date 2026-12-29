@@ -496,9 +496,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public const string KeeperEnded = "the headless keeper ended without naming a session";
 
     // #8257 review: a resume's keeper counts as gone only once it is proven exited (a failed open is not proof), since a resume's end is
-    // recorded permanently as resume-failed.
+    // recorded permanently as resume-failed. Proven by exited when wired, else by gone (#10271: a keeper still ending or unreadable is not gone).
     bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper)
-        && (!(waiting.Reopens || waiting.Resume is not null) || exited is null || exited(keeper) == true);
+        && (!(waiting.Reopens || waiting.Resume is not null) || (exited is null ? gone?.Invoke(keeper) == true : exited(keeper) == true));
 
     // A headless resume's keeper gone before naming its session could not load it: its row, at the nonce it was spawned at, is marked
     // resume-failed (FailResume), so it is never loaded again. False for a new launch, or once another state won.
@@ -861,6 +861,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
         // Another attempt owns the row (a resume waiting on its keeper): it is left as it is, never failed under a fresh nonce.
         if (!pending.TryAdd(start.Key, waiting)) { return IHeadlessLauncher.AlreadyStarting; }
+        abandoned.TryRemove(start.Key, out _);
         var nonce = Guid.NewGuid();
         bool started;
         string? held = null;
@@ -895,16 +896,43 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var why = Gone(waiting) ? "its keeper ended without loading the session"
                 : clock() >= until ? $"it was not loaded within {ResumeWait.TotalSeconds:0} s" : null;
             // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure.
-            if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
+            // r5082180867: the claim holds pending until Failed's nonce-fenced resuspend, so a loading recovery never fails a row this attempt owns.
+            if (why is not null && Abandon(start.Key, waiting) && pending.TryGetValue(start.Key, out var mine) && ReferenceEquals(mine, waiting))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
-                if (!Gone(waiting) && waiting.Keeper is { } slow) { End(start.Key, slow, "loaded no session in time"); }
-                return Failed(why, nonce);
+                // A keeper not proven exited may still load (termination is async; unreadable is unknown): a retry would start a second load,
+                // so the row is left as it is.
+                if (!Gone(waiting) && waiting.Keeper is { } slow)
+                {
+                    End(start.Key, slow, "loaded no session in time");
+                    if (start.Retry)
+                    {
+                        for (var i = 0; i < 5 && !Gone(waiting); i++) { await Task.WhenAny(Task.Delay(KeeperCheck, ct)); }
+                        if (!Gone(waiting))
+                        {
+                            log($"launch {start.Key.ToString("D")[..8]}: its still loading keeper is not proven ended; its row is left as it is");
+                            pending.TryRemove(new(start.Key, waiting));
+                            return why + "; its keeper could not be ended";
+                        }
+                    }
+                }
+                try { return Failed(why, nonce); } finally { pending.TryRemove(new(start.Key, waiting)); }
             }
         }
         return null;
 
-        string Failed(string why, Guid? at = null) { GiveUpResume(start.Key, session, why, at); return why; }
+        string Failed(string why, Guid? at = null)
+        {
+            if (!start.Retry) { GiveUpResume(start.Key, session, why, at); return why; }
+            try // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
+            {
+                if (Existing() is { } s && !(at is { } nonceAt && s.Resuspend(start.Key, nonceAt, Guid.NewGuid()))
+                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, row.Nonce, Guid.NewGuid()); }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})"); }
+            log($"launch {start.Key.ToString("D")[..8]}: not resumed yet, {why}");
+            return HeadlessStart.RetryPrefix + why;
+        }
     }
 
     // A row a pending attempt owns (a resume waiting on its keeper) is not given up from outside it: that attempt marks its own failure.
@@ -1157,8 +1185,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     // Q2: the candidate was taken before the claim; a keeper a person's end (claimed and released first) already asked to end, or
                     // that closed since, is exiting, never resumed. A reconnect since on the current release needs no refresh.
-                    if (!Channels.Live(request) || !Channels.Releases(current).Older.Contains(request)) { continue; }
-                    if (Channels.TurnOf(session, now) is null)
+                    if (!Channels.Releases(current).Older.Contains(request)) { continue; }
+                    if (Channels.Idle(request, now) is { } idle)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
                         // #9368: given up on any outcome but a keeper still up (never exited, or a throw while it runs): that one resumes at the next host start.
@@ -1172,7 +1200,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                             {
                                 notIdle.TryRemove(request, out _);
                                 bool? resumed = false;
-                                try { resumed = await EndRefreshedAsync(request, keeper, ct); }
+                                try { resumed = await EndRefreshedAsync(request, keeper, idle, ct); }
                                 // A throw (a send or a wait cancelled, a failed resume) keeps the launch while its keeper is still up, so a
                                 // bulk resume never starts the session beside it; that one resumes at the next host start.
                                 catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
@@ -1200,20 +1228,25 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's). Null when a keeper
             // that can be asked to end only between turns (#9148) answered that a turn is open: it is not ending. Asked or sent, the end is
             // bounded by EndSend; unanswered or unreached, the keeper may be ending, so its exit is waited for as after keeper.end.
-            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, AgentBridge.Transport.IProtocolChannel idle, CancellationToken ct)
             {
                 async Task<KeeperEndAnswer?> AskAsync()
                 {
                     using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     bound.CancelAfter(EndSend);
-                    try { return await Channels.EndIfBetweenAsync(request, bound.Token); }
+                    try { return await Channels.EndIfBetweenAsync(request, bound.Token, idle); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
                 }
                 var release = Channels.ReleaseOf(request) ?? "unknown";
                 if (!Channels.EndsBetween(request))
                 {
                     using var bound = new CancellationTokenSource(EndSend);
-                    await Channels.EndAsync(request, bound.Token);
+                    // #10271 Q36: a connection that replaced the idle one since is not between turns as far as the host knows.
+                    if (await Channels.EndAsync(request, idle, bound.Token) is null)
+                    {
+                        log($"[keeper-release] launch {request:D}: its keeper reconnected; it is not refreshed now");
+                        return null;
+                    }
                 }
                 else if (await AskAsync() is { Answered: true, Ending: false } answer)
                 {

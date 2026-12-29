@@ -882,6 +882,113 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // #10271 review (P1): a retried resume whose keeper ends before loading is not given up: the row stays suspended (its nonce turned
+    // over), the spawn settings are kept, no error is raised, and the failure comes back with RetryPrefix for the next pass.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_retried_resume_whose_keeper_ends_stays_suspended()
+    {
+        var (key, session) = await Suspended(Open());
+        var failed = new List<(string, string)>();
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add, alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, why) => failed.Add((s, why));
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.StartsWith(HeadlessStart.RetryPrefix, why, StringComparison.Ordinal);
+        Assert.Empty(failed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.DoesNotContain(lines, l => l.StartsWith(AgentBridge.Inbox.Keeper.KeeperServe.ResumeFailedCode, StringComparison.Ordinal));
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
+    // #10271 review (P1): a retried resume whose still-loading keeper cannot be ended leaves its row as it is and is not retried, so no
+    // second keeper loads the same session beside the live one.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_retried_resume_whose_keeper_cannot_be_ended_is_left_as_it_is()
+    {
+        var (key, session) = await Suspended(Open());
+        var failed = new List<(string, string)>();
+        Guid? nonce = null;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); nonce = Store()!.Launch(key)!.Nonce; return Keeper; },
+            alive: _ => true, terminate: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+        headless.ResumeFailed = (s, why) => failed.Add((s, why));
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(why!.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal), why);
+        Assert.Empty(failed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.NotNull(nonce);
+        Assert.Equal(nonce, Store()!.Launch(key)!.Nonce);
+    }
+
+    // #10271 review (P1): ending a keeper only starts its termination, and a keeper that cannot be read is not known to be gone, so a
+    // retried resume is held (row as it is, no retry) until the keeper is proven exited; once it is, the resume is retried.
+    [WindowsTheory]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, true)]
+    public async Task A_retried_resume_is_held_until_its_keeper_is_proven_exited(bool running, bool exits, bool retried)
+    {
+        var (key, session) = await Suspended(Open());
+        Guid? nonce = null;
+        var ended = false;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { nonce = Store()!.Launch(key)!.Nonce; return Keeper; },
+            alive: _ => running && !ended, terminate: _ => ended = true, gone: _ => exits && ended)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(retried, why!.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.Equal(retried, nonce != Store()!.Launch(key)!.Nonce);
+    }
+
+    // #10271 review r5082180867: a loading recovery run while a retried resume's registered keeper exits does not fail the row the retry still owns.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_retried_resume_keeps_its_row_from_recovery_while_its_keeper_exits()
+    {
+        var (key, session) = await Suspended(Open());
+        Guid nonce = default;
+        var ended = false;
+        Task<LaunchResult>? recovery = null;
+        HeadlessLauncher headless = null!;
+        headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { nonce = Store()!.Launch(key)!.Nonce; return Keeper; }, alive: _ => !ended, gone: _ => ended,
+            terminate: _ => { Assert.Null(Store()!.Register(key, nonce, Keeper.Identity)); ended = true; recovery = headless.LaunchAsync(Reopen(key, session), CancellationToken.None); return true; })
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotEqual(LaunchOutcome.Failed, (await recovery!.WaitAsync(TimeSpan.FromSeconds(10))).Outcome);
+        Assert.StartsWith(HeadlessStart.RetryPrefix, why, StringComparison.Ordinal);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
+    // #10271 review: a new resume clears the previous attempt's abandoned mark, so its commit is not refused as given up.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_new_resume_clears_the_earlier_abandoned_mark()
+    {
+        var (key, session) = await Suspended(Open());
+        var spawns = 0;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => ++spawns == 1 ? Keeper : throw new IOException("spawn"), alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+
+        await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.Equal(2, spawns);
+        Assert.Null(headless.CommitClaimed(key, () => null));
+    }
+
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
     // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]
@@ -1412,6 +1519,38 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Empty(busyChannel.Sent);
         Assert.Empty(currentChannel.Sent);
         Assert.Equal((true, true, true), (Store()!.Launch(idle)!.Suspended, Store()!.Launch(busy)!.Registered, Store()!.Launch(current)!.Registered));
+    }
+
+    // #10271 P1 at cfe2eb4b and 50b25f16 (Q36): a replacement connection that has not reported yet is not between turns, however many
+    // reconnects follow, whenever the replaced ones close, and when one closes before the next registers; the first one's open turn was the
+    // evidence. A report on the latest decides.
+    [WindowsTheory]
+    [InlineData(2, false, false)]
+    [InlineData(3, false, false)]
+    [InlineData(4, false, false)]
+    [InlineData(3, true, false)]
+    [InlineData(3, false, true)]
+    [InlineData(1, false, false, true)]
+    [InlineData(2, false, false, true)]
+    [InlineData(2, false, true, true)]
+    [InlineData(1, false, false, true, true)]
+    [InlineData(2, false, false, true, true)]
+    public async Task A_refresh_never_ends_a_reconnected_keeper_before_it_reports(int registrations, bool closeReplaced, bool reportsIdle, bool closeFirst = false, bool replay = false)
+    {
+        var headless = Open();
+        var (key, _, _) = await Named(headless);
+        var keepers = Enumerable.Range(0, registrations).Select(_ => new KeeperChannelsTests.Chan()).ToList();
+        headless.Channels.Registered(key, keepers[0], "1.0.0");
+        headless.Channels.Report(keepers[0], KeeperChannelsTests.Turn(key, "acp-turn-1"), DateTimeOffset.UtcNow);
+        foreach (var keeper in keepers.Skip(1)) { headless.Channels.Registered(key, keeper, "1.0.0"); }
+        if (replay) { headless.Channels.Registered(key, keepers[^1], "1.0.0"); }
+        if (closeReplaced) { foreach (var keeper in keepers.SkipLast(1)) { keeper.Closing.SetResult(); } }
+        if (closeFirst) { keepers[^1].Closing.SetResult(); keepers.Add(new()); headless.Channels.Registered(key, keepers[^1], "1.0.0"); }
+        if (reportsIdle) { headless.Channels.Report(keepers[^1], KeeperChannelsTests.Turn(key, null, null), DateTimeOffset.UtcNow); }
+        var resumed = 0;
+        await headless.RefreshAsync("1.0.1", (_, _) => { resumed++; return Task.CompletedTask; }, CancellationToken.None);
+        Assert.Equal(reportsIdle ? [AgentBridge.Inbox.Keeper.KeeperServe.End] : [], keepers[^1].Sent);
+        Assert.Equal((reportsIdle ? 1 : 0, !reportsIdle), (resumed, Store()!.Launch(key)!.Registered));
     }
 
     // #9148: a refresh asks a keeper that said it can be asked to end only between turns, never sends it keeper.end. One that finds a turn
@@ -2165,4 +2304,6 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Empty(spawned);
         if (why == "off") { Assert.False(Directory.Exists(root)); }
     }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute { public WindowsTheoryAttribute() { if (!OperatingSystem.IsWindows()) { Skip = "headless keepers run only on Windows"; } } }
 }
