@@ -502,7 +502,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Reopening(HeadlessSuspended kept, Fixture f) : IHeadlessLauncher
     {
         public bool Composed => true; public bool AnswersPermissions { get; init; }
-        public string? Refusal, ReopenAnswer, ResumeAnswer; public Action? AtReopen, AtResume; public bool ResumeThrows, Stale;
+        public string? Refusal, ReopenAnswer, ResumeAnswer; public Action? AtReopen, AtResume; public bool ResumeThrows, Stale, Commits, DeferCommit;
+        public HeadlessStart? Deferred;
         public readonly List<string> Asked = [], GivenUp = []; public readonly List<(Guid Key, HeadlessSuspended Kept)> Reopened = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
@@ -514,7 +515,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Resumed.Add((start, session)); AtResume?.Invoke();
             if (ResumeThrows) { throw new InvalidOperationException("resume threw (test)"); }
             if ((start.Holder?.Invoke() ?? (Stale ? start.StillFresh?.Invoke() : null)) is { } refused) { return Task.FromResult<string?>(refused); }
-            if (ResumeAnswer is null) { var started = DateTimeOffset.UtcNow; f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1)); f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started); }
+            if (ResumeAnswer is null) { var started = DateTimeOffset.UtcNow; f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1)); f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started); if (Commits) { start.Committed?.Invoke(session); } if (DeferCommit) { Deferred = start; } }
             return Task.FromResult(ResumeAnswer);
         }
         public bool Owns(Guid key, SessionProcess process) => Resumed is [.., var (start, _)] && start.Key == key && process.Id == 7100;
@@ -594,6 +595,20 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(reopening.GivenUp);
     }
 
+    // #9858 review (Q33 R3): a live reopen's keeper commits mid-resume while its launch record is still preparing; the recovery follow
+    // must not bind first and drop the reopen's own follow, its owner and its registration.
+    [Fact]
+    public async Task A_reopen_whose_keeper_commits_mid_resume_keeps_its_own_follow()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f) { Commits = true };
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var registered = Registered(launcher);
+        var result = await launcher.LaunchAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal([(reopening.Reopened[0].Key, Session)], registered);
+    }
+
     // #10078 review (r5059932119): a reopen whose slot proof goes stale before the keeper spawns leaves the launch suspended, with its
     [Fact]
     public async Task A_reopen_whose_slot_proof_went_stale_keeps_its_record_and_settings()
@@ -642,6 +657,163 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Single(reopening.Resumed);
         Assert.Equal([(reopening.Reopened[0].Key, Session)], registered);
         Assert.Empty(reopening.GivenUp);
+    }
+
+    // #9858 review (PRRT_kwDOVZt1Uc7JNzpZ): a recovered reopen whose holders cannot yet be named waits and asks again, rather than giving the session up on the first unknown answer.
+    [Fact]
+    public async Task A_recovered_reopen_retries_a_holder_it_cannot_yet_name()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var first = new Reopening(kept, f) { Stale = true };
+        var launcher = Launcher(Config(), headless: first, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var request = Guid.NewGuid();
+        Assert.True(launcher.RequireSlotProof(request, _ => Task.FromResult(new SlotProof(null, () => "refused: the source's slot went stale"))));
+        await launcher.LaunchAsync(new() { Request = request.ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.NotEmpty(first.Reopened);
+        var key = first.Reopened[0].Key;
+        Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(key));
+
+        var r2 = new Reopening(kept, f) { Rows = [kept with { Key = key }] };
+        var later = Launcher(Config(), headless: r2, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")), discovery: new FlakyHolder(source));
+        var old = LaunchService.UnsureRetry;
+        LaunchService.UnsureRetry = TimeSpan.Zero;
+        var seen = logged.Count;
+        try
+        {
+            later.ResumeSuspended(CancellationToken.None);
+            SpinWait.SpinUntil(() => r2.Resumed.Count > 0 || logged.ToArray().Skip(seen).Any(l => l.Contains("not resumed")), 5000);
+        }
+        finally { LaunchService.UnsureRetry = old; }
+
+        Assert.Single(r2.Resumed);
+        Assert.Empty(r2.GivenUp);
+    }
+
+    // #9858 review (PRRT_kwDOVZt1Uc7JNzpN): a recovered reopen re-checks the launch gates like any unfinished resume, so one whose launch is no longer allowed is given up, not resumed.
+    [Fact]
+    public async Task A_recovered_reopen_whose_launch_is_no_longer_allowed_is_given_up()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var first = new Reopening(kept, f) { Stale = true };
+        var launcher = Launcher(Config(), headless: first, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var request = Guid.NewGuid();
+        Assert.True(launcher.RequireSlotProof(request, _ => Task.FromResult(new SlotProof(null, () => "refused: the source's slot went stale"))));
+        await launcher.LaunchAsync(new() { Request = request.ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        Assert.NotEmpty(first.Reopened);
+        var key = first.Reopened[0].Key;
+        Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Unfinished(key));
+
+        var r2 = new Reopening(kept, f) { Rows = [kept with { Key = key }] };
+        var later = Launcher(Config(), headless: r2, headlessOn: () => false, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var old = LaunchService.UnsureRetry;
+        LaunchService.UnsureRetry = TimeSpan.Zero;
+        var seen = logged.Count;
+        try
+        {
+            later.ResumeSuspended(CancellationToken.None);
+            SpinWait.SpinUntil(() => r2.Resumed.Count > 0 || r2.GivenUp.Count > 0 || logged.ToArray().Skip(seen).Any(l => l.Contains("not resumed")), 5000);
+        }
+        finally { LaunchService.UnsureRetry = old; }
+
+        Assert.Empty(r2.Resumed);
+        Assert.Single(r2.GivenUp);
+    }
+
+    // Leaves a person's reopen of Session unfinished (its slot went stale), and returns its launch key. agentLineage: Session was first
+    // launched by an agent, so its kept lineage is agent-origin.
+    async Task<Guid> UnfinishedPersonReopenAsync(HeadlessSuspended kept, bool agentLineage)
+    {
+        var records = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        if (agentLineage)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(records)!);
+            var seed = new LaunchProvenance(records, _ => { });
+            var first = Guid.NewGuid();
+            seed.Preparing(first, Session, agentOrigin: true);
+            seed.Bound(first, Session, new SessionProcess(4100, DateTimeOffset.UtcNow.AddHours(-1)));
+            Assert.True(seed.AgentOriginKept(Session));
+        }
+        var reopening = new Reopening(kept, f) { Stale = true };
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, agentLaunchOn: true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var request = Guid.NewGuid();
+        Assert.True(launcher.RequireSlotProof(request, _ => Task.FromResult(new SlotProof(null, () => "refused: the source's slot went stale"))));
+        await launcher.LaunchAsync(new() { Request = request.ToString("D"), Agent = "copilot", Resume = Session }, "phone");
+        var key = Assert.Single(reopening.Reopened).Key;
+        Assert.True(new LaunchProvenance(records, _ => { }).Unfinished(key));
+        return key;
+    }
+
+    async Task<Reopening> RecoverAsync(HeadlessSuspended kept, Guid key, Func<bool>? headlessOn, bool? agentLaunchOn)
+    {
+        var r2 = new Reopening(kept, f) { Rows = [kept with { Key = key }] };
+        var later = Launcher(Config(), headless: r2, headlessOn: headlessOn, agentLaunchOn: agentLaunchOn, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var seen = logged.Count;
+        later.ResumeSuspended(CancellationToken.None);
+        await Task.Run(() => SpinWait.SpinUntil(() => r2.Resumed.Count > 0 || r2.GivenUp.Count > 0 || logged.ToArray().Skip(seen).Any(l => l.Contains("not resumed")), 5000));
+        return r2;
+    }
+
+    // #9858 review (PRRT_kwDOVZt1Uc7JQiZg): an unset headless switch is off (AgentLaunchOn and HeadlessOn define null as off), so recovery
+    // gives up an unfinished reopen rather than resuming it without an affirmative switch.
+    [Fact]
+    public async Task A_recovered_reopen_is_given_up_while_the_headless_switch_is_unset()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var r2 = await RecoverAsync(kept, await UnfinishedPersonReopenAsync(kept, agentLineage: false), headlessOn: null, agentLaunchOn: true);
+        Assert.Empty(r2.Resumed);
+        Assert.Equal(["headless-unavailable"], r2.GivenUp);
+    }
+
+    // #9858 review (PRRT_kwDOVZt1Uc7JQiZz): recovery judges an unfinished reopen by who asked for it, not by the session's lineage: a person's
+    // reopen of an agent-launched session is not held to the agent launch switch.
+    [Theory, InlineData(false), InlineData(null)]
+    public async Task A_persons_recovered_reopen_of_an_agent_launched_session_is_not_held_to_the_agent_switch(bool? agentLaunchOn)
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var r2 = await RecoverAsync(kept, await UnfinishedPersonReopenAsync(kept, agentLineage: true), headlessOn: () => true, agentLaunchOn: agentLaunchOn);
+        Assert.Empty(r2.GivenUp);
+        Assert.Single(r2.Resumed);
+    }
+
+    // #9858 review (PRRT_kwDOVZt1Uc7JQiZw): the real keeper completes the resume before it calls Committed, so that call can land after the
+    // live caller let go of its reopen and before it follows its session; it still starts no follow of its own, so the caller's registers and audits it.
+    [Fact]
+    public async Task A_live_reopens_late_commit_does_not_take_its_follow()
+    {
+        var kept = new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", true, 2, "xhigh");
+        var reopening = new Reopening(kept, f) { DeferCommit = true };
+        var launcher = Launcher(Config(), headless: reopening, headlessOn: () => true, inputOwnership: new OwnedByInbox(Session), account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        launcher.AfterReopenReleased = _ => reopening.Deferred!.Committed!.Invoke(Session);
+        var registered = Registered(launcher);
+        var audited = new List<string>();
+        var result = await launcher.LaunchAuditedAsync(new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Session }, "phone",
+            _ => s => audited.Add(s), () => null);
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal([(reopening.Deferred!.Key, Session)], registered);
+        Assert.Equal([Session], audited);
+        Assert.DoesNotContain(logged, l => l.Contains("recovered after a restart"));
+    }
+
+    // Names no holder the first time it is asked, then answers as the real source does.
+    sealed class FlakyHolder(ISessionSource inner) : ISessionSource
+    {
+        int calls;
+        public SessionProcess? ProcessOf(string id) => inner.ProcessOf(id);
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public Session? GetForDelivery(string id) => inner.GetForDelivery(id);
+        public Session? GetForStop(string id) => inner.GetForStop(id);
+        public (Session Budgeted, Session Unbudgeted)? GetForms(string id) => inner.GetForms(id);
+        public SessionFiles? Files(string id) => inner.Files(id);
+        public DiscoveryHeld? Held => inner.Held;
+        public string? OtherHolder(string id, ISet<SessionProcess> console) => Interlocked.Increment(ref calls) == 1 ? "holders-unknown" : inner.OtherHolder(id, console);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
@@ -1077,7 +1249,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     // #9135: a session an app update's resume loads into a new keeper is a launch of this host again once that keeper's runtime
     // registers (SessionResumed, with the permissions it was launched with), so deliveries to it are not refused for want of a launch record.
     // A runtime the keeper does not run is never taken for it.
-    sealed class Resuming(Fixture f, Guid key, bool allowAll, int pid = 7100, DateTimeOffset? at = null) : IHeadlessLauncher
+    sealed class Resuming(Fixture f, Guid key, bool allowAll, int pid = 7100, DateTimeOffset? at = null, string? dir = null) : IHeadlessLauncher
     {
         public bool Composed => true;
         public bool OwnsIt = true;
@@ -1085,7 +1257,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // #10126: a slow hosted runner sees the keeper's runtime register only after the resume is committed.
         public TimeSpan RegisterAfter = TimeSpan.Zero;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
-        public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)]; }
+        public IReadOnlyList<HeadlessSuspended> Suspended() { OnSuspended?.Invoke(); return [new(key, Session, dir ?? @"C:\work", "gpt-6.1-sol", allowAll, 1)]; }
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             var started = at ?? DateTimeOffset.UtcNow;
@@ -1137,12 +1309,31 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     public void A_reopen_recorded_after_recovery_starts_is_not_resumed_as_an_update()
     {
         var key = Guid.NewGuid();
-        var resuming = new Resuming(f, key, true);
-        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        var resuming = new Resuming(f, key, true, dir: app); // a recovered reopen re-checks the launch gates, workspace included (#9858 JNzpN)
+        var launcher = Launcher(Config(), headless: resuming, headlessOn: () => true, agentLaunchOn: true, follow: TimeSpan.FromMilliseconds(300));
         resuming.OnSuspended = () => launcher.Provenance.Preparing(key, "", "fleet", headless: true);
         launcher.ResumeSuspended(CancellationToken.None);
         Assert.True(SpinWait.SpinUntil(() => logged.ToArray().Any(l => l.Contains("reopened after its keeper ended") || l.Contains("not resumed")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
         Assert.DoesNotContain(logged.ToArray(), l => l.Contains("after an app update"));
+    }
+
+    // #9858 review (Q33): a reopen interrupted before its keeper registered is recovered at the next start, and the new
+    // process is told as resumed, so the delivery grant (LiteReplyGate) is restored for it.
+    [Fact]
+    public async Task A_reopen_recovered_after_an_interruption_restores_its_delivery_grant()
+    {
+        var key = Guid.NewGuid();
+        var resuming = new Resuming(f, key, true, dir: app); // a recovered reopen re-checks the launch gates, workspace included (#9858 JNzpN)
+        var launcher = Launcher(Config(), headless: resuming, headlessOn: () => true, agentLaunchOn: true, follow: TimeSpan.FromMilliseconds(300));
+        launcher.Provenance.Preparing(key, "", "fleet", headless: true);
+        var resumed = new List<string>();
+        launcher.SessionResumed += (s, _) => { lock (resumed) { resumed.Add(s); } };
+
+        launcher.ResumeSuspended(CancellationToken.None);
+
+        Assert.True(SpinWait.SpinUntil(() => { lock (resumed) { return resumed.Count > 0; } }, TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
+        await Task.Delay(50);
+        lock (resumed) { Assert.Equal(Session, Assert.Single(resumed)); }
     }
 
     // #9502: the same resume through the host's own composition (LiteComposition.Create's SessionResumed subscription), not a test
@@ -1189,6 +1380,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.DoesNotContain(logged, l => l.Contains(grant + "allowed"));
 
         f.Processes.Exit(AgentKind.Copilot, 7099);
+        // #8257: the resume's holder fence reads the roster, so the old process's exit is seen first.
+        await source.RefreshAsync();
         launcher.ResumeSuspended(CancellationToken.None);
         await WaitForLogAsync($" registered (pid {self.Id})");
         Assert.Contains(logged, l => l.Contains("resumed session") && l.Contains($" registered (pid {self.Id})"));
