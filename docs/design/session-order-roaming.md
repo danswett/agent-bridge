@@ -182,11 +182,13 @@ then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after
 Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
 or signing out forgets the epoch key and the floors, but only once this device's own wrap of that
 key is confirmed on the relay: until then the kept key may be the account's only copy, so it stays
-until a later start confirms the wrap. Known gaps:
+until a later start confirms the wrap. W6 keeps the epoch key across restarts in
+`FileKeyValueStore`, one DPAPI (CurrentUser) file per key under the app's data folder, and gives the
+keyring the device key as its public point and raw ECDH, so a TPM-held key unwraps without leaving
+the TPM. Known gaps:
 - The app does not start it yet. Activation lands with account scoping (W7), so one account's order is never resealed under another's key.
 - The relay has no record-change push yet, so `OnChanged` is not wired.
-- The key and floors are kept in memory only.
-- A TPM-held device key shows as unavailable, because the W2 keyring needs the private half.
+- The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on

@@ -341,6 +341,7 @@ public sealed class AutoUpdater
         {
             lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
             if (host.State != LinkState.Connecting) { Interlocked.Increment(ref linkLeftConnecting); }
+            if (TurnWait != shownTurnWait) { shownTurnWait = TurnWait; TurnWaitChanged?.Invoke(); }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -460,6 +461,13 @@ public sealed class AutoUpdater
     public string? Updating => installing ? updatingIn : null;
     string? updatingIn;
     string? fileWait;
+
+    // While the install's host stop waits for headless sessions to finish their turn (#10449), as the host reports it: what the
+    // Updating screen says instead of looking hung. Null otherwise, and from an older host. Not StateChanged: UpdateReporter
+    // reports on each of those.
+    public UpdateTurnWait? TurnWait => installing && host.State == LinkState.Connected ? host.Status?.UpdateTurnWait : null;
+    public event Action? TurnWaitChanged;
+    UpdateTurnWait? shownTurnWait;
 
     // The release downloaded and waiting for the person (the banner's and Settings'
     // Restart to update), or null while there is none, it is being installed, or the updater no
