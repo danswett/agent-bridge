@@ -36,6 +36,16 @@ public sealed class ManageFlowTests : IAsyncLifetime
     // What the Q-O3 notice's delivery has come to: sent at once unless a test holds it.
     Task noticeSent = Task.CompletedTask;
     int restarts;
+    // #10503 S2: the launch-recorded process a Make Chief press seats, and its durable audit rows (with whether a seat stood at each).
+    Func<string, SessionProcess?> seatProcess = _ => new(4242, Now);
+    bool seatAuditFails;
+    readonly List<(AgentAuditEntry Row, bool Seated)> seatRows = [];
+    bool SeatAudit(AgentAuditEntry row)
+    {
+        if (seatAuditFails) { return false; }
+        lock (seatRows) { seatRows.Add((row, File.Exists(Path.Combine(folder, ChiefSeat.FileName)))); }
+        return true;
+    }
     readonly TaskCompletionSource[] restarted = [new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)];
     TestRelay relay = null!;
     SessionSource source = null!;
@@ -84,6 +94,8 @@ public sealed class ManageFlowTests : IAsyncLifetime
             var composed = made = ManageComposition.For(settings, host.Key, folder, gate, () => readOnly, null, Restart,
                 new Notices(notices, () => noticeSent), "Test host", m => { lock (log) { log.Add(m); } }, time).Manage;
             composed.Hooks = hooks;
+            composed.SeatProcess = s => seatProcess(s);
+            composed.SeatAudit = SeatAudit;
             composed.Start();
             composed.Attach(host.Relay);
             return composed;
@@ -102,6 +114,8 @@ public sealed class ManageFlowTests : IAsyncLifetime
             Notices = new Notices(notices, () => noticeSent),
             MachineName = "Test host",
             Enabled = () => enabled,
+            SeatProcess = s => seatProcess(s),
+            SeatAudit = SeatAudit,
         };
         made.Start();
         made.Attach(host.Relay);
@@ -652,6 +666,100 @@ public sealed class ManageFlowTests : IAsyncLifetime
 
         Assert.Equal((ManageOutcome.Refused, ManageReason.NeedsRoster), (result.Outcome, result.Reason));
         Assert.Equal(before, File.ReadAllText(Config));
+    }
+
+    // #10503 S2 (owner ruling A): Make Chief is the person's signed press naming the session that holds the Chief seat for the role
+    // agents.chiefRole names; a named null clears the seat. Only the person can press it (SignedPress), so no agent seats itself.
+    [Fact]
+    public async Task A_person_seats_the_chief_from_a_phone_and_clears_it()
+    {
+        WriteConfig(new { limits = LaunchLimits, chiefRole = "chief" });
+        var (phone, ch) = await OpenAsync();
+        var session = Guid.NewGuid().ToString();
+
+        var made = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefSession = session }));
+
+        Assert.Equal(ManageOutcome.Done, made.Outcome);
+        Assert.True(ChiefSeat.Read(folder).Seat is { Role: "chief", From: "person", Pid: 4242 } seat && seat.Session == session && seat.Started == Now);
+        // Q39 P2: the durable audit row is written before the seat is.
+        Assert.Equal(("manage.chief.seat", session, "attempted", false), (seatRows[0].Row.Action, seatRows[0].Row.Target, seatRows[0].Row.Outcome, seatRows[0].Seated));
+        Assert.Contains(notices, n => n.Body.Contains($"chief seat {session}"));
+        Assert.Equal(ManageOutcome.Unchanged, (await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefSession = session }))).Outcome);
+
+        var cleared = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, JsonDocument.Parse("""{"chiefSession":null}""").RootElement));
+        Assert.Equal(ManageOutcome.Done, cleared.Outcome);
+        Assert.Equal((null, true), ChiefSeat.Read(folder));
+        Assert.Contains(seatRows, r => r.Row.Target == "clear" && r.Row.Outcome == "attempted" && r.Seated);
+    }
+
+    // Q39 P2 and r5080631033: a seat press is checked whole before anything is written. A seat audit that cannot be written, a seat that
+    // cannot be read, or a session with no launch-recorded process here refuses it, and config.json is left as it was.
+    [Theory]
+    [InlineData("audit", ManageReason.Unavailable)]
+    [InlineData("unreadable", ManageReason.Unavailable)]
+    [InlineData("unlaunched", ManageReason.InvalidValue)]
+    public async Task A_chief_seat_press_that_cannot_be_seated_and_audited_whole_writes_nothing(string broken, string reason)
+    {
+        WriteConfig(new { limits = LaunchLimits, chiefRole = "chief" });
+        seatAuditFails = broken == "audit";
+        if (broken == "unreadable") { File.WriteAllText(Path.Combine(folder, ChiefSeat.FileName), "{not json"); }
+        if (broken == "unlaunched") { seatProcess = _ => null; }
+        var before = File.ReadAllText(Config);
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet,
+            new { allowAllLaunch = true, chiefSession = Guid.NewGuid().ToString() }));
+
+        Assert.Equal((ManageOutcome.Refused, reason), (result.Outcome, result.Reason));
+        Assert.Equal(before, File.ReadAllText(Config));
+        Assert.Equal(broken == "unreadable" ? "{not json" : null, File.Exists(Path.Combine(folder, ChiefSeat.FileName)) ? File.ReadAllText(Path.Combine(folder, ChiefSeat.FileName)) : null);
+    }
+
+    // Q37 P3: a seat press whose config.json write then fails audits that outcome after its attempted row, and seats no one.
+    [WindowsFact("a read-only file blocks a replace only on Windows")]
+    public async Task A_chief_seat_press_whose_config_write_fails_audits_the_failure()
+    {
+        WriteConfig(new { limits = LaunchLimits, chiefRole = "chief" });
+        var (phone, ch) = await OpenAsync();
+        File.SetAttributes(Config, FileAttributes.ReadOnly);
+        try
+        {
+            var session = Guid.NewGuid().ToString();
+            var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { allowAllLaunch = true, chiefSession = session }));
+
+            Assert.Equal(ManageOutcome.Failed, result.Outcome);
+            Assert.Equal([(session, "attempted"), (session, "failed")], seatRows.Select(r => (r.Row.Target, r.Row.Outcome)));
+            Assert.False(File.Exists(Path.Combine(folder, ChiefSeat.FileName)));
+        }
+        finally { File.SetAttributes(Config, FileAttributes.Normal); }
+    }
+
+    [Theory]
+    [InlineData(null, "{\"chiefSession\":\"SESSION\"}", ManageReason.InvalidValue)]   // no chief role to seat
+    [InlineData("chief", "{\"chiefSession\":\"not-a-session\"}", ManageReason.InvalidValue)]
+    [InlineData("chief", "{\"chiefSession\":7}", ManageReason.InvalidValue)]
+    public async Task A_chief_seat_press_that_cannot_seat_anyone_is_refused_and_writes_nothing(string? role, string args, string reason)
+    {
+        WriteConfig(role is null ? new { limits = LaunchLimits } : new { limits = LaunchLimits, chiefRole = role });
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet,
+            JsonDocument.Parse(args.Replace("SESSION", Guid.NewGuid().ToString())).RootElement));
+
+        Assert.Equal((ManageOutcome.Refused, reason), (result.Outcome, result.Reason));
+        Assert.False(File.Exists(Path.Combine(folder, ChiefSeat.FileName)));
+    }
+
+    [Fact]
+    public async Task With_restrictions_on_the_chief_seat_stays_at_the_machine()
+    {
+        WriteConfig(new { restrictions = "on", chiefRole = "chief" });
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendAsync(ch, ManageProtocol.AgentsSet, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefSession = Guid.NewGuid().ToString() }));
+
+        Assert.Equal((ManageOutcome.Refused, ManageReason.NeedsRoster), (result.Outcome, result.Reason));
+        Assert.False(File.Exists(Path.Combine(folder, ChiefSeat.FileName)));
     }
 
     [Fact]

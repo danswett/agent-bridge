@@ -201,6 +201,13 @@
                                 Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
                                 Text="{x:Bind ViewModel.ResumeIncompleteText, Mode=OneWay}"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowResumeIncomplete), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchSourcesIncomplete"
+                                AutomationProperties.LiveSetting="Polite"
+                                local:ReceiptMarkView.Announcement="{x:Bind ViewModel.SourcesIncompleteText, Mode=OneWay}"
+                                Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.SourcesIncompleteText, Mode=OneWay}"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowSourcesIncomplete), Mode=OneWay}" />
                             <ComboBox
                                 Tag="model" Header="Model" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchModel"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"

@@ -196,8 +196,9 @@ public sealed partial class FleetStopTests : IDisposable
     {
         FleetStopInput? sent = null;
         var handler = Provenance((_, _) => true, remote: (_, input) => { sent = input; return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null)); });
-        var receipt = await handler.HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Peer, true, true), ProtocolJson.Options));
+        var receipt = await handler.HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Peer, null, true), ProtocolJson.Options));
         Assert.Equal(("ended", Peer, true, 0), (receipt.Outcome, sent!.Target, sent.Force, injector.Calls));
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.chief-override");
     }
 
     sealed class EndLink(string self, string target, Func<JsonElement, CancellationToken, Task<JsonElement>> serve) : IFleetLaunchLink
@@ -1225,8 +1226,8 @@ public sealed partial class FleetStopTests : IDisposable
     FileStream HoldAuditLock() => new(Path.Combine(Folder, AgentAuditLog.FolderName) + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
-        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null) => new(Folder, key, () => "123", Device, credentials,
-        new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
+        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null, Func<int, ProcessAncestry>? ancestry = null) => new(Folder, key, () => "123", Device, credentials,
+        new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)) { Ancestry = ancestry ?? ProcessChain.Read }, source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         // #9506: concurrent batch rows contend for the audit lock; the slowed fixture clock keeps a slow runner from refusing audit-unavailable.
         stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = FixtureLockTiming() }, log: logs is null ? null : logs.Add)
@@ -1399,15 +1400,6 @@ public sealed partial class FleetStopTests : IDisposable
     {
         Assert.Equal(StopOutcome.Ended, (await stops.StopAsync(new() { Id = id, Request = Guid.NewGuid().ToString() })).Outcome);
         Assert.Equal(1, injector.Calls);
-    }
-    // #6860's Chief override is still accepted by the record path; with nothing left to override (owner, Dec 15) it changes nothing.
-    [Fact]
-    public async Task The_chief_override_flag_is_accepted_and_changes_nothing()
-    {
-        var receipt = await Provenance((_, _) => false).HandleAsync(caller, JsonSerializer.SerializeToElement(
-            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, session = id, chiefOverride = true }, ProtocolJson.Options));
-        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, injector.Calls));
-        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.chief-override");
     }
     [Fact]
     public async Task A_session_without_agent_launch_provenance_is_ended_too()
