@@ -33,9 +33,10 @@ public sealed class SwitchHealthReportTests : IDisposable
         File.WriteAllText(Path.Combine(root, "Update.exe"), "");
         Directory.CreateDirectory(Slot);
         Directory.CreateDirectory(Profile);
-        // The old host (this process here) writes a baseline only for the installation's pending switch, before its deadline.
+        // The old host (this process here) writes a baseline only for the installation's pending switch, before its deadline: a complete record,
+        // since the baseline reads it with the observer's strict reader (#10556).
         using var self = System.Diagnostics.Process.GetCurrentProcess();
-        File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","OldPair":{"HostPid":{{self.Id}},"HostStarted":{{self.StartTime.ToUniversalTime().Ticks}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"2100-01-01T00:00:00+00:00"}""");
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","Release":"0.2.0","Next":{"Slot":{"RelativePath":"slots/0.2.0-abc","Version":"0.2.0","Digest":{"Algorithm":"SHA256","Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"ManifestIdentity":"identity"},"Package":"packages/0.2.0.nupkg"},"Previous":null,"OldPair":{"HostPid":{{self.Id}},"HostStarted":{{self.StartTime.ToUniversalTime().Ticks}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"2100-01-01T00:00:00+00:00"}""");
     }
 
     public void Dispose() => Directory.Delete(root, recursive: true);
@@ -205,6 +206,66 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(Report(source: source));
 
         Assert.Equal([unresolved], Written!.Unresolved);
+    }
+
+    // Only a search that proves there is no transcript means nothing to restore: one that could not look (the projects
+    // folder unreadable, something there that is not a file) may have missed it (Q35 R1 on #10559).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_claude_session_whose_transcript_search_could_not_look_is_unresolved(bool projectsUnreadable)
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(f.ClaudeHome);
+        if (projectsUnreadable) { File.WriteAllText(Path.Combine(f.ClaudeHome, "projects"), ""); }
+        else { Directory.CreateDirectory(f.ClaudeTranscript("c1")); }
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: its transcript was not read"], Written!.Unresolved);
+    }
+
+    // Codex's search, too: a sessions folder it cannot look into proves no absence (Q34 R2 on #10559).
+    [Fact]
+    public async Task A_codex_session_whose_transcript_search_could_not_look_is_unresolved()
+    {
+        using var f = new Fixture();
+        f.CodexRegistration("x1", 32, null);
+        f.Processes.Run(AgentKind.Codex, 32, "codex", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(f.CodexHome);
+        File.WriteAllText(Path.Combine(f.CodexHome, "sessions"), "");
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session x1: its transcript was not read"], Written!.Unresolved);
+    }
+
+    // A search that found none before the report began proves nothing now: the report searches afresh, so a transcript written
+    // since, inside the search cache's time, is read rather than taken as missing (Q35 R1 on #10559).
+    [Fact]
+    public async Task A_transcript_written_since_a_cached_search_is_read_by_the_report()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.Combine(f.ClaudeHome, "projects"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+        Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+        File.WriteAllText(f.ClaudeTranscript("c1"), "{ not json\n");
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: a transcript record was dropped"], Written!.Unresolved);
     }
 
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
@@ -407,6 +468,34 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(Report());
 
         Assert.False(Written!.PipeAnswered);
+    }
+
+    // A wait that used the whole budget leaves the probe none: it is not asked, so nothing it has ready can count (Copilot on #10559).
+    [Fact]
+    public async Task A_budget_spent_waiting_asks_the_pipe_nothing()
+    {
+        Baseline();
+        relay = null;
+        var asked = false;
+        probe = _ => { asked = true; return Task.FromResult(true); };
+
+        await Drive(Report());
+
+        Assert.False(asked);
+        Assert.False(Written!.PipeAnswered);
+    }
+
+    // A report cancelled while the probe answered is cancelled: the answer it had ready does not write a result (Copilot on #10559).
+    [Fact]
+    public async Task A_report_cancelled_as_the_pipe_answers_writes_nothing()
+    {
+        Baseline();
+        using var cancel = new CancellationTokenSource();
+        var report = SwitchHealthReport.RunAsync(Slot, Profile, 300, 400, Machine, sessions, _ => { cancel.Cancel(); return Task.FromResult(true); }, Relay,
+            () => unsettled, clock, _ => { }, TimeSpan.FromSeconds(20), cancel.Token);
+
+        Assert.Null(await Drive(report));
+        Assert.Null(Written);
     }
 
     // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline,

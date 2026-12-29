@@ -33,7 +33,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     readonly List<SessionSubscription> _subscribers = [];
     readonly Channel<SessionChange> _changes = Channel.CreateUnbounded<SessionChange>(new UnboundedChannelOptions { SingleReader = true });
     readonly Channel<bool> _wake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
-    readonly Dictionary<string, (string? Path, DateTimeOffset At)> _transcriptSearch = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (string? Path, bool Failed, DateTimeOffset At)> _transcriptSearch = new(StringComparer.Ordinal);
+    // Under _pass: SearchAfreshAsync's pass, which trusts no cached "none".
+    bool _searchAfresh;
     // Who holds each Codex thread lock, as the OS last said. Only touched under _pass.
     readonly Dictionary<string, CodexLockHolding> _codexLockHolders = new(StringComparer.OrdinalIgnoreCase);
     // Sessions the host is ending, and since when. Under _gate.
@@ -470,6 +472,21 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         finally { _pass.Release(); }
     }
 
+    public async Task SearchAfreshAsync(CancellationToken cancellationToken = default)
+    {
+        await _pass.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _searchAfresh = true;
+            Pass(discover: true);
+        }
+        finally
+        {
+            _searchAfresh = false;
+            _pass.Release();
+        }
+    }
+
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         if (_loop is not null) { return; }
@@ -711,7 +728,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
             entry.TranscriptDropped = tracker.TranscriptDropped;
-            entry.TranscriptMissing = tracker.TranscriptMissing;
+            entry.TranscriptMissing = tracker.TranscriptMissing && !SearchFailed(discovered);
             entry.TranscriptLength = tracker.TranscriptLength;
             entry.LastEventAt = tracker.LastEventAt;
             Commit(entry, full);
@@ -1360,34 +1377,49 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     // A registration written before the agent reported its transcript: Claude's is
-    // projects/<slug>/<id>.jsonl, Codex's sessions/<y>/<m>/<d>/rollout-*-<id>.jsonl.
+    // projects/<slug>/<id>.jsonl, Codex's sessions/<y>/<m>/<d>/rollout-*-<id>.jsonl. Failed is a search
+    // that could not look everywhere (denied, unreadable, not a file): its null proves no absence.
     string? FindClaudeTranscript(string id) => Search("claude:" + id, () =>
     {
         var projects = Path.Combine(_options.ClaudeHome, "projects");
         var name = RegistrationDiscovery.SafeKey(id) + ".jsonl";
-        return CopilotDiscovery.SafeEnumerateDirectories(projects).Select(d => Path.Combine(d, name)).FirstOrDefault(File.Exists);
+        if (CopilotDiscovery.ProbeFolder(projects) is var folder && folder is CopilotDiscovery.Folder.Absent) { return (null, false); }
+        if (folder is CopilotDiscovery.Folder.Unreadable || !CopilotDiscovery.TryEnumerateDirectories(projects, out var dirs)) { return (null, true); }
+        var failed = false;
+        foreach (var path in dirs.Select(d => Path.Combine(d, name)))
+        {
+            try
+            {
+                if (CopilotDiscovery.Attributes(path) is not { } attributes) { continue; }
+                if (!attributes.HasFlag(FileAttributes.Directory)) { return (path, false); }
+                failed = true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; }
+        }
+        return (null, failed);
     });
 
     string? FindCodexTranscript(string id) => Search("codex:" + id, () =>
     {
         var sessions = Path.Combine(_options.CodexHome, "sessions");
-        try
-        {
-            return Directory.Exists(sessions)
-                ? Directory.EnumerateFiles(sessions, $"rollout-*-{RegistrationDiscovery.SafeKey(id)}.jsonl", SearchOption.AllDirectories).FirstOrDefault()
-                : null;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        if (CopilotDiscovery.ProbeFolder(sessions) is var folder && folder is CopilotDiscovery.Folder.Absent) { return (null, false); }
+        if (folder is CopilotDiscovery.Folder.Unreadable) { return (null, true); }
+        try { return (Directory.EnumerateFiles(sessions, $"rollout-*-{RegistrationDiscovery.SafeKey(id)}.jsonl", SearchOption.AllDirectories).FirstOrDefault(), false); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (null, true); }
     });
 
-    string? Search(string key, Func<string?> search)
+    string? Search(string key, Func<(string? Path, bool Failed)> search)
     {
         var now = _time.GetUtcNow();
-        if (_transcriptSearch.TryGetValue(key, out var known) && (known.Path is not null || now - known.At < TranscriptSearchCache)) { return known.Path; }
-        var path = search();
-        _transcriptSearch[key] = (path, now);
+        if (_transcriptSearch.TryGetValue(key, out var known) && (known.Path is not null || (!_searchAfresh && now - known.At < TranscriptSearchCache))) { return known.Path; }
+        var (path, failed) = search();
+        _transcriptSearch[key] = (path, failed, now);
         return path;
     }
+
+    // A session with no transcript path whose last search could not look: not "none written yet" (Q35 R1 on #10559).
+    bool SearchFailed(DiscoveredSession d) => d.TranscriptPath is null
+        && _transcriptSearch.TryGetValue((d.Agent == AgentKind.Claude ? "claude:" : "codex:") + d.Id, out var known) && known.Failed;
 
     // Under _pass, like every Commit, so a pass that read the transcript before the override
     // changed cannot commit after it and undo it.
