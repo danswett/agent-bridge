@@ -135,7 +135,118 @@ public sealed class UpdateFlowTests : IAsyncLifetime
 
         await ReportAsync(Reported);
         var now = Read<UpdateState>(Result(await ch.RequestAsync(UpdateProtocol.Get, new { })));
-        Assert.Equal(Reported, now);
+        Assert.Equal(Reported, now with { Status = null });
+    }
+
+    // #8408: the host words the status once, so every device shows the same line, and logs it on change.
+    [Fact]
+    public async Task Every_state_carries_the_hosts_status_line_and_each_change_is_logged_once()
+    {
+        var ch = await OpenAsync();
+        var before = Read<UpdateState>(Result(await ch.RequestAsync(UpdateProtocol.Get, new { })));
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Current, "Up to date (0.4.0)."), before.Status);
+
+        await ReportAsync(Reported);
+        await ReportAsync(Reported);
+        var now = Read<UpdateState>(Result(await ch.RequestAsync(UpdateProtocol.Get, new { })));
+        Assert.Equal("Running 0.4.0; 0.5.0 is available.", now.Status!.Text);
+
+        lock (log)
+        {
+            Assert.Equal(
+                ["[update-status] Current phase=Idle running=0.4.0", "[update-status] Current phase=Idle running=0.4.0 next=0.5.0"],
+                log.Where(l => l.StartsWith("[update-status]", StringComparison.Ordinal)));
+        }
+    }
+
+    // The log is never content (GPT on #8730): a held install's wait names sessions, whose titles can be a first
+    // prompt. Devices still get the full line; host.log gets its kind, versions, phase and outcome code only.
+    [Fact]
+    public async Task A_held_installs_status_is_logged_without_the_session_names_it_waits_for()
+    {
+        const string Title = "Fix the secret payroll bug";
+        await ReportAsync(Reported with { Phase = UpdatePhase.Waiting, Waiting = $"{Title} and 2 more finish their turns" });
+        var now = updates.State();
+        Assert.Contains(Title, now.Status!.Text);
+        lock (log)
+        {
+            var said = log.Where(l => l.StartsWith("[update-status]", StringComparison.Ordinal)).ToList();
+            Assert.Contains("[update-status] Ready phase=Waiting running=0.4.0 next=0.5.0", said);
+            Assert.DoesNotContain(said, l => l.Contains("secret", StringComparison.OrdinalIgnoreCase) || l.Contains("turn", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    // Copilot on #8730: the log follows the line devices see, so a download going from 40% to 50% is logged again.
+    [Fact]
+    public async Task A_status_line_whose_text_changes_is_logged_again_even_when_its_tokens_do_not()
+    {
+        await ReportAsync(Reported with { Phase = UpdatePhase.Downloading, Progress = 40 });
+        Assert.Contains("(40%)", updates.State().Status!.Text);
+        await ReportAsync(Reported with { Phase = UpdatePhase.Downloading, Progress = 50 });
+        Assert.Contains("(50%)", updates.State().Status!.Text);
+        lock (log)
+        {
+            Assert.Equal(
+                ["[update-status] Downloading phase=Downloading running=0.4.0 next=0.5.0 progress=40",
+                    "[update-status] Downloading phase=Downloading running=0.4.0 next=0.5.0 progress=50"],
+                log.Where(l => l.StartsWith("[update-status] Downloading", StringComparison.Ordinal)));
+        }
+    }
+
+    // A failure reason that changes under the same code changes the line, so the same record is logged again.
+    [Fact]
+    public void A_changed_line_with_the_same_logged_record_is_logged_again()
+    {
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        said.Say(1, () => ("Couldn't update: the disk is full.", "Failed code=io"), logged.Add);
+        said.Say(2, () => ("Couldn't update: the file is locked.", "Failed code=io"), logged.Add);
+        said.Say(3, () => ("Couldn't update: the file is locked.", "Failed code=io"), logged.Add);
+        Assert.Equal(["[update-status] Failed code=io", "[update-status] Failed code=io"], logged);
+    }
+
+    // The same line coming back after a gap with no line is a change and is logged again (Copilot on #8730).
+    [Fact]
+    public void A_status_line_that_comes_back_after_none_is_logged_again()
+    {
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        said.Say(1, "a", logged.Add);
+        said.Say(2, "a", logged.Add);
+        said.Say(3, (string?)null, logged.Add);
+        said.Say(4, "a", logged.Add);
+        Assert.Equal(["[update-status] a", "[update-status] a"], logged);
+    }
+
+    // A read worded from an older state than one already logged is not logged (Copilot on #8730): no A → B → A for one change.
+    [Fact]
+    public void A_stale_read_never_steps_the_status_log_back()
+    {
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        said.Say(1, "A", logged.Add);
+        said.Say(2, "B", logged.Add);
+        said.Say(1, "A", logged.Add);
+        said.Say(2, "B", logged.Add);
+        Assert.Equal(["[update-status] A", "[update-status] B"], logged);
+    }
+
+    // Two reads of one version straddling a deadline (Copilot on #8730): the line is worded under the log's lock, so the
+    // read that words "switching now" first cannot log it after the later "back" line, even if it reaches the log last.
+    [Fact]
+    public async Task Two_reads_of_one_version_across_a_deadline_log_in_the_order_they_were_worded()
+    {
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        using var inside = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var early = Task.Run(() => said.Say(5, () => { inside.Set(); release.Wait(TimeSpan.FromSeconds(10)); return "switching now"; }, logged.Add));
+        Assert.True(inside.Wait(TimeSpan.FromSeconds(10)));
+        var late = Task.Run(() => said.Say(5, () => "back", logged.Add));
+        await Task.Delay(100);
+        release.Set();
+        await Task.WhenAll(early, late);
+        Assert.Equal(["[update-status] switching now", "[update-status] back"], logged);
     }
 
     [Fact]
@@ -279,7 +390,7 @@ public sealed class UpdateFlowTests : IAsyncLifetime
         Assert.Equal(accepted, control.Status().UpdateAsks!.Select(a => a.Request));
         var cached = Read<UpdateCommandResult>(Result(await AskAsync(phone, UpdateProtocol.Check)));
         Assert.Equal(UpdateAck.Accepted, cached.Outcome);
-        Assert.Equal(Reported, cached.State);
+        Assert.Equal(Reported, cached.State! with { Status = null });
         Assert.Equal(accepted, control.Status().UpdateAsks!.Select(a => a.Request));
     }
 
@@ -307,7 +418,7 @@ public sealed class UpdateFlowTests : IAsyncLifetime
         {
             var cached = Read<UpdateCommandResult>(Result(await AskAsync(ch, UpdateProtocol.Check)));
             Assert.Equal(UpdateAck.Accepted, cached.Outcome);
-            Assert.Equal(lastCheck, cached.State);
+            Assert.Equal(lastCheck, cached.State! with { Status = null });
             Assert.Null(cached.Reason);
             Assert.Empty(updates.Asks);
         }
@@ -405,7 +516,7 @@ public sealed class UpdateFlowTests : IAsyncLifetime
 
         // Another machine is where agents act: its host may read, never press.
         var fromMachine = await OpenAsync("Other host", "host");
-        Assert.Equal(Reported, Read<UpdateState>(Result(await fromMachine.RequestAsync(UpdateProtocol.Get, new { }))));
+        Assert.Equal(Reported, Read<UpdateState>(Result(await fromMachine.RequestAsync(UpdateProtocol.Get, new { }))) with { Status = null });
         var refused = Read<UpdateCommandResult>(Result(await AskAsync(fromMachine, UpdateProtocol.Install)));
 
         Assert.Equal(UpdateAck.Refused, refused.Outcome);

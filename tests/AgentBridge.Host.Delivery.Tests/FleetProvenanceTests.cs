@@ -48,6 +48,7 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.Equal(same, reopened.Matches(request, Session, live));
         Assert.Equal(same, reopened.Contains(Session, live));
         Assert.Equal(same, reopened.LaunchedBy(request, Session, live));
+        Assert.Equal(same, reopened.BoundTo(request, Session, live));
         Assert.Equal(same, reopened.IsFleetWorker(Session, live));
         Assert.Equal(same, reopened.IsAgentLaunched(Session, live));
         Assert.Equal(same, reopened.RecoveryHeld(Session, live));
@@ -90,6 +91,47 @@ public sealed class FleetProvenanceTests : IDisposable
         // The first launch's own record (and any end-when-idle it carried) never binds the resumed process (#5650).
         Assert.False(reopened.LaunchedBy(first, Session, second));
         Assert.True(reopened.LaunchedBy(again, Session, second));
+    }
+
+    // #10078 review: a fleet session reopened headless binds through BindUnfinished; its earlier records are superseded there as Bound does.
+    [Fact]
+    public void A_fleet_session_reopened_headless_is_superseded_when_its_new_runtime_binds()
+    {
+        var store = Open();
+        var first = Guid.NewGuid();
+        store.Preparing(first, Session, "fleet");
+        store.Bound(first, Session, Process);
+        var again = Guid.NewGuid();
+        var second = Process with { Id = 701 };
+        store.Preparing(again, Session, "fleet", headless: true, supersedesFleet: true);
+        Assert.True(store.BindUnfinished(again, Session, second));
+        var reopened = Open();
+        Assert.True(reopened.IsFleetWorker(Session, second));
+        Assert.True(reopened.LaunchedBy(again, Session, second));
+        Assert.False(reopened.IsFleetWorker(Session, Process));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_person_launch_recorded_after_supersession_was_authorized_survives_the_resumes_binding(bool headless)
+    {
+        var store = Open();
+        var first = Guid.NewGuid();
+        store.Preparing(first, Session, "fleet");
+        store.Bound(first, Session, Process);
+        var again = Guid.NewGuid();
+        if (headless) { store.Preparing(again, "", "fleet", headless: true, supersedesFleet: true, resumes: Session); }
+        else { store.Preparing(again, Session, "fleet", null, supersedes: true); }
+        var person = Guid.NewGuid();
+        var personProcess = Process with { Id = 702 };
+        store.Preparing(person, Session);
+        store.Bound(person, Session, personProcess);
+        var second = Process with { Id = 701 };
+        if (headless) { Assert.True(store.BindUnfinished(again, Session, second)); }
+        else { store.Bound(again, Session, second); }
+        var reopened = Open();
+        Assert.True(reopened.Contains(Session, personProcess));
     }
 
     [Fact]

@@ -89,6 +89,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
     // The lane's stuck mailbox hold (session.mailboxStuck), read as it is on each commit, like QueueDeferral.
     public Func<string, MailboxStuck?>? MailboxStuck { get; set; }
+    // The host's compaction cap (session.compactionCap, #10391), read as it is on each commit, like MailboxStuck.
+    public Func<string, CompactionCap?>? CompactionCap { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
@@ -153,6 +155,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session? CommittedFull;
         public QueueDeferral? CommittedDeferral;
         public MailboxStuck? CommittedStuck;
+        public CompactionCap? CommittedCap;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
         public bool CommittedHeldOpen;
@@ -208,6 +211,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public IReadOnlyList<Session> Snapshot()
     {
         lock (_gate) { return [.. Sorted().Select(e => e.ListForm)]; }
+    }
+
+    public (long Revision, IReadOnlyList<Session> Sessions) RevisedSnapshot()
+    {
+        lock (_gate) { return (_revision, [.. Sorted().Select(e => e.ListForm)]); }
     }
 
     public SessionList List(string? cursor = null)
@@ -1394,6 +1402,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
     public Task KeeperAttentionChangedAsync(string id) => RecommitDriverAsync(id);
+    public Task CompactionCapChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
     {
@@ -1587,6 +1596,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var attempted = _answerAttempted?.Invoke(full) == true;
         var deferral = QueueDeferral?.Invoke(full.Id);
         var stuck = MailboxStuck?.Invoke(full.Id);
+        var cap = CompactionCap?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var heldOpen = HeldOpen(full);
@@ -1598,7 +1608,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && stuck == entry.CommittedStuck && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && heldOpen == entry.CommittedHeldOpen && keeperAttention == entry.CommittedKeeperAttention)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && stuck == entry.CommittedStuck && cap == entry.CommittedCap && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && heldOpen == entry.CommittedHeldOpen && keeperAttention == entry.CommittedKeeperAttention)
         {
             lock (_gate)
             {
@@ -1669,6 +1679,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         entry.CommittedFull = full;
         entry.CommittedDeferral = deferral;
         entry.CommittedStuck = stuck;
+        entry.CommittedCap = cap;
         entry.CommittedWith = inputs;
         // Last, from the session as clients are shown it, the ending override included (#913).
         // classSince carries over from what was last sent while the tier is unchanged (an episode).
@@ -1676,7 +1687,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
         // A parked lane is delivery evidence, not proof that the session failed (#6566).
-        shown = shown with { QueueDeferral = deferral, MailboxStuck = stuck };
+        shown = shown with { QueueDeferral = deferral, MailboxStuck = stuck, CompactionCap = cap };
         tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)
@@ -1792,8 +1803,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _lastActivity = _time.GetTimestamp();
             _ending.Remove(id);
             _recovery.Remove(id);
-            _restoreMarks.Remove(id);
-            _restoreMarksBefore.Remove(id);
+            // Restore marks outlive the row: the recorder owns them (Unmark, undo, prune), so a dropped
+            // and rediscovered session keeps its held boundary.
             _drivers?.Forget(id);
             entry.Timer?.Dispose();
             entry.Timer = null;

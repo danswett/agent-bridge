@@ -75,7 +75,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public bool Command;
         // Marked: the keeper's written mark was taken before a steer, so its prompt fallback is not asked again. Steered: injected into a turn.
         // IdleSettled: its turn was ended by its own idle (SettleAsync), not by the prompt response, so its runtime-ingested receipt is final.
-        public bool Marked, Steered, IdleSettled;
+        // SteerConfirmed (#10374): the turn it was steered into ran on to its own end, so it reads steer-settled; else steer-unconfirmed.
+        public bool Marked, Steered, IdleSettled, SteerConfirmed;
         public bool Keeper; // the keeper's own prompt (a schedule re-armed), never a receipt's: never steered, marked or withdrawn
         public Func<string>? Late; // a keeper prompt's text, made when it is sent (#9337)
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -152,6 +153,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // How much background work is running: nonzero from the loop's idle until the session's, or while a subagent runs. A "background" event
     // says each change.
     public int BackgroundWork { get { lock (gate) { return Background; } } }
+    // N6b (#8288 row 6): the form (ask_user) the session has open, as keeper.turn's openQuestion; the lowest id when several are; null when none.
+    public Guid? OpenForm { get { lock (gate) { return questions.Values.Where(q => q.Question.Kind == "form").Select(q => (Guid?)q.Question.Id).Min(); } } }
     // #9148: `stirred`: the runtime took a user.message (a schedule firing, or one typed into the runtime) and the session has not been idle
     // since, so a turn may be about to start. `closing`: the keeper agreed to end between turns; no prompt goes or is steered after it.
     bool stirred, closing;
@@ -1007,7 +1010,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             else if (stop is IdleUnanswered && turn.Op.Now.State < RuntimeIngested) { turn.Op.Now.Settled = true; }
             else if (stop is not null) { turn.Op.Now = turn.Op.Now with { State = stop is "cancelled" or IdleUnanswered ? RuntimeIngested : Processed, Settled = true }; }
             if (stop is not null) { ended[turn.Id] = stop; }
-            foreach (var steered in turn.Steered) { steered.Now.Settled = true; }
+            foreach (var steered in turn.Steered) { (steered.Now.Settled, steered.SteerConfirmed) = (true, stop is not (null or "cancelled" or "error")); }
             if (current == turn) { current = null; }
             turn.Stall.Cancel();
             turn.Done.Cancel();
@@ -1125,8 +1128,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // An answer operation is known by its one written attempt: admitted, then answer-resolved once its correlated evidence is seen; its NativeId is
     // the answered one, so the keeper journal matches it to the admission it recorded.
     public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(ops.TryGetValue(operationId, out var op)
-        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? Host.InboxHost.SteerSettled
-            : op.IdleSettled && op.Now is { Settled: true, State: RuntimeIngested } ? Receipt.IdleSettled : null, State: op.Now.State)
+        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? op.SteerConfirmed ? Host.InboxHost.SteerSettled : Receipt.SteerUnconfirmed
+            : op.Now is { Settled: true, State: RuntimeIngested or ProviderAdmitted } && !op.Steered
+                ? op.IdleSettled && op.Now.State is RuntimeIngested ? Receipt.IdleSettled : Receipt.TurnSettled : null, State: op.Now.State)
         : answers.TryGetValue(operationId, out var a) && a.Result is { IsCompletedSuccessfully: true, Result: { Outcome: Outcome.Answered } answered }
             ? new AdapterResult(Outcome.Evidence, answered.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
         : new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")); } }
@@ -1332,10 +1336,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 case "assistant.turn_start" when runtime is null: Run(); return;
                 case "assistant.idle" when runtime is { } r:
-                    foreach (var steered in r.Steered) { steered.Now.Settled = true; }
+                    var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
+                    foreach (var steered in r.Steered) { (steered.Now.Settled, steered.SteerConfirmed) = (true, !aborted); }
                     orphaned = EndUnderGate(r.Id);
                     Transcript?.End(sessionId);
-                    var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
                     Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
                     runtime = null;
                     break;

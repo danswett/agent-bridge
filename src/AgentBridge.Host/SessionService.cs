@@ -63,6 +63,8 @@ public sealed class SessionService
     // session.pause and session.paused (Pauses): null where this host does not pause sessions.
     public PausedSessions? Paused { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    // #4891: discards one queued message (session, request UUID) from the host lane; null where no lane runs.
+    internal Func<string, string, string, QueueActionResult>? QueueAction { get; init; }
     // #8288 row 16: a headless session's history, read from its keeper's transcript; null for a session no keeper owns.
     internal Func<string, string?, int, HistoryResult?>? HeadlessHistory { get; init; }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
@@ -176,12 +178,41 @@ public sealed class SessionService
     // The exact process a stop bound, still provable after its root has left discovery (a held tree's recovery).
     internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
+    internal Func<int, AgentBridge.Local.ProcessAncestry> Ancestry { get; init; } = AgentBridge.Local.ProcessChain.Read;
+    // #10503 (Jz-6U): a headless session's credential is rooted at its keeper, while its launch recorded the copilot --acp runtime the keeper
+    // started; that runtime is the session's process only when its own ancestry proves the keeper (#7509), else the credential's root.
+    SessionProcess Incarnation(AgentCredential caller) => Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, Ancestry);
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
-    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
-        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole && RunsAsLead(caller);
+    // This credential's own live process is a lead, by its proven incarnation (Jz-6U).
+    internal bool RunsAsLead(AgentCredential caller) => launcher is { } l
+        && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
+    // #10503 S2 (r5080630975, Q37): the Chief seat's holder is this credential only as the incarnation the seat was given, proven (Jz-6U) and
+    // still its session's launch record; never a one-shot launch, and a person-launched holder (a recorded role) still runs as a lead. An
+    // agent's --role chief launch records neither role nor session role, so the seat, not a lead check, is what makes it the Chief.
+    internal bool HoldsSeat(AgentCredential caller, int pid, DateTimeOffset started)
+    {
+        if (launcher is not { } l) { return false; }
+        var incarnation = Incarnation(caller);
+        return incarnation.Is(pid, started.UtcTicks) && Seatable(l, caller.Session, incarnation);
+    }
+    static bool Seatable(ISessionLauncher l, string session, SessionProcess incarnation)
+    {
+        if (!l.LaunchedSession(session, incarnation)) { return false; }
+        var word = l.SessionRoleOf(session, incarnation);
+        // Role evidence from this incarnation's own records, so another launch still naming its session cannot drop the seat (r5082045160).
+        return word != SessionRoles.OneShot && (l.LaunchRoleOf(session, incarnation) is null || word == SessionRoles.Lead);
+    }
+    // The incarnation a Make Chief press or a handoff seats: the session's live process, only while it could then hold the seat by
+    // HoldsSeat's own rule (r5081523497), so no press evicts the holder for a session that could not be the Chief; else none.
+    internal SessionProcess? SeatableProcess(string session)
+    {
+        try { return launcher is { } l && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process && Seatable(l, session, process) ? process : null; }
+        catch (InvalidOperationException) { return null; }
+    }
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
-        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+        && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
@@ -415,6 +446,8 @@ public sealed class SessionService
                 if (ShowSessionWindow is null) { return new ShowWindowResult(ShowWindowOutcome.Refused, "this host cannot show session windows"); }
                 return source.Get(windowRequest.Id) is not null && source.ProcessOf(windowRequest.Id) is { Id: > 0, StartedAt: not null } windowProcess
                     ? await ShowSessionWindow(windowProcess) : new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process");
+            case SessionQueueActions.Op:
+                return ActOnQueue(channel, data, actionAudit);
             case SessionInput.Clear:
                 if (data.ValueKind != JsonValueKind.Object || data.Deserialize<ClearInputRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } clearRequest
                     || clearRequest.Confirm is { Length: > 64 })
@@ -797,8 +830,10 @@ public sealed class SessionService
         if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }
         Action<AnswerOutcome>? terminal = null;
         if (prepare is not null && (terminal = prepare(question)) is null) { return new(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
-        // The session's question re-read too, now the intent is written: one that took the prompt's place leaves it stale.
+        // G5, the confirmation and the session's question again just before the verdict (#9517 review): any can lapse during the durable
+        // audit write; a question that took the prompt's place leaves it stale.
         var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff)
+            : AnswerService.EscapedRefusal(question, request, confirmed) is { } lapsed ? new AnswerResult(AnswerOutcome.Refused, lapsed)
             : now is not null && now()?.Id != question.Id ? new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question") : Settle();
         terminal?.Invoke(result.Outcome);
         return result;
@@ -1065,6 +1100,7 @@ public sealed class SessionService
         if (stops?.Available == true && Paused is not null) { offered.Add(Pauses.Capability); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
+        if (QueueAction is not null) { offered.Add(SessionQueueActions.DiscardCapability); offered.Add(SessionQueueActions.PromoteCapability); offered.Add(SessionQueueActions.DeliverCapability); }
         if (ToHeadless is not null) { offered.Add(SessionHeadless.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
@@ -1139,6 +1175,26 @@ public sealed class SessionService
             Ops.AttachmentChunk => attachments!.Chunk(channel.PeerId, data.Deserialize<AttachmentChunk>(ProtocolJson.Options)!),
             _ => new AttachmentDiscarded(attachments!.Discard(channel.PeerId, data.Deserialize<AttachmentDiscard>(ProtocolJson.Options)!.Attachment)),
         };
+    }
+
+    // #4891: a person's discard, promotion or deliver-now, audited before the lane sees it; an unwritable audit refuses it. The reason stays in the audit.
+    QueueActionResult ActOnQueue(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.Deserialize<QueueActionRequest>(ProtocolJson.Options) is not
+            { Id: { Length: > 0 and <= 256 } id, Request: { } request, Action: SessionQueueActions.Discard or SessionQueueActions.Promote or SessionQueueActions.Deliver, Reason: var reason } parsed
+            || !Guid.TryParseExact(request, "D", out var key) || reason?.Length > AgentAuditLog.MaxReason
+            || parsed.Action == SessionQueueActions.Discard && string.IsNullOrWhiteSpace(reason))
+        { throw new ArgumentException("session.queue.action needs a session id, a request UUID and action \"discard\" with a reason, \"promote\" or \"deliver\""); }
+        var action = parsed.Action;
+        if (QueueAction is null) { return new(QueueActionOutcome.Refused, "this host cannot act on queued messages"); }
+        if (source.Get(id) is null) { return new(QueueActionOutcome.Refused, "no such session"); }
+        AgentAuditEntry Row(string outcome) => new(channel is SecureChannel ? "in" : "local", key.ToString("D"),
+            channel is SecureChannel relay ? $"person:{relay.PeerId}" : "person:local", [], SessionQueueActions.Op, id, outcome,
+            string.IsNullOrWhiteSpace(reason) ? action : $"{action}: {reason.Trim()}");
+        if (audit?.Append(Row("attempted")) != true) { return new(QueueActionOutcome.Refused, $"the {action} cannot be audited; check at the machine"); }
+        var result = QueueAction(id, key.ToString("D"), action);
+        audit.Append(Row(result.Outcome.ToString().ToLowerInvariant()));
+        return result;
     }
 
     async Task<StopResult> StopAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
