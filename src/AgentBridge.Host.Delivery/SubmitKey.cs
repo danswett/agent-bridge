@@ -5,7 +5,7 @@ internal
 #else
 public
 #endif
-enum SubmitKey { None, Enter, Queue, Tab }
+enum SubmitKey { None, Enter, Queue, Tab, Clear }
 
 internal static class SubmitKeys
 {
