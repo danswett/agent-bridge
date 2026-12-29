@@ -368,4 +368,18 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Null(await Drive(Report(payload)));
         Assert.Null(Written);
     }
+
+    // Program's top-level code cannot be run in a test without starting a host, so its wiring is read here.
+    [Fact]
+    public void The_host_reports_once_it_serves_from_its_own_process_and_sessions()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("""
+                    _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, identity.Folder, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
+                        ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => control.RelayNow.State,
+                        () => heldProblem is { } held ? $"the restored boundaries were not held: {held}" : restore.Unsettled, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+            """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
+    }
 }
