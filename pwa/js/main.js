@@ -925,6 +925,11 @@ function begin(account) {
       if (!key) { return Promise.reject(new Error(`not connected to ${hosts.nameOf(targetId) ?? 'that machine'}`)); }
       return signEscapedApproval({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), session, question, shown, request, now });
     },
+    // #10503 S2: Make Chief, a person's press signed for that machine once its sheet is confirmed.
+    makeChief: (targetId) => (chiefSession) => fleet.call(targetId, AGENT_SWITCHES.op, async (machineKey) => {
+      if (!machineKey) { throw new Error('not connected to that machine'); }
+      return { command: await signCommand({ key: identity.key, deviceId: identity.deviceId, machinePublic: machineKey, action: AGENT_SWITCHES.op, args: { chiefSession }, lifetimeS: PRESS_LIFETIME_S }) };
+    }),
     status: (id) => fleet.status(id),
     facts: (id) => fleet.facts(id),
     forget: forgets,
