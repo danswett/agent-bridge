@@ -203,6 +203,24 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["session c1: its transcript was not read"], Written!.Unresolved);
     }
 
+    // Codex's search, too: a sessions folder it cannot look into proves no absence (Q34 R2 on #10559).
+    [Fact]
+    public async Task A_codex_session_whose_transcript_search_could_not_look_is_unresolved()
+    {
+        using var f = new Fixture();
+        f.CodexRegistration("x1", 32, null);
+        f.Processes.Run(AgentKind.Codex, 32, "codex", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(f.CodexHome);
+        File.WriteAllText(Path.Combine(f.CodexHome, "sessions"), "");
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session x1: its transcript was not read"], Written!.Unresolved);
+    }
+
     // A search that found none before the report began proves nothing now: the report searches afresh, so a transcript written
     // since, inside the search cache's time, is read rather than taken as missing (Q35 R1 on #10559).
     [Fact]
