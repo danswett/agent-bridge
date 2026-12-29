@@ -208,6 +208,30 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal([unresolved], Written!.Unresolved);
     }
 
+    // A Claude session whose transcript the old host's search found, and the new host's finds no more, has no path at all now:
+    // that is gone too, not "nothing written yet" (Q34 R2, Q37 on #10560).
+    [Fact]
+    public async Task A_claude_session_whose_transcript_is_no_longer_found_since_the_baseline_is_unresolved()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+        File.WriteAllText(f.ClaudeTranscript("c1"), "");
+        await using (var old = f.Source())
+        {
+            await old.RefreshAsync();
+            Baseline(old);
+        }
+        File.Delete(f.ClaudeTranscript("c1"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: its transcript is gone since the switch"], Written!.Unresolved);
+    }
+
     // Only a search that proves there is no transcript means nothing to restore: one that could not look (the projects
     // folder unreadable, something there that is not a file) may have missed it (Q35 R1 on #10559).
     [Theory]
