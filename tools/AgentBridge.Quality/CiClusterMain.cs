@@ -1,6 +1,4 @@
-using System.IO.Compression;
 using System.Text.Json;
-using System.Xml;
 
 namespace AgentBridge.Quality;
 
@@ -20,7 +18,7 @@ static class CiClusterMain
     /// (every shard's coverage TRX is read, a failure kept beside a passing retry in a green run counting as non-green),
     /// and Incomplete when a read was capped, too large, failed or withheld a TRX (NotPublished), or a product shard it ran left no artifact. The newest
     /// run with the test decides MAIN-RED when it failed there; any other non-green or incomplete result there or after a
-    /// pass is UNKNOWN, never walked past. A pass is PR-LOCAL only in a run created before the cluster's newest PR failure
+    /// pass is UNKNOWN, never walked past; so is a pass in a run that didn't succeed. A pass is PR-LOCAL only in a green run created before the cluster's newest PR failure
     /// whose commit is an ancestor of every clustered PR's head (the compare API, once per commit and head); otherwise the
     /// walk goes on to older runs. Not resolved within 10 runs: UNKNOWN.
     /// </summary>
@@ -70,7 +68,7 @@ static class CiClusterMain
         var green = new HashSet<string>(StringComparer.Ordinal);
         bool Take(string name)
         {
-            if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true, refuse: Withheld) is not { } outcomes) return complete = false;
+            if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true, withheld: true) is not { } outcomes) return complete = false;
             // A failure in a shard whose job still succeeded was retried to a pass there, even when another job turned the run red.
             var retried = green.Contains(name[(name.StartsWith("coverage-", StringComparison.Ordinal) ? "coverage-".Length : "test-hang-".Length)..]);
             foreach (var g in open)
@@ -88,31 +86,13 @@ static class CiClusterMain
         // A failure kept beside a passing retry (product-test-retry's known flake) left the run green; it isn't a pass, nor main red.
         foreach (var g in open)
             if (run.Conclusion == "success" && result.GetValueOrDefault(g.Test) == "Failed") result[g.Test] = "Retried";
+            // A pass in a run that wasn't green proves nothing: the run's failure could hide this test's (UNKNOWN, not PR-LOCAL).
+            else if (run.Conclusion != "success" && result.GetValueOrDefault(g.Test) == "Passed") result[g.Test] = "NotGreen";
         // An unread shard could hold a worse result than any seen, so even a failure seen is no MAIN-RED evidence.
         if (!complete)
             foreach (var g in open)
                 if (result.GetValueOrDefault(g.Test) is not "Retried") result[g.Test] = "Incomplete";
         return result;
-    }
-
-    /// <summary>
-    /// Why a main run's artifact can't be evidence, or null: stage-ci-diagnostics withheld a TRX it refused to publish and
-    /// left a <c>not-published-N.trx</c> entry holding <c>&lt;NotPublished /&gt;</c> in its place, so a result (a first
-    /// attempt that failed before a passing retry, say) is missing. A refused artifact makes the run incomplete: UNKNOWN.
-    /// </summary>
-    internal static string? Withheld(byte[] zip)
-    {
-        using var archive = new ZipArchive(new MemoryStream(zip, writable: false), ZipArchiveMode.Read);
-        if (archive.Entries.Count > CiClusterTrx.MaxEntries) return null; // CiClusterTrx refuses it anyway
-        var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 1 << 20 };
-        foreach (var entry in archive.Entries.Where(e => e.FullName.EndsWith(".trx", StringComparison.OrdinalIgnoreCase)))
-        {
-            if (Path.GetFileName(entry.FullName).StartsWith("not-published-", StringComparison.OrdinalIgnoreCase)) return $"it holds {entry.FullName}, a TRX withheld as NotPublished";
-            using var reader = XmlReader.Create(entry.Open(), settings);
-            try { if (reader.MoveToContent() == XmlNodeType.Element && reader.LocalName == "NotPublished") return $"{entry.FullName} is a NotPublished marker"; }
-            catch (XmlException) { } // not a marker; parsing it is CiClusterTrx's job
-        }
-        return null;
     }
 
     /// <summary>

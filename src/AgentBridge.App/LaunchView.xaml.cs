@@ -9,18 +9,28 @@ public sealed partial class LaunchView : UserControl
 {
     LaunchViewModel? viewModel;
 
-    public LaunchView() => InitializeComponent();
+    readonly ShownBindings bindings;
+
+    public LaunchView()
+    {
+        InitializeComponent();
+        bindings = new(() => Bindings.Update(), () => Bindings.StopTracking());
+    }
+
+    // The Launch page chosen in a window on screen (MainWindow.SyncSessionsOnScreen).
+    internal bool Shown { set => bindings.Shown = value; }
 
     public LaunchViewModel ViewModel
     {
         get => viewModel!;
         set
         {
-            if (viewModel is not null) { viewModel.PropertyChanged -= OnChanged; }
+            if (viewModel is not null) { viewModel.PropertyChanged -= OnChanged; viewModel.FocusRequested -= OnFocusRequested; }
             viewModel = value;
             viewModel.PropertyChanged += OnChanged;
+            viewModel.FocusRequested += OnFocusRequested;
             WatchCards();
-            Bindings.Update();
+            bindings.Update();
         }
     }
 
@@ -74,6 +84,26 @@ public sealed partial class LaunchView : UserControl
     // The pickers' choices go to the view model by hand: a two-way x:Bind on SelectedItem cannot
     // cast object to Choice, and a picker whose items were just replaced says null, which the
     // view model ignores.
+    void OnApproveFolder(object sender, RoutedEventArgs e) => viewModel?.ApproveFolder();
+
+    // A refusal naming a choice the machine no longer offers: that picker, read again, takes focus.
+    // After layout: the expander holding it may only now be opening.
+    void OnFocusRequested(string field) => DispatcherQueue.TryEnqueueGuarded(() =>
+    {
+        if (FindTagged(this, field) is { IsEnabled: true } box) { box.StartBringIntoView(); box.Focus(FocusState.Programmatic); }
+    });
+
+    static ComboBox? FindTagged(DependencyObject root, string tag)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is ComboBox { Tag: string t } box && t == tag) { return box; }
+            if (FindTagged(child, tag) is { } found) { return found; }
+        }
+        return null;
+    }
+
     void OnPicked(object sender, SelectionChangedEventArgs e)
     {
         if (viewModel is null || sender is not ComboBox { SelectedItem: Choice choice, Tag: string field }) { return; }
@@ -83,7 +113,6 @@ public sealed partial class LaunchView : UserControl
             case "resume": viewModel.Resume = choice; break;
             case "agent": viewModel.Agent = choice; break;
             case "workspace": viewModel.Workspace = choice; break;
-            case "profile": viewModel.Profile = choice; break;
             case "model": viewModel.Model = choice; break;
             case "effort": viewModel.Effort = choice; break;
             case "context": viewModel.Context = choice; break;
@@ -101,7 +130,7 @@ public sealed partial class LaunchView : UserControl
     }
     void OnResend(object sender, RoutedEventArgs e) => viewModel?.Resend();
     void OnOpen(object sender, RoutedEventArgs e) => viewModel?.OpenSession();
-    void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync();
+    void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync(everywhere: true);
     // After the disclosure has opened and drawn its controls: Resume can take focus only once it is shown.
     void OnResumeLink(object sender, RoutedEventArgs e)
     {

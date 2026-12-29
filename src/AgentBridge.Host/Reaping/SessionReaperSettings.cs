@@ -16,6 +16,9 @@ public sealed record SessionReaperSettings
     // Dry-run stale planning through the shared supervision reducer; default off, never an effect.
     public bool StalePolicy { get; init; }
     public bool SupervisorActions { get; init; }
+    // Marks a working turn with no transcript progress for the quiet period Unresponsive; evidence only, default off.
+    public bool UnresponsiveEvidence { get; init; }
+    public int UnresponsiveQuietMinutes { get; init; } = 10;
 
     public static SessionReaperSettings Read(JsonElement root)
     {
@@ -24,7 +27,8 @@ public sealed record SessionReaperSettings
         if (section.ValueKind != JsonValueKind.Object || section.EnumerateObject().GroupBy(p => p.Name).Any(group => group.Count() != 1))
             throw new JsonException("reaper must be an unambiguous object");
         if (section.EnumerateObject().Any(p => p.Name is not ("live" or "machineId" or "isVm" or "ownerLaptop"
-            or "approvedReceipt" or "approvedSha256" or "protectedIds" or "protectedNames" or "stalePolicy" or "supervisorActions")))
+            or "approvedReceipt" or "approvedSha256" or "protectedIds" or "protectedNames" or "stalePolicy" or "supervisorActions"
+            or "unresponsiveEvidence" or "unresponsiveQuietMinutes")))
             throw new JsonException("reaper contains an unknown setting");
         return new()
         {
@@ -34,8 +38,14 @@ public sealed record SessionReaperSettings
             ProtectedIds = Strings(section, "protectedIds"), ProtectedNames = Strings(section, "protectedNames"),
             StalePolicy = Boolean(section, "stalePolicy") ?? false,
             SupervisorActions = Boolean(section, "supervisorActions") ?? false,
+            UnresponsiveEvidence = Boolean(section, "unresponsiveEvidence") ?? false,
+            UnresponsiveQuietMinutes = Minutes(section, "unresponsiveQuietMinutes") ?? 10,
         };
     }
+
+    static int? Minutes(JsonElement section, string key) => !section.TryGetProperty(key, out var value) ? null
+        : value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var minutes) && minutes is >= 1 and <= 1440 ? minutes
+        : throw new JsonException($"reaper.{key} must be a whole number of minutes from 1 to 1440");
 
     static bool? Boolean(JsonElement section, string key) => !section.TryGetProperty(key, out var value) ? null
         : value.ValueKind switch { JsonValueKind.True => true, JsonValueKind.False => false,
