@@ -345,6 +345,18 @@ public sealed class RestoreTests : IDisposable
         Assert.Equal("the restore record could not be read", again.Unsettled);
     }
 
+    // A record an earlier run set aside still holds what nobody has read: a later run is not settled either (Q35 on #10559).
+    [Fact]
+    public async Task Restore_is_not_settled_while_a_record_set_aside_is_still_there()
+    {
+        File.WriteAllText(Record + ".unreadable", "{ not json");
+        await using var r = Recorder();
+        r.Start();
+        Assert.Equal("the restore record could not be read", r.Unsettled);
+        File.Delete(Record + ".unreadable");
+        Assert.Null(r.Unsettled);
+    }
+
     // Engineering on #837: a record holding a field longer than the host ever writes (a 70,000
     // character title) is set aside as malformed, as any unreadable record: read, it made
     // machine.restore larger than a message, and hello could not be sent.

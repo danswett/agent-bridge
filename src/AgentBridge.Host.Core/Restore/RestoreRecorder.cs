@@ -383,14 +383,16 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
     }
 
     // Why restore is not settled for this run (a switch's health gate, SwitchHealthReport): not started, failed, or its record
-    // unreadable, so what it owes is unknown; null once it started from a record it read (or none).
+    // unreadable, so what it owes is unknown; null once it started from a record it read (or none). A record an earlier run
+    // set aside and nobody has removed is unread too.
     public string? Unsettled
     {
         get
         {
+            bool aside = RestoreFiles.SetAsideExists(options.Path);
             lock (gate)
             {
-                return failed ? "restore failed to start" : unreadable ? "the restore record could not be read"
+                return failed ? "restore failed to start" : unreadable || (running && aside) ? "the restore record could not be read"
                     : !running ? "restore has not started" : null;
             }
         }
