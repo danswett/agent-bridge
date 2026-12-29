@@ -165,6 +165,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public bool CommittedHeldOpen;
         public Attention? CommittedKeeperAttention;
         public bool CommittedFormClosed;
+        // #10017 review: the form first reported closed, and when; a session idle once it closed is idle from then, however often it is reported.
+        public (string Form, DateTimeOffset At)? FormClosedSince;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
@@ -1609,8 +1611,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var cap = CompactionCap?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
-        var formClosed = full.Question is { Kind: QuestionKind.Form } form && KeeperFormOpen?.Invoke(full.Id, form.Id) is { Open: false } report
-            && report.At > form.AskedAt;
+        var closedAt = full.Question is { Kind: QuestionKind.Form } form && KeeperFormOpen?.Invoke(full.Id, form.Id) is { Open: false } report
+            && report.At > form.AskedAt ? report.At : (DateTimeOffset?)null;
+        var formClosed = closedAt is not null;
+        entry.FormClosedSince = closedAt is { } closing ? entry.FormClosedSince is { } first && first.Form == full.Question!.Id ? first : (full.Question!.Id, closing) : null;
         var beside = formClosed ? entry.Tracker.BesideForm : null;
         var turnStatus = formClosed && beside is null ? entry.Tracker.TurnStatus : full.Status;
         var heldOpen = HeldOpen(formClosed ? full with { Status = turnStatus } : full);
@@ -1636,7 +1640,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         else if (formClosed)
         {
             shown = shown with { Question = null, WaitingOn = null, Status = turnStatus,
-                StatusSince = turnStatus == SessionStatus.Working ? shown.TurnStartedAt ?? shown.StatusSince : shown.StatusSince };
+                StatusSince = turnStatus == SessionStatus.Working ? shown.TurnStartedAt ?? shown.StatusSince : entry.FormClosedSince?.At ?? shown.StatusSince };
         }
         entry.CommittedFormClosed = formClosed;
         entry.CommittedFleetTitle = fleetTitle;

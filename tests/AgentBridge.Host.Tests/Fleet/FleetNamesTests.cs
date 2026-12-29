@@ -127,6 +127,26 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         Assert.Equal((SessionStatus.Waiting, "q1"), (source.Get(Id)!.Status, source.Get(Id)!.Question?.Id));
     }
 
+    // #10017 review: a form closed after its turn ended shows Idle from when the keeper first reported it closed, not from when it was asked
+    // (SessionWatch would take a long-open form for a long-idle session); later reports of it closed leave that time.
+    [Fact]
+    public async Task A_headless_form_closed_after_its_turn_ended_is_idle_since_its_first_closed_report()
+    {
+        var events = Path.Combine(fixture.CopilotHome, "session-state", Id, "events.jsonl");
+        Fixture.Append(events, Copilot.User("go", 5), Copilot.TurnStart(6), Copilot.ToolStart("q1", "ask_user", new { message = "Which?" }, 7), Copilot.TurnEnd(8));
+        var closed = DateTimeOffset.UtcNow.AddYears(1);
+        (bool, DateTimeOffset)? open = null;
+        source.KeeperFormOpen = (_, _) => open;
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Waiting, source.Get(Id)!.Status);
+        open = (false, closed);
+        await source.KeeperQuestionChangedAsync(Id);
+        Assert.Equal((SessionStatus.Idle, (DateTimeOffset?)closed), (source.Get(Id)!.Status, source.Get(Id)!.StatusSince));
+        open = (false, closed.AddMinutes(1));
+        await source.KeeperQuestionChangedAsync(Id);
+        Assert.Equal((SessionStatus.Idle, (DateTimeOffset?)closed), (source.Get(Id)!.Status, source.Get(Id)!.StatusSince));
+    }
+
     // #10017 CCR: a form its keeper reports closed sets only that form aside; a delegate's approval still pending is listed, and needs a person.
     [Fact]
     public async Task A_headless_form_its_keeper_reports_closed_leaves_a_delegates_pending_approval_listed()
