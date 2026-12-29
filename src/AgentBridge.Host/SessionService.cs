@@ -200,7 +200,8 @@ public sealed class SessionService
     {
         if (!l.LaunchedSession(session, incarnation)) { return false; }
         var word = l.SessionRoleOf(session, incarnation);
-        return word != SessionRoles.OneShot && (l.LaunchRole(session) is null || word == SessionRoles.Lead);
+        // Role evidence from this incarnation's own records, so another launch still naming its session cannot drop the seat (r5082045160).
+        return word != SessionRoles.OneShot && (l.LaunchRoleOf(session, incarnation) is null || word == SessionRoles.Lead);
     }
     // The incarnation a Make Chief press or a handoff seats: the session's live process, only while it could then hold the seat by
     // HoldsSeat's own rule (r5081523497), so no press evicts the holder for a session that could not be the Chief; else none.
