@@ -1122,14 +1122,15 @@ test("the page's focus (#1190) is told to a machine's channel as it is made, and
 
 // #10355: the PWA publishes on its own gate, ahead of the native train, so a newer PWA must
 // keep opening the last released host. This is the remote hello v0.1.19349 sends a person
-// (src/AgentBridge.Protocol/Sessions.cs Capabilities + History.cs at that tag). When a new
+// (src/AgentBridge.Protocol/Sessions.cs Capabilities + History.cs at that tag), without
+// sessions.attach.direct, which SessionService offers only on a LocalChannel. When a new
 // native release ships, move the pin forward; never drop a capability the old host sends.
 const RELEASED_HOST_HELLO = Object.freeze({
   release: 'v0.1.19349',
   protocol: 1,
   capabilities: Object.freeze(['load', 'sessions.read', 'sessions.patch', 'sessions.handles', 'hello.changed',
     'sessions.focus', 'sessions.answer', 'sessions.reply', 'sessions.reply.queue', 'sessions.stop', 'push',
-    'sessions.attach', 'sessions.attach.blob', 'sessions.attach.direct', 'sessions.answer.attach',
+    'sessions.attach', 'sessions.attach.blob', 'sessions.answer.attach',
     'sessions.approve', 'sessions.progress', 'sessions.history', 'sessions.history.replies']),
 });
 

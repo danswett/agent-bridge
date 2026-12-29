@@ -435,7 +435,7 @@ without a desktop release. Each artifact has its own gate, and none of them wait
 | Artifact | Workflow | Gate (all on the same main commit) | After publish |
 |---|---|---|---|
 | PWA (Pages) | `pages.yml` | `quality/pages-jobs.json`: the full PWA Playwright suite (pwa-ui chromium 1-3 and webkit 1-6, as FULL runs them), pwa-e2e, and product (ubuntu-latest) 1-4; from the push run or that commit's FULL run. The PWA unit tests run in `light-pwa`, which Pages does not wait for, because a push that touches nothing under the ring skips it (open follow-up) | live `config.js`/`sw.js` hash check; rollback in `ops/runbooks/pwa.md` |
-| Relay | `relay.yml` | `relay-tests`: the relay's full tests (`AgentBridge.Transport.Tests`, `FullyQualifiedName~Relay`) before build; then the image scan | staging RelaySmoke, then production smoke with auto-rollback |
+| Relay | `relay.yml` | `relay-tests`: the relay's full tests (all of `AgentBridge.Transport.Tests`, unfiltered) before build; then the image scan | staging RelaySmoke, then production smoke with auto-rollback |
 | Native (App, Host) | the train (§3.2) | push and FULL green on one first-parent commit | §3.4 halt policy |
 
 Neither `pages.yml` nor `relay.yml` reads a release, a tag or the train's state. A PWA fix reaches phones once its
@@ -453,7 +453,8 @@ host:
   without which the PWA re-reads whole snapshots). It is never keyed on the host's version string. A PWA change that
   needs a new host capability must fall back when the capability is absent.
 - **A pinned released-host test.** `pwa/test/unit/host-session.test.mjs` holds the hello of the last released host
-  (v0.1.19349: protocol 1, no `sessions.patch`) and proves the PWA connects and lists sessions with it. When a train
+  (v0.1.19349: protocol 1, with `sessions.patch`; without `sessions.attach.direct`, which a host offers only on a local
+  channel, never to a remote PWA) and proves the PWA connects and lists sessions with it. When a train
   ships a new protocol or drops a capability, the train's PR updates the pin. The pin runs in the PWA unit tests
   (`light-pwa`), which is not yet a required job: neither merge nor Pages waits for it today. Adding it to
   `quality/pages-jobs.json` so a broken pin cannot ship is #10357.

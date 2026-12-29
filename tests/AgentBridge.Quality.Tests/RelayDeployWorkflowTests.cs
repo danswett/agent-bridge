@@ -153,7 +153,9 @@ public sealed class RelayDeployWorkflowTests
     }
 
     // #10355: the relay publishes on its own green tests, not on the native train, so production and the image build
-    // need the relay's full test suite, and a change to those tests runs the workflow.
+    // need the relay's full test suite, and a change to those tests runs the workflow. No filter: the relay's tests share
+    // the AgentBridge.Transport.Tests namespace, so FullyQualifiedName~Relay kept only 509 of 1869 and skipped Registry,
+    // Roster, AccountRecords, RoleSeatIngress and DurableMessage.
     [Fact]
     public void The_relay_publishes_only_after_its_own_full_tests_pass()
     {
@@ -161,7 +163,7 @@ public sealed class RelayDeployWorkflowTests
         var run = string.Join("\n", ((YamlSequenceNode)tests["steps"]).Children.Cast<YamlMappingNode>()
             .Where(s => s.Children.ContainsKey("run")).Select(s => s["run"].ToString()));
         Assert.Contains("dotnet test tests/AgentBridge.Transport.Tests", run, StringComparison.Ordinal);
-        Assert.Contains("--filter \"FullyQualifiedName~Relay\"", run, StringComparison.Ordinal);
+        Assert.DoesNotContain("--filter", run, StringComparison.Ordinal);
         Assert.Contains("relay-tests", ((YamlSequenceNode)Job("build")["needs"]).Children.Select(n => n.ToString()));
         Assert.Contains("relay-tests", ((YamlSequenceNode)Job("production")["needs"]).Children.Select(n => n.ToString()));
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
