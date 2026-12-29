@@ -11,16 +11,17 @@ namespace AgentBridge.Host;
 //   endWhenIdle    -> agents.endWhenIdle.enabled
 //   allowAllLaunch -> agents.inbound.local.launch.allowAllLaunch (an absent grant is made as { workspaces "approved", permissions "ask" })
 //   chiefRole      -> agents.chiefRole (null removes it)
+//   chiefSession   -> the Chief seat (ChiefSeat, #10503 S2): Make Chief, the session that is Chief for agents.chiefRole (null clears it)
 //   rolesSha256    -> fleet.roles, the whole role catalog: the catalog travels beside the command as JSON text, and this signed
 //                     SHA-256 of its UTF-8 bytes (64 lowercase hex) binds it to the press (Bind)
 // Written only while the agents section reads cleanly and agents.restrictions is off; with restrictions on they stay at the machine.
 internal sealed record AgentsChange(bool? Enabled, bool? Launch, bool? EndWhenIdle, bool? AllowAllLaunch, bool ChiefRoleNamed, string? ChiefRole,
-    string? RolesSha256 = null, JsonNode? Roles = null);
+    string? RolesSha256 = null, JsonNode? Roles = null, bool ChiefSessionNamed = false, string? ChiefSession = null);
 
 internal static class ManageAgents
 {
-    public const string Usage = "agent settings take one or more of enabled, launch, endWhenIdle, allowAllLaunch (each true or false), chiefRole (a role name, or null to remove it) and rolesSha256 (the SHA-256 of the role catalog sent beside it)";
-    static readonly string[] Names = ["enabled", "launch", "endWhenIdle", "allowAllLaunch", "chiefRole", "rolesSha256"];
+    public const string Usage = "agent settings take one or more of enabled, launch, endWhenIdle, allowAllLaunch (each true or false), chiefRole (a role name, or null to remove it), chiefSession (the session to seat as Chief, or null to clear the seat) and rolesSha256 (the SHA-256 of the role catalog sent beside it)";
+    static readonly string[] Names = ["enabled", "launch", "endWhenIdle", "allowAllLaunch", "chiefRole", "chiefSession", "rolesSha256"];
     // The catalog's text beside the command: well inside one channel message.
     public const int MaxRoles = 48 * 1024;
     static readonly JsonSerializerOptions Indented = new() { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -45,6 +46,12 @@ internal static class ManageAgents
         {
             if (role.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(role.GetString())) { change = change with { ChiefRole = role.GetString() }; }
             else if (role.ValueKind != JsonValueKind.Null) { invalid = true; }
+        }
+        if (given.TryGetProperty("chiefSession", out var seat))
+        {
+            if (seat.ValueKind == JsonValueKind.String && FleetSessionId.IsCanonical(seat.GetString())) { change = change with { ChiefSessionNamed = true, ChiefSession = seat.GetString() }; }
+            else if (seat.ValueKind == JsonValueKind.Null) { change = change with { ChiefSessionNamed = true }; }
+            else { invalid = true; }
         }
         if (given.TryGetProperty("rolesSha256", out var sha))
         {
@@ -115,7 +122,16 @@ internal static class ManageAgents
                 else if (root["agents"] is JsonObject present) { present.Remove("chiefRole"); }
             }
             if (change.Roles is { } roles) { ConfigCommands.Object(root, "fleet")["roles"] = roles.DeepClone(); }
-            if (JsonNode.DeepEquals(before, root)) { return (ManageOutcome.Unchanged, null, "already set; nothing was changed"); }
+            // The seat is for the role agents.chiefRole names once this press is applied; with none, there is no one to seat.
+            var seatRole = (root["agents"]?["chiefRole"] as JsonValue)?.TryGetValue<string>(out var named) == true ? named : null;
+            if (change.ChiefSession is not null && seatRole is null)
+            { return (ManageOutcome.Refused, ManageReason.InvalidValue, "a Chief seat needs agents.chiefRole set; nothing was changed"); }
+            var seated = ChiefSeat.Read(folder).Seat;
+            var seatSame = !change.ChiefSessionNamed || (change.ChiefSession is null
+                ? !File.Exists(Path.Combine(folder, ChiefSeat.FileName))
+                : seated is { } s && s.Role == seatRole && string.Equals(s.Session, change.ChiefSession, StringComparison.OrdinalIgnoreCase));
+            if (JsonNode.DeepEquals(before, root))
+            { return seatSame ? (ManageOutcome.Unchanged, null, "already set; nothing was changed") : Seat(folder, change, seatRole); }
             // Read back as serve would; written only if it adds no problem (another section's own problem stays the machine's), in one step.
             var text = root.ToJsonString(Indented) + Environment.NewLine;
             var (after, broken) = HostSettings.Parse(text, path);
@@ -125,12 +141,21 @@ internal static class ManageAgents
             var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
             try { DurableText.Replace(temp, path, text); }
             finally { File.Delete(temp); }
-            return (ManageOutcome.Done, null, Summary(change));
+            return seatSame ? (ManageOutcome.Done, null, Summary(change)) : Seat(folder, change, seatRole);
         }
         catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException)
         { return (ManageOutcome.Refused, ManageReason.Unavailable, $"this machine's config.json cannot be changed from another device ({e.Message}); nothing was changed"); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { return (ManageOutcome.Failed, ManageReason.Unavailable, "config.json is being changed elsewhere or could not be written; nothing was changed"); }
+    }
+
+    // Written after config.json, under its lock; a seat that cannot be written fails the press and says so.
+    static (ManageOutcome Outcome, string? Reason, string Detail) Seat(string folder, AgentsChange change, string? role)
+    {
+        if (change.ChiefSession is null) { ChiefSeat.Clear(folder); }
+        else if (!ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person")))
+        { return (ManageOutcome.Failed, ManageReason.Unavailable, "the Chief seat is unreadable or could not be written; clear it (chiefSession null) first"); }
+        return (ManageOutcome.Done, null, Summary(change));
     }
 
     static string Summary(AgentsChange c) => string.Join(", ", new[]
@@ -140,6 +165,7 @@ internal static class ManageAgents
         c.EndWhenIdle is { } w ? $"end when idle {On(w)}" : null,
         c.AllowAllLaunch is { } a ? $"allow-all launch {On(a)}" : null,
         c.ChiefRoleNamed ? c.ChiefRole is { } r ? $"chief role {r}" : "no chief role" : null,
+        c.ChiefSessionNamed ? c.ChiefSession is { } seat ? $"chief seat {seat}" : "no chief seat" : null,
         c.Roles is JsonObject roles ? $"role catalog of {roles.Count} role{(roles.Count == 1 ? "" : "s")}" : null,
     }.OfType<string>());
 

@@ -46,6 +46,18 @@ internal static class ChiefSeat
         }
     }
 
+    // The person's clear: removes any seat, an unreadable one too. False when there was none.
+    internal static bool Clear(string folder)
+    {
+        lock (gate)
+        {
+            var path = Path.Combine(folder, FileName);
+            if (!File.Exists(path)) { return false; }
+            File.Delete(path);
+            return true;
+        }
+    }
+
     // The caller's own session holds the seat for this role.
     internal static bool Holds(string folder, string session, string role) =>
         Read(folder).Seat is { } s && s.Role == role && string.Equals(s.Session, session, StringComparison.OrdinalIgnoreCase);
