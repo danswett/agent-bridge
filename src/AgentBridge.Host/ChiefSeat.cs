@@ -3,8 +3,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-// #10503 S2 (owner ruling A): the host-local Chief seat, the one session besides a person-launched Chief that is the Chief for the role
-// agents.chiefRole names. Only a person's signed Make Chief press seats it; only its holder's launch of a successor moves it (handoff).
+// #10503 S2 (owner ruling A): the host-local Chief seat. While it names the role agents.chiefRole names, its session is the one Chief,
+// over any person-launched one. Only a person's signed Make Chief press seats it; only its holder's launch of a successor moves it (handoff).
 // It fails closed, like FleetAssignments: an unreadable or malformed seat seats nobody and is never overwritten, so a person clears it.
 internal static class ChiefSeat
 {
@@ -57,10 +57,6 @@ internal static class ChiefSeat
             return true;
         }
     }
-
-    // The caller's own session holds the seat for this role.
-    internal static bool Holds(string folder, string session, string role) =>
-        Read(folder).Seat is { } s && s.Role == role && string.Equals(s.Session, session, StringComparison.OrdinalIgnoreCase);
 
     static bool Valid(Holder s) => s.Version == Version && s.Role is { Length: > 0 and <= 64 } role
         && role.All(c => char.IsAsciiLetterOrDigit(c) || c == '-') && FleetSessionId.IsCanonical(s.Session) && s.From is { Length: > 0 and <= 200 };

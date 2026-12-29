@@ -22,18 +22,22 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     // Owner, Dec 13 (Phase 1 is grantless): an end by launch record whose --target is another host of this account is sent there (G10).
     internal Func<string?, bool>? IsRemote { get; init; }
     internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
-    // #10503: the Chief is a live session credential whose own session a person's launch recorded in the role this host's agents.chiefRole
-    // names, or that holds the Chief seat for that role (S2: a person's Make Chief press, or its predecessor's handoff), running as a lead.
-    // Only a person sets chiefRole or seats a Chief, and an agent's launch records no role, so no agent grants it to itself.
-    // An unreadable setting, record or seat is no Chief.
+    // #10503: the Chief is a live session credential running as a lead that holds the Chief seat for the role this host's agents.chiefRole
+    // names (S2: a person's Make Chief press, or its predecessor's handoff), or, while no seat exists, whose own session a person's launch
+    // recorded in that role. One holder: once there is a seat, only the seat counts. Only a person sets chiefRole or seats a Chief, and an
+    // agent's launch records no role, so no agent grants it to itself. An unreadable setting, record or seat is no Chief.
     internal bool Chief(AgentCredential caller)
     {
         try
         {
             if (caller.Kind != "session" || !credentials.IsLive(caller)) { return false; }
             var (settings, problem) = HostSettings.Load(folder);
-            return problem is null && !settings.SectionProblems.Any() && settings.Agents.ChiefRole is { Length: > 0 } role
-                && (sessions.IsChief(caller, role) || ChiefSeat.Holds(folder, caller.Session, role) && sessions.RunsAsLead(caller));
+            if (problem is not null || settings.SectionProblems.Any() || settings.Agents.ChiefRole is not { Length: > 0 } role) { return false; }
+            var (seat, readable) = ChiefSeat.Read(folder);
+            if (!readable) { return false; }
+            return seat is { } s && s.Role == role
+                ? string.Equals(s.Session, caller.Session, StringComparison.OrdinalIgnoreCase) && sessions.RunsAsLead(caller)
+                : sessions.IsChief(caller, role);
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return false; }
     }
