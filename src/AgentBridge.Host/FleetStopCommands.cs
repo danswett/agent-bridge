@@ -41,6 +41,17 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return false; }
     }
+    // #10503 (Jz-5u): this machine's own off-switches, read for an end sent to another host too; null while they are on.
+    internal string? MachineOff()
+    {
+        try
+        {
+            var (settings, problem) = HostSettings.Load(folder);
+            return problem is not null || settings.SectionProblems.Any() ? "settings" : SwitchedOff(settings) ? "kill-switch" : null;
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return "settings"; }
+    }
+    bool SwitchedOff(HostSettings settings) => settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled;
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
         EndWhenIdleRequest(requests, session, launchedBy) is not null;
@@ -182,11 +193,13 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             if (caller.Credential is { } sender && RemoteEnd is { } remoteEnd && IsRemote?.Invoke(input.Target) == true)
             {
                 if (input.Grant != Guid.Empty) { return Refused("scope"); }
+                if (MachineOff() is { } off) { return Refused(off == "settings" ? Policy("settings") : off); }
                 // The Chief's use is recorded here before it is sent; the sender re-reads the role before and after signing.
                 if (chiefOverride && !audit.Append(new(caller.Path, input.Request.ToString(), principal, caller.Chain, "fleet.end.chief-override",
                     input.Session, "attempted", standingBy)))
                 { return Refused("audit-unavailable"); }
-                return await remoteEnd(sender, input);
+                // The Chief's admission goes with it, so the sender refuses rather than sends it as an ordinary end once the role is gone.
+                return await remoteEnd(sender, input with { ChiefOverride = chiefOverride ? true : null });
             }
             if (!ownsLeases)
             {
@@ -215,7 +228,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (chiefOverride && !Chief(caller.Credential!)) { return Policy("chief-revoked"); }
                 // The restrictions-off opening for a nested caller is rechecked at dispatch, so turning restrictions on refuses one already admitted.
                 if (byRecord && !chiefOverride && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch && c.Scope != AgentProtocol.ScopeReadReplyLaunch)) { return Policy("restrictions-caller"); }
-                return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
+                return SwitchedOff(settings) ? "kill-switch" : null;
             }
             var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
             if (!complete) { return Refused("audit-unavailable"); }

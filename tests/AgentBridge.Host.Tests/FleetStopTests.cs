@@ -1226,8 +1226,8 @@ public sealed partial class FleetStopTests : IDisposable
     FileStream HoldAuditLock() => new(Path.Combine(Folder, AgentAuditLog.FolderName) + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
-        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null) => new(Folder, key, () => "123", Device, credentials,
-        new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
+        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null, Func<int, ProcessAncestry>? ancestry = null) => new(Folder, key, () => "123", Device, credentials,
+        new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)) { Ancestry = ancestry ?? ProcessChain.Read }, source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         // #9506: concurrent batch rows contend for the audit lock; the slowed fixture clock keeps a slow runner from refusing audit-unavailable.
         stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = FixtureLockTiming() }, log: logs is null ? null : logs.Add)
