@@ -233,8 +233,8 @@ before its claim settles. A claim that could not be kept (its marker or its lock
 the order on this device but out of roaming until a reload claims it. Roaming stays off per account until that person turns it on. A sign-out
 unhooks that account's switch from the other windows' changes, so an account signed in next
 without a reload is not driven by it. Before it awaits anything, signing out closes host routing
-and the fleet's looks and presses at machines (a press already waiting on its channel sends
-nothing), hides the signed-in shell, clears the account's screens and starts clearing the saved
+and the fleet's looks and presses at machines (a look or press already under way asks
+nothing more), stops seat reads, hides the signed-in shell, clears the account's screens and starts clearing the saved
 sign-in; only then does it wait on roaming's last relay requests. A reconnect meanwhile redraws
 nothing, restores nothing and starts no roaming, and a later sign-in starts with an empty status
 line. The residual risk is the rare device where an older

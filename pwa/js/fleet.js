@@ -299,6 +299,8 @@ export class FleetStatus {
   }
 
   #onHosts() {
+    // Signed out: the account's machines are not read, though the relay stays up for roaming (#8195 review).
+    if (this.#retired) { return; }
     const shown = new Set();
     for (const link of this.hosts.links()) {
       const { id, client } = link;
@@ -398,6 +400,8 @@ export class FleetStatus {
     try {
       // hello goes first: a host that takes it early answers it in the handshake (#603).
       channel = await this.connection.openChannel(id, { timeoutMs: 10000, early: { op: Ops.hello, data: {} } });
+      // Sign-out keeps the relay up for roaming (#8195 review): a look forgotten meanwhile asks nothing.
+      if (forgotten()) { return; }
       client = this.makeClient(channel);
       // Each answer is dropped if the machine has been shown meanwhile: its own channel then
       // has newer figures, and the book keeps one report per machine. And if it has been
@@ -413,10 +417,13 @@ export class FleetStatus {
         // Said by the machine itself, so its last report goes; one that cannot be reached keeps it.
         this.book.delete(id);
       }
+      // Sign-out keeps the relay up for roaming (#8195 review): a look forgotten meanwhile asks nothing more.
+      if (forgotten()) { return; }
       if (hello.capabilities.includes(UPDATE.capability)) {
         const state = await client.updateState();
         if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
       } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
+      if (forgotten()) { return; }
       if (hello.capabilities.includes(SIGN_IN_DEVICES.capability)) {
         const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
         if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }

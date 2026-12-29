@@ -1195,6 +1195,7 @@ function begin(account) {
     setLinked(null);
     hosts.close();
     fleet.clear();
+    seatReader.stop();
     page.clear();
     shell.setSignedIn(false);
     for (const id of ['sessions', 'account', 'notify']) { $(id).hidden = true; }
