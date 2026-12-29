@@ -170,6 +170,28 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Single(injector.Plans);
     }
 
+    // #9125 review, P1a and P1b (Q35): the fence between a form's steps holds the process and the transcript the first step was
+    // checked against, not just a Claude process of that pid and a file at that path.
+    [Theory]
+    [InlineData("restarted")]
+    public async Task A_form_stops_after_a_step_once_its_process_is_another_or_its_transcript_is_not_the_one_read(string how)
+    {
+        injector.Screen = DatabaseStep();
+        injector.OnInject = _ =>
+        {
+            injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth, Audit");
+            if (injector.Plans.Count > 1) { return; }
+            if (how == "restarted") { f.Processes.Run(AgentKind.Claude, 300, startedAt: Fixture.T0); }
+            else { File.WriteAllText(claude, ""); }
+        };
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("finish it at the machine", result.Reason);
+        Assert.Single(injector.Plans);
+    }
+
     // #8063 for a form (#9125 review, P2): in an East Asian code page only plain ASCII is one cell for certain, so words of
     // any of its questions that are not are refused before any key, as for a question asked by itself.
     [Fact]
