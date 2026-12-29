@@ -91,6 +91,9 @@ public sealed class SwitchHealthReportTests : IDisposable
 
     // Drives fake time until the report finishes. It ticks only while the report waits on a timer: work a timer set going
     // (the budget's end) is let finish first, however long it takes, so fake time never runs past the moment it ended.
+    // A pass runs under the budget's timers alone, none of them due soon: that work is given 2s of real time to finish, and only a report
+    // still waiting on them after a quiet spell is moved on, straight to the next one due (a busy runner once failed a
+    // real pass this way).
     async Task<SwitchHealthFiles.Result?> Drive(Task<SwitchHealthFiles.Result?> run)
     {
         for (var i = 0; i < 400 && !run.IsCompleted; i++)
@@ -101,7 +104,14 @@ public sealed class SwitchHealthReportTests : IDisposable
                 Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10), "the report neither finished nor waited on a timer");
                 await Task.Delay(1);
             }
-            if (!run.IsCompleted) { time.Advance(TimeSpan.FromMilliseconds(250)); }
+            if (run.IsCompleted) { break; }
+            var quiet = System.Diagnostics.Stopwatch.StartNew();
+            while (!run.IsCompleted && clock.NextDue - time.GetUtcNow() > TimeSpan.FromMilliseconds(250) && quiet.Elapsed < TimeSpan.FromSeconds(2))
+            {
+                await Task.Delay(5);
+            }
+            var next = clock.NextDue - time.GetUtcNow();
+            if (!run.IsCompleted) { time.Advance(next > TimeSpan.FromMilliseconds(250) ? next : TimeSpan.FromMilliseconds(250)); }
         }
         return await run.WaitAsync(TimeSpan.FromSeconds(10));
     }
@@ -111,6 +121,8 @@ public sealed class SwitchHealthReportTests : IDisposable
     {
         int pending;
         public int Pending => Volatile.Read(ref pending);
+        readonly System.Collections.Concurrent.ConcurrentDictionary<Timer, DateTimeOffset> due = new();
+        public DateTimeOffset NextDue => due.Values.DefaultIfEmpty(DateTimeOffset.MaxValue).Min();
         public override DateTimeOffset GetUtcNow() => fake.GetUtcNow();
         public override long GetTimestamp() => fake.GetTimestamp();
         public override long TimestampFrequency => fake.TimestampFrequency;
@@ -130,15 +142,22 @@ public sealed class SwitchHealthReportTests : IDisposable
             int due;
             bool periodic;
             void Set(bool on) => Interlocked.Add(ref owner.pending, (on ? 1 : 0) - Interlocked.Exchange(ref due, on ? 1 : 0));
-            public void Fired() { if (!periodic) { Set(false); } }
+            public void Fired()
+            {
+                if (periodic) { owner.due[this] = owner.GetUtcNow() + interval; }
+                else { Set(false); owner.due.TryRemove(this, out _); }
+            }
+            TimeSpan interval;
             public bool Change(TimeSpan dueTime, TimeSpan period)
             {
                 periodic = period != Timeout.InfiniteTimeSpan && period != TimeSpan.Zero;
+                interval = period;
                 Set(dueTime != Timeout.InfiniteTimeSpan);
+                if (dueTime != Timeout.InfiniteTimeSpan) { owner.due[this] = owner.GetUtcNow() + dueTime; } else { owner.due.TryRemove(this, out _); }
                 return Inner.Change(dueTime, period);
             }
-            public void Dispose() { Set(false); Inner.Dispose(); }
-            public ValueTask DisposeAsync() { Set(false); return Inner.DisposeAsync(); }
+            public void Dispose() { Set(false); owner.due.TryRemove(this, out _); Inner.Dispose(); }
+            public ValueTask DisposeAsync() { Set(false); owner.due.TryRemove(this, out _); return Inner.DisposeAsync(); }
         }
     }
 
