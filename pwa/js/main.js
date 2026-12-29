@@ -37,6 +37,7 @@ import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
 import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { sendChief } from './ui/make-chief.js';
 import { pinnedIdsFor } from './push-filters.js';
 import { holdersFrom, SeatReader } from './role-seats.js';
 import { replyAccount } from './reply-state.js';
@@ -926,10 +927,10 @@ function begin(account) {
       return signEscapedApproval({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), session, question, shown, request, now });
     },
     // #10503 S2: Make Chief, a person's press signed for that machine once its sheet is confirmed.
-    makeChief: (targetId) => (chiefSession) => fleet.call(targetId, AGENT_SWITCHES.op, async (machineKey) => {
-      if (!machineKey) { throw new Error('not connected to that machine'); }
-      return { command: await signCommand({ key: identity.key, deviceId: identity.deviceId, machinePublic: machineKey, action: AGENT_SWITCHES.op, args: { chiefSession }, lifetimeS: PRESS_LIFETIME_S }) };
-    }),
+    // Sent only on the session list's route, rechecked after signing (r5081519394), never on a channel of its own.
+    makeChief: (targetId) => (chiefSession) => sendChief({ op: AGENT_SWITCHES.op, route: () => hosts.route(targetId),
+      key: () => hosts.link(targetId)?.channel?.hs?.remoteStatic,
+      sign: (machinePublic) => signCommand({ key: identity.key, deviceId: identity.deviceId, machinePublic, action: AGENT_SWITCHES.op, args: { chiefSession }, lifetimeS: PRESS_LIFETIME_S }) }),
     status: (id) => fleet.status(id),
     facts: (id) => fleet.facts(id),
     forget: forgets,

@@ -20,6 +20,17 @@ export function confirmChief(signal) {
   });
 }
 
+// r5081519394: the signed press goes only on the machine's route (hosts.route: open, its session list current), the same client before
+// and after the signing await; a list gone stale or a channel replaced meanwhile sends nothing.
+export async function sendChief({ route, key, sign, op }) {
+  const before = route();
+  const machine = before?.client ? key() : null;
+  if (!machine) { throw new Error('not connected to that machine with a current session list; nothing was sent'); }
+  const command = await sign(new Uint8Array(machine));
+  if (route()?.client !== before.client) { throw new Error('the session list changed while the press was signed; nothing was sent'); }
+  return before.client.request(op, { command });
+}
+
 export class MakeChief {
   #pending = false;
   #offered = false;
