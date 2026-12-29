@@ -205,6 +205,27 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b], runtime.Order);
     }
 
+    // #8104 review (r5043140624): an urgent sweep that sends one message resumes only the ordered pass. Re-sweeping urgent mail there spent a
+    // transiently refused message's retries in one wake and held it for good before its condition could clear.
+    [Fact]
+    public async Task One_wake_tries_refused_urgent_mail_once_after_earlier_urgent_mail_is_sent()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E(cls: MessageClass.Urgent)));
+        runtime.Refuse.Add(b);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(b) >= 1);
+        await Task.Delay(300);
+        Assert.Equal((1, 1), (runtime.Sends(a), runtime.Sends(b)));
+        Assert.StartsWith("no-effect 1/", host.Outcome(b)!.Value.Receipt.Reason);
+        runtime.Refuse.Remove(b);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(b) >= 2);
+        await WaitUntil(() => host.Outcome(b)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
     {
@@ -1137,6 +1158,7 @@ public sealed class KeeperDrainTests : IDisposable
         public readonly List<Guid> Order = [];
         public TaskCompletionSource<AdapterResult>? Hold;
         public readonly HashSet<Guid> RefuseOnce = [];
+        public readonly HashSet<Guid> Refuse = [];
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int FailNegotiations;
         public bool Query;
@@ -1153,7 +1175,7 @@ public sealed class KeeperDrainTests : IDisposable
         {
             lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }
             Started.TrySetResult();
-            if (RefuseOnce.Remove(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
+            if (Refuse.Contains(e.Fields.OperationId) || RefuseOnce.Remove(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
             var held = Hold;
             if (held is not null) { Hold = null; return held.Task; }
             return Task.FromResult(new AdapterResult(Outcome.Admitted, "native"));
