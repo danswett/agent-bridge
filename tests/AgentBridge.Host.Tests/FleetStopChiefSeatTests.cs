@@ -1,6 +1,9 @@
 using System.Text.Json;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
 using Xunit;
 
 // #10503 S2 (owner ruling A): the Chief seat. A Chief an agent launched (S57 -> S58) records no role, so it is the Chief only while
@@ -20,6 +23,23 @@ public sealed partial class FleetStopTests
         var receipt = await Seated().HandleAsync(ChiefCaller(depth: 1), EndBody());
         Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.Equal("chief", Assert.Single(ChiefRows()).Reason);
+    }
+
+    // Jz-6U: the seat's holder runs headless too, so it is a live lead through the runtime its keeper started, proven by that runtime's ancestry.
+    [Theory]
+    [InlineData(50, "ended")]
+    [InlineData(60, "policy")]
+    public async Task A_seated_headless_chief_is_the_chief_through_the_runtime_its_keeper_started(int parent, string expected)
+    {
+        ChiefRole("chief");
+        Seat(chiefSession);
+        var prior = source.Binding;
+        source.Binding = s => s == chiefSession ? new(100, started) : prior(s);
+        var keeper = credentials.Check(credentials.Mint(chiefSession, "h" + Guid.NewGuid().ToString("N"), 50, started, AgentProtocol.ScopeReadReply, 1, ["s57"]),
+            new([new PeerProcess(50, started, "agent-bridge-host.exe")], true)).Accepted!;
+        var receipt = await ChiefHandler(asked: null, by: $"agent:{Device}/{Guid.NewGuid()}",
+            ancestry: _ => new([new(100, started, "copilot.exe"), new(parent, started, "agent-bridge-host.exe")], true)).HandleAsync(keeper, EndBody());
+        Assert.Equal(expected, receipt.Reason ?? receipt.Outcome);
     }
 
     [Theory]
