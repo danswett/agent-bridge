@@ -687,19 +687,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         bool watched;
         lock (versionGate) { (watched, h) = (watching, watching && held is { } x && x.Version == before ? x : null); }
         var moves = resumable.Moves;
-        var mark = watched ? await MarkAsync() : null;
+        var (mark, stored) = watched ? await MarkAsync() : (null, null);
         var scan = h is { } k && k.Mark == mark && await OwnersUnmovedAsync(k.Scan, budget.Token) ? k.Scan : null;
         if (scan is not null) { scan = await ProfilesRereadAsync(scan); }
         var resolved = scan is null
             ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
             : await FinishAsync(scan, CancellationToken.None, budget.Token);
         var (version, same) = Compared(before, resolved.Options);
-        Hold(resolved, version, resumable.Moves == moves ? mark : null);
+        Hold(resolved, version, resumable.Moves == moves && resolved.Scan?.Stored == stored ? mark : null);
         return resolved with { Options = resolved.Options with { Version = version }, Same = same };
     }
 
     // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept, nor
-    // one the resumable store moved under after its mark (#10068.5), which may have passed a session over that the mark listed.
+    // one the resumable store moved under after its mark (#10068.5), which may have passed a session over that the mark listed, nor
+    // one whose stores listed other candidates than its mark did (r5085309578: a store changed and changed back, A to B to A).
     void Hold(Resolved resolved, int version, string? mark)
     {
         lock (versionGate)
@@ -712,8 +713,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // resumable candidates (each store's list is kept until its watcher sees a change) and where each one's folder resolves now,
     // and where git is and when it last changed. #10163: and what leaves a candidate out that its event may not have told yet:
     // the sessions discovery lists (its Changed comes after its list moves) and those a launch here started that still run.
-    async Task<string> MarkAsync()
+    async Task<(string Mark, string Stored)> MarkAsync()
     {
+        var stored = "";
         var mark = new System.Text.StringBuilder();
         var executables = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var l in Launchers.All)
@@ -729,12 +731,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (Config.ResumeCount > 0)
         {
             var folders = new HashSet<string>(StringComparer.Ordinal);
-            // Round-trip times: a record's ToString drops the fraction of a second.
-            foreach (var e in await CandidatesAsync(executables, CancellationToken.None))
-            {
-                mark.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
-                if (e.Folder is { } folder) { folders.Add(folder); }
-            }
+            var candidates = (await CandidatesAsync(executables, CancellationToken.None)).ToList();
+            mark.Append(stored = Stored(candidates));
+            foreach (var e in candidates) { if (e.Folder is { } folder) { folders.Add(folder); } }
             // A start folder (Folders.StartFolder) is approved only once it exists.
             foreach (var folder in folders.Order(StringComparer.Ordinal)) { mark.Append("folder ").Append(folder).Append('|').Append(Folders.Physical(folder)).Append('\n'); }
             foreach (var id in source.Snapshot().Select(s => s.Id).Order(StringComparer.OrdinalIgnoreCase)) { mark.Append("live ").Append(id).Append('\n'); }
@@ -742,7 +741,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (pendingGate) { running = [.. launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)]; }
             foreach (var id in running.Order(StringComparer.OrdinalIgnoreCase)) { mark.Append("running ").Append(id).Append('\n'); }
         }
-        return mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString();
+        return (mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString(), stored);
+    }
+
+    // The stored candidates as a mark lists them. Round-trip times: a record's ToString drops the fraction of a second.
+    static string Stored(IEnumerable<ResumeEntry> candidates)
+    {
+        var lines = new System.Text.StringBuilder();
+        foreach (var e in candidates)
+        {
+            lines.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+        }
+        return lines.ToString();
     }
 
     // The git a worktree check starts (by name, so off PATH) and its write time.
@@ -907,9 +917,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 int before;
                 lock (versionGate) { before = optionsVersion; }
                 var moves = resumable.Moves;
-                var mark = await MarkAsync();
+                var (mark, stored) = await MarkAsync();
                 var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
-                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options).Version, resumable.Moves == moves ? mark : null); }
+                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options).Version, resumable.Moves == moves && resolved.Scan?.Stored == stored ? mark : null); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
             if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
@@ -1056,7 +1066,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             .ToList();
 
         Lap();
-        var (entries, omitted, owners) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null, []);
+        var (entries, omitted, owners, stored) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null, [], "");
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
@@ -1079,7 +1089,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             UpdatedAt = e.Entry.Updated,
         }).ToList();
 
-        var resolved = await FinishAsync(new Scan(agents, workspaces, resumableList, executables, [.. entries.Select(e => e.Entry)], omitted, owners), ct, budget);
+        var resolved = await FinishAsync(new Scan(agents, workspaces, resumableList, executables, [.. entries.Select(e => e.Entry)], omitted, owners) { Stored = stored }, ct, budget);
         if (logged)
         {
             // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
@@ -1091,7 +1101,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // #7698 S3: what a read finds by looking (agents, workspaces, resumable sessions), which a held answer keeps.
     internal sealed record Scan(IReadOnlyList<LaunchAgent> Agents, IReadOnlyList<LaunchWorkspace> Workspaces, IReadOnlyList<ResumableSession> Resumable,
-        IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Entries, Omission? Omitted, IReadOnlyList<(string Id, OwnershipRead Read)> Owners);
+        IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Entries, Omission? Omitted, IReadOnlyList<(string Id, OwnershipRead Read)> Owners)
+    {
+        // The candidates the stores listed to this read, as its mark lists them.
+        public string Stored { get; init; } = "";
+    }
 
     // The parts read at every ask, held or not: defaults, busy, trust, agent launch and headless, then the byte budget.
     async Task<Resolved> FinishAsync(Scan scan, CancellationToken ct, CancellationToken budget)
@@ -1196,10 +1210,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // store, each once and under its own agent, with the live ones left out (two CLIs on one
     // transcript would corrupt it) and only those in approved folders kept, before the list is
     // cut to resumeCount. Newest first.
-    async Task<(List<Offered> Offered, Omission? Omitted, List<(string Id, OwnershipRead Read)> Owners)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
+    async Task<(List<Offered> Offered, Omission? Omitted, List<(string Id, OwnershipRead Read)> Owners, string Stored)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
     {
-        if (Config.ResumeCount <= 0) { return ([], null, []); }
-        var candidates = await CandidatesAsync(executables, ct);
+        if (Config.ResumeCount <= 0) { return ([], null, [], ""); }
+        var candidates = (await CandidatesAsync(executables, ct)).ToList();
         var once = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = candidates.Where(e => once.Add(e.Id))
             .OrderByDescending(e => e.Updated ?? DateTimeOffset.MinValue)
@@ -1254,7 +1268,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         // #7698 S3: what a held answer reads again; a live session's was not read, and its end is an event.
         List<(string Id, OwnershipRead Read)> owners = [.. eligible.Where(x => x.Read is not null && !busy.Contains(x.Entry.Id)).Select(x => (x.Entry.Id, x.Read!.Value))];
-        return (offered, omitted, owners);
+        return (offered, omitted, owners, Stored(candidates));
     }
 
     // Approval can ask git (a worktree's top and marker), so each folder is asked once per pass,

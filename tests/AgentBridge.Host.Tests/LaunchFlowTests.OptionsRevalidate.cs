@@ -114,6 +114,37 @@ public sealed partial class LaunchFlowTests
         }
     }
 
+    // r5085309578: the store changed and changed back with no read failing: the read between saw a session with no folder and left it
+    // out, and the next mark matched the one before it. A read the store changed under is not held, failed or not.
+    [Fact]
+    public async Task A_read_the_store_changed_and_changed_back_under_is_not_told_unchanged()
+    {
+        Resumable(Newest, app, "Newest", DateTimeOffset.UtcNow.AddHours(-1));
+        var yaml = Path.Combine(f.CopilotHome, "session-state", Newest, "workspace.yaml");
+        var whole = File.ReadAllText(yaml);
+        var launcher = Launcher(Config(), time: new FakeTimeProvider(DateTimeOffset.UtcNow));
+        launcher.Watched(1);
+        var scans = 0;
+        launcher.Resumable.Scanned = agent =>
+        {
+            if (agent != "copilot") { return; }
+            var scan = Interlocked.Increment(ref scans);
+            if (scan > 2) { return; }
+            File.WriteAllText(yaml, scan == 1 ? $"id: {Newest}\nsummary: Newest\n" : whole);
+            launcher.Resumable.Changed("copilot");
+        };
+        try
+        {
+            var partial = await launcher.OptionsAsync();
+            Assert.Empty(partial.Resumable);
+
+            var next = await launcher.OptionsSinceAsync(partial.Version!.Value);
+
+            Assert.Contains(Newest, Assert.IsType<LaunchOptions>(next).Resumable.Select(r => r.Id));
+        }
+        finally { launcher.Watched(0); }
+    }
+
     [Theory]
     [InlineData("\"1\"")]
     [InlineData("1.5")]
