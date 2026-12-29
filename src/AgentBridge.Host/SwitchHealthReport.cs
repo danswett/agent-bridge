@@ -60,6 +60,9 @@ static class SwitchHealthReport
         }
         catch (Exception e) when (e is TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested)) { return null; }
         catch (Exception e) when (e is not OperationCanceledException) { log($"switch health: the discovery pass failed: {e.Message}"); return null; }
+        // The wait's own timer can fire before the limit's: a pass still queued behind another is called off, not run later
+        // for nothing (Q37 R1 DELTA P3 on #10560).
+        finally { limit.Cancel(); }
     }
 
     public static async Task<SwitchHealthFiles.Result?> RunAsync(string payload, string profile, int pid, long started, string machine, ISessionSource sessions,
