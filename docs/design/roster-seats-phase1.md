@@ -65,11 +65,12 @@ The stop proof is the host that claimed the binding confirming that exact bindin
 session, activation and epoch, accepted from that admitted host though the ended session is no longer published; a
 `seat-release` proves nothing), or a person vacating it (`seat-vacate` naming the quiescing session, activation and
 epoch they saw: a holder that will never report, because its host is gone or it was started by hand). Removing the host
-from the device roster settles its pending bindings too; the account kill vacates held seats as before. Nothing is
-inferred from silence or a timeout. Once a confirmed end (or vacate) stands **and** the binding's lease has expired by
-store time, a successor (a new activation of the same session included) claims at a strictly higher epoch, and the seat
-keeps its custody, which the successor may renew as the seat's current holder; until then even the ended holder cannot
-take it back. No grants, permissions or approvals transfer. A vacated binding still reads `quiescing` until then.
+from the device roster stands as the stop proof for its held and pending bindings (they go pending, so still wait for
+the lease: Eng ruling); the account kill vacates held seats as before. Nothing is inferred from silence or a timeout.
+Once a confirmed end (or vacate) stands **and** the binding's lease has expired by store time, a successor (a new
+activation of the same session included) claims at a strictly higher epoch, and the seat keeps its custody, which the
+successor may renew as the seat's current holder; until then even the ended holder cannot take it back. No grants,
+permissions or approvals transfer. A vacated binding still reads `quiescing` until then.
 
 The host's seat client retakes a merely lapsed binding once (never after the session's end was asked for). The session's
 end sends `seat-end` for the binding the relay holds for that session, at the relay's epoch, and resends until confirmed.
@@ -85,7 +86,7 @@ loses its `If-Match` and must re-decide against the new state.
 |---|---|---|
 | Holder releases | Seat: epoch + 1, no holder | Ordered by `F`; later old-epoch requests are `stale`. |
 | Holder's session ends | The host sends `seat-end` with the exact holder session, activation and epoch; seat: epoch + 1, no holder | Only an exact match commits; an old report never ends a newer holder. |
-| Host revoked (relay roster revocation, `RelayHub.cs` revocation path) | After the roster revocation is persisted: `generation` + 1, and every seat bound to that host device: epoch + 1, no holder | A claim that captured `F` before this transaction fails its `If-Match`; one that captures `F` after it sees the persisted revocation in its admission check and is refused. Either way the revoked host cannot claim. |
+| Host revoked (relay roster revocation, `RelayHub.cs` revocation path) | After the roster revocation is persisted: `generation` + 1, and every seat bound to that host device: epoch + 1, no holder, its binding pending and settled (claimable once its lease expires) | A claim that captured `F` before this transaction fails its `If-Match`; one that captures `F` after it sees the persisted revocation in its admission check and is refused. Either way the revoked host cannot claim. |
 | Account kill (`seat-kill` with kill epoch `k` from host device `h`) | Only if `k` > `killEpochs[h]`: `generation` + 1, `killed = true`, `killEpochs[h] = k`, every held seat: epoch + 1, no holder | One transaction, committed before the kill is acknowledged. A claim racing it, **including on an empty seat**, fails on `F`; while `killed`, every claim and renew is refused (`killed`). Clearing `killed` is a person action (`seat-unkill`), which keeps `killEpochs`, so a delayed or retried `seat-kill` of an epoch already recorded for that host is a no-op and cannot undo the unkill (a kill not yet recorded still applies; see below). |
 | Lease lapses | Durable expiry, as above: epoch + 1, the binding kept as pending | First observation commits the epoch advance; the seat waits for the stop proof ([Succession](#succession)). |
 | Person quiesces (`seat-quiesce`) | Seat: epoch + 1, the active binding kept as pending, quiesced | Routing and admission close at once; the quiesced holder cannot take the seat back. |

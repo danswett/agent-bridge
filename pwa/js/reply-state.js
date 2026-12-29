@@ -45,7 +45,8 @@ export class ReplyState {
           if (!['hostId', 'sessionId', 'request', 'text'].every((p) => typeof entry[p] === 'string')
             || entry.questionId !== '' || !Array.isArray(entry.attachments) || entry.attachments.some((id) => typeof id !== 'string')
             || !Number.isFinite(entry.firstSentAt) || entry.firstSentAt < 0 || key(this.account, entry) !== k
-            || (entry.unconfirmed !== undefined && typeof entry.unconfirmed !== 'string')) { throw new Error('invalid pending reply'); }
+            || (entry.unconfirmed !== undefined && typeof entry.unconfirmed !== 'string')
+            || (entry.mode !== undefined && !['queue', 'steer'].includes(entry.mode))) { throw new Error('invalid pending reply'); }
         } catch {
           if (!slotOf(this.account, k)) { throw new Error('unplaceable pending reply'); }
           this.storage.setItem(k, JSON.stringify({ unreadable: true, since: this.now() }));
@@ -89,6 +90,7 @@ export class ReplyState {
         const record = {
           hostId: entry.hostId, sessionId: entry.sessionId, questionId: '', request: uuid(),
           text: entry.text, attachments: entry.attachments.map((file) => file.id), firstSentAt: this.now(),
+          ...(entry.mode ? { mode: entry.mode } : {}),
         };
         this.storage.setItem(key(this.account, entry), JSON.stringify(record));
         return record;

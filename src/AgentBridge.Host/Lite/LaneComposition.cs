@@ -388,8 +388,19 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         return deferral is not null && Enabled() ? deferral : null;
     }
 
+    internal MailboxStuck? ReadStuck(string session) => Enabled() ? Built?.ReadStuck(session) : null;
+
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
+
+    public QueueActionResult ActOnQueue(string session, string request, string action) =>
+        !Enabled() || Built is not { } built ? new(QueueActionOutcome.Refused, "the delivery lane is not running") :
+        action switch
+        {
+            SessionQueueActions.Promote => built.Promote(session, request),
+            SessionQueueActions.Deliver => built.Promote(session, request, through: true),
+            _ => built.Discard(session, request),
+        };
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
@@ -478,7 +489,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool SameBody(Guid request, string body) => Known() is { } known &&
         (known.Find(request) is { } record ? known.MatchesOffer(record, body) : known.MailboxOwns(request) && known.MailboxBody(request, body));
 
-    internal bool SameMail(DeliveryQueueItem item) => Known()?.SameOffer(item, "owner", evenHeld: true) == true;
+    internal bool SameMail(DeliveryQueueItem item) => Known()?.SameOffer(item, "owner", evenHeld: true, live: true) == true;
 
     // Whether the UUID was filed as mail, rather than queued to type.
     internal bool Mailed(Guid request) => Known()?.MailboxOwns(request) == true;

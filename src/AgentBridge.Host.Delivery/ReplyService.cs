@@ -1066,10 +1066,10 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)
             {
-                fragments.TryRemove(session.Id, out _);
+                Unmark(session.Id);
                 return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
             }
-            if (left is null) { fragments.TryRemove(session.Id, out _); } else { fragments[session.Id] = (pid, words); }
+            if (left is null) { Unmark(session.Id); } else { Mark(session.Id, pid, words, process); }
             // #8527: the transcript moved past the handoff's boundary, so what was typed may have been sent: never offered again.
             if (left == TranscriptAdvanced)
             {
@@ -1139,9 +1139,13 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
             // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
             // #8504: words a stopped handoff could not take back out are never sent on with the next text, whoever's it is.
-            if (fragments.TryGetValue(session.Id, out var fragment))
+            // #9132 review: discovery may have rebound the session while this reply waited or read the screen; a stale id is refused
+            // before any mark is judged by it, so the newly bound process's mark is kept.
+            var boundNow = source.ProcessOf(session.Id);
+            if (boundNow is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
+            if (Marked(session.Id, pid, agent, boundNow))
             {
-                if (fragment.Pid != pid || box.Empty) { fragments.TryRemove(session.Id, out _); }
+                if (box.Empty) { Unmark(session.Id); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
@@ -1215,7 +1219,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                     catch (Exception e)
                     {
                         // Keys have gone: the staged files must stay for the agent; a fenced send's words may be in the box, so nothing joins them.
-                        if (marks) { fragments[session.Id] = (pid, plan.Composed); }
+                        if (marks) { Mark(session.Id, pid, plan.Composed, process); }
                         return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"could not read the screen of {name} {Short(session.Id)} part way through a reply", e), null, KeysWent: true);
                     }
                     if (shown is null)
@@ -1240,7 +1244,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 catch (Exception e)
                 {
                     // #8527 P2: the injector may have typed part of this send before it threw, so a fenced send's words may be in the box.
-                    if (marks) { fragments[session.Id] = (pid, plan.Composed); }
+                    if (marks) { Mark(session.Id, pid, plan.Composed, process); }
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
                 }
                 finally { timeline.InjectEnd(); }
@@ -1258,7 +1262,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                         var bound = (send.After?.Length ?? 0) + wrote;
                         return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", result.Status == InjectionStatus.NothingTyped || result.TextWritten is not null ? bound : null, bound, box.Rows);
                     }
-                    if (handoff is not null ? entered : marks && (sent || result.Status != InjectionStatus.NothingTyped)) { fragments[session.Id] = (pid, plan.Composed); }
+                    if (handoff is not null ? entered : marks && (sent || result.Status != InjectionStatus.NothingTyped)) { Mark(session.Id, pid, plan.Composed, process); }
                     break;
                 }
                 sent = true;
@@ -1286,7 +1290,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 return new Attempt(Unconfirmed($"{why}; part of the reply may have reached the session"), null, KeysWent: true);
         }
 
-        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before); }
+        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before, process); }
         Seen? watched = null;
         // A lane send (its words carry the lane's unique header) is also taken when Claude recorded it ahead of words typed after it.
         var ahead = handoff is not null && agent == AgentKind.Claude;
@@ -1359,7 +1363,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
     // still empty, or showing only the start of the reply, may not have taken all of it in yet
     // (Codex takes keys in slowly while it streams, seen live), so it is looked at again rather
     // than given up on.
-    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null, string? before = null)
+    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null, string? before = null, SessionProcess? process = null)
     {
         // A box that already held words shows them and the reply together, and Claude records both as one prompt; a
         // suggestion in that box is replaced by the reply instead, so the box may hold the reply alone.
@@ -1374,7 +1378,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             bool recorded;
             try { recorded = Prompts(agent, transcript, from).Prompts.Any(Says); }
             catch (Exception e) when (e is not OutOfMemoryException) { recorded = false; }
-            if (!recorded) { fragments[sessionId] = (pid, plan.Composed); }
+            if (!recorded) { Mark(sessionId, pid, plan.Composed, process); }
         }
         while (true)
         {
@@ -1495,7 +1499,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
         try
         {
             var paths = attachments!.Stage(claim);
-            log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {attachments.StagingRoot}");
+            log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {(paths.Count > 0 ? Path.GetDirectoryName(paths[0]) : attachments.StagingRoot)}");
             return null;
         }
         catch (InvalidDataException e) { return FileRefused(e.Message); }
