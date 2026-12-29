@@ -41,7 +41,10 @@ public static class ClaudeTranscript
 
     public static ClaudeCallState Since(string path, string toolUseId, long from) => Scan(path, toolUseId, from, requireStart: false);
 
-    static ClaudeCallState Scan(string path, string toolUseId, long from, bool requireStart)
+    // Only while the file is the one marked (JsonlMark): a transcript replaced or cut short is not Readable, then or ever again.
+    internal static ClaudeCallState Since(string path, string toolUseId, long from, JsonlMark mark) => Scan(path, toolUseId, from, requireStart: false, mark);
+
+    static ClaudeCallState Scan(string path, string toolUseId, long from, bool requireStart, JsonlMark? mark = null)
     {
         var id = Encoding.UTF8.GetBytes($"\"{toolUseId}\"");
         JsonElement? input = null;
@@ -50,7 +53,7 @@ public static class ClaudeTranscript
         var interrupted = false;
         var started = !requireStart;
 
-        if (Jsonl.Lines(path, from, skipFirst: requireStart, Line) is not { } scannedTo)
+        if (Jsonl.Lines(path, from, skipFirst: requireStart, Line, mark) is not { } scannedTo)
         {
             return new ClaudeCallState(null, true, null, false, from, Readable: false);
         }

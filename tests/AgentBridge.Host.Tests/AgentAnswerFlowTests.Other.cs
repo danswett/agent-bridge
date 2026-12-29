@@ -174,6 +174,7 @@ public sealed partial class AgentAnswerFlowTests
     // checked against, not just a Claude process of that pid and a file at that path.
     [Theory]
     [InlineData("restarted")]
+    [InlineData("cut short")]
     public async Task A_form_stops_after_a_step_once_its_process_is_another_or_its_transcript_is_not_the_one_read(string how)
     {
         injector.Screen = DatabaseStep();

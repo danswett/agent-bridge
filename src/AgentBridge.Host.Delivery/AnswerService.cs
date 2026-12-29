@@ -2021,6 +2021,7 @@ public sealed class AnswerService : ISessionAnswerer
             IReadOnlyList<string>? formRows = null;
             ConsoleCodePage? formPage = null;
             DateTimeOffset started = default;
+            JsonlMark? mark = null;
             if (ClaudeOther.Asked(form, request) && form.Fields.Count > 1)
             {
                 // A form of several questions with words of the person's own (#42 part b): only its first step can be
@@ -2033,7 +2034,8 @@ public sealed class AnswerService : ISessionAnswerer
                     // The fence between its steps holds this process, by its start, not just a Claude process of its pid (#9125 review, P1a).
                     if (processes.GetAgentProcesses(AgentKind.Claude).FirstOrDefault(p => p.Id == pid)?.StartedAt is not { } began)
                     { return Refused("the start of the session's process could not be read, so a form cannot be typed a step at a time; answer at the machine"); }
-                    (formRows, formPage, started) = (rows, shown.CodePage, began);
+                    // And the transcript the call was found in, read on only while it is that file (#9125 review, P1b; JsonlMark).
+                    (formRows, formPage, started, mark) = (rows, shown.CodePage, began, JsonlMark.Of(transcript, call.ScannedTo));
                 }
             }
             else if (ClaudeOther.Asked(form, request))
@@ -2050,7 +2052,7 @@ public sealed class AnswerService : ISessionAnswerer
             (plan, from) = (planned, call.ScannedTo);
 
             if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
-            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(session.Id, pid, form, request, formRows, formPage, (transcript, question.Id, from, started), timeline);
+            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(session.Id, pid, form, request, formRows, formPage, (transcript, question.Id, from, started, mark!), timeline);
         }
         finally { gate.DoneTyping(); }
 
@@ -2072,7 +2074,7 @@ public sealed class AnswerService : ISessionAnswerer
     // A form's steps, each planned from the screen once the step before it has changed it and it reads the same twice
     // running. Anything that does not hold after the first step stops the typing there, as part of the answer typed.
     async Task<InjectionResult> ClaudeFormAsync(string sessionId, int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows, ConsoleCodePage? codePage,
-        (string Transcript, string ToolUseId, long From, DateTimeOffset Started) call, DeliveryTimeline timeline)
+        (string Transcript, string ToolUseId, long From, DateTimeOffset Started, JsonlMark Mark) call, DeliveryTimeline timeline)
     {
         InjectionResult typed = new(InjectionStatus.NothingTyped, "");
         for (var step = 0; step <= form.Fields.Count; step++)
@@ -2115,11 +2117,11 @@ public sealed class AnswerService : ISessionAnswerer
         }
     }
 
-    string? StillAsked(string sessionId, int pid, (string Transcript, string ToolUseId, long From, DateTimeOffset Started) call)
+    string? StillAsked(string sessionId, int pid, (string Transcript, string ToolUseId, long From, DateTimeOffset Started, JsonlMark Mark) call)
     {
         if (probe.Active() is { } active) { return active; }
-        var state = ClaudeTranscript.Since(call.Transcript, call.ToolUseId, call.From);
-        if (!state.Readable) { return "the session's transcript could not be read"; }
+        var state = ClaudeTranscript.Since(call.Transcript, call.ToolUseId, call.From, call.Mark);
+        if (!state.Readable) { return "the session's transcript could not be read, or was replaced or cut short"; }
         if (state.Answer is not null || state.Interrupted) { return "the question was answered or interrupted while the form was being typed"; }
         if (source.Get(sessionId) is not { } now || now.Question?.Id != call.ToolUseId) { return "the session is no longer asking that question"; }
         if (now.ProcessId != pid || !processes.GetAgentProcesses(AgentKind.Claude).Any(p => p.Id == pid && p.StartedAt is { } at && SessionProcess.SameStart(at.UtcTicks, call.Started.UtcTicks))
