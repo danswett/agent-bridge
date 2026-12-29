@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Fleet;
@@ -27,7 +28,8 @@ public sealed partial class FleetPublisher
                 v = 1, machine, epoch, seq, at, truncated, total, sessions = rows, launch, health, page, pages,
             }, ProtocolJson.Options);
         static int Bytes(JsonElement record) => Encoding.UTF8.GetByteCount(record.GetRawText());
-        var signatureReserve = sign is null ? 0 : 105;
+        // Worst-case `sig` takes 105 bytes; a row carrying metadata adds `msig` (106) (#8996 N1).
+        var signatureReserve = sign is null ? 0 : RosterMetadataSignature.Carries(Record(sessions)) ? 211 : 105;
         // The newest rows that fit, at most 64, with truncated/total: the legacy partial snapshot.
         JsonElement Fitting(int cap, bool report)
         {

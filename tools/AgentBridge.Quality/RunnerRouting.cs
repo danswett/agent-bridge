@@ -17,7 +17,7 @@ namespace AgentBridge.Quality;
 /// only when every value (include: too) does, or it is the one named key, ci.yml product's product-os, whose values
 /// CiRunnerResolutionTests pins to <see cref="ProductRunners"/>. The self-hosted value is literal, or a pinned
 /// choice among literals: <see cref="ProductPools"/>, <see cref="ControlPools"/>, <see cref="CompletePools"/>, <see cref="LinuxPools"/>,
-/// <see cref="PrLightControlPools"/>, <see cref="PrLightCompletePools"/> or <see cref="PrLightGatePools"/>.
+/// <see cref="LinuxLightPools"/>, <see cref="PrLightControlPools"/>, <see cref="PrLightCompletePools"/> or <see cref="PrLightGatePools"/>.
 /// </summary>
 static partial class RunnerRouting
 {
@@ -41,6 +41,9 @@ static partial class RunnerRouting
     internal const string PrLightCompletePools = "github.event_name == 'pull_request' && " + PrLightPool + " || " + CompletePools;
     internal const string PrLightOn = "github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true'";
     internal const string LinuxPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'";
+    // ci.yml light-node, light-dotnet and light-pwa: as LinuxPools, but with AB_CI_LINUX_LIGHT_LABEL exactly 'true' (Dec 21, SRE plan 17)
+    // ab-ci-linux-light, a label SRE gives Linux runners that take no product shard as well as ab-ci-linux ones.
+    internal const string LinuxLightPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || vars.AB_CI_LINUX_LIGHT_LABEL == 'true' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux-light\"]' || '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'";
     // ci.yml quality-gate: main's pool on a push, the release pool's Linux runners on a release dispatch (AB_CI_RELEASE_RUNNER),
     // and the light pool for a pull request (AB_CI_PR_LIGHT), as PrLightControlPools.
     internal const string GatePools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
@@ -79,7 +82,7 @@ static partial class RunnerRouting
     static readonly string GuardOrDispatch = Expr.Parse($"({Guard}) || {Dispatch}").ToString();
 
     // The labels only: not "--deny-self-hosted-runners", which names an option, not a runner.
-    [GeneratedRegex(@"(?<![\w-])(ab-ci(?:-main-shard|-main|-pr-light|-pr|-linux|-release|-control)?|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![\w-])(ab-ci(?:-main-shard|-main|-pr-light|-pr|-linux-light|-linux|-release|-control)?|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
     private static partial Regex Label();
     [GeneratedRegex(@"^\s*\$\{\{(.*)\}\}\s*$", RegexOptions.Singleline)]
     private static partial Regex WholeExpression();
@@ -236,7 +239,7 @@ static partial class RunnerRouting
     static IEnumerable<Expr> Conjuncts(Expr expr) => expr is Expr.And and ? and.Arms.SelectMany(Conjuncts) : [expr];
 
     // The self-hosted value: a literal label, fromJSON of a literal list naming one, or a pinned choice among literals.
-    static readonly HashSet<string> Choices = [.. new[] { ProductPools, ControlPools, CompletePools, LinuxPools, PrLightControlPools, PrLightCompletePools, PrLightGatePools }.Select(c => Expr.Parse(c).ToString())];
+    static readonly HashSet<string> Choices = [.. new[] { ProductPools, ControlPools, CompletePools, LinuxPools, LinuxLightPools, PrLightControlPools, PrLightCompletePools, PrLightGatePools }.Select(c => Expr.Parse(c).ToString())];
     static bool PoolLiteral(Expr value) => value is Expr.Literal { Value: string s } && Label().IsMatch(s)
         || value is Expr.Call { Name: var n, Args: [var arg] } && n.Equals("fromJSON", StringComparison.OrdinalIgnoreCase)
             && (arg is Expr.Literal { Value: string json } && Label().IsMatch(json) || Choices.Contains(arg.ToString()));

@@ -131,7 +131,8 @@ public sealed class FleetAutoLaunchTests
         var off = new AgentPolicy { ExcludedWorkspaces = ["secret"] };
         Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, Ungranted: true), offered, true, off));
         Assert.Equal((true, false), FleetAutoLaunch.Admits(new("secret", "claude", null, null, null, Ungranted: true), offered, true, off));
-        Assert.Equal((false, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll", Ungranted: true), offered, true, off));
+        // #9067 (owner u74): with restrictions off allowAll needs no opt-in.
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll", Ungranted: true), offered, true, off));
         Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off with { Restrictions = true }));
         var listed = off with { Restrictions = true, InboundLocal = new() { Launch = new(["repo"], ["claude"], [], true) } };
         Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, listed));
@@ -422,7 +423,9 @@ public sealed class FleetAutoLaunchTests
                 if (failure == "ledger") { Directory.CreateDirectory(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
                 return Task.FromResult(Candidate(Self) with { Load = null });
             },
-            (_, _) => throw new Exception("must not dispatch"));
+            (_, _) => throw new Exception("must not dispatch"),
+            // #8426: a log sink that throws on the unauditable refusal's line never escapes the refusal.
+            log: failure == "audit" ? _ => throw new IOException("log sink") : null);
         var result = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
         Assert.Equal(LaunchOutcome.Refused, result.Result.Outcome);
         Assert.NotNull(result.Reason);

@@ -306,6 +306,7 @@ public sealed partial class MainViewModel
         {
             releasing = false;
             if (Order.Sort == SessionSort.Recent && !Held) { Rearrange(); }
+            roaming?.Release();
         });
     }
 
@@ -340,6 +341,7 @@ public sealed partial class MainViewModel
         recent ??= new RecentBatch(Time);
         var a = recent.Arrange(Arranged(), sort, Held, fresh: chosen);
         recentDue = recent.Wait is { } wait ? Time.GetUtcNow() + wait : null;
+        if (recentDue is not null) { Due(); }
         var (want, waiting) = Sectioned(a);
         if (want.Count > 0 || Groups.Count > 0) { WantsNewFocus = false; }
         if (rowFocus is { } target && !want.Contains(target)) { ClearRowFocus(); }

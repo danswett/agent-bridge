@@ -37,6 +37,8 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(LiteKind.Queued, result.Outcome);
         var (mail, peer) = Assert.Single(routed);
         Assert.Equal(TwoFiles.Select(x => x.Id), mail.Attachments!.Select(a => a.Id));
+        // What the message signed goes with each reference, so the claim takes only the very file it names.
+        Assert.Equal(TwoFiles.Select(x => new AttachmentFacts(x.Name, x.Size, x.Sha256)), mail.Attachments!.Select(a => a.Signed));
         // The peer the sender put them under is the one the inbox claims them as.
         Assert.Equal(LiteAttachments.Peer(envelope.Body.Principal.Machine, envelope.Body.Principal.Session), peer);
         Assert.Empty(f.Typed);
@@ -71,6 +73,7 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.True(result.Typed);
         var typed = Assert.Single(f.Typed);
         Assert.Equal(TwoFiles.Select(x => x.Id), typed.Attachments!.Select(a => a.Id));
+        Assert.Equal(TwoFiles.Select(x => new AttachmentFacts(x.Name, x.Size, x.Sha256)), typed.Attachments!.Select(a => a.Signed));
         // Idle only: nothing queued behind a working agent. Claude's goes through the fenced handoff, @path mentions and all, into a
         // positively empty box (#7670 review).
         Assert.Equal(agent == AgentKind.Claude, typed.HandoffText is not null);
@@ -139,10 +142,112 @@ public sealed partial class AgentLiteDeliveryTests
     [Fact]
     public async Task A_file_the_replier_could_not_claim_is_refused_as_failed_with_its_reason()
     {
-        var f = new Fixture { Outcome = AnswerOutcome.Refused, KeysGo = false, Reason = "attachment notes.txt has not finished arriving" }; f.LaunchGranted();
+        var f = new Fixture { Outcome = AnswerOutcome.Refused, KeysGo = false, AttachmentFailed = true, Reason = "attachment notes.txt has not finished arriving" }; f.LaunchGranted();
 
         var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
 
         Assert.Equal((false, $"{LiteAttachments.Failed}: attachment notes.txt has not finished arriving"), (result.Typed, result.Code));
+    }
+
+    // #8437: the replier says a file failed; its words are not parsed.
+    [Fact]
+    public async Task A_typed_file_refusal_is_failed_even_when_its_reason_never_says_attachment()
+    {
+        var f = new Fixture { Outcome = AnswerOutcome.Refused, KeysGo = false, AttachmentFailed = true, Reason = "image.png is not a PNG" }; f.LaunchGranted();
+
+        var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.Equal((false, $"{LiteAttachments.Failed}: image.png is not a PNG"), (result.Typed, result.Code));
+    }
+
+    [Fact]
+    public async Task A_refusal_that_only_mentions_an_attachment_is_not_called_failed()
+    {
+        var f = new Fixture { Outcome = AnswerOutcome.Refused, KeysGo = false, Reason = "the attachment pane is open in the session" }; f.LaunchGranted();
+
+        var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.False(result.Typed);
+        Assert.DoesNotContain(LiteAttachments.Failed, result.Code);
+    }
+
+    // #8437: a text send of the same request arriving while the direct one waits for the typing slot is not admitted beside it.
+    [Fact]
+    public async Task A_direct_send_in_flight_keeps_its_request_out_of_the_lane()
+    {
+        var f = new Fixture(); f.LaunchGranted();
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        LiteDelivery? text = null;
+        f.OnWait = _ => { f.OnWait = null; text = deliver.DeliverAsync(Envelope("hello"), "hello", default).GetAwaiter().GetResult(); };
+
+        var direct = await deliver.DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.True(direct.Typed, $"{direct.Outcome}/{direct.Code} text={text?.Outcome}/{text?.Code}");
+        Assert.NotNull(text);
+        Assert.NotEqual(LiteKind.Pending, text!.Outcome);
+        Assert.False(lane.HasPending(Target));
+    }
+
+    // #8710: a direct send that claims the request while the lane reads the composer yields, so the two never both deliver it.
+    [Fact]
+    public async Task A_direct_send_yields_to_a_lane_send_reading_the_composer()
+    {
+        var f = new Fixture(); f.LaunchGranted();
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        LiteDelivery? direct = null;
+        f.OnReadScreen = () => { f.OnReadScreen = null; direct = deliver.DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default).GetAwaiter().GetResult(); };
+
+        var text = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+
+        Assert.NotNull(direct);
+        Assert.False(direct!.Typed, $"{direct.Outcome}/{direct.Code} text={text.Outcome}/{text.Code}");
+        Assert.Equal(LiteCodes.Busy, direct.Code);
+        Assert.Equal(LiteKind.Pending, text.Outcome);
+    }
+
+    // #8710 review: a lane already inside Offer reads directs in its Current fence. A direct claim it refuses must never show there, or
+    // the lane journals authorityChanged, the direct then sees the binding and yields too, and that request is never delivered.
+    [Fact]
+    public void A_direct_claim_the_lane_refuses_is_never_seen_by_the_lane()
+    {
+        var deliver = new Fixture().Build();
+        var request = Guid.NewGuid();
+        Assert.True(deliver.ClaimLane(request));
+
+        Assert.False(deliver.ClaimDirect(request, new object()));
+
+        Assert.False(deliver.DirectHeld(request));
+    }
+
+    // The other order, which the reservation leaves only a moment for: once the lane binds the request, the direct send's last fence is false.
+    [Fact]
+    public async Task A_direct_sends_last_fence_fails_once_the_lane_binds_its_request()
+    {
+        var f = new Fixture(); f.LaunchGranted();
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        Assert.True((await deliver.DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default)).Typed);
+        var fence = f.LastReply!.StillCurrent!;
+        Assert.True(fence());
+
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hello"), "hello", default)).Outcome);
+
+        Assert.False(fence());
+    }
+
+    // #8710: a replay query is never a direct send, so it takes no reservation: with files it is still the replay refusal, and holds nothing.
+    [Fact]
+    public async Task A_replay_query_with_files_is_refused_as_replay_and_holds_no_reservation()
+    {
+        var f = new Fixture(); f.LaunchGranted();
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+
+        var query = await ((ILiteReplayQuery)deliver).QueryAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.Equal((false, LiteReceiver.Replay), (query.Typed, query.Code));
+        Assert.True((await deliver.DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default)).Typed);
     }
 }

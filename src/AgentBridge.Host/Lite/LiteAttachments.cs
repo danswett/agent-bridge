@@ -97,6 +97,12 @@ public static class LiteAttachments
     // A name the person would see: what an owner upload may be called, and no control characters (a name is one line in a prompt).
     static bool GoodName(string name) => !string.IsNullOrWhiteSpace(name) && Encoding.UTF8.GetByteCount(name) <= AttachmentLimits.Name && !name.Any(char.IsControl);
 
+    // A full path to a local file. On Windows, never a share or a device (\\server\share, \\?\, \\.\, or the same with forward slashes):
+    // the host would reach out over the network as the person, or open a device, for a file an agent only names.
+    public static bool LocalPath(string? path) =>
+        !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path)
+        && !(OperatingSystem.IsWindows() && path.Length >= 2 && path[0] is '\\' or '/' && path[1] is '\\' or '/');
+
     static string? Text(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     // Opens each named file, checks it may be sent (a full path, a good name, 1 byte to `max`) and hashes it, naming it as `put` does.
@@ -108,12 +114,12 @@ public static class LiteAttachments
         for (var i = 0; i < paths.Count; i++)
         {
             var path = paths[i];
-            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) { throw new ArgumentException("an attachment must be a full path to a file"); }
+            if (!LocalPath(path)) { throw new ArgumentException("an attachment must be a full path to a file on this machine's own disks"); }
             var name = Path.GetFileName(path);
             if (!GoodName(name)) { throw new ArgumentException($"the attachment's name must be at most {AttachmentLimits.Name} bytes, with no control characters"); }
             FileStream file;
             try { file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new ArgumentException($"cannot read the attachment {name} ({e.GetType().Name})"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { throw new ArgumentException($"cannot read the attachment {name} ({e.GetType().Name})"); }
             await using (file)
             {
                 if (file.Length <= 0 || file.Length > max) { throw new ArgumentException($"{name} must be a file of 1 byte to {max / (1024 * 1024)} MiB"); }

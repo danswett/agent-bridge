@@ -9,8 +9,8 @@ namespace AgentBridge.Host.Core.Parsing;
 // would leave a signed-out session reading idle again, which is the bug #800 is. An agent gets a
 // detector only once a real, redacted sample of its records has been captured.
 //
-// Claude Code and Codex: TODO(#800). No sample of either's sign-in failure or turn-ending error
-// was seen (#800, 2026-11-04), so neither is detected yet, and no string is guessed for them.
+// Claude Code: its own API-error entries (#867, AgentErrors.Claude). Codex: TODO(#800). No sample
+// of its sign-in failure or turn-ending error was seen (#800, 2026-11-04), so none is guessed.
 // Whether a Copilot session.error (the main agent's) ends its turn: every one but a model
 // call's, retried within the turn, and a hook's (cli-main.js 1.0.105). The parser ends the turn
 // and its questions on it (SessionState.FailTurn); the answer path's watch of what is waiting
@@ -113,6 +113,36 @@ internal static class AgentErrors
             Message = CopilotTurnErrors.CanRetry(data) ? EmptyResponseMessage : Template(AttentionKind.Error, errorClass, status, AgentKind.Copilot),
             ErrorClass = errorClass,
         };
+    }
+
+    // Claude Code's own API error (#867): an assistant entry it writes itself (message.model
+    // "<synthetic>"), marked isApiErrorMessage, with the Agent SDK's error code and the HTTP status
+    // (2.1.178, anthropics/claude-code#68816). Read from those fields alone: its text quotes the
+    // API's reply. An entry not so marked ("No response requested.") is no error.
+    public static Attention? Claude(JsonElement entry, DateTimeOffset at)
+    {
+        if (Json.Str(entry, "type") != "assistant" || Json.Bool(entry, "isApiErrorMessage") != true) { return null; }
+        var error = Json.Str(entry, "error");
+        var status = Json.Int(entry, "apiErrorStatus");
+        var attention = new Attention { Kind = AttentionKind.Error, Since = at, Agent = AgentKind.Claude };
+        if (error == "authentication_failed" || status == 401)
+        {
+            return attention with
+            {
+                Kind = AttentionKind.SignInNeeded, Provider = "anthropic", Failure = new(AgentFailureCause.Auth),
+                Message = Template(AttentionKind.SignInNeeded, null, status, AgentKind.Claude),
+            };
+        }
+        var errorClass = error switch
+        {
+            "rate_limit" => ErrorClass.Rate,
+            "billing_error" => ErrorClass.Quota,
+            "oauth_org_not_allowed" or "account_on_hold" => ErrorClass.Auth,
+            "overloaded" or "server_error" or "model_not_found" or "invalid_request" or "max_output_tokens" => ErrorClass.Model,
+            _ => status switch { 402 => ErrorClass.Quota, 403 => ErrorClass.Auth, 429 => ErrorClass.Rate, >= 500 and <= 599 => ErrorClass.Model, _ => ErrorClass.Other },
+        };
+        var cause = errorClass switch { ErrorClass.Auth => AgentFailureCause.Auth, ErrorClass.Quota => AgentFailureCause.Quota, _ => AgentFailureCause.Unknown };
+        return attention with { ErrorClass = errorClass, Failure = new(cause), Message = Template(AttentionKind.Error, errorClass, status, AgentKind.Claude) };
     }
 
     internal const string HostWedgeMessage = "Copilot's session stopped taking messages. Resume it to recover; a background agent's result may be missing.";

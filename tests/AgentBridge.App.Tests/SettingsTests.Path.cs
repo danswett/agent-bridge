@@ -19,4 +19,14 @@ public sealed partial class SettingsTests
         await ConnectedWith(host.Status with { SenderCustody = null });
         Assert.DoesNotContain("Sender outbox", settings.HostState);
     }
+
+    [Fact]
+    public async Task The_apps_host_status_shows_an_agents_config_problem()
+    {
+        const string said = "agents config has a problem: agents.restrictions; run agent-bridge-host config show";
+        await ConnectedWith(host.Status with { AgentsConfig = said });
+        Assert.EndsWith($" - {said}", settings.HostState);
+        await ConnectedWith(host.Status with { AgentsConfig = null });
+        Assert.DoesNotContain("agents config", settings.HostState);
+    }
 }

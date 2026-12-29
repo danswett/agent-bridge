@@ -5,6 +5,20 @@ using Xunit;
 
 public sealed class ManualUpdateFeedbackTests
 {
+    // #10449: an Updating screen held for minutes by sessions in a turn says how many and until when, instead of looking hung.
+    [Fact]
+    public void The_Updating_screen_says_how_many_sessions_it_waits_for_and_until_when()
+    {
+        UpdateTurnWait? wait = null;
+        var until = new DateTimeOffset(2026, 12, 28, 17, 40, 0, TimeSpan.Zero);
+        var screen = new AppUpdateViewModel(() => null, _ => Task.FromResult<string?>(null), () => "0.2.0", turnWait: () => wait);
+        Assert.DoesNotContain("Waiting", screen.UpdatingBody, StringComparison.Ordinal);
+        wait = new(1, until);
+        Assert.StartsWith($"Waiting up to {until.ToLocalTime():t} for 1 session to finish a turn. ", screen.UpdatingBody, StringComparison.Ordinal);
+        wait = new(3, until);
+        Assert.StartsWith($"Waiting up to {until.ToLocalTime():t} for 3 sessions to finish a turn. ", screen.UpdatingBody, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(false, false, AutoUpdater.NotInstalled, "unavailable")]
     [InlineData(true, false, "no update has been downloaded yet", "not-downloaded")]
