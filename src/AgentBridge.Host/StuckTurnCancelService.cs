@@ -22,6 +22,9 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
 {
     public static readonly TimeSpan Hold = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan Poll = TimeSpan.FromSeconds(30);
+    // #7705 (B9): the loop waits for a session change or the nearest cancel's deadline, never less than Poll apart; Bound catches
+    // what raises no change (a turn newly held behind in the inbox, the settings switch), so a cancel is at most Bound late.
+    public static readonly TimeSpan Bound = TimeSpan.FromMinutes(1);
     static readonly Origin Host = new(OriginKind.Host, "local", null);
 
     sealed record Watch(string Turn, Guid Epoch, long QuietFrom)
@@ -32,27 +35,33 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
     readonly Dictionary<string, Watch> watched = new(StringComparer.OrdinalIgnoreCase);
     bool offSaid;
 
-    public async Task RunAsync(CancellationToken ct)
+    public async Task RunAsync(ChangeWake wake, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        using (wake)
         {
-            try { Pass(); }
-            catch (Exception e) when (e is not OperationCanceledException) { log($"stuck turn: pass failed: {e.GetType().Name}"); }
-            try { await Task.Delay(Poll, time, ct); }
-            catch (OperationCanceledException) { return; }
+            while (!ct.IsCancellationRequested)
+            {
+                wake.Begin();
+                TimeSpan? due;
+                try { due = Pass(); }
+                catch (Exception e) when (e is not OperationCanceledException) { log($"stuck turn: pass failed: {e.GetType().Name}"); due = TimeSpan.Zero; }
+                if (!await wake.WaitAsync(due, ct)) { return; }
+            }
         }
     }
 
-    internal void Pass()
+    internal TimeSpan? Pass()
     {
         if (!enabled())
         {
             if (!offSaid) { offSaid = true; log("stuck turn: off (agents.headless.cancelStuckTurns is false, or the agent settings are unreadable); no turn is cancelled"); }
-            watched.Clear(); return;
+            watched.Clear(); return null;
         }
         offSaid = false;
         var (now, at) = (time.GetUtcNow(), time.GetTimestamp());
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        TimeSpan? due = null;
+        void Due(TimeSpan left) { if (due is not { } d || left < d) { due = left; } }
         foreach (var session in sessions())
         {
             if (!owns(session.Id) || turnOf(session.Id, now) is not { Held: > 0, Epoch: { } epoch } turn) { continue; }
@@ -60,17 +69,21 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
             if (!watched.TryGetValue(session.Id, out var watch) || watch.Turn != turn.Turn || watch.Epoch != epoch) { watched[session.Id] = watch = new(turn.Turn, epoch, at); }
             if (watch.Done) { continue; }
             if (!Quiet(session)) { watched[session.Id] = new(turn.Turn, epoch, at); continue; }
-            if (time.GetElapsedTime(watch.QuietFrom, at) < Hold || now - turn.Since < Hold || now - session.StatusSince < Hold) { continue; }
+            var left = new[] { Hold - time.GetElapsedTime(watch.QuietFrom, at), Hold - (now - turn.Since), Hold - (now - session.StatusSince) }.Max();
+            if (left > TimeSpan.Zero) { Due(left); continue; }
             var result = cancel(session.Id, Key(session.Id, turn.Turn, epoch), turn.Turn, epoch, Host);
             watch.Done = result.Outcome != AnswerOutcome.Busy;
+            if (!watch.Done) { Due(TimeSpan.Zero); }
             log($"stuck turn: {Short(session.Id)} turn {turn.Turn} open {(int)(now - turn.Since).TotalMinutes} min with {turn.Held} held and nothing running: cancel {result.Outcome}{(result.Reason is { } why ? $" ({why})" : "")}");
         }
         foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
+        return due;
     }
 
-    // Nothing running: the agent is idle at its prompt with no background agent or shell and no question waiting on the person.
+    // Nothing running: the agent is idle at its prompt with no background agent or shell and no question waiting on the person. A shell
+    // aged out of Activity.Background (past Limits.BackgroundShellStale) may still run, so the unaged view counts (as DeafSessionWatch).
     // An agent error's attention does not hold it (the turn ended on the error and nothing is left to finish it).
-    static bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Activity.Background is null && s.Question is null
+    static bool Quiet(Session s) => s.Status == SessionStatus.Idle && (s.BackgroundUnaged ?? s.Activity.Background) is null && s.Question is null
         && (s.Attention is null || s.Attention.Kind == AttentionKind.Error);
 
     internal static Guid Key(string session, string turn, Guid epoch)

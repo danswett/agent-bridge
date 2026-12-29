@@ -17,6 +17,8 @@ public sealed record QueueMessageRow(string Sender, string QueuedTime, string Me
     { SenderLabel = message.Owner == true ? "Owner (verified by this host)" : "Sender (unverified)" };
 }
 
+public enum QueueLevel { None, Healthy, BackingUp, Overloaded }
+
 public sealed class SessionQueueViewModel(
     Func<Task<SessionQueue?>> fetch, Func<bool>? current = null, Func<long>? connection = null,
     IUiDispatcher? dispatcher = null) : Observable, IDisposable
@@ -31,7 +33,31 @@ public sealed class SessionQueueViewModel(
     public IReadOnlyList<QueueMessageRow> Messages => messages;
     public bool ShowBadge => !disposed && (current?.Invoke() ?? true) && snapshotConnection == Version && snapshot is { Available: true, Count: > 0 };
     public string Badge => ShowBadge ? snapshot!.Count.ToString(CultureInfo.CurrentCulture) : "";
-    public string BadgeLabel => ShowBadge ? $"{snapshot!.Count} waiting to be typed" : "";
+    public string BadgeLabel => BadgeLevel switch
+    {
+        QueueLevel.None => "",
+        QueueLevel.BackingUp => $"{snapshot!.Count} waiting to be typed, backing up",
+        QueueLevel.Overloaded => $"{snapshot!.Count} waiting to be typed, overloaded",
+        _ => $"{snapshot!.Count} waiting to be typed",
+    };
+    // Mirrors the host's BacklogPolicySettings.Default (#4877): depth 5/15, oldest message 10/30 minutes.
+    public QueueLevel BadgeLevel
+    {
+        get
+        {
+            if (!ShowBadge) return QueueLevel.None;
+            var oldest = snapshot!.Messages.Count == 0 ? 0 : snapshot.Messages.Max(m => m.AgeSeconds);
+            if (snapshot.Count >= 15 || oldest > 30 * 60) return QueueLevel.Overloaded;
+            if (snapshot.Count >= 5 || oldest > 10 * 60) return QueueLevel.BackingUp;
+            return QueueLevel.Healthy;
+        }
+    }
+    public Tone BadgeTone => BadgeLevel switch
+    {
+        QueueLevel.BackingUp => Tone.Warn,
+        QueueLevel.Overloaded => Tone.Bad,
+        _ => Tone.None,
+    };
     string note = "Queue not loaded.";
     public string Note => note;
     long Version => connection?.Invoke() ?? 0;

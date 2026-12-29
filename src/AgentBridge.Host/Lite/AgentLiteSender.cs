@@ -319,6 +319,9 @@ public sealed partial class AgentLiteSender(
         return await FlyAsync(from, input, input.Request!, item.Peer, item.Account, key, Open, custodial.ResendAsync, ct).ConfigureAwait(false);
     }
 
+    internal bool Overlapped(Guid id) => link is CustodialLiteLink c && c.Overlapped(id);
+    internal void EndResend(Guid id) { if (link is CustodialLiteLink c) { c.EndResend(id); } }
+
     async Task<LiteOutcome> FlyAsync(LiteSender from, LiteSendInput input, string request, string peerId, string account, (IEnvelopeSigner Sign, byte[] Point) key,
         Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText, int? retryAfter = null,
         IReadOnlyList<LiteFile>? files = null)
@@ -380,7 +383,8 @@ public sealed partial class AgentLiteSender(
                 // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
                 "refused" => Refusal(ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo,
+                Doorbell = LiteDoorbell.IsCode(ack.Doorbell) && ack.Status is "delivered" or "pending" or "queued" or "unconfirmed" ? ack.Doorbell : null };
         }
         catch (LitePeerOfflineException e)
         { return switchedOff || !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : e.Fate switch { LiteCustodyFate.Held => Out(LiteKind.Pending, heldText) with { ReplyTo = input.ReplyTo, RetryAfter = retryAfter }, LiteCustodyFate.Kept => Out(LiteKind.Unconfirmed, OfflineKept), _ => Out(LiteKind.Undeliverable, OfflineText) }; }

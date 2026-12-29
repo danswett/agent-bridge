@@ -19,6 +19,7 @@ public sealed class InboxRepliesTests : IDisposable
     InboxReplies Replies()
     {
         store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+        store.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox); // a reply is admitted only to an inbox-owned session (#8306)
         return new("acct", () => store, woken.Add, () => now);
     }
 
@@ -166,6 +167,15 @@ public sealed class InboxRepliesTests : IDisposable
     [InlineData("admitted", AnswerOutcome.Queued, "inbox:provider-admitted")]
     [InlineData("ingested", AnswerOutcome.Delivered, null)]
     [InlineData("uncertain", AnswerOutcome.Unconfirmed, InboxHost.Dispatching)]
+    // #10374: a turn or runtime that ended without proof the mail was processed is final and its body gone: never queued (the sender would
+    // wait for good) nor delivered, but stale with the honest reason, so the sender knows to send again.
+    [InlineData("admitted:turn-settled", AnswerOutcome.Stale, Receipt.TurnSettled)]
+    [InlineData("admitted:runtime-gone", AnswerOutcome.Stale, Receipt.RuntimeGone)]
+    [InlineData("ingested:turn-settled", AnswerOutcome.Stale, Receipt.TurnSettled)]
+    [InlineData("ingested:runtime-gone", AnswerOutcome.Stale, Receipt.RuntimeGone)]
+    // #10374 (Eng R8): a steer is delivered once its turn ran on to its own end; one whose turn did not is stale, so it is sent again.
+    [InlineData("admitted:steer-settled", AnswerOutcome.Delivered, null)]
+    [InlineData("admitted:steer-unconfirmed", AnswerOutcome.Stale, Receipt.SteerUnconfirmed)]
     public async Task A_retry_reports_the_receipt_the_keeper_recorded(string recorded, AnswerOutcome outcome, string? reason)
     {
         var replies = Replies();
@@ -173,10 +183,12 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(request, null, default)).Outcome);
         var id = Guid.Parse(request.Request);
         var (receipt, revision, _) = store!.Outcome(id)!.Value;
-        Assert.Null(store.Transition(id, revision, recorded switch
+        Assert.Null(store.Transition(id, revision, recorded.Split(':') switch
         {
-            "admitted" => receipt.Move(ReceiptState.ProviderAdmitted, "turn-1"),
-            "ingested" => receipt.Move(ReceiptState.RuntimeIngested, "turn-1"),
+            ["admitted"] => receipt.Move(ReceiptState.ProviderAdmitted, "turn-1"),
+            ["ingested"] => receipt.Move(ReceiptState.RuntimeIngested, "turn-1"),
+            ["admitted", var ended] => receipt.Move(ReceiptState.ProviderAdmitted, ended),
+            ["ingested", var ended] => receipt.Move(ReceiptState.RuntimeIngested, ended),
             _ => receipt.Uncertain(InboxHost.Dispatching),
         }));
         now = now.AddSeconds(5);
@@ -247,7 +259,10 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
         now = now.AddSeconds(5);
         Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
-        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+        // A same-key call that fenced a later turn (a lookup race) replays the first for its caller; another caller's is still a conflict.
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"),
+            replies.Cancel("ls", key, "acp-turn-2", epoch, new Origin(OriginKind.Agent, "local", "other")));
 
         var sent = store!.Load(key)!;
         Assert.Equal((Verb.CancelTurn, "acp-turn-1", 0L, 0), (sent.Fields.Verb, sent.Fields.ExpectedTurnId, sent.Fields.ExpectedOwnerRevision, sent.Fields.Payload.Length));

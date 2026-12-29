@@ -112,6 +112,19 @@ error too, so an ordinary end never terminates a parked lane.
 - The only reason to resend an id is to ask again about the **same** operation
   (see [Uncertain outcomes](#uncertain-outcomes-never-auto-retry)). The same id with
   the same binding returns the recorded outcome and acts at most once.
+- A grant's Started evidence binds the process generation observed at the first
+  accepted registration, before readiness. Missing or changed identity cannot be
+  upgraded by a later discovery read; the grant remains unconfirmed.
+- A legacy Started record without a cap snapshot still replays its recorded
+  session and permissions, including null permissions, with `reason: policy`.
+  Caps remain null; current policy supplies no replacements and replay never
+  launches again, including after revocation. `fleet launch` shows a registered
+  replay as `started` (exit 0) with `reason` null and no `remaining`; a registered
+  receipt without caps and without that marker stays invalid (exit 7).
+  If recorded permissions are null, the replay stays unregistered: `fleet launch`
+  retains `sessionId` but reports `unconfirmed` (exit 7), without filling in
+  permissions or `remaining`.
+  Failed/refused/unconfirmed records retain their outcomes.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
   Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full grant counter store
   refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding. The host's
@@ -130,6 +143,11 @@ error too, so an ordinary end never terminates a parked lane.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+A `--json` launch takes the same defaults as flags: no `version` is 1 and no `grant` is the
+all-zero (grantless) grant. A `bad-argument` refusal names its first offending JSON field or
+flag when one is known, as `"field"` in the object and a `fleet launch: bad field <name>` line on
+stderr; a field that breaks a `resume` or `headless` rule is reported as `resume` or `headless`.
+A serializer's own message is never shown.
 
 With flags, `--prompt-file <path|->` supplies the opening prompt instead of
 `--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
@@ -152,12 +170,14 @@ also exits 2.
 
 Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
 started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
-agent scope, attachments, asked-for effort or context, or launch profile, permissions `allowAll` (#8539: a headless session cannot answer a permission prompt yet, so an `ask` launch runs typed), the headless path composed,
+agent scope, attachments, or launch profile, permissions `allowAll` or a headless path whose keepers answer permission prompts (#8539, N7c2: on one that cannot, an `ask` launch runs typed), the headless path composed,
 `agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
 reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
-headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
-defaults for the agent give is not applied (the headless runtime applies only the model), said in one log line (owner,
-Dec 15). The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
+headless (only a store filled by another launch in between still refuses). The keeper sets the launch's model, effort and
+context through ACP `session/set_config_option` once its session starts (one Copilot
+does not offer is logged and left at Copilot's default), and keeps them for a resume after an app update (#8288). Effort and
+context are set only as asked for (the host's defaults for them are not forwarded); an omitted `--model` is not left to
+Copilot: as for a typed launch, it is the host's configured default model, when one is set. The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
 moved back to the console, or a start given up) to make room, so only a host with 128 live headless launches starts these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
 `bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
@@ -172,9 +192,7 @@ signed slot proof once before anything is prepared or started, as a console laun
 and asks it again just before the keeper is spawned: refused or stale, nothing starts.
 The first prompt of an agent's headless launch keeps the launching agent's origin. `--role` picks
 model, effort, context and brief from the
-role catalog, but the keeper's ACP runtime applies only the model: an effort or
-context, given or from the role's entry, refuses (exit 2 from the CLI, `bad-argument`
-from the host), never silently dropped. Without the flag nothing
+role catalog, and the keeper's ACP runtime applies all three. Without the flag nothing
 changes: the field is omitted and the request binds as before.
 
 ```json
@@ -311,6 +329,9 @@ including refusals. Batch end uses the text/`--json` shapes above.
 - A launch receipt missing `result.outcome`, or supplying incomplete usage counters
   (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
   Raw peer fields are checked before the sender normalizes a remote receipt.
+  Invalid non-null caps are unconfirmed; a registered granted legacy receipt with no caps
+  must already carry the exact `policy` reason before normalization. Grantless
+  receipts carry neither caps nor a reason.
   Receipt field names are case-insensitive, but duplicate names differing only in case are rejected in the receipt root, `result` and `usage` objects.
   Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.
@@ -365,6 +386,7 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `workspace` | The workspace is not approved, or no longer matches, at the target, or its isolation or worktree could not be made |
 | `workspace-unknown` | An ungranted launch named a workspace that is neither a `launch.workspaces` entry nor the full path of an existing folder at the target |
 | `account` | The receiving host is not signed in to the launch's account, or the stated subject is not of this host's account ([#9067](https://github.com/danswett/agent-bridge/issues/9067)) |
+| `copilot-account` | The target's Copilot account check refused a Copilot or Agency launch: its `COPILOT_GITHUB_TOKEN` or the Copilot CLI's sign-in was rejected by GitHub (401/403), its account is not the pinned one, or the identity check could not run; nothing was started. The quota read never refuses: no subscription (404), none left or unreadable is logged and the launch goes ahead. The receipt's text names the credential, the machine and GitHub's answer, never the token; the CLI shows it as detail beside the code, and `launch_agent_session` returns it as `detail` (at most 300 characters on one line, dropped if anything in it is shaped like a token; a granted launch carries it on its first answer, and a repeat of the same request is told the code only, as the grant store keeps codes only). The target logs `refused reason=copilot-account cause=<that text>` ([#9088](https://github.com/danswett/agent-bridge/issues/9088)). A host older than this change reports it as `policy`; a CLI older than it rejects it as an invalid receipt |
 | `settings` | The receiving host's agent settings are unreadable or invalid, so agent launch is off (with `agents.restrictions` off, only a fatal problem refuses; an unknown key or a missing opt-in does not). A host older than this change reports `account` and `settings` as `policy`; a CLI older than it rejects them as an invalid receipt |
 | `unavailable` | The receiving host's fleet configuration could not be read; nothing was started |
 | `policy` | Another receiving-host launch safety gate refused |

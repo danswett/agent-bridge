@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Protocol;
 using Xunit;
@@ -56,6 +57,21 @@ public sealed partial class PersonReplyMailboxTests
         Assert.Equal(new(SystemNoticeOutcome.Ended), Notices().Notify(S, "k", "notice"));
         Assert.Equal(SystemNotice.Unavailable("invalidNotice"), Notices().Notify("not a session", "k", "notice"));
         Assert.Empty(Mail());
+    }
+
+    // #9742 review: a notice bound to the process it was about is never filed for a later one of the same session.
+    [Fact]
+    public void A_notice_bound_to_an_observed_process_files_only_while_that_process_is_current()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var observed = Assert.IsType<SessionProcess>(sessions.Process);
+        sessions.Process = observed with { Id = observed.Id + 1 };
+        Assert.Equal(SystemNotice.Unavailable("incarnationChanged"), Notices().Notify(S, "k", "notice", observed));
+        sessions.Process = observed with { StartedAt = observed.StartedAt!.Value.AddSeconds(1) };
+        Assert.Equal(SystemNotice.Unavailable("incarnationChanged"), Notices().Notify(S, "k", "notice", observed));
+        Assert.Empty(Mail());
+        sessions.Process = observed;
+        Assert.Equal(SystemNoticeOutcome.Filed, Notices().Notify(S, "k", "notice", observed).Outcome);
     }
 
     // #7375 review (HWpS8): text that cannot be normalized (an unpaired surrogate) is the documented invalidNotice, not a throw.

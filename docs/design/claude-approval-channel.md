@@ -19,7 +19,7 @@ decision is an authenticated device's signed answer.
 - is **one-shot**: the answer is used up, so it cannot settle the next identical prompt; the same prompt registered again while the first is live is refused (null) and
   the first keeps waiting: a wait ends only by an answer, `Withdraw` or the deadline;
 - gives **no verdict after the deadline** (100 s, below the hook's timeout) and a late answer is `Unknown`;
-- refuses a command longer than the 300-character preview as `Truncated` (the person would see a prefix of what they approve);
+- refuses a shown message (`tool: command`, after escaping) longer than the 300-character preview as `Truncated` (the person would see a prefix of what they approve);
 - is **bound to the command shown** (#958): the answer carries the digest (lower-case SHA-256 hex) of the exact text the person was shown, and an answer
   for any other command is refused as `Shown` and does not settle the prompt; a second `Register` for a session and request that is still waiting is
   **refused** (it returns nothing), never a replacement, so the prompt on screen cannot be swapped under the person. The text passed to `Register` and
@@ -62,11 +62,6 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   new field. `sessions.answer` for such an id calls `Resolve("person:" + the relay channel's device id, session, request, digest, allow|deny)`:
   the local pipe and an agent never reach it (`Principal`), and a text that changed gets a new id, so an old answer is `Unknown`. A message with
   escapes reuses #803 (`Escaped`, signed `Confirm` for Approve). The broker's result maps to the existing `AnswerOutcome`s; nothing types a key.
-  Built (#9068): `ClaudeApprovalQuestions` (`ForHost`: on only with the setting, never read-only), `SessionSource.HeldApproval` (listed in place of
-  the hook's at-machine prompt, never over a question Claude asks), the `sessions.answer` intercept in `SessionService`, and `AnswerService`
-  refusing any Claude approval, so a caller that reaches it directly (Home Assistant) can never type one. The intercept's person is the one
-  `RemoteAuthorization` classed (a person pin, or with pins off a relay-listed person kind), never any relay peer, so a host of the account is
-  refused; and an answer settles only the registration it was given for, never an identical prompt registered after it (Q12).
 - **C2, hook.** The hook client: when the setting is on, the `PermissionRequest` hook sends `approval.wait` and prints the verdict
   (`allow` or `deny`), else nothing. Before it sends, it proves the pipe server is the host (the server process's image and owner, as
   `agent.hello` checks the client), so a same-user process squatting the pipe name cannot hand it an allow. The file-based
@@ -74,11 +69,28 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   Built, first half (#9069): `ClaudeApprovalClient` (the proof: the server's image is the one the hook pointer's `host` names, and its owner and
   elevation are this user's; then `hello`, `agent.hello` with the inherited `AGENT_BRIDGE_TOKEN`, `approval.wait`), `claude permission` in
   `HookRunner` (not spooled; no credential, pointer or proof prints nothing), and `pipe`/`host` in the pointer. Not yet registered with Claude.
-  Not stopped: a same-user process that can rewrite the pointer or replace the host image it names.
+  The host refuses .NET startup hooks (`StartupHookSupport` off). The launcher (`HostLauncher`, and the app's root-alias and `HostManager`
+  starts) starts the host with every `CORECLR_`, `COR_` and `COMPlus_` variable removed, and `DOTNET_PROFILER*`, `DOTNET_STARTUP_HOOKS`
+  and `DOTNET_ENABLE_PROFILING` too, so the environment that starts the unchanged image cannot load code into its runtime.
+  Not stopped: a same-user process that can rewrite the pointer, replace the host image it names, or write into the running host's memory,
+  and code already inside the host (see the threat model below: a stated non-goal).
   Built, second half (#9069): set up registers `PermissionRequest` (`claude permission`, timeout 120 s) only with the setting on, on Windows,
   and not read-only, and a set up with it off removes it (set up again after changing it). The decision-file contract and its tests are deleted.
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
-  Built (#9070): no client change was needed, since the apps draw any approval's Approve/Deny and push follows the session's question. Documented in
+  Built (#9070): no client change was needed, since the PWA draws Approve/Deny for any held approval, and the Windows app and Home Assistant for any approval drawn as written (otherwise it shows there as answered at the machine), and push follows the session's question. Documented in
   `host-answers.md`, `host-config.md` and `parity.md`.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".
+
+## Threat model and non-goals
+
+In scope: a same-user process that does not hold the user's full power over the host. Such a process can squat the pipe name; C2's proof
+refuses a squatter. The launcher starts the host with a scrubbed environment, so an inherited profiler or startup-hook variable cannot load
+code into it. A host started outside the launcher with such an environment has code already inside it: a non-goal below.
+
+Non-goal (S58 ruling on #10181): code already inside the host is not checked for. A same-user process that can write into the running
+host's memory (code injection into the live process, by any means) already has the user's own power, so it is outside the approval-authority boundary. The channel does not try to detect it and
+no further bar is planned. The same holds for a process that can rewrite the hook pointer or replace the host image it names.
+
+Non-goal: a same-user profiler or debugger attach to the running host over the .NET diagnostics pipe is the same class. Turning
+`DOTNET_EnableDiagnostics` off against keeping `dotnet-dump`/`trace` on hosts is tracked in #10216.

@@ -24,12 +24,12 @@ public class ClaudeTests
         public readonly string Transcript;
         public readonly AgentBridge.Host.Core.SessionSource Source;
 
-        public Session_(string? hookStatus = null, DateTimeOffset? hookAt = null)
+        public Session_(string? hookStatus = null, DateTimeOffset? hookAt = null, Func<string, AgentBridge.Host.Core.HeldApproval?>? claudeApprovals = null)
         {
             Transcript = F.ClaudeTranscript(Id);
             F.ClaudeRegistration(Id, 900, Transcript, hookStatus, hookAt);
             F.Processes.Run(AgentKind.Claude, 900);
-            Source = F.Source();
+            Source = F.Source(claudeApprovals: claudeApprovals);
         }
 
         public async Task<Session> After(params string[] lines)
@@ -205,6 +205,67 @@ public class ClaudeTests
         Assert.Contains("deploy.sh", s1.Question.Message);
         // agent-ha-bridge only mirrors Claude's permission prompts, so this one is answered there.
         Assert.True(s1.Question.AnswerAtMachine);
+    }
+
+    // #1003 C1: a prompt the host holds itself (permissions.claudeApproval) is listed answerable under the id made for it, with the exact text
+    // shown, in place of the Notification hook's mirror; once it is let go the mirror is back.
+    [Fact]
+    public async Task A_prompt_the_host_holds_is_listed_answerable_under_its_own_id_in_place_of_the_hooks_mirror()
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(hookStatus: "waiting", hookAt: Fixture.T0.AddSeconds(30), claudeApprovals: id => id == Id ? held : null);
+        var shown = "Bash: echo \\u202E safe";
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", shown, [(11, 6)], Fixture.T0.AddSeconds(31));
+
+        var s1 = await s.After(Claude.User("deploy", 1), Claude.Assistant(2, "tool_use", Claude.ToolUse("tu9", "Bash", new JsonObject { ["command"] = "echo \u202E safe" })));
+
+        Assert.Equal(SessionStatus.Waiting, s1.Status);
+        var q = s1.Question!;
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval, shown, (bool?)null), (q.Id, q.Kind, q.Message, q.AnswerAtMachine));
+        Assert.NotNull(q.Escaped);
+
+        held = null;
+        Assert.Equal(("tu9", (bool?)true), (await s.After()).Question is { } mirror ? (mirror.Id, mirror.AnswerAtMachine) : default);
+    }
+
+    // #9077 review: with parallel tool calls the hook waits on the host for a held prompt while an AskUserQuestion is also unanswered.
+    // The held prompt is listed, so it can be answered before its hook times out; once it settles, the form is listed again.
+    [Fact]
+    public async Task A_prompt_the_host_holds_is_listed_ahead_of_an_unanswered_AskUserQuestion_which_returns_once_it_settles()
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(claudeApprovals: id => id == Id ? held : null);
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", "Bash: deploy.sh", [], Fixture.T0.AddSeconds(3));
+        var ask = Claude.Ask(("Which one?", false, ["x", "y"]));
+
+        var s1 = await s.After(Claude.User("plan it", 1),
+            Claude.Assistant(2, "tool_use", Claude.ToolUse("ask1", "AskUserQuestion", ask), Claude.ToolUse("tu9", "Bash", new JsonObject { ["command"] = "deploy.sh" })));
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval), (s1.Question!.Id, s1.Question.Kind));
+
+        held = null;
+        Assert.Equal(("ask1", QuestionKind.Form), (await s.After()).Question is { } form ? (form.Id, form.Kind) : default);
+    }
+
+    // #9516 P2a: the permission prompt the host holds is the one on screen even while an AskUserQuestion is pending, from the transcript
+    // or only from the claude/ask hook, so it is listed in that form's place; once it is let go the form is listed again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_prompt_the_host_holds_is_listed_in_place_of_a_pending_form(bool hookOnly)
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(claudeApprovals: id => id == Id ? held : null);
+        var ask = Claude.Ask(("Ship it?", false, ["Yes", "No"]));
+        if (hookOnly) { s.F.ClaudeAskMarker(Id, "ask1", ask); }
+        else { await s.After(Claude.User("go", 1), Claude.Assistant(2, "tool_use", Claude.ToolUse("ask1", "AskUserQuestion", ask))); }
+        Assert.Equal("ask1", (await s.After()).Question?.Id);
+
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", "Bash: ls", [], Fixture.T0.AddSeconds(31));
+        var q = (await s.After()).Question!;
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval, (bool?)null), (q.Id, q.Kind, q.AnswerAtMachine));
+
+        held = null;
+        Assert.Equal("ask1", (await s.After()).Question?.Id);
     }
 
     [Fact]

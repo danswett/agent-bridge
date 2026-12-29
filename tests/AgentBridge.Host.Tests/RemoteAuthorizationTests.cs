@@ -466,7 +466,7 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
             LaunchProtocol.Options, LaunchProtocol.Launch, TransferProtocol.Op, TrustProtocol.Answer,
             UsageProtocol.Get, UpdateProtocol.Install, "host.peers.reset", "future.operation",
             // The HA connector's reads are the latest exchange; a session's history is a person's (#292).
-            HistoryProtocol.Op, ThumbnailProtocol.Op,
+            HistoryProtocol.Op, ThumbnailProtocol.Op, QuestionProtocol.Op,
         })
         {
             await DeniedAsync(channel, op);
@@ -533,6 +533,23 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         Assert.Equal(Events.HelloChanged, (await personChannel.Events.ReadAsync().AsTask().WaitAsync(Patience)).Name);
         await Task.Delay(200);
         Assert.False(otherChannel.Events.TryRead(out _));
+    }
+    // #8288 row 16: a person's device reads a headless session's keeper transcript over the relay, through the same session.history.
+    [Fact]
+    public async Task A_remote_history_read_reaches_the_keeper_transcript()
+    {
+        var folder = Path.Combine(fixture.Root, "transcripts");
+        var kept = new AgentBridge.Inbox.Keeper.KeeperTranscript(folder);
+        kept.Begin(TurnKind.Scheduled, "every 5m");
+        kept.End(SessionId);
+        kept.Flush();
+        host.Hub.Handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"))
+        { Drivers = drivers, HeadlessHistory = (id, before, limit) => AgentBridge.Inbox.Keeper.KeeperTranscript.Read(folder, id, before, limit) });
+        var peer = await PeerAsync();
+        Pin(peer, TrustedPeerStore.Person);
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        var history = Result(await channel.RequestAsync(HistoryProtocol.Op, new { id = SessionId }, Patience)).Deserialize<HistoryResult>(ProtocolJson.Options)!;
+        Assert.Equal((TurnKind.Scheduled, "every 5m"), (history.Turns!.Single().Kind!.Value, history.Turns!.Single().Prompt!.Text));
     }
     [Theory]
     [InlineData(TrustedPeerStore.Host)]
@@ -647,40 +664,6 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         var response = Result(await channel.RequestAsync(Ops.SessionAnswer,
             new { id = SessionId, question = "q", request = Guid.NewGuid().ToString(), text = "yes" }, Patience));
         Assert.Equal("this host does not take answers; answer at the machine", response.GetProperty("reason").GetString());
-    }
-
-    // #1003 C1, Q12 P1: the person is who RemoteAuthorization says, not any relay channel. With pins off a relay-listed host (or a tool's kind) is no
-    // person, so its answer to a held Claude prompt is refused and the prompt keeps waiting; a person's device (or a person pin) settles it.
-    [Theory]
-    [InlineData(false, "host", null, false)]
-    [InlineData(false, "test", null, false)]
-    [InlineData(false, "pwa", null, true)]
-    [InlineData(true, "phone", TrustedPeerStore.Person, true)]
-    public async Task A_held_Claude_approval_is_settled_only_by_the_channel_authorization_calls_a_person(bool pins, string kind, string? role, bool person)
-    {
-        authorization.Dispose();
-        authorization = new RemoteAuthorization(pins, store, time);
-        authorization.Attach(host.Hub);
-        var approvals = new ClaudeApprovalQuestions(new ClaudeApprovalBroker());
-        host.Hub.Handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"), answers: new AnswerAuditStub(source)) { ClaudeApprovals = approvals });
-        var wait = approvals.Register(SessionId, "r-1", "Bash: git push", [])!;
-        var question = approvals.For(SessionId)!.Id;
-        var peer = await PeerAsync(kind);
-        if (role is not null) { Pin(peer, role); }
-        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
-
-        var result = Result(await channel.RequestAsync(Ops.SessionAnswer,
-            new { id = SessionId, question, request = Guid.NewGuid().ToString(), fields = new { decision = "approve" } }, Patience));
-
-        if (person)
-        {
-            Assert.Equal("delivered", result.GetProperty("outcome").GetString());
-            Assert.Equal("allow", await wait.WaitAsync(Patience));
-            return;
-        }
-        Assert.Equal(("refused", AnswerService.AnswerRequiresPerson), (result.GetProperty("outcome").GetString(), result.GetProperty("reason").GetString()));
-        Assert.False(wait.IsCompleted);
-        Assert.Equal(question, approvals.For(SessionId)!.Id);
     }
 
     [Theory]

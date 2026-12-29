@@ -120,6 +120,9 @@ test('each phase reads as a line, and Install is offered only when a release is 
   // Waiting for idle by itself (automatic updates), asked by nobody: nothing to watch closely.
   assert.ok(!underWay({ ...waiting, request: null }));
   assert.equal(updateLine({ ...found, available: null }, NOW), 'Up to date: 0.4.0, checked 5m ago.');
+  // #8409: a newer pre-release skipped because pre-releases are off is not "up to date".
+  assert.equal(updateLine(readUpdateState({ ...found, available: null, skipped: '0.6.0', checkedAt: '2026-11-02T17:55:00.000Z' }), NOW),
+    'Running 0.4.0; 0.6.0 is a pre-release, which this machine does not take while Include pre-releases is off. Checked 5m ago.');
   // No check finished yet: not called up to date.
   assert.equal(updateLine({ ...found, available: null, checkedAt: null }, NOW), 'Running 0.4.0; not checked for updates yet.');
   const noApp = readUpdateState({ current: '0.4.0', installer: false, unavailable: 'the Slipgates app is not running on this machine, and it is what installs updates' });
