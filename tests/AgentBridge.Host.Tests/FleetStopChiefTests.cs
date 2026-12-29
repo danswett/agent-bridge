@@ -23,7 +23,7 @@ public sealed partial class FleetStopTests
 
     // The Chief's own launch record: recorded through RoleFor, so an agent's launch (by) records no role whatever it asked for.
     FleetStopCommands ChiefHandler(string? asked = "chief", string? by = null, List<string>? logs = null,
-        Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null)
+        Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, Func<int, ProcessAncestry>? ancestry = null)
     {
         var record = new LaunchProvenance(ChiefProvenance, _ => { });
         var request = Guid.NewGuid();
@@ -33,7 +33,7 @@ public sealed partial class FleetStopTests
         record.Bound(request, chiefSession, new(100, started));
         var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
             new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ChiefProvenance });
-        return Provenance((_, _) => false, launcher: launcher, logs: logs, remote: remote);
+        return Provenance((_, _) => false, launcher: launcher, logs: logs, remote: remote, ancestry: ancestry);
     }
     // A host-launched session's own credential: read+reply, the scope its launch gave it; adoption is refused for it.
     AgentCredential ChiefCaller(int depth = 0) => credentials.Check(credentials.Mint(chiefSession, "person-launch", 100, started,
@@ -111,7 +111,83 @@ public sealed partial class FleetStopTests
         var receipt = await ChiefHandler(remote: (_, input) => { sent = input; return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null)); })
             .HandleAsync(ChiefCaller(), EndBody(Peer));
         Assert.Equal(("ended", Peer, 0), (receipt.Outcome, sent?.Target, injector.Calls));
+        // Jz-62: the Chief's admission goes with it to the sender (which never puts it on the wire), so a role withdrawn meanwhile refuses.
+        Assert.True(sent?.ChiefOverride);
         Assert.Equal((id, "attempted"), (Assert.Single(ChiefRows()).Target, ChiefRows()[0].Outcome));
+    }
+
+    // Jz-5u: this machine's own veto (agents off, launch off, read-only) refuses an end before it is sent to another host, Chief or not.
+    [Theory]
+    [InlineData("agents", true)]
+    [InlineData("launch", true)]
+    [InlineData("delivery", true)]
+    [InlineData("agents", false)]
+    public async Task An_end_for_another_host_is_not_sent_while_this_machine_is_switched_off(string section, bool chief)
+    {
+        ChiefRole("chief", restrictions: false);
+        var path = Path.Combine(Folder, HostSettings.FileName);
+        var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        if (root[section] is not JsonObject part) { root[section] = part = []; }
+        part[section == "delivery" ? "readOnly" : "enabled"] = section == "delivery";
+        File.WriteAllText(path, root.ToJsonString());
+        var sent = 0;
+        Task<FleetStopReceipt> Remote(AgentCredential _, FleetStopInput input) { sent++; return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null)); }
+        var receipt = chief ? await ChiefHandler(remote: Remote).HandleAsync(ChiefCaller(), EndBody(Peer))
+            : await Provenance((_, _) => false, remote: Remote).HandleAsync(caller, EndBody(Peer));
+        Assert.Equal(("refused", "kill-switch", 0), (receipt.Outcome, receipt.Reason, sent));
+    }
+
+    // Jz-5u: the sender reads that veto again once the key is made, so a machine switched off meanwhile signs and sends nothing.
+    [Fact]
+    public async Task A_machine_switched_off_while_the_end_is_signed_sends_nothing()
+    {
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var asked = 0;
+        var sent = 0;
+        var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
+            .SendEndAsync(ChiefCaller(), input, () => true, default, () => false, machine: () => asked++ == 0);
+        Assert.Equal(("kill-switch", 0), (receipt.Reason, sent));
+    }
+
+    // Jz-6D: the Chief's role is read again after the envelope is sealed, so a role withdrawn while sealing sends nothing.
+    [Fact]
+    public async Task A_chief_withdrawn_while_the_end_is_sealed_sends_nothing()
+    {
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var asked = 0;
+        var sent = 0;
+        var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
+            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ < 2, default, () => false);
+        Assert.Equal(("policy", 0), (receipt.Reason, sent));
+    }
+
+    // Jz-62: an end admitted for the Chief is sent only as the Chief's, never under the caller's ordinary standing once the role is gone.
+    [Fact]
+    public async Task An_end_admitted_for_the_chief_is_not_sent_as_an_ordinary_one_once_the_role_is_withdrawn()
+    {
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var top = credentials.Check(credentials.Mint(chiefSession, "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch, 0, []),
+            new([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
+        var sent = 0;
+        var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
+            .SendEndAsync(top, input, () => false, default, () => false, admittedChief: true);
+        Assert.Equal(("policy", 0), (receipt.Reason, sent));
+    }
+
+    // Jz-6U: a headless Chief's credential is rooted at its keeper, while its launch recorded the copilot --acp runtime the keeper started;
+    // that runtime counts only when its own ancestry proves the keeper (ReplyMarkers.ProvenIncarnation, #7509).
+    [Theory]
+    [InlineData(50, "ended")]
+    [InlineData(60, "policy")]
+    public async Task A_headless_chief_is_the_chief_through_the_runtime_its_keeper_started(int parent, string expected)
+    {
+        ChiefRole("chief");
+        source.Binding = s => s == chiefSession ? new(100, started) : null;
+        var keeper = credentials.Check(credentials.Mint(chiefSession, "h" + Guid.NewGuid().ToString("N"), 50, started, AgentProtocol.ScopeReadReply, 0, []),
+            new([new PeerProcess(50, started, "agent-bridge-host.exe")], true)).Accepted!;
+        var receipt = await ChiefHandler(ancestry: _ => new([new(100, started, "copilot.exe"), new(parent, started, "agent-bridge-host.exe")], true))
+            .HandleAsync(keeper, EndBody());
+        Assert.Equal(expected, receipt.Reason ?? receipt.Outcome);
     }
 
     // A batch end by record is refused before reserving for a caller below read+reply+launch (#10240, #10262), but not for the Chief.

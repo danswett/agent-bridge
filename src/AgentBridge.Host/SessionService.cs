@@ -178,6 +178,7 @@ public sealed class SessionService
     // The exact process a stop bound, still provable after its root has left discovery (a held tree's recovery).
     internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
+    internal Func<int, AgentBridge.Local.ProcessAncestry> Ancestry { get; init; } = AgentBridge.Local.ProcessChain.Read;
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
         && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;

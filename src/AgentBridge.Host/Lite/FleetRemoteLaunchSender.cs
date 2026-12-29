@@ -221,7 +221,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // (or unread, null) only a depth-0 launch-scoped caller may send one, checked before signing and again before sending; with them off it
     // still needs read+reply+launch (adopted included), never read or read+reply (#10240).
     public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, Func<bool>? stillChief, CancellationToken ct,
-        Func<bool>? restrictionsOff = null)
+        Func<bool>? restrictionsOff = null, Func<bool>? machine = null, bool admittedChief = false)
     {
         bool Ungranted() => restrictionsOff?.Invoke() == true;
         FleetStopReceipt Done(string outcome, string? reason, string? session = null) => new(input.Request, input.Grant, 0, outcome, reason, session);
