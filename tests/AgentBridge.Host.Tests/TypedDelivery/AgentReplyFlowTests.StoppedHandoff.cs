@@ -355,6 +355,7 @@ public sealed partial class AgentReplyFlowTests
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
         // #8504: Codex's take-back presses the real Ctrl+U on the paste once it shows; nothing else is typed after it.
+        Assert.Contains(console.Plans.Skip(1), p => p.Plan.Sends is [{ Submit: SubmitKey.Clear }]);
         Assert.All(console.Plans.Skip(1), p => Assert.True(p.Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]));
     }
 
