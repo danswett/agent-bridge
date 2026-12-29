@@ -1536,6 +1536,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 ? HeadlessReplayAsync(key, named, peer, null, request.Workspace ?? "its folder")
                 : Task.FromResult(Refused("that launch request already resumed a different session; send a new request id"));
         }
+        // #10373 review: a keeper that could not be spawned, a refusal or a busy answer (discovery held) leaves the adopted resume suspended;
+        // a retry runs the live checks and its resume again rather than being answered with that remembered outcome.
+        if (keeper.ResumeOwned(key))
+        { requests.Retire(key, new LaunchOwner(peer, RequestBinding(request)), r => r.Outcome is LaunchOutcome.Failed or LaunchOutcome.Refused or LaunchOutcome.Busy); }
         return LaunchOnceAsync(request, peer, null, dispatch: dispatch, worker: worker, audited: true);
     }
 

@@ -686,6 +686,25 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Null(delivery.Hold(Guid.NewGuid(), "go", "phone", refs));
     }
 
+    // #10373 review: a launch refused after its attached first prompt was held (Release) gives its attachments' claim back at once, so
+    // they can be sent again now, not after HeldFor.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_released_attached_first_prompt_gives_its_attachments_back_at_once()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        using var delivery = Open(inbox);
+        delivery.Attachments = files;
+        AttachmentRef[] refs = [new() { Id = Upload(files, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7], "phone", "b.png") }];
+        var launch = Guid.NewGuid();
+        Assert.Null(delivery.Hold(launch, "go", "phone", refs));
+        Assert.NotNull(delivery.Hold(Guid.NewGuid(), "go", "phone", refs)); // claimed by the held launch
+
+        delivery.Release(launch);
+        Assert.False(delivery.IsHeld(launch));
+        Assert.Null(delivery.Hold(Guid.NewGuid(), "go", "phone", refs));
+    }
+
     static string Upload(AttachmentStore files, byte[] bytes, string peer, string name)
     {
         var start = new AttachmentStart
