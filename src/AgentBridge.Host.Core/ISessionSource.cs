@@ -171,8 +171,13 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
 }
 
 // LastEventAt: the transcript's last record of any kind, including model and hook records that show no activity.
+// TranscriptDropped: a record of the transcript's parsed part was dropped, which an intentionally bounded cold read is not.
 public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete,
-    DateTimeOffset? LastEventAt = null);
+    DateTimeOffset? LastEventAt = null)
+{
+    public bool TranscriptDropped { get; init; }
+    public bool TranscriptMissing { get; init; }
+}
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }

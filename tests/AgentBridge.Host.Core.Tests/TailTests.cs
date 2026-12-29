@@ -217,7 +217,7 @@ public class TailTests
         Assert.False(tail.Complete);
         Fixture.Append(path, "next");
         Assert.Equal(TailOutcome.Appended, tail.Read(sink));
-        Assert.False(tail.Complete);
+        Assert.Equal((false, false), (tail.Complete, tail.Dropped));
 
         File.WriteAllText(path, "new\n");
         Assert.Equal(TailOutcome.Restarted, tail.Read(sink));
@@ -238,7 +238,8 @@ public class TailTests
         Fixture.Append(path, new string('x', 20), "after");
         Assert.Equal(TailOutcome.Appended, tail.Read(sink));
         Assert.Equal(["one", "after"], sink.Parsed);
-        Assert.False(tail.Complete);
+        // Lost, not merely unread: a switch's health gate tells the two apart (SwitchHealthReport).
+        Assert.Equal((false, true), (tail.Complete, tail.Dropped));
         Assert.Equal(TailOutcome.Unchanged, tail.Read(sink));
         Assert.False(tail.Complete);
     }

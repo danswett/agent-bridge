@@ -136,6 +136,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session Full = null!;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public bool TranscriptDropped;
+        public bool TranscriptMissing;
         public DateTimeOffset? LastEventAt;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
@@ -270,7 +272,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
             return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
                 new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
-                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt))]);
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt) { TranscriptDropped = e.TranscriptDropped, TranscriptMissing = e.TranscriptMissing })]);
         }
     }
 
@@ -676,7 +678,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             Entry? entry;
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
             var tracker = entry?.Tracker ?? NewTracker(discovered);
-            if (entry is not null) { entry.TranscriptRead = false; }
+            // What a pass read is this pass's alone: one whose read fails keeps none of the last pass's (Copilot on #7279).
+            if (entry is not null) { (entry.TranscriptRead, entry.TranscriptMissing, entry.TranscriptDropped) = (false, false, false); }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -685,7 +688,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 tracker.SetQuestionsFrom(restoreMark?.Given.At, restoreMark?.Known);
             }
             Session full;
-            try { full = tracker.Update(discovered); }
+            try
+            {
+                _options.BeforeTrackerUpdate?.Invoke(discovered.Id);
+                full = tracker.Update(discovered);
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
             {
                 // One unreadable session must not stall every other; it is tried again
@@ -702,6 +709,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry ??= new Entry(tracker);
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
+            entry.TranscriptDropped = tracker.TranscriptDropped;
+            entry.TranscriptMissing = tracker.TranscriptMissing;
             entry.LastEventAt = tracker.LastEventAt;
             Commit(entry, full);
         }
