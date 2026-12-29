@@ -226,6 +226,52 @@ public sealed class KeeperDrainTests : IDisposable
         await WaitUntil(() => host.Outcome(b)!.Value.Receipt.State == S.ProviderAdmitted);
     }
 
+    // #8104 review (r5083764198): a wake while the ordered pass waits on a held prompt sweeps urgent mail once; the pass it lets go on
+    // does not sweep it again in the same wake.
+    [Fact]
+    public async Task A_wake_during_a_held_pass_tries_refused_urgent_mail_once()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var urgent = Admit(host, E(schedule: Schedule.NextTurn, cls: MessageClass.Urgent));
+        runtime.Refuse.Add(urgent);
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() => runtime.Sends(urgent) >= 1);
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+        Assert.Equal(1, runtime.Sends(urgent));
+    }
+
+    // #8104 review (r5083764233): urgent mail sent in a wake lets the ordered pass go on, but refused normal mail is still tried once per
+    // wake, whichever was admitted first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task One_wake_tries_refused_normal_mail_once_beside_sent_urgent_mail(bool urgentFirst)
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var first = Admit(host, urgentFirst ? E(cls: MessageClass.Urgent) : E());
+        var second = Admit(host, urgentFirst ? E() : E(cls: MessageClass.Urgent));
+        var (urgent, normal) = urgentFirst ? (first, second) : (second, first);
+        runtime.Refuse.Add(normal);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(normal) >= 1 && runtime.Sends(urgent) >= 1);
+        await Task.Delay(300);
+        Assert.Equal((1, 1), (runtime.Sends(urgent), runtime.Sends(normal)));
+        runtime.Refuse.Remove(normal);
+        await drain.DrainAsync();
+        await WaitUntil(() => host.Outcome(normal)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
     {
