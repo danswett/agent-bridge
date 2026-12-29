@@ -45,6 +45,23 @@ static class SwitchHealthReport
         return File.ReadAllText(file.FullName) == $"{baseline.Transaction} {baseline.Generation}";
     }
 
+    // A pass held to the report's deadline: one that cannot start or finish by then is given up, never left to run later
+    // (Q35 R1 DELTA on #10559). Null when there is no complete pass.
+    static async Task<SessionStopSafetySnapshot?> FreshPassAsync(ISessionSource sessions, DateTimeOffset until, TimeProvider time, Action<string> log, CancellationToken ct)
+    {
+        var rest = until - time.GetUtcNow();
+        if (rest <= TimeSpan.Zero) { return null; }
+        using var limit = new CancellationTokenSource(rest, time);
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+        try
+        {
+            await sessions.SearchAfreshAsync(bounded.Token).WaitAsync(rest, time, ct);
+            return sessions.CaptureStopSafety();
+        }
+        catch (Exception e) when (e is TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested)) { return null; }
+        catch (Exception e) when (e is not OperationCanceledException) { log($"switch health: the discovery pass failed: {e.Message}"); return null; }
+    }
+
     public static async Task<SwitchHealthFiles.Result?> RunAsync(string payload, string profile, int pid, long started, string machine, ISessionSource sessions,
         Func<CancellationToken, Task<bool>> pipeAnswers, Func<Task?> relay, Func<string?> restore, TimeProvider time, Action<string> log, TimeSpan budget,
         CancellationToken ct)
@@ -65,15 +82,17 @@ static class SwitchHealthReport
             // once they are set up: only a pass begun now counts (#10560). Off the caller's thread, since a pass is synchronous work.
             // It searches transcripts afresh too: a cached "no transcript" predates the report and proves nothing now (Q35 R1 on #10559).
             await Task.Yield();
-            var refreshed = false;
-            try { await sessions.SearchAfreshAsync(ct).WaitAsync(budget, time, ct); refreshed = true; }
-            catch (TimeoutException) { }
-            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { log($"switch health: the discovery pass failed: {e.Message}"); }
-            SessionStopSafetySnapshot? pass;
-            while (((pass = refreshed ? sessions.CaptureStopSafety() : null) is null || !Up(relay)) && time.GetUtcNow() < until)
+            var pass = await FreshPassAsync(sessions, until, time, log, ct);
+            var stale = false;
+            while ((pass is null || !Up(relay)) && time.GetUtcNow() < until)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(250), time, ct);
+                if (pass is null) { pass = await FreshPassAsync(sessions, until, time, log, ct); }
+                else { stale = true; }
             }
+            // A pass made before the relay wait is stale once the relay is up: a transcript written meanwhile is not in it, so the
+            // verdict reads a pass searched after the wait, or none (Q35 R1 DELTA on #10559). A relay never up fails the switch anyway.
+            if (stale && Up(relay)) { pass = await FreshPassAsync(sessions, until, time, log, ct); }
             var listed = new List<SwitchHealthFiles.Listed>();
             var unresolved = new List<string>();
             if (pass is null) { unresolved.Add("discovery has no complete pass"); }
