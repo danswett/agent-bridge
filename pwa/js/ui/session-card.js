@@ -833,9 +833,11 @@ export class SessionCard {
       return ctx.inbox(verb, this.#s.id);
     } });
     // #10503 S2: Make Chief, the person's signed manage.agents.set { chiefSession } for this session's machine.
-    this.#chief = new MakeChief({ machineName: this.machineName, make: () => {
+    this.#chief = new MakeChief({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), make: () => {
       const ctx = this.answering();
       if (!this.#s || typeof ctx?.makeChief !== 'function') { throw new Error('Make Chief is no longer available'); }
+      // fleet.call() skips the session list's stale gate, so a list not current now sends nothing (r5081109094).
+      if (ctx.stale) { throw new Error(`the session list from ${this.machineName ?? 'the machine'} is not current; nothing was sent`); }
       return ctx.makeChief(this.#s.id);
     } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },

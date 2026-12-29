@@ -25,9 +25,10 @@ export class MakeChief {
   #offered = false;
   #held = null;
   #gone = new AbortController();
-  // make(): the machine's ManageResult for the signed press. confirm(signal): whether the person said yes.
-  constructor({ make, confirm = confirmChief, machineName }) {
-    Object.assign(this, { make, confirm, machineName: machineName ?? 'the machine' });
+  // make(): the machine's ManageResult for the signed press. confirm(signal): whether the person said yes. key(): the session the card
+  // shows now, so a press confirmed for one session is never sent for another.
+  constructor({ make, confirm = confirmChief, machineName, key = () => null }) {
+    Object.assign(this, { make, confirm, key, machineName: machineName ?? 'the machine' });
     this.button = h('button', { type: 'button', class: 'button secondary', onclick: () => this.press() }, 'Make Chief');
     this.status = h('p', { class: 'answer-status', role: 'status', 'aria-live': 'polite' });
     this.element = h('div', { hidden: true }, this.button, this.status);
@@ -36,26 +37,43 @@ export class MakeChief {
     this.#offered = !!offered;
     this.#held = holdOf(held);
     this.element.hidden = !offered;
-    this.button.disabled = !this.pressable;
+    this.#draw();
   }
-  get pressable() { return this.#offered && !this.#pending && !this.#gone.signal.aborted && !this.#held?.text && !this.#held?.updating && !this.#held?.offline; }
+  get #available() { return this.#offered && !this.#gone.signal.aborted && !this.#held?.text && !this.#held?.updating && !this.#held?.offline; }
+  get pressable() { return this.#available && !this.#pending; }
   destroy() { this.#gone.abort(); }
+  // In flight the button keeps focus (ui.md A4), aria-disabled, never disabled, so the confirmation sheet can give focus back to it;
+  // a press does nothing meanwhile. Once Make Chief is unavailable it is natively disabled.
+  #draw() {
+    const busy = this.#pending && this.#available;
+    this.button.disabled = !busy && !this.pressable;
+    if (busy) { this.button.setAttribute('aria-disabled', 'true'); } else { this.button.removeAttribute('aria-disabled'); }
+    this.button.setAttribute('aria-busy', String(this.#pending));
+  }
   #say(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
   async press() {
     if (!this.pressable) { return; }
+    const key = this.key() ?? null;
     this.#pending = true;
-    this.button.disabled = true;
+    this.#draw();
     try {
       if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#say('Not made Chief.', 'ok'); return; }
+      // The sheet was confirmed for the card as it was: one that went stale, unoffered or onto another session meanwhile sends nothing.
+      if ((this.key() ?? null) !== key) { this.#say('Not made Chief: the card moved to another session; nothing was sent.', 'warn'); return; }
+      if (!this.#available) { this.#say('Not made Chief: the card changed while you confirmed; nothing was sent.', 'warn'); return; }
       this.#say(`Making Chief on ${this.machineName}...`, 'progress');
       const r = await this.make();
       if (r?.outcome === 'done' || r?.outcome === 'unchanged') { this.#say(`Chief on ${this.machineName}.`, 'ok'); }
       else { this.#say(`Not made Chief on ${this.machineName}: ${r?.detail ?? r?.reason ?? 'the machine refused'}.`, 'warn'); }
     } catch (error) {
-      this.#say(`Not made Chief on ${this.machineName}: ${error?.message ?? 'the connection failed'}.`, 'bad');
+      const why = error?.reason ?? error?.message ?? 'the connection failed';
+      // No answer came back (a timeout or a closed channel), so the machine may have seated it: never told as not made. A press
+      // again is answered unchanged once it is.
+      if (error?.fromHost === false) { this.#say(`Not confirmed: ${why}; this session may now be Chief on ${this.machineName}. Make Chief again to check.`, 'warn'); }
+      else { this.#say(`Not made Chief on ${this.machineName}: ${why}.`, 'bad'); }
     } finally {
       this.#pending = false;
-      this.button.disabled = !this.pressable;
+      this.#draw();
     }
   }
 }
