@@ -3028,7 +3028,14 @@ public sealed class CardTests : IAsyncLifetime
         await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
         var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var whole = Make.Choice() with { Message = "Which database? All of it." };
-        host.On(QuestionProtocol.Op, _ => { if (host.Sent(QuestionProtocol.Op).Count == 1) { answer.Task.Wait(FakeHost.Patience); } return new QuestionResult { Question = whole, Digest = "abc" }; });
+        var firstAnswered = false;
+        // Held by awaiting, not blocking, so it keeps no pool thread (#511). Not FakeHost.Until: its 10 s of real time could
+        // end the hold on a stalled runner; finally always releases it.
+        host.OnAsync(QuestionProtocol.Op, async _ =>
+        {
+            if (host.Sent(QuestionProtocol.Op).Count == 1) { await answer.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding); Volatile.Write(ref firstAnswered, true); }
+            return new QuestionResult { Question = whole, Digest = "abc" };
+        });
         var card = Owned(c, new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c)));
         try
         {
@@ -3036,11 +3043,13 @@ public sealed class CardTests : IAsyncLifetime
             var before = c.ConnectionNumber;
             c.Reconnect();
             await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
-            answer.SetResult();
+            // The whole comes from the ask on the new connection while the first one's answer is still held, so the
+            // lost reply is what's tested, not a first answer that came late enough to be taken.
             await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            Assert.Equal((2, false), (host.Sent(QuestionProtocol.Op).Count, Volatile.Read(ref firstAnswered)));
             Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
         }
-        finally { Release(card); }
+        finally { answer.TrySetResult(); Release(card); }
     }
 
     // #1010: a question the listed session cut to fit is fetched whole, answered whole, and the
