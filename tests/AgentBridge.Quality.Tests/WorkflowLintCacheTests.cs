@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security;
 using YamlDotNet.RepresentationModel;
 
@@ -91,7 +92,7 @@ public class WorkflowLintCacheTests
             string Packages(string runnerTemp) => Text((YamlMappingNode)Build(job)["env"], "NUGET_PACKAGES")!
                 .Replace("${{ runner.temp }}", runnerTemp, StringComparison.Ordinal);
             var cold = Packages(Path.Combine(folder, "cold"));
-            var first = await RunRestore(folder, cold);
+            var first = await RunRestore(folder, cold, ColdRestoreBound);
             Assert.True(first.ExitCode == 0, first.Output);
             Assert.True(File.Exists(Path.Combine(cold, "cachefixture", "1.0.0", "cachefixture.1.0.0.nupkg")));
 
@@ -114,7 +115,12 @@ public class WorkflowLintCacheTests
         finally { Fixture.Delete(folder); }
     }
 
-    static async Task<(int ExitCode, string Output)> RunRestore(string folder, string packages)
+    // The cold restore, with a fresh DOTNET_CLI_HOME, hit 60 s on windows-11-arm in 3 of 22 FULL runs
+    // (49905733682, 50330070187, 50557618568). The slowest arm pass of the whole test was 54 s, so allow 180 s there.
+    static readonly TimeSpan ColdRestoreBound = TimeSpan.FromSeconds(
+        OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 180 : 60);
+
+    static async Task<(int ExitCode, string Output)> RunRestore(string folder, string packages, TimeSpan? bound = null)
     {
         var start = new ProcessStartInfo("dotnet", ["restore", "fixture.csproj", "--configfile", "NuGet.Config",
             "--force", "--no-http-cache", "-m:1", "/p:PublishAot=false", "/p:RestoreFallbackFolders="])
@@ -132,7 +138,7 @@ public class WorkflowLintCacheTests
         using var process = Process.Start(start) ?? throw new InvalidOperationException("dotnet restore did not start.");
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var timeout = new CancellationTokenSource(bound ?? TimeSpan.FromSeconds(60));
         try { await process.WaitForExitAsync(timeout.Token); }
         catch (OperationCanceledException)
         {

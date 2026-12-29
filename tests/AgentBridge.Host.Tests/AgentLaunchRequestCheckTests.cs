@@ -43,6 +43,17 @@ public sealed class AgentLaunchRequestCheckTests
         Assert.Null(AgentLaunchRequestCheck.Check(
             Request($"\"claim\":\"assigned-slice\",\"displayRole\":\"{role}\""), []));
 
+    // #9660 review: an agent launch's assignment reaches the request store; a number past Int32 is a shape refusal, as the PWA says.
+    const string Claimed = "\"claim\":\"agent-bridge#9062|builder\",\"displayRole\":\"builder\",\"assignment\":{\"project\":\"slipgates\",\"repository\":\"danswett/agent-bridge\",\"workItems\":[9062],\"prs\":";
+
+    [Fact]
+    public void An_agent_launch_may_carry_a_claimed_assignment()
+    {
+        Assert.Null(AgentLaunchRequestCheck.Check(Request(Claimed + "[9657]}"), []));
+        Assert.Equal("The agent launch request has an invalid field shape or a missing required field.",
+            AgentLaunchRequestCheck.Check(Request(Claimed + "[2147483648]}"), []));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData(",\"displayRole\":null")]

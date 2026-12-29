@@ -23,6 +23,28 @@ async function ask(page, id) {
 for (const width of [390, 1440]) {
   test.describe(`Needs you filter at ${width}px`, () => {
     test.use({ viewport: { width, height: 900 } });
+    test('a finished-watch session link reveals an idle session and its existing stop control through Needs you and search', async ({ page }) => {
+      await open(page);
+      await control(page).click();
+      await page.keyboard.press('Control+k');
+      await page.keyboard.type('no matching session');
+      await expect(row(page, CODEX)).toHaveCount(0);
+      await page.evaluate((id) => {
+        const d = window.agentBridgeDemo;
+        d.page.showSession(id, d.host.machine.id);
+      }, CODEX);
+      await expect(page.locator('.needs-filter')).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.locator('#search')).toHaveValue('');
+      if (width >= 760) await expect(row(page, CODEX)).toBeVisible();
+      const card = page.locator(`.session-view[data-id="${CODEX}"]`);
+      const end = card.getByRole('button', { name: 'End session', exact: true });
+      if (!await end.isVisible()) {
+        await card.locator('.session-bar .more').click();
+        await card.getByRole('menuitem', { name: 'Details', exact: true }).click();
+      }
+      await expect(end).toBeVisible();
+      expect(await page.evaluate(() => window.agentBridgeDemo.host.stopLog)).toEqual([]);
+    });
     test('the visible toggle opens a collapsed group, counts its pinned member once and restores collapse after reload', async ({ page }) => {
       await open(page);
       await ask(page, CODEX);

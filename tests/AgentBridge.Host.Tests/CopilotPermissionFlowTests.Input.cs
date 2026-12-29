@@ -49,6 +49,20 @@ public sealed partial class CopilotPermissionFlowTests
         Assert.Empty(injector.Plans);
     }
 
+    // The slot's check runs before the screen read; an Input that changes while the screen is read (same question id) stops Approve
+    // before any key too.
+    [Fact]
+    public async Task An_Input_that_changes_while_the_screen_is_read_stops_Approve_before_any_key()
+    {
+        var over = new WithInput(source, Call);
+        var shown = Request("approve") with { InputShown = QuestionInputs.Shown(Call) };
+        injector.OnScreen = () => over.Input = "rm -rf /";
+        Completes("approved");
+        var result = await InputAnswerer(over).AnswerAsync(shown);
+        Assert.Equal((AnswerOutcome.Refused, QuestionInputs.Changed), (result.Outcome, result.Reason));
+        Assert.Empty(injector.Plans);
+    }
+
     [Fact]
     public void Only_Approve_on_an_approval_that_carries_Input_is_gated()
     {
@@ -67,6 +81,23 @@ public sealed partial class CopilotPermissionFlowTests
         Assert.Equal(QuestionInputs.Changed, AnswerService.InputRefusal(approval, Answer("approve") with { InputShown = QuestionInputs.Shown(Call).ToUpperInvariant() }));
     }
 
+    // SessionBudget.Older keeps the question's id but clears Input and sets Truncated. Re-read at the typing slot (where Answers.Check
+    // is not asked), that is not "no Input was produced": Approve is refused there, Deny still goes.
+    [Fact]
+    public void Approve_on_an_approval_whose_Input_a_budget_cut_away_is_refused_at_the_slot()
+    {
+        var cut = new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run git push?", AskedAt = DateTimeOffset.UnixEpoch, Fields = [], Truncated = true };
+        AnswerRequest Answer(string decision) => new()
+        {
+            Id = Id, Question = "q", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(decision) },
+        };
+        Assert.Equal(AnswerService.InputCut, AnswerService.InputRefusal(cut, Answer("approve")));
+        Assert.Equal(AnswerService.InputCut, AnswerService.InputRefusal(cut, Answer("approve") with { InputShown = QuestionInputs.Shown(Call) }));
+        Assert.Null(AnswerService.InputRefusal(cut, Answer("deny")));
+        Assert.Null(AnswerService.InputRefusal(cut with { Truncated = null }, Answer("approve")));
+    }
+
     [Fact]
     public void An_old_clients_Approve_which_names_no_InputShown_is_refused_as_not_shown()
     {
@@ -77,7 +108,7 @@ public sealed partial class CopilotPermissionFlowTests
 
     // The session as the real source reads it, its question carrying Input. GetForDelivery is where the answer is taken; Get is the
     // re-read at the typing slot, where OnGet can change what the prompt now says.
-    sealed class WithInput(ISessionSource inner, string input) : ISessionSource
+    internal sealed class WithInput(ISessionSource inner, string input) : ISessionSource
     {
         public string Input = input;
         public Action? OnGet;

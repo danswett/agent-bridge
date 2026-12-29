@@ -58,22 +58,42 @@ public static class AccountKey
     internal static byte[] WrapAad(AccountKeyWrapContext c, byte[] header) => Framing.F(Label("key wrap aad"),
         Framing.Utf8(c.Account), Framing.Utf8(c.Generation), Hex(c.ManifestHash, 32), Hex(c.AddHash, 32), header[..103]);
 
-    static byte[] PublicPoint(ECDiffieHellman key)
+    // Section 3's key commitment, for a manifest that names it (section 6's Phase 1 profile).
+    public static byte[] KeyCommitment(byte[] epochKey, AccountKeyContext c)
+    {
+        Check(c);
+        var input = Framing.F(Label("key commitment"), Framing.Utf8(c.Account), Framing.Utf8(c.Generation),
+            Hex(c.Epoch, 16), Fixed(epochKey, 32));
+        try { return SHA256.HashData(input); }
+        finally { CryptographicOperations.ZeroMemory(input); }
+    }
+
+    internal static byte[] PublicPoint(ECDiffieHellman key)
     {
         var p = key.ExportParameters(false);
         if (p.Curve.Oid.Value != ECCurve.NamedCurves.nistP256.Oid.Value) throw new AccountKeyException("key");
         return [4, .. Fixed(p.Q.X, 32), .. Fixed(p.Q.Y, 32)];
     }
 
-    internal static byte[] Kek(ECDiffieHellman key, byte[] point, byte[] ephemeralPublic, AccountKeyWrapContext c)
+    // Raw ECDH, the shared point's X coordinate: what P256KeyPair.Dh gives for a key the TPM keeps.
+    internal static byte[] Agree(ECDiffieHellman key, byte[] point)
     {
-        if (!P256.IsPoint(point)) throw new AccountKeyException("point");
         using var peer = ECDiffieHellman.Create(new ECParameters
         {
             Curve = ECCurve.NamedCurves.nistP256,
             Q = new ECPoint { X = point[1..33], Y = point[33..65] },
         });
-        var shared = key.DeriveRawSecretAgreement(peer.PublicKey);
+        return key.DeriveRawSecretAgreement(peer.PublicKey);
+    }
+
+    internal static byte[] Kek(ECDiffieHellman key, byte[] point, byte[] ephemeralPublic, AccountKeyWrapContext c) =>
+        Kek(peer => Agree(key, peer), point, ephemeralPublic, c);
+
+    // agree is only ever called with a point on the curve.
+    internal static byte[] Kek(Func<byte[], byte[]> agree, byte[] point, byte[] ephemeralPublic, AccountKeyWrapContext c)
+    {
+        if (!P256.IsPoint(point)) throw new AccountKeyException("point");
+        var shared = agree(point);
         try { return HKDF.DeriveKey(HashAlgorithmName.SHA256, Fixed(shared, 32), 32, WrapSalt(c), WrapInfo(c, ephemeralPublic)); }
         finally { CryptographicOperations.ZeroMemory(shared); }
     }
@@ -117,6 +137,11 @@ public static class AccountKey
 
     // expectedCommitment comes from the authenticated current manifest, NEVER from the wrap.
     public static byte[] UnwrapEpochKey(ECDiffieHellman recipientKey, AccountKeyWrapContext c,
+        byte[] sealedBytes, byte[] expectedCommitment) =>
+        UnwrapEpochKey(PublicPoint(recipientKey), peer => Agree(recipientKey, peer), c, sealedBytes, expectedCommitment);
+
+    // The recipient's key as its public point and raw ECDH, so a key whose private half cannot leave (a TPM's) opens it too.
+    public static byte[] UnwrapEpochKey(byte[] recipientPoint, Func<byte[], byte[]> agree, AccountKeyWrapContext c,
         byte[] sealedBytes, byte[] expectedCommitment)
     {
         Check(c);
@@ -125,23 +150,17 @@ public static class AccountKey
         if (!input.AsSpan(0, 6).SequenceEqual("ABKW\x01\x00"u8)) throw new AccountKeyException("format");
         if (!input.AsSpan(6, 16).SequenceEqual(Hex(c.Epoch, 16))) throw new AccountKeyException("epoch");
         if (!input.AsSpan(22, 16).SequenceEqual(Hex(c.Recipient, 16))) throw new AccountKeyException("recipient");
-        CheckRecipient(PublicPoint(recipientKey), c);
+        CheckRecipient(recipientPoint, c);
         var point = input[38..103];
-        var kek = Kek(recipientKey, point, point, c);
+        var kek = Kek(agree, point, point, c);
         var key = new byte[32];
         var accepted = false;
         try
         {
             using var aes = new AesGcm(kek, 16);
             aes.Decrypt(input.AsSpan(103, 12), input.AsSpan(115, 32), input.AsSpan(147, 16), key, WrapAad(c, input));
-            var commitmentInput = Framing.F(Label("key commitment"), Framing.Utf8(c.Account),
-                Framing.Utf8(c.Generation), Hex(c.Epoch, 16), key);
-            try
-            {
-                if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(commitmentInput), expectedCommitment))
-                    throw new AccountKeyException("commitment");
-            }
-            finally { CryptographicOperations.ZeroMemory(commitmentInput); }
+            if (!CryptographicOperations.FixedTimeEquals(KeyCommitment(key, c), expectedCommitment))
+                throw new AccountKeyException("commitment");
             accepted = true;
             return key;
         }

@@ -47,6 +47,23 @@ public sealed class FleetFlagsModelTests : IAsyncLifetime
         ], model.Rows);
     }
 
+    // #7700 (Battery B5): the shown section redraws when a host's link or hello changes, not on a timer that finds nothing new.
+    [Fact]
+    public async Task A_hosts_link_change_tells_the_section_with_no_timer()
+    {
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, new LockedDispatcher()), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel());
+        var model = new FleetFlagsModel(connection);
+        model.Follow(main);
+        Assert.DoesNotContain("not connected", Assert.Single(model.Rows));
+        var changed = 0;
+        model.Changed += () => Interlocked.Increment(ref changed);
+
+        await host.StopAsync();
+        await Wait.UntilAsync(() => Volatile.Read(ref changed) > 0 && connection.State != LinkState.Connected, "told of the dropped link");
+        Assert.Null(model.Here);
+        Assert.EndsWith(" - not connected, last said", Assert.Single(model.Rows));
+    }
+
     [Fact]
     public async Task A_set_sends_both_switches_and_a_refusal_is_shown()
     {

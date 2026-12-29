@@ -60,6 +60,15 @@ public sealed class CiClusterTrxTests
     }
 
     [Fact]
+    public void The_withheld_check_is_charged_to_the_shared_inflate_budget()
+    {
+        // Four 1 MiB entries, no marker: with the budget nearly spent, looking for a marker must still be refused.
+        var inflated = new StrongBox<long>(CiClusterTrx.MaxTotalBytes - (2L << 20));
+        Assert.Throws<InvalidDataException>(() => CiClusterTrx.Outcomes(Inflating(4, 1), inflated, withheld: true));
+        Assert.True(inflated.Value > CiClusterTrx.MaxTotalBytes - (2L << 20));
+    }
+
+    [Fact]
     public void A_dtd_is_refused()
     {
         var zip = ZipOf(archive => Write(archive, "a.trx", $"<!DOCTYPE TestRun [<!ENTITY x \"y\">]><TestRun xmlns=\"{Ns}\" />"));

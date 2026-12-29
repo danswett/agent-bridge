@@ -148,68 +148,78 @@ public sealed class FeedbackInboxProcessor(
             throw new FeedbackInboxRepositoryNotPrivateException();
         }
 
+        // A report whose note cannot be masked is skipped and kept in storage (fail closed), but the sweep goes on so it cannot hold
+        // back every report listed after it; the run still fails once the rest are done, so the skip is seen (#7449).
+        FeedbackRedactionException? unmasked = null;
         await foreach (var name in source.ListPendingAsync(cancellationToken))
         {
-            var size = await source.GetSizeAsync(name, cancellationToken);
-            if (size is null) { continue; }
-            if (size <= 0 || size > options.MaxBundleBytes)
-            {
-                await SaveUnclassifiedAsync(name, "size-limit", null, null, cancellationToken);
-                await source.MarkProcessedAsync(name, cancellationToken);
-                continue;
-            }
-
-            var ciphertext = await source.ReadAsync(name, options.MaxBundleBytes, cancellationToken);
-            if (ciphertext is null) { continue; }
-            if (ciphertext.Value.Length == 0 || ciphertext.Value.Length > options.MaxBundleBytes)
-            {
-                await SaveUnclassifiedAsync(name, "size-limit", null, null, cancellationToken);
-                await source.MarkProcessedAsync(name, cancellationToken);
-                continue;
-            }
-            if (ciphertext.Value.Length != size)
-            {
-                await SaveUnclassifiedAsync(name, "size-mismatch", null, ciphertext.Value, cancellationToken);
-                await source.MarkProcessedAsync(name, cancellationToken);
-                continue;
-            }
-
-            DecryptedFeedback decoded;
-            try
-            {
-                decoded = await decryptor.DecryptAsync(ciphertext.Value, keys, cancellationToken);
-            }
-            catch (Exception exception) when (exception is FeedbackEnvelopeException or CryptographicException)
-            {
-                await SaveUnclassifiedAsync(name, "invalid-envelope", null, ciphertext.Value, cancellationToken);
-                await source.MarkProcessedAsync(name, cancellationToken);
-                continue;
-            }
-
-            if (!TryNormalize(decoded.Metadata, out var metadata))
-            {
-                await SaveUnclassifiedAsync(
-                    name, "unclassified", decoded.PrivateContent, null, cancellationToken, decoded.Metadata);
-                await source.MarkProcessedAsync(name, cancellationToken);
-                continue;
-            }
-
-            var fingerprint = Fingerprint(metadata);
-            var receivedAt = time.GetUtcNow();
-            var summary = Summary(metadata);
-            var record = new FeedbackPrivateRecord(name, receivedAt, fingerprint, summary, decoded.PrivateContent, null, null);
-            await privateStore.UpsertClassifiedAsync(fingerprint, record, cancellationToken);
-
-            if (metadata.Actionable)
-            {
-                var issue = CreatePublicIssue(metadata, fingerprint);
-                var reference = await publicIssues.UpsertAsync(issue, options.MaxNewIssuesPerHour, cancellationToken);
-                if (reference is null) { continue; }
-                await privateStore.LinkPublicIssueAsync(fingerprint, reference, cancellationToken);
-            }
-
-            await source.MarkProcessedAsync(name, cancellationToken);
+            try { await ProcessBundleAsync(name, cancellationToken); }
+            catch (FeedbackRedactionException e) { unmasked ??= e; }
         }
+        if (unmasked is not null) { throw unmasked; }
+    }
+
+    async Task ProcessBundleAsync(string name, CancellationToken cancellationToken)
+    {
+        var size = await source.GetSizeAsync(name, cancellationToken);
+        if (size is null) { return; }
+        if (size <= 0 || size > options.MaxBundleBytes)
+        {
+            await SaveUnclassifiedAsync(name, "size-limit", null, null, cancellationToken);
+            await source.MarkProcessedAsync(name, cancellationToken);
+            return;
+        }
+
+        var ciphertext = await source.ReadAsync(name, options.MaxBundleBytes, cancellationToken);
+        if (ciphertext is null) { return; }
+        if (ciphertext.Value.Length == 0 || ciphertext.Value.Length > options.MaxBundleBytes)
+        {
+            await SaveUnclassifiedAsync(name, "size-limit", null, null, cancellationToken);
+            await source.MarkProcessedAsync(name, cancellationToken);
+            return;
+        }
+        if (ciphertext.Value.Length != size)
+        {
+            await SaveUnclassifiedAsync(name, "size-mismatch", null, ciphertext.Value, cancellationToken);
+            await source.MarkProcessedAsync(name, cancellationToken);
+            return;
+        }
+
+        DecryptedFeedback decoded;
+        try
+        {
+            decoded = await decryptor.DecryptAsync(ciphertext.Value, keys, cancellationToken);
+        }
+        catch (Exception exception) when (exception is FeedbackEnvelopeException or CryptographicException)
+        {
+            await SaveUnclassifiedAsync(name, "invalid-envelope", null, ciphertext.Value, cancellationToken);
+            await source.MarkProcessedAsync(name, cancellationToken);
+            return;
+        }
+
+        if (!TryNormalize(decoded.Metadata, out var metadata))
+        {
+            await SaveUnclassifiedAsync(
+                name, "unclassified", decoded.PrivateContent, null, cancellationToken, decoded.Metadata);
+            await source.MarkProcessedAsync(name, cancellationToken);
+            return;
+        }
+
+        var fingerprint = Fingerprint(metadata);
+        var receivedAt = time.GetUtcNow();
+        var summary = Summary(metadata);
+        var record = new FeedbackPrivateRecord(name, receivedAt, fingerprint, summary, decoded.PrivateContent, null, null);
+        await privateStore.UpsertClassifiedAsync(fingerprint, record, cancellationToken);
+
+        if (metadata.Actionable)
+        {
+            var issue = CreatePublicIssue(metadata, fingerprint);
+            var reference = await publicIssues.UpsertAsync(issue, options.MaxNewIssuesPerHour, cancellationToken);
+            if (reference is null) { return; }
+            await privateStore.LinkPublicIssueAsync(fingerprint, reference, cancellationToken);
+        }
+
+        await source.MarkProcessedAsync(name, cancellationToken);
     }
 
     async Task SaveUnclassifiedAsync(

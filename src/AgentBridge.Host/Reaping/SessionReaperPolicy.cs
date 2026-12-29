@@ -15,6 +15,7 @@ public sealed record ReaperSession(string Id, string Name, string Machine)
     public DateTimeOffset? IdleSince { get; init; }
     public int? RunningTools { get; init; }
     public bool? AskingQuestion { get; init; }
+    public string? Attention { get; init; }
     public bool? Held { get; init; }
     public bool? Private { get; init; }
     public bool? Keep { get; init; }
@@ -87,9 +88,12 @@ public static class SessionReaperPolicy
         if (!IsId(row.Id) || string.IsNullOrWhiteSpace(row.Machine) || row.Machine.Any(char.IsControl)) { return "unknown identity"; }
         if (row.Role is not (ReaperRole.Builder or ReaperRole.Reviewer)) { return "protected or unknown role"; }
         if (snapshot.IsVm != true || snapshot.OwnerLaptop != false) { return "protected or unknown host"; }
+        if (row.State == "errored") { return "errored state"; }
         if (row.State != "idle" || !Fresh(row.At, now)) { return "not freshly idle"; }
         if (row.RunningTools != 0) { return "running or unknown tools"; }
-        if (row.AskingQuestion != false) { return "question or unknown question state"; }
+        // #6783: name an agent's error as such, never as a question; either keeps the session.
+        if (row.AskingQuestion != false)
+            return row.AskingQuestion is null && row.Attention is { } attention ? $"agent attention ({attention})" : "question or unknown question state";
         if (row.Held != false || row.Private != false || row.Keep != false) { return "protected or unknown custody"; }
         if (row.OpenOwnedPr != false || row.WorkComplete != true) { return "work or PR state unproved"; }
         if (row.IdleSince is not { Offset: var offset } idle || offset != TimeSpan.Zero || idle > now)

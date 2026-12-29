@@ -8,6 +8,8 @@ namespace AgentBridge.Host.Tests;
 
 // Eng audit-cost slice B1 (condition 5): readers work on a snapshot taken under the shared lock and read once it is released,
 // so a slow read never makes a writer wait out its lock deadline, and a reader returns exactly the state it started from.
+// Its append bound is wall-clock, so the class runs alone (#8981).
+[Collection(WallClockTimingCollection.Name)]
 public sealed class AuditVerifiedStateTests(ITestOutputHelper output) : IDisposable
 {
     const string Principal = "agent:fixture/worker";

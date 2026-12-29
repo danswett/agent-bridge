@@ -30,6 +30,10 @@ Implemented client workflows include:
 Requests retain their identity across uncertain delivery and reconnects. An
 explicit `unconfirmed` response is never replayed; lost replies can be checked
 only within the host's deduplication window and against the same host process.
+An unconfirmed reply is one terminal state that survives a relaunch: the app keeps
+only its length, SHA-256 and reason per machine and session (never its text), shows
+it as Unconfirmed, and asks before a send that repeats it. A new reply is a new
+request, sent once, and clears the mark. A refused reply keeps its draft and reason.
 Signed folder-trust questions display the full warning/path and are fetched again
 before signing. Account changes revoke old state and cache work.
 

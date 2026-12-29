@@ -115,6 +115,10 @@ public static class Limits
     // activity.background.shells (v1-sessions.md "Background"): a shell whose latest start or "still running"
     // mark is older than this stops counting, so a finished session whose shell never reported back reads idle (#1108).
     public static readonly TimeSpan BackgroundShellStale = TimeSpan.FromHours(4);
+    // A background agent whose run ended still counts this long while its starter has not taken the notice of that end: an idle
+    // starter is woken by it within seconds, so the session is not idle in that gap (owner P0, Dec 12: end-when-idle ended a reader
+    // between its sub-agent finishing and the reader taking the result). A notice that never comes stops counting after it.
+    public static readonly TimeSpan BackgroundNoticeOwed = TimeSpan.FromMinutes(2);
     // Free text in an answer (session.answer's text, or a field's other) is as long as a reply (#2752): a person can paste diagnostics. The request
     // is that text plus an envelope for what is around it (the ids, the request UUID, the flags), so a maximum answer fits whole.
     public const int AnswerText = ReplyText;
@@ -425,6 +429,10 @@ public sealed record Session
     // Host-only, never sent here: when activity.turn's record was written, the fleet roster's turn.startedAt (#5728). Null with no turn id.
     [JsonIgnore]
     public DateTimeOffset? TurnStartedAt { get; init; }
+    // Host-only, never sent here: the newest record of the session's own work (a prompt, a reply, a tool result), the fleet roster's
+    // lastActivityAt (#5728). AnsweredAt is its lastProgressAt.
+    [JsonIgnore]
+    public DateTimeOffset? LastActivityAt { get; init; }
     // Host-only, never sent here: the title a person gave the session (Copilot's workspace.yaml name with user_named: true,
     // Claude's custom title), never one made from the conversation. The fleet roster publishes it as the session's name when
     // no fleet name is set (owner P0, Dec 13 19:05).
@@ -504,9 +512,23 @@ public sealed record Session
     // Opt-in session.get only: not part of list pages or subscriptions.
     public SessionQueue? Queue { get; init; }
     public QueueDeferral? QueueDeferral { get; init; }
+    // The host's mailbox has held this session's agent and system mail, untyped, past its stuck time (owner HOLD). Absent otherwise.
+    public MailboxStuck? MailboxStuck { get; init; }
+    // The session reached the host's compaction cap (#10391): what the host did about it. Absent otherwise.
+    public CompactionCap? CompactionCap { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
+}
+
+// session.mailboxStuck (v1-sessions.md): why the hold stands (reader-unproven, probe-unfit, mailbox-unfiled), the mail held now and since when.
+public sealed record MailboxStuck(string Reason, int Held, DateTimeOffset Since);
+
+// session.compactionCap (v1-sessions.md): the compactions counted, the cap, the host's action ("reached" so far) and when it first saw the cap.
+public sealed record CompactionCap(int Count, int Cap, string Action, DateTimeOffset At)
+{
+    // For an agent-driven session: false while the host's tell to hand over has not been taken (the lead is alerted anyway), true once it is.
+    public bool? Told { get; init; }
 }
 
 public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
@@ -694,6 +716,14 @@ public sealed record Question
     [Strict(Strictness.Security)]
     public IReadOnlyList<Field> Fields { get; init; } = [];
     public required DateTimeOffset AskedAt { get; init; }
+    // Set by the host when the line that asked it carried no time, so AskedAt is only when the host
+    // read it: a healed answer ledger then takes the question as asked by its floor. Never sent.
+    [JsonIgnore]
+    public bool AskedAtGuessed { get; init; }
+    // An approval's tool call, as the host read it (N7c1 part 2, #9730): what addresses its answer to an inbox-owned session. Never sent, never
+    // read from a client, never persisted, so a question that crossed the wire has none and its approval is refused.
+    [JsonIgnore]
+    public string? ToolCall { get; init; }
     // Set when the host had to cut the message or drop the fields to fit the size budget;
     // a client then says to answer at the machine instead.
     [Strict(Strictness.Security)]
@@ -880,6 +910,10 @@ public sealed record AnswerRequest
     public required string Request { get; init; }
     public IReadOnlyDictionary<string, JsonElement>? Fields { get; init; }
     public string? Text { get; init; }
+    // Files sent first with attachment.start, as on session.reply (#695). Sent only to a host offering
+    // sessions.answer.attach: an older host ignores the field and would type the answer without them.
+    // The host names each in the answer's text as one line "Attached: <path>" (v1-sessions.md).
+    public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // The session id the person's card showed, as the CLIENT reports it (ha-audit-client-field.md, owner decision on #4044). Evidence only:
     // the host records it in the audit row and never reads it for a decision. Older hosts ignore it.
     public string? CardTarget { get; init; }
@@ -889,9 +923,16 @@ public sealed record AnswerRequest
     // With Approve on a question that has Escaped: the command the person's device signed when they
     // pressed the confirmation (EscapedApproval). Only a host's relay channel acts on one.
     public SignedCommand? Confirm { get; init; }
+    // The Digest of the whole question (session.question) the person answered, when the one listed
+    // was cut to fit: the host then checks the answer against that whole question (#1010). Sent only
+    // to a host offering sessions.question.
+    public string? Whole { get; init; }
     // With Approve on a question that has Input: QuestionInputs.Shown of the Input the client showed the person. Without it, or for
     // other text, the host refuses Approve (P6a): a client that does not render Input must not approve what the person never saw.
     public string? InputShown { get; init; }
+    // The approval's tool call (Question.ToolCall), set by the host only when it routes the answer to an inbox-owned session. Never read from a client.
+    [JsonIgnore]
+    public string? ToolCall { get; init; }
 }
 
 public sealed record AnswerResult(AnswerOutcome Outcome, string? Reason = null, AnswerStage? Stage = null)
@@ -1084,6 +1125,9 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     public ReplyRefusal Refusal { get; init; }
     [JsonIgnore]
     public ReplyKeyDisposition KeyDisposition { get; init; }
+    // #8437: refused because a file could not be claimed, staged or mentioned (an agent's send with files says attachmentFailed). Host-only.
+    [JsonIgnore]
+    public bool AttachmentFailed { get; init; }
     // Refusal is advice to callers, not part of the result's identity.
     public bool Equals(ReplyResult? other) => other is not null && Outcome == other.Outcome && Reason == other.Reason && Mode == other.Mode && Stage == other.Stage && Equals(Timings, other.Timings) && Equals(Attachments, other.Attachments) && Equals(Cleared, other.Cleared);
     public override int GetHashCode() => HashCode.Combine(Outcome, Reason, Mode, Stage, Timings, Attachments, Cleared);
@@ -1185,6 +1229,8 @@ public static class Capabilities
     // AttachmentLimits.Bytes: offered with sessions.attach on a direct channel (the local pipe),
     // where the bytes cost the relay nothing.
     public const string SessionsAttachDirect = "sessions.attach.direct";
+    // session.answer takes attachments, for a written answer (#695). Offered with sessions.attach and sessions.answer.
+    public const string SessionsAnswerAttach = "sessions.answer.attach";
     // Copilot permission prompts are approved or denied through session.answer on this host.
     public const string SessionsApprove = "sessions.approve";
     // session.reply and session.answer take progress: true, and report DeliveryProgress before

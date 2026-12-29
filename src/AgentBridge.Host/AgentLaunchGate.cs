@@ -53,7 +53,7 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
 
     internal object ProjectOptions(LaunchOptions offered)
     {
-        var (policy, problem) = HostSettings.CurrentAgents(folder);
+        var (policy, problem) = HostSettings.CurrentLaunchAgents(folder);
         if (problem is not null) { throw new InvalidOperationException("refused: agent launch options policy is unreadable"); }
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
         // #6382: with agents.restrictions off an ungranted launch may name any offered agent and any approved workspace the person
@@ -81,10 +81,12 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
 
     public AgentLaunchPolicyVerdict CheckPolicy()
     {
-        var (policy, problem) = HostSettings.CurrentAgents(folder);
+        var (policy, problem) = HostSettings.CurrentLaunchAgents(folder);
         if (problem is not null) { return new(false, problem, null); }
-        if (!policy.LaunchEnabled) { return new(false, "agents.launch.enabled is off or missing on this machine", null); }
-        if (!policy.Enabled) { return new(false, "agents.enabled is off on this machine", null); }
+        // A problem that did not refuse on its own still names the key when launch is refused for another reason (#9067).
+        var note = HostSettings.CurrentAgents(folder).Problem is { } p ? "; " + p : "";
+        if (!policy.LaunchEnabled) { return new(false, "agents.launch.enabled is off or missing on this machine" + note, null); }
+        if (!policy.Enabled) { return new(false, "agents.enabled is off on this machine" + note, null); }
         return new(true, null, policy.Limits.Launch);
     }
 }

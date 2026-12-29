@@ -13,7 +13,8 @@ public sealed class QuarantineTests
 {
     // GrowthTests and SpeedQuadraticControlTests already ran alone (timing needs a quiet machine); WindowsMiniDumpTests is a suspected hang cause.
     // LifecycleGuardRefusalTests sets the process-wide AGENT_BRIDGE_SESSION variable (#4546), so it runs alone too. RunCompletionTests no longer does (#4447: its caller now reaches the real guard overload, no environment variable).
-    static readonly string[] Expected = ["GrowthTests", "LifecycleGuardRefusalTests", "SpeedQuadraticControlTests", "WindowsMiniDumpTests"];
+    // InstallProcessesWorkingFolderTests sets the process-wide working folder (U4: a bare image name never counts), so it runs alone too.
+    static readonly string[] Expected = ["GrowthTests", "InstallProcessesWorkingFolderTests", "LifecycleGuardRefusalTests", "SpeedQuadraticControlTests", "WindowsMiniDumpTests"];
     const int Largest = 5;
 
     static List<string> RunningAlone()

@@ -51,6 +51,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    Func<Uri, Uri> relayFor = relay => relay;
     object? rosterStats;
     RelayAccount? credential;
     string? probesFinishing;
@@ -59,6 +60,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
     Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
+    TimeSpan? updateTurnWait;
 
     public LocalApiTests()
     {
@@ -110,6 +112,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            RelayFor = relay => relayFor(relay),
             RosterStats = () => rosterStats,
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
@@ -117,7 +120,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
-            PrepareUpdateStop = ct => prepareUpdateStop is { } update ? update(ct) : prepareStop(),
+            PrepareUpdateStop = (wait, _, ct) => { updateTurnWait = wait; return prepareUpdateStop is { } update ? update(ct) : prepareStop(); },
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
             Crashes = () => crashes,
@@ -250,6 +253,65 @@ public sealed class LocalApiTests : IAsyncLifetime
         if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body))).Message); }
         else { await handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body); }
         Assert.Equal(!accepted, flags.MessagingOn);
+    }
+
+    // #9062 B2d: only the app, or a host CLI that passes PersonInvocation, writes another session's assignment. An agent's CLI,
+    // a host CLI with no person proof, or a session credential naming another session is refused; nothing is written.
+    [Theory]
+    [InlineData("app", true)]
+    [InlineData("hostCliNoProof", false)]
+    [InlineData("agent", false)]
+    [InlineData("otherSession", false)]
+    [InlineData("remote", false)]
+    public async Task Fleet_assign_for_another_session_needs_the_person_proof(string reason, bool accepted)
+    {
+        var shell = CallerGuard.DesktopShell() ?? new PeerProcess(7, Fixture.T0, @"C:\Windows\explorer.exe");
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!), shell with { Id = -1 }], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var activations = new AgentBridge.Host.Fleet.FleetActivations(profile, TimeProvider.System);
+        var assignments = new AgentBridge.Host.Fleet.FleetAssignments(profile, TimeProvider.System);
+        var target = activations.Get("sess-2", new SessionProcess(200, Fixture.T0));
+        var fleet = new AgentBridge.Host.Fleet.FleetList(credentials, null)
+        { Assign = new AgentBridge.Host.Fleet.FleetAssign(credentials, activations, assignments, processOf: id => id == "sess-2" ? new SessionProcess(200, Fixture.T0) : null) };
+        var held = new AgentBridge.Host.Fleet.FleetAssignment("agent-bridge", "danswett/agent-bridge", [8000], []);
+        Assert.Equal(AgentBridge.Host.Fleet.AssignmentWrite.Written, assignments.Bind(target, held));
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials, fleet: fleet);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "otherSession")
+        { credentials.Accept(local, credentials.Check(credentials.Mint("sess-1", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeReadReply), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { action = "claim", session = "sess-2",
+            assignment = new { project = "agent-bridge", repository = "danswett/agent-bridge", workItems = new[] { 9062 } } });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body))).Message); }
+        else { await handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body); }
+        // A refusal leaves the bound assignment exactly as it was.
+        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : AgentBridge.Host.Fleet.FleetAssignments.Launch, assignments.Read(target)!.By);
+        Assert.Equal(accepted ? [9062] : [8000], assignments.Read(target)!.Assignment!.WorkItems);
+    }
+
+    // #8568 item 4: the person's own terminal (no desktop-shell parent, which PersonInvocation would need) may clear; nothing else may.
+    [Theory]
+    [InlineData("hostCli", true)]
+    [InlineData("agent", false)]
+    [InlineData("app", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    public async Task Clear_ended_is_only_for_the_uncredentialed_host_cli(string reason, bool accepted)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var cleared = 0;
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials,
+            clearEnded: _ => { cleared++; return new object(); });
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, HostInbox.ClearEndedOp, body))).Message); }
+        else { await handler(channel, HostInbox.ClearEndedOp, body); }
+        Assert.Equal(accepted ? 1 : 0, cleared);
     }
 
     [DesktopPriorityFact]
@@ -411,6 +473,31 @@ public sealed class LocalApiTests : IAsyncLifetime
 
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.Equal("this host does not take answers; answer at the machine", result.Reason);
+    }
+
+    // Eng R5 ruling 1: an answer from a local caller the host could not trace to a person goes under a sender that says so, which a
+    // headless session's permission prompt refuses (AnswerService.InboxApprovalRefusal); the app's and the host's own command line's do not.
+    [Theory]
+    [InlineData(CallerKind.App, false)]
+    [InlineData(CallerKind.HostCli, false)]
+    [InlineData(CallerKind.Other, true)]
+    public async Task A_local_answer_from_an_untraced_caller_goes_under_a_sender_that_says_so(CallerKind kind, bool untraced)
+    {
+        Fixture.Append(events, AnswerAuditStub.Ask);
+        await source.RefreshAsync();
+        var answers = new AnswerAuditStub(source);
+        var endpoint = LocalEndpoint.For(Path.Combine(profile, "untraced"));
+        Directory.CreateDirectory(Path.Combine(profile, "untraced"));
+        await using var server = LocalServer.Start(endpoint, LocalApi.Handler(
+            new SessionService(source, new MachineInfo("host-id", "Host", "windows", "0.1.0"), answers: answers),
+            control, new FixedCallerGuard(new Caller(kind, "a caller"))));
+        await using var channel = await LocalClient.ConnectAsync(endpoint, Patience);
+
+        await channel.CallAsync<AnswerResult>(Ops.SessionAnswer, new { id = Id, question = "q1", request = Guid.NewGuid().ToString(), text = "yes" });
+
+        var sender = Assert.Single(answers.Senders);
+        Assert.False(string.IsNullOrEmpty(sender));
+        Assert.Equal(untraced, sender!.StartsWith("untraced:", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1163,6 +1250,25 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_release_host_signs_in_to_the_one_relay_whatever_the_sign_in_names()
+    {
+        relayFor = relay => HostRelayChoice.ForBuild(relay, release: true)!;
+        Uri? asked = null;
+        signIn = (relay, show, _) => { asked = relay; show("ABCD-1234", "https://github.com/login/device"); return Task.FromResult(new SignInResult("token", "acct-1", "octo")); };
+        var ch = await ConnectAsync();
+        await ch.CallAsync<HostStatus>(HostOps.Subscribe);
+
+        await ch.CallAsync<SignInStatus>(HostOps.SignIn, new { relay = "https://staging.slipgates.example" });
+        HostStatus status;
+        do { status = (await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!; }
+        while (status.SignIn.State != SignInState.Idle);
+        Assert.Equal(HostRelayChoice.Production, asked);
+        Assert.Equal(HostRelayChoice.Production, saved!.Value.Relay);
+        Assert.Equal(HostRelayChoice.Production.ToString(), status.Relay.Url);
+        lock (logged) { Assert.Contains("signed in as octo through relay.slipgates.com", logged); }
+    }
+
+    [Fact]
     public async Task A_sign_in_that_fails_says_why_and_a_relay_that_is_not_https_is_refused()
     {
         signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("sign-in failed: access_denied"));
@@ -1310,6 +1416,18 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_persons_update_stop_gives_turns_its_wait_capped_and_any_other_stop_gives_none()
+    {
+        var ch = await ConnectAsync();
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: TimeSpan.FromMinutes(3)));
+        Assert.Equal(TimeSpan.FromMinutes(3), updateTurnWait);
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: TimeSpan.FromDays(1)));
+        Assert.Equal(HostStopRequest.PersonTurnWait, updateTurnWait);
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true));
+        Assert.Null(updateTurnWait);
+    }
+
+    [Fact]
     public async Task An_update_stop_whose_app_goes_while_it_waits_leaves_the_host_up_and_deliveries_open()
     {
         var gate = new DeliveryGate();
@@ -1346,6 +1464,20 @@ public sealed class LocalApiTests : IAsyncLifetime
         release.SetResult();
 
         await HostWait.UntilAsync(() => lease.IsCancellationRequested || IsDisposed(lease), "the late lease to be given back", Patience);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    // #9044: an update's stop refused for headless turns carries their session ids beside the reason (inTurn), through HostControl and the pipe.
+    [Fact]
+    public async Task An_update_stop_refused_for_turns_names_the_sessions_in_them_beside_the_reason()
+    {
+        var refused = new TurnsBusyException(2, HostStopRequest.PersonTurnWait, ["session-a", "session-b"]);
+        prepareUpdateStop = _ => throw refused;
+        var ch = await ConnectAsync();
+
+        var e = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: HostStopRequest.PersonTurnWait)));
+        Assert.Equal(refused.Message, e.Message);
+        Assert.Equal(["session-a", "session-b"], e.InTurn);
         Assert.Equal(0, Volatile.Read(ref stops));
     }
 
@@ -1484,6 +1616,8 @@ public sealed class LocalApiTests : IAsyncLifetime
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(HistoryProtocol.Op, new { id = Id }));
         Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's history is for the person, from the app or a phone", refused.Message);
         lock (logged) { Assert.Contains("local pipe: refused session.history from pid 4242, inside the copilot session 77777777", logged); }
+        var question = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(QuestionProtocol.Op, new { id = Id, question = "q1" }));
+        Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's whole question is for the person, from the app or a phone", question.Message);
         // A sent image is part of the history, for the same readers.
         var thumbnail = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(ThumbnailProtocol.Op, new { session = Id, @ref = "@x" }));
         Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);
@@ -1604,7 +1738,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Automatic = true };
         var app = await ConnectAsync();
         await app.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         // Not even the app asks through its own pipe: it updates this machine from Settings.
         var asked = await Assert.ThrowsAsync<HostErrorException>(() => app.CallAsync(UpdateProtocol.Install, new { request = Guid.NewGuid().ToString() }));
         Assert.Equal(UpdateService.ThroughTheRelay, asked.Message);
@@ -1617,7 +1751,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport, new UpdateReport(state with { Available = "9.9.9" })));
             Assert.StartsWith($"refused: this connection is from pid 4242; only the {Product.App}", refused.Message);
         }
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Fact]
@@ -1657,11 +1791,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Phase = UpdatePhase.Downloading, Progress = 25 };
 
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         chain = Chain(!agent);
         state = state with { Progress = 75 };
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
 
         foreach (var op in new[] { HostOps.Stop, HostOps.Restart, HostOps.UpdateDepart, UpdateProtocol.Install })
         {
@@ -1669,7 +1803,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         }
         Assert.Equal(0, stops);
         Assert.Equal(0, restarts);
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Theory]
