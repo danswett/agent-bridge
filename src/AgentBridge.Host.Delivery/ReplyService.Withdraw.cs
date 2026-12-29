@@ -149,7 +149,8 @@ public sealed partial class ReplyService
     // the handoff's boundary before a press or before an empty box could be credited to one; "composer-unverified" when it
     // cannot be shown either way. Codex ignores control characters sent as characters (only real key events edit its box), so
     // its Ctrl+U is the real key (SubmitKey.Clear, #8504); its footer's "? for shortcuts" shows only while nothing at all is
-    // typed, so a person's space past the cursor keeps it hidden and an empty Codex box needs no end-of-line look.
+    // typed, so a person's space past the cursor keeps it hidden and an empty Codex box needs no end-of-line look. #10593 review
+    // (Q40): that footer is not probed, so an empty Codex box is credited only while its row is the placeholder it showed before.
     async Task<string?> WithdrawAsync(Taking t)
     {
         long? emptySince = null;
@@ -180,7 +181,7 @@ public sealed partial class ReplyService
             else { emptySince = null; }
             if (box.Empty && (!t.Pressed || t.Lost)) { return EmptiedUnpressed; }
             if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
-            if (box.Empty && t.Agent == AgentKind.Codex) { return null; }
+            if (box.Empty && t.Agent == AgentKind.Codex) { return box.Rows[0].Text == t.Was.FirstOrDefault()?.Text ? null : "composer-unverified"; }
             // #8962 review: trimmed rows hide a person's space past the cursor, so after the Ctrl+E look only a known cursor on the
             // box's first cell credits the clear (Find already reads any other known cursor as a box not empty).
             if (box.Empty && t.Probed) { return screen.Cursor == new ScreenCell(2, box.Rows[1].Row) ? null : "composer-unverified"; }

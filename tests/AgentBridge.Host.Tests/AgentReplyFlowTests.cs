@@ -1529,16 +1529,19 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(cleared, console.Plans.Any(p => Clears(p.Plan)));
     }
 
-    // #10593 review (Q40): "? for shortcuts" is not probed to hide whenever anything is typed, so a Codex box still showing
-    // words other than its placeholder never counts as emptied, whatever its footer says: the send is not offered again.
-    [Fact]
-    public async Task A_stopped_Codex_lane_handoff_whose_box_still_shows_words_under_an_empty_footer_is_not_offered_again()
+    // #10593 review (Q40): "? for shortcuts" is not probed to hide whenever anything is typed, so a Codex box showing anything
+    // but the placeholder it showed before the handoff (the handoff's words, or a person's) never counts as emptied, whatever
+    // its footer says: the send is not offered again on top of it.
+    [Theory]
+    [InlineData("journ")]
+    [InlineData("hello there")]
+    public async Task A_stopped_Codex_lane_handoff_whose_box_still_shows_words_under_an_empty_footer_is_not_offered_again(string left)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         console.Rows = CodexIdle();
         var frame = "journal envelope q1 " + new string('x', 110);
-        console.OnInject = plan => console.Rows = Withdrawing(plan) ? [.. CodexIdle("journ")[..^1], CodexIdle()[^1]] : CodexIdle("journ");
+        console.OnInject = plan => console.Rows = Withdrawing(plan) ? [.. CodexIdle(left)[..^1], CodexIdle()[^1]] : CodexIdle("journ");
         console.Result = plan => Withdrawing(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
         var result = await HandOffAsync(Replier(), CodexId, frame);
