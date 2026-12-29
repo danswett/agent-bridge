@@ -41,4 +41,17 @@ public class SpecMachineNameGuardTests
 
         Assert.True(hits.Count == 0, "machine names in tests and specs (#2924):\n" + string.Join("\n", hits));
     }
+
+    // #9629 review: a change to a scanned spec or Home Assistant test alone selects this guard; neither selects quality-tool.
+    [Theory]
+    [InlineData("pwa/test/sign-in.spec.mjs")]
+    [InlineData("tests/AgentBridge.HomeAssistant.Tests/ClientTests.cs")]
+    public void A_scanned_file_change_selects_this_guard(string file)
+    {
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
+        var selector = new Selector(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), ProjectGraph.Load(root));
+
+        Assert.Contains(selector.Select([file], ring: 1).Suites, s => s.Suite.Command?.Contains("FullyQualifiedName~SpecMachineNameGuardTests", StringComparison.Ordinal) == true);
+    }
 }
