@@ -145,7 +145,7 @@ public sealed partial class FleetStopTests
         var asked = 0;
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
-            .SendEndAsync(ChiefCaller(), input, () => true, default, () => false, machine: () => asked++ == 0);
+            .SendEndAsync(ChiefCaller(), input, () => true, default, () => false, machine: () => asked++ == 0, admittedChief: true);
         Assert.Equal(("kill-switch", 0), (receipt.Reason, sent));
     }
 
@@ -157,7 +157,7 @@ public sealed partial class FleetStopTests
         var asked = 0;
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
-            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ < 2, default, () => false);
+            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ < 2, default, () => false, admittedChief: true);
         Assert.Equal(("policy", 0), (receipt.Reason, sent));
     }
 
@@ -171,6 +171,17 @@ public sealed partial class FleetStopTests
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
             .SendEndAsync(top, input, () => false, default, () => false, admittedChief: true);
+        Assert.Equal(("policy", 0), (receipt.Reason, sent));
+    }
+
+    // #10511 (r5081108048): an end not admitted for the Chief is never promoted to one by a role set meanwhile; it keeps the caller's own standing.
+    [Fact]
+    public async Task An_end_not_admitted_for_the_chief_is_not_sent_as_the_chiefs_when_the_role_is_set_meanwhile()
+    {
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var sent = 0;
+        var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
+            .SendEndAsync(ChiefCaller(depth: 1), input, () => true, default, () => false);
         Assert.Equal(("policy", 0), (receipt.Reason, sent));
     }
 
@@ -213,7 +224,7 @@ public sealed partial class FleetStopTests
         var asked = 0;
         var sent = 0;
         var receipt = await EndSender((_, _) => { sent++; return Ended(input); }, new LiteGate(true))
-            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ == 0 ? before : after, default, () => false);
+            .SendEndAsync(ChiefCaller(depth: 1), input, () => asked++ == 0 ? before : after, default, () => false, admittedChief: true);
         Assert.Equal((expected, sends), (receipt.Reason ?? receipt.Outcome, sent));
     }
 
