@@ -14,11 +14,7 @@ public static class SwitchHealthFiles
     public const string BaselineFile = "switch-baseline.json", ResultFile = "switch-health.json";
     const int MaxBytes = 256 * 1024;
 
-    // TranscriptLength: how much of its transcript the old host had read at the cut; null when there was none to read.
-    public sealed record Session(string SessionId, string InstanceId, int ConsolePid, long ConsoleStarted)
-    {
-        public long? TranscriptLength { get; init; }
-    }
+    public sealed record Session(string SessionId, string InstanceId, int ConsolePid, long ConsoleStarted);
     public sealed record Baseline(string Transaction, long Generation, IReadOnlyList<Session> Sessions);
     public sealed record Listed(string SessionId, string InstanceId);
     // Unresolved: each re-adoption or discovery the new host could not settle (failed, partial or unresolved).

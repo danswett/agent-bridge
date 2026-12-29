@@ -178,8 +178,6 @@ public sealed record SessionStopSafety(Session Session, SessionProcess? Process,
 {
     public bool TranscriptDropped { get; init; }
     public bool TranscriptMissing { get; init; }
-    // How far the transcript was read (just past its last complete line); null when this pass did not read one.
-    public long? TranscriptLength { get; init; }
 }
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 

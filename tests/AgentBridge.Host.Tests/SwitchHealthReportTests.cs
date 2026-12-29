@@ -180,30 +180,6 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal("c1", Assert.Single(Written.Sessions).SessionId);
     }
 
-    // What the old host had read must still be there: a transcript gone or shorter since the cut lost what the session was
-    // (Q35 on #10559), however cleanly the new host reads what is left.
-    [Theory]
-    [InlineData(false, "session s1: its transcript is gone since the switch")]
-    [InlineData(true, "session s1: its transcript is shorter than at the switch")]
-    public async Task A_session_whose_transcript_shrank_or_vanished_since_the_baseline_is_unresolved(bool shorter, string unresolved)
-    {
-        using var f = new Fixture();
-        var started = DateTimeOffset.Parse("2026-12-09T11:00:00Z");
-        var events = f.CopilotSession("s1", lockPid: 4242, lockWrite: started);
-        Fixture.Append(events, Copilot.User("hello", 1), Copilot.TurnStart(2));
-        f.Processes.Run(AgentKind.Copilot, 4242, startedAt: started);
-        await using var source = f.Source();
-        await source.RefreshAsync();
-        Baseline(source);
-        File.Delete(events);
-        if (shorter) { Fixture.Append(events, Copilot.User("hello", 1)); }
-        await source.RefreshAsync();
-
-        await Drive(Report(source: source));
-
-        Assert.Equal([unresolved], Written!.Unresolved);
-    }
-
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()

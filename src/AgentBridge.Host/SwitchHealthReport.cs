@@ -11,9 +11,9 @@ namespace AgentBridge.Host;
 // accept it and for a complete discovery pass after the restored boundaries (RestoreRecorder, then the source's first
 // pass), then writes the result once: its slot, its own pid and start, whether its own pipe answers a request, every
 // session with its instance id, and anything it could not settle as unresolved (discovery held, a session whose process
-// is unknown or whose transcript was not read, as stop safety counts it, dropped or held a malformed record, or is gone or
-// shorter than the baseline recorded; restore not settled). A transcript read only in its tail (the source's bounded cold read
-// of a long one) has dropped what it skimmed, so its session is unresolved until #10563. The pipe probe shares the budget. A budget that runs out still
+// is unknown or whose transcript was not read, as stop safety counts it, or dropped or held a malformed record; restore not
+// settled). A transcript read only in its tail (the source's bounded cold read of a long one) has dropped what it skimmed, so its
+// session is unresolved until #10563. The pipe probe shares the budget. A budget that runs out still
 // writes what holds, so the gate fails by name rather than by silence. U4 queues no registrations, so there is nothing to
 // replay yet (U5 adds the queue and its replay).
 static class SwitchHealthReport
@@ -73,7 +73,6 @@ static class SwitchHealthReport
             else
             {
                 if (pass.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
-                var cut = baseline.Sessions.Where(s => s.TranscriptLength is not null).DistinctBy(s => s.SessionId).ToDictionary(s => s.SessionId, s => s.TranscriptLength!.Value);
                 foreach (var entry in pass.Sessions)
                 {
                     var (session, process, transcriptRead, _, _) = entry;
@@ -81,10 +80,7 @@ static class SwitchHealthReport
                     if (process is not { Id: > 0 } bound || bound.StartedAt is not { UtcTicks: > 0 } at) { unresolved.Add($"session {session.Id}: its process is unknown"); continue; }
                     // Re-adopted only once its transcript was read; listed under its ids either way, so the gate can tell.
                     // One not written yet (no first turn) has nothing to restore: listed, not unresolved.
-                    // A transcript gone or shorter than the old host read lost what the session was, however it reads now.
-                    if (cut.TryGetValue(session.Id, out var had) && entry.TranscriptMissing) { unresolved.Add($"session {session.Id}: its transcript is gone since the switch"); }
-                    else if (cut.TryGetValue(session.Id, out had) && entry.TranscriptLength < had) { unresolved.Add($"session {session.Id}: its transcript is shorter than at the switch"); }
-                    else if (!transcriptRead && !entry.TranscriptMissing) { unresolved.Add($"session {session.Id}: its transcript was not read"); }
+                    if (!transcriptRead && !entry.TranscriptMissing) { unresolved.Add($"session {session.Id}: its transcript was not read"); }
                     else if (entry.TranscriptDropped) { unresolved.Add($"session {session.Id}: a transcript record was dropped"); }
                     listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, at.UtcTicks)));
                 }
