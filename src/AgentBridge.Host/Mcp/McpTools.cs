@@ -205,6 +205,10 @@ public static class McpTools
         // #6071 (N9): the role class's brief goes first; refused before anything is sent when the two together are too long.
         var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
         if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
+        // shared-launch-brief.md T2: brief_role and provider as fleet launch --brief-role and --provider, composed before anything is sent.
+        var (briefed, brief, briefProblem) = FleetLaunchCommands.LaunchBriefFor((string?)options["role"], role, (string?)options["brief_role"],
+            (string?)options["provider"], options.ContainsKey("resume"), prompt, k => k.Replace('-', '_'));
+        if (briefProblem is not null) { throw new McpToolException(briefProblem, McpFailure.Refused); }
         var machine = (string?)options["machine"];
         // Owner (Dec 14): headless as fleet launch --headless; unset, the host decides (headless by default where it can take it, Dec 15) and
         // false is typed (--typed). An effort or context (given or from a role) goes with either: the keeper's runtime applies them as a
@@ -214,7 +218,7 @@ public static class McpTools
         // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
-            LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
+            LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: briefed, Brief: brief,
             DisplayRole: role?.Kind ?? (string?)options["display_role"], Headless: headless, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"],
             // #8971: false is --end-when-idle left out, so the launch binds as the CLI's.
             EndWhenIdle: options["end_when_idle"] is JsonValue ev && ev.TryGetValue<bool>(out var ends) && ends ? true : null);

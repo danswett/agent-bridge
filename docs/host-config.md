@@ -251,7 +251,9 @@ an unavailable catalog refuses the launch ([details](design/fleet-launch-by-role
 A class with a `briefRole` launches with that brief: `fleet launch --role <class> --provider github|ado`
 composes it once ahead of the prompt. An explicit `--brief-role` must match the class's; a class with no
 `briefRole` takes `--brief-role` or no brief. The provider is always stated, never taken from the
-repository, and MCP `launch_agent_session` refuses a class with a `briefRole` until it can state one.
+repository; MCP `launch_agent_session` takes the same `brief_role` and `provider`. A review-claim relaunch
+of a reader class with a `briefRole` composes it too, with the provider of the claim's repository form
+(`owner/repo` is GitHub, `org/project/repo` is ADO); any other form is refused and logged.
 
 The person edits the catalog in the Windows app: **Settings > Role catalog** lists the role classes,
 shows the selected class's definition as JSON, adds and removes classes, and saves the whole catalog

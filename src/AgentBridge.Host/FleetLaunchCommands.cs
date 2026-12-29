@@ -312,25 +312,11 @@ public static class FleetLaunchCommands
             if (tooLong is not null) { throw new ArgumentRefused(tooLong); }
             values["prompt"] = composed!;
         }
-        // shared-launch-brief.md T2 (Eng R3 ruling): the brief role is --brief-role or the catalog class's briefRole, which must agree.
-        // The provider is always stated with it, never taken from the repository; exactly one brief, and no fallback.
-        if (briefRole is not null && roleLaunch?.BriefRole is { } classBrief && classBrief != briefRole)
-        { throw new ArgumentRefused($"role {role} launches with brief role {classBrief}, not {briefRole}"); }
-        if (briefRole is not null && roleLaunch?.Brief is not null) { throw new ArgumentRefused("--brief-role takes no catalog role brief; launch with one brief"); }
-        var launchBrief = briefRole ?? roleLaunch?.BriefRole;
-        // shared-launch-brief.md: a resume is not a new assignment, so it takes no launch brief.
-        if ((launchBrief is not null || provider is not null) && values.ContainsKey("resume"))
-        { throw new ArgumentRefused("--resume reopens a session, not a new assignment; leave out the launch brief and --provider"); }
-        if (launchBrief is not null && provider is null) { throw new ArgumentRefused("a launch brief needs --provider github or ado"); }
-        if (launchBrief is null && provider is not null) { throw new ArgumentRefused("--provider goes with --brief-role or a catalog role that has a briefRole"); }
-        if (launchBrief is not null)
-        {
-            // Composed once, before the request is bound, so its hash covers the brief.
-            var (brief, problem) = LaunchBrief.Compose(launchBrief, provider!, values.GetValueOrDefault("prompt") as string ?? "");
-            if (brief is null) { throw new ArgumentRefused(problem!); }
-            values["prompt"] = brief.Prompt;
-            values["brief"] = new LaunchBriefDigest(brief.Role, brief.Provider, brief.Digest);
-        }
+        var (briefed, digest, briefProblem) = LaunchBriefFor(role, roleLaunch, briefRole, provider, values.ContainsKey("resume"),
+            values.GetValueOrDefault("prompt") as string, k => "--" + k);
+        if (briefProblem is not null) { throw new ArgumentRefused(briefProblem); }
+        // Composed once, before the request is bound, so its hash covers the brief.
+        if (digest is not null) { (values["prompt"], values["brief"]) = (briefed!, digest); }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }
         else
@@ -353,6 +339,25 @@ public static class FleetLaunchCommands
             || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                 && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid("target"); }
         return (launch, profile, wait);
+    }
+
+    // shared-launch-brief.md T2 (Eng R3 ruling), one rule for both doors and the review relaunch: the brief role is the stated one or the
+    // catalog class's briefRole, which must agree; the provider is always stated with it; exactly one brief, no fallback, and a resume (not a
+    // new assignment) takes none. flag spells an argument as the door does.
+    internal static (string? Prompt, LaunchBriefDigest? Brief, string? Problem) LaunchBriefFor(string? role, FleetRoleLaunch? launch,
+        string? briefRole, string? provider, bool resume, string? prompt, Func<string, string> flag)
+    {
+        if (briefRole is not null && launch?.BriefRole is { } classBrief && classBrief != briefRole)
+        { return (null, null, $"role {role} launches with brief role {classBrief}, not {briefRole}"); }
+        if (briefRole is not null && launch?.Brief is not null) { return (null, null, $"{flag("brief-role")} takes no catalog role brief; launch with one brief"); }
+        var launchBrief = briefRole ?? launch?.BriefRole;
+        if ((launchBrief is not null || provider is not null) && resume)
+        { return (null, null, $"{flag("resume")} reopens a session, not a new assignment; leave out the launch brief and {flag("provider")}"); }
+        if (launchBrief is not null && provider is null) { return (null, null, $"a launch brief needs {flag("provider")} github or ado"); }
+        if (launchBrief is null && provider is not null) { return (null, null, $"{flag("provider")} goes with {flag("brief-role")} or a catalog role that has a briefRole"); }
+        if (launchBrief is null) { return (prompt, null, null); }
+        var (brief, problem) = LaunchBrief.Compose(launchBrief, provider!, prompt ?? "");
+        return brief is null ? (null, null, problem) : (brief.Prompt, new LaunchBriefDigest(brief.Role, brief.Provider, brief.Digest), null);
     }
 
     // A --json launch takes the same defaults as flags (launch P0, #7463): no "version" is 1 and no "grant" is the all-zero (grantless) grant.
