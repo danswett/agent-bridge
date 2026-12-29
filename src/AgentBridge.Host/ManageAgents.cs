@@ -157,10 +157,13 @@ internal static class ManageAgents
             var text = root.ToJsonString(Indented) + Environment.NewLine;
             var (after, broken) = HostSettings.Parse(text, path);
             var added = (broken is null ? after.SectionProblems : after.SectionProblems.Prepend(broken)).Except(already, StringComparer.Ordinal).ToList();
-            if (added.Count != 0) { return (ManageOutcome.Refused, ManageReason.InvalidValue, "not written: " + string.Join("; ", added)); }
-            if (change.Roles is not null && FleetRoleCatalog.Parse(text).Problem is { } unread) { return (ManageOutcome.Refused, ManageReason.InvalidValue, "not written: " + unread); }
+            // Past the seat's attempted row, every exit that seats no one records that outcome (Q37).
+            void Unseated() { if (!seatSame) { access!.Audit(change.ChiefSession ?? "clear", "failed"); } }
+            if (added.Count != 0) { Unseated(); return (ManageOutcome.Refused, ManageReason.InvalidValue, "not written: " + string.Join("; ", added)); }
+            if (change.Roles is not null && FleetRoleCatalog.Parse(text).Problem is { } unread) { Unseated(); return (ManageOutcome.Refused, ManageReason.InvalidValue, "not written: " + unread); }
             var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
             try { DurableText.Replace(temp, path, text); }
+            catch { Unseated(); throw; }
             finally { File.Delete(temp); }
             return seatSame ? (ManageOutcome.Done, null, Summary(change)) : Seat(folder, change, seatRole, process, access!, configWritten: true);
         }
