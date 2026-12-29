@@ -498,8 +498,9 @@ Invalid identities/UUID collisions never overwrite the admitted request.
 An authenticated admission refusal is final for that UUID even if its cause later clears; retrying the
 same UUID cannot renew authority, alter priority or enqueue it. A cold unavailable lane records nothing.
 Pending/queued/busy are interim. A headless (inbox-owned) target whose inbox takes no custody, because its store cannot be opened or
-refuses for now, answers `pending` with code `inbox-busy: <reason>` (#10507): nothing is held, so a retry under a new request id
-is safe. Any other `pending` is held, by the target's lane or mailbox or by the sending host's outbox (`held: ...`,
+refuses for now, answers `pending` with code `inbox-busy: <reason>` (#10507): as far as the inbox knows nothing is held, so a
+retry under a new request id is expected, though a store failure after admission (a sign-out racing it) can make that retry a
+duplicate (#10526). Any other `pending` is held, by the target's lane or mailbox or by the sending host's outbox (`held: ...`,
 `pending: host-updating`), and a retry under a new id would deliver a copy. A host before #10507 sends the bare reason.
 A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
