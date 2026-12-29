@@ -11,6 +11,10 @@ internal sealed record AssistantMessageReceipt(string Session, long Sequence, in
 // offset and time, and in TextHash a hash chain over all of them, so a full replay still proves the folded
 // prefix. It is stored as that session's receipt 1 and later ones renumber from 2, so a build without
 // checkpoints still loads the journal (and logs the folded prefix as inconsistent) rather than refusing it.
+// What a history reader is told of a session's replies (#9100): how many had words, each a response part, and
+// the id of the newest one's record, which its parts' ids start with. Never the text.
+internal sealed record ReplyMark(long Count, string? Line);
+
 internal sealed record AssistantReceiptCheckpoint(string Session, long Sequence, int TurnIndex, long Offset, string TextHash, DateTimeOffset At, long Covered);
 
 internal sealed class AssistantMessageJournal : IDisposable
@@ -33,6 +37,8 @@ internal sealed class AssistantMessageJournal : IDisposable
 
     readonly Dictionary<string, Ledger> _sessions = new(StringComparer.Ordinal);
     readonly HashSet<string> _replaying = new(StringComparer.Ordinal), _deferred = new(StringComparer.Ordinal);
+    // Set by a session's receipt sink after each whole pass, read by history off the pass.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, ReplyMark> _marks = new(StringComparer.Ordinal);
     readonly Action<string> _log;
     readonly Action<byte[]> _append;
     readonly TimeProvider _time;
@@ -107,6 +113,10 @@ internal sealed class AssistantMessageJournal : IDisposable
             || c.Offset < 0 || c.At == default || !IsHash(c.TextHash)) { throw Failure("invalid-record"); }
         _sessions.Add(c.Session, new() { Checkpoint = c });
     }
+
+    public ReplyMark? Latest(string session) => _marks.TryGetValue(session, out var mark) ? mark : null;
+
+    public void Mark(string session, ReplyMark mark) => _marks[session] = mark;
 
     public IReadOnlyList<AssistantMessageReceipt> Read(string session) =>
         _sessions.TryGetValue(session, out var ledger) ? [.. ledger.Receipts.Take(ledger.Durable)] : [];

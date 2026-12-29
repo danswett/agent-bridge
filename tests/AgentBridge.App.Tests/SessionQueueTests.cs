@@ -21,7 +21,8 @@ public sealed class SessionQueueTests
         Assert.Equal(1, calls);
         Assert.True(queue.ShowBadge);
         Assert.Equal("3", queue.Badge);
-        Assert.Contains("omitted", queue.Note);
+        Assert.Equal("3 waiting to be typed. Some entries were omitted.", queue.Note);
+        Assert.Equal("3 waiting to be typed", queue.BadgeLabel);
         var row = Assert.Single(queue.Messages);
         Assert.Equal("Agent on node", row.Sender);
         Assert.Contains("urgent", row.Metadata);
@@ -32,6 +33,35 @@ public sealed class SessionQueueTests
         Assert.Equal("Owner (verified by this host)", QueueMessageRow.From(Message with { Owner = true }).SenderLabel);
         await queue.RefreshAsync();
         Assert.Equal(2, calls);
+    }
+
+    // #4891: the badge's level follows the host's backlog thresholds (#4877, BacklogPolicySettings.Default).
+    [Theory]
+    [InlineData(4, 600, QueueLevel.Healthy, "4 waiting to be typed")]
+    [InlineData(5, 0, QueueLevel.BackingUp, "5 waiting to be typed, backing up")]
+    [InlineData(1, 601, QueueLevel.BackingUp, "1 waiting to be typed, backing up")]
+    [InlineData(14, 1800, QueueLevel.BackingUp, "14 waiting to be typed, backing up")]
+    [InlineData(15, 0, QueueLevel.Overloaded, "15 waiting to be typed, overloaded")]
+    [InlineData(1, 1801, QueueLevel.Overloaded, "1 waiting to be typed, overloaded")]
+    public async Task The_badge_level_follows_the_hosts_backlog_thresholds(int count, long oldest, QueueLevel level, string label)
+    {
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(
+            new(true, count, [Message with { AgeSeconds = 1 }, Message with { AgeSeconds = oldest }])));
+        await queue.RefreshAsync();
+        Assert.Equal(level, queue.BadgeLevel);
+        Assert.Equal(label, queue.BadgeLabel);
+    }
+
+    [Fact]
+    public async Task A_hidden_badge_has_no_level()
+    {
+        SessionQueue? snapshot = new(true, 20, [Message]);
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(snapshot));
+        await queue.RefreshAsync();
+        Assert.Equal(QueueLevel.Overloaded, queue.BadgeLevel);
+        snapshot = SessionQueue.Unavailable;
+        await queue.RefreshAsync();
+        Assert.Equal(QueueLevel.None, queue.BadgeLevel);
     }
 
     [Fact]
@@ -353,14 +383,14 @@ public sealed class SessionQueueTests
                     ConstructorDeclarationSyntax => true,
                     _ => false,
                 }).Select(member => member is ConstructorDeclarationSyntax ctor && file == "SessionsPage.xaml.cs"
-                    ? ctor.WithBody(SyntaxFactory.Block(ctor.Body!.Statements.Where(s => s.ToString().StartsWith("List.LayoutUpdated +=", StringComparison.Ordinal))))
+                    ? ctor.WithBody(SyntaxFactory.Block(ctor.Body!.Statements.Where(s => s.ToString().StartsWith("List.LayoutUpdated +=", StringComparison.Ordinal) || s.ToString().StartsWith("bindings = new(", StringComparison.Ordinal))))
                     : member))).ToFullString();
             }
             var sources = new[]
             {
                 "namespace AgentBridge.App { " + Slice("SessionRow.xaml.cs", "CardProperty", "Card", "attached", "parked", "words",
-                    "listVisible", "ListVisible", "SyncQueueVisibility", "OnCard", "Unpark", "Park", "Attach", "Detach") + " }",
-                "namespace AgentBridge.App { " + Slice("SessionsPage.xaml.cs", "OnRowRecycled", "OnLaneShown", "RowsUnder", "IsCurrentRow", "SyncQueueRows") + " }",
+                    "listVisible", "ListVisible", "SyncQueueVisibility", "OnCard", "Unpark", "hidden", "Hidden", "Park", "Attach", "Detach") + " }",
+                "namespace AgentBridge.App { " + Slice("SessionsPage.xaml.cs", "OnRowRecycled", "bindings", "ShowOnScreen", "OnLaneShown", "RowsUnder", "IsCurrentRow", "SyncQueueRows") + " }",
                 Stubs,
                 """
                 global using System;
@@ -474,6 +504,7 @@ public sealed class SessionQueueTests
                 }
                 public sealed partial class SessionsPage
                 {
+                    readonly FakeBindings Bindings = new();
                     public PaneLayoutViewModel Layout = new();
                     public readonly ListViewBase List = new();
                     readonly Guard laneGuard = new();

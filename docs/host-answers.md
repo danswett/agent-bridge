@@ -102,6 +102,7 @@ Only existing `LocalClient` `hello`, `session.get` and `session.answer` are used
 Supply a non-nil UUID for this intent; keep it only for that same session/question/choice. The command never retries automatically or retargets a request.
 `AgentAncestry.Inside` checks fresh, complete ancestry before connecting and immediately before submitting. Agent children and unknown/partial ancestry fail closed.
 Only an ordinary main-session Copilot approval's single `decision` choice is supported. Missing, stale, changed, delegated, at-machine, truncated, escaped, trust, form and unsupported shapes/choices are refused.
+An approval with `input` (P9a) prints it under "It runs:" after the message, and is refused if it would mislead a terminal, as its message is. Approve then sends `inputShown` (`QuestionInputs.Shown`, the vectors in [v1-sessions.md](protocol/v1-sessions.md)) to a host offering `sessions.approveInput`; Deny, and a host without it, send none.
 Exit 0 means delivered; 3 means unconfirmed (including a lost/malformed post-submit response); 4 means refused/stale/busy/unavailable; 2 means invalid syntax. Raw host reasons are not printed.
 This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4-evidence.md#c1---reconcile-the-person-cli-action-transport-and-caller-contract) at `0ebc6673898fd1d8b66d98bf7e356a9644a15eeb` is still a proposed follow-up, not a landed contract. Relay-only person-device trust/escaped approval and full S4/live qualification remain separate.
 
@@ -117,12 +118,13 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Copilot CLI | Permission prompts: a shell command, path access, a file edit or read, a URL, an MCP tool, a custom tool | Yes, beyond agent-ha-bridge (below): approve once or deny. Refused, `answerAtMachine`, when `permissions.remoteApproval` is off. A character not drawn where it runs and a right-to-left letter are shown escaped (#220); such an approval carries `escaped`, and Approve on it takes the two-step confirmation from a person's device this machine approved, through the relay only, or is held at the machine by `permissions.escapedApproval` (#803, [v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). Deny goes as for any approval. While other permission requests wait, such a character in the text Copilot was given for any of them, the listed one's own included, makes the listed one `answerAtMachine`, Deny included, unless it is only in a path request's access kind (#690, below) |
 | Copilot CLI | Other permission prompts (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read | Refused, `answerAtMachine` |
 | Claude Code | `AskUserQuestion`, one to four questions, each one option (`choice`) or several (`multi`, at least one, the first nine rows) | Yes |
-| Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question of one option (`choice`) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
-| Claude Code | Free text in any other `AskUserQuestion` (several questions, or `multi`) | Refused: no field offers `allowOther` (below) |
-| Claude Code | More than four questions, a question without options, two questions with the same text | Refused, `answerAtMachine` |
-| Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
+| Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question asked by itself, of one option (`choice`) or several (`multi`, beside any ticks; #42) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
+| Claude Code | Free text in any other `AskUserQuestion` (several questions) | Refused: no field offers `allowOther` (below) |
+| Claude Code | More than four questions, a question without options, two questions with the same text, a multi-select past its ninth option, input the host cannot read | Refused, `answerAtMachine`. Claude Code refuses every one of these shapes itself before drawing a prompt (#1001, below), so only a damaged transcript reaches them |
+| Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort. With `permissions.claudeApproval` on: approve or deny from a person's device through the relay only ([below](#claude-permission-prompts-1003)) |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
 | Codex | An approval seen only in the rollout, or one agent-ha-bridge has already typed into | Refused, `answerAtMachine` |
+| Codex | Its blocking question, `request_user_input` (Plan mode) | Listed, and refused: `answerAtMachine` for now (#7947). As captured on codex-cli 0.172.0 a digit selects that option and submits at once, and the list wraps, so nothing is typed into it until each key is held to the screen. Its free text is "None of the above" with notes behind Tab |
 
 The no-fields and legacy-choices listings also carry `answerAtMachineReason: "shape"`.
 Only that reason adds the card's second line, "This kind of question can only be answered at
@@ -132,13 +134,23 @@ the machine.", after "Answer at the machine · *machine*". It changes no deliver
 These are what agent-ha-bridge answers, with two deliberate gaps and one deliberate
 addition. The addition, at the user's request: Copilot's permission prompts, which
 agent-ha-bridge only mirrors as an alert. The gaps: Claude's free
-text for several questions or a list of several options: agent-ha-bridge's only walk to
+text for several questions: agent-ha-bridge's only walk to
 "Type something" presses Down two rows past the options, Enter, the words and Enter, and
 its own code marks that path "not re-verified" (its README says `AskUserQuestion` never
 ran against a real question); a walk that misses answers in the person's name. One
-question of one option was walked live (Claude Code 2.1.340, #7947) and takes the words;
-the other shapes were captured but are not planned yet. And a Claude multi-select left
+question of one option was walked live (Claude Code 2.1.340, #7947) and takes the words,
+and so does one list of several options (Claude Code 2.1.351, #42); several questions were
+captured but are not planned yet. And a Claude multi-select left
 empty, which agent-ha-bridge refuses for Claude too; it can be added once walked live.
+
+Claude's other refusals are guards, not gaps (#1001). Claude Code's own `AskUserQuestion`
+schema takes one to four questions, each with two to four options (multi-select included),
+question texts unique and option labels unique within a question; a call outside that is
+refused by Claude Code ("Question texts must be unique, option labels must be unique within
+each question") and never drawn, so nobody is sent to the machine for it. Read from Claude
+Code 2.1.333's bundle, 2026-12-20. Input the host cannot read is a damaged transcript entry,
+not a shape Claude asks. If a later Claude Code widens these bounds, the host keeps refusing
+before any key until the new shape is walked live.
 
 macOS and Linux do not offer `sessions.answer` yet (tmux delivery comes later); an answer
 sent anyway is refused with "not supported on this platform yet".
@@ -755,6 +767,31 @@ permission prompts from another device is turned off on this machine".
 console) as through a classic console is to be checked on a real session before relying
 on it; if it cannot be read, approvals are refused and nothing is typed.
 
+## Claude permission prompts (#1003)
+
+Off by default. With `permissions.claudeApproval` on in [config.json](host-config.md) (Windows,
+not on a read-only host), `agent-bridge-host hooks install claude` (add `--profile <name>` on a host
+running a profile other than `default`) registers Claude's `PermissionRequest` hook;
+run setup again after changing the setting, and it removes the hook once the setting is off. A
+setup migrated from agent-ha-bridge refuses `hooks install`; its hooks come from migration. The
+hook needs the live credential the host issues to a session it launches (`AGENT_BRIDGE_TOKEN`,
+inherited by Claude from that launch): a Claude session started on its own asks nobody, and its
+prompt stays at the machine. The
+hook proves the pipe it reaches is this host, then waits on it (`approval.wait`) for up to 100 s,
+and the prompt is listed as the session's approval and pushed as any question is. The PWA offers
+Approve or Deny on any held prompt. The Windows app and Home Assistant offer them only when the
+message is drawn as written (no misleading reference, and a shape they draw as is); otherwise, as
+with `Bash: echo hi | cat`, it shows there as answered at the machine. Nothing is typed into
+Claude: the hook prints the verdict.
+
+Only an answer from a person's device through the relay settles it. One on this machine's pipe,
+from Home Assistant or from an agent is refused, and the prompt keeps waiting. A prompt whose
+shown message (`tool: command`, tool name and escapes included) is longer than 300 characters, or
+one that changed since it was listed, is answered at the machine. Approve
+on a prompt with escapes takes the #803 confirmation. No answer within the wait, or any failure,
+prints nothing, and Claude shows its own prompt at the machine: nothing is ever allowed by default,
+and nothing is remembered. Design: [claude-approval-channel.md](design/claude-approval-channel.md).
+
 ## The keys (Claude Code)
 
 Ported from agent-ha-bridge (`Get-BridgeFormPayloads`, `Send-CopilotSessionForm`,
@@ -781,7 +818,9 @@ order, committed with its own Enter:
   that row, the footer). Then three sends, each held to the screen by the worker just
   before its first key: Down once per option, while every row from the question to the
   footer still reads as it was read; the words, once that row is the selected one and the
-  footer offers to submit; Enter, once the row reads as exactly the words. A send whose
+  footer offers to submit; Enter, once the row reads as exactly the words. The words and
+  the Enter are each held to the question's own row too, so a question in the same layout
+  asked in its place is not answered. A send whose
   rows do not hold types nothing more: the answer is refused if no key had gone, and
   unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
   a long answer wraps or scrolls has not been captured), and any character not proved to be
@@ -792,11 +831,29 @@ order, committed with its own Enter:
   none of which holds a wide character. Everything else is refused whatever its width: CJK,
   fullwidth and halfwidth forms, emoji, arrows and other symbols, other scripts, a combining
   or enclosing mark, a format or control character, private use, any surrogate. Precomposed
-  accented letters pass. (A console in an East Asian code page may draw some of the admitted
-  characters two cells wide; there the read-back stops the answer after the words are typed,
-  not before.) The Enter that finishes a review screen (next) is never sent for words of your own:
+  accented letters pass. A console in an East Asian code page may draw some of the admitted
+  characters (East Asian Ambiguous) two cells wide, so the screen read also reports the
+  console's output code page, read while attached. In 932, 936, 949, 950 or any double-byte
+  code page, only printable ASCII is admitted and anything else is refused before any key
+  (#8063). When the code page is not known (a failed read), the rule above holds alone and
+  the read-back stops an answer drawn wider than typed. The Enter that finishes a review screen (next) is never sent for words of your own:
   this prompt submits directly, so that Enter, bound to no screen, would have nothing of the
   answer to finish; words not recorded in time are unconfirmed.
+* **Words of your own in a list of several options** (#42; one question only). As captured
+  from Claude Code 2.1.351: each option is "n. [ ] label", then "Type something else" in a
+  box of its own, then an unnumbered "Submit", and the footer reads "space to toggle". The
+  host types only into that list as read, nothing ticked and the first option selected, and
+  walks it a row at a time, each send held to the row it acts on: for each option, Space if
+  it is to be ticked (held to the row selected and unticked) and Down (held to the row
+  selected and ticked or not as answered); the words, once the free-text row is selected
+  and the footer offers "enter to confirm"; Enter, once that row reads ticked with exactly
+  the words, which moves to Submit; Enter on Submit, held also to every option and the
+  free-text row reading ticked or not as answered (a tick changed at the machine in the
+  gap is never sent), which sends with no review screen. The words and both Enters are
+  each held to the question's own row too, so a list in the same layout asked in its
+  place is not answered.
+  Claude records the ticked labels in list order and then the words, joined by ", ", so
+  words holding a comma, or reading as one of the options, are refused before any key.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
   is recorded for the call 1.5 s after the keys, and the transcript still shows it
   unanswered, the host presses Enter once, with the same last checks as the answer. Never
@@ -935,13 +992,21 @@ In order, for every answer:
    recording the outcome, a resend of that request within 15 minutes is `unconfirmed`:
    keys may have gone, and the host must not say it refused or type them again.
    A failed write is retryable: it refuses that request, the next one re-reads the file and keeps every
-   claim held in memory. A file that is not a ledger this build can read (not JSON, an unknown
-   version, an invalid entry) is different: it refuses every answer on every session, each
-   question reading `answerAtMachine`, and a restart does not clear it, because the next start
-   reads the same file and refuses again (#7828). The host log names the file ("the record of
-   answers already typed (...) could not be read, so nothing is typed"). The file is left byte for
-   byte as it is, on purpose: an unknown version may be a newer build's ledger after a rollback,
-   and nothing in it is guessed. Until it is repaired or taken away by hand nothing is typed from
+   claim held in memory. A file that is not JSON at all heals by itself (#7828): it is kept
+   as evidence, `answer-attempts.json.corrupt-<UTC time>` beside it (the newest 3 kept, older
+   ones deleted), and a new ledger is written in its place with a floor, the time it healed,
+   kept across restarts (as version 2, which an earlier build refuses rather than miss the
+   floor). Every question asked at or before the floor counts as claimed (`answerAtMachine`),
+   as does one whose transcript line carried no time (its time is only when the host read it),
+   so nothing perhaps half typed is typed again; a question asked after it can be answered
+   from another device. The host log names the kept file, and the account's devices are told.
+   If that fails, nothing is typed until the next start tries again.
+   A file that is JSON but not a ledger this build can read (an unknown version, an invalid
+   entry) refuses every answer on every session, each question reading `answerAtMachine`, and
+   a restart does not clear it. The host log names the file ("the record of answers already
+   typed (...) could not be read, so nothing is typed"). That file is left byte for byte as it
+   is, on purpose: an unknown version may be a newer build's ledger after a rollback, and
+   nothing in it is guessed. Until it is repaired or taken away by hand nothing is typed from
    another device; taking it away forgets every claim in it, so a prompt that was claimed and
    perhaps half typed could then be answered a second time. The ledger's
    refusal reasons can name a question's label or field names (never answer text), and its folder's
@@ -1057,7 +1122,8 @@ If neither the namespace listing nor the task scheduler can be read, it counts a
 may have landed. A send may carry screen rows and their text, written only if every row
 still reads so. `agent-bridge-injector.exe <pid> --screen` types nothing and prints the
 visible rows, each at the console buffer's full width (the width the agent draws to, wider
-than the window where a screen clamps it). `agent-bridge-injector.exe <pid> --widen <n> <created>`
+than the window where a screen clamps it), then where the cursor is and the console's output
+code page. `agent-bridge-injector.exe <pid> --widen <n> <created>`
 types nothing either: only while the process is still the one created then (held open
 throughout), it makes the console's buffer at least n columns wide and prints the width (the
 host does not call it now: launches take the window's own width, host-launch.md, Width). It is a separate process because Windows ends every process attached to

@@ -14,9 +14,12 @@ on:
     paths:
       - 'src/AgentBridge.Relay/**'
       - 'src/AgentBridge.Transport/**'
+      - 'src/AgentBridge.Protocol/**'
+      - 'src/AgentBridge.Roster/**'
       - 'tools/AgentBridge.RelaySmoke/**'
       - 'infra/**'
       - 'nuget.config'
+      - 'tests/AgentBridge.Transport.Tests/**'
       - '.github/workflows/relay.yml'
   # Not on a draft, which runs only ci.yml's fast ring (quality/README.md §2): ready for review
   # runs it on the same head. Skipping infra skips build, and with it scan and staging.
@@ -26,9 +29,12 @@ on:
     paths:
       - 'src/AgentBridge.Relay/**'
       - 'src/AgentBridge.Transport/**'
+      - 'src/AgentBridge.Protocol/**'
+      - 'src/AgentBridge.Roster/**'
       - 'tools/AgentBridge.RelaySmoke/**'
       - 'infra/**'
       - 'nuget.config'
+      - 'tests/AgentBridge.Transport.Tests/**'
       - '.github/workflows/relay.yml'
   # The train: production follows it, never a push (gate, below).
   schedule:
@@ -83,6 +89,21 @@ jobs:
           az bicep build -f infra/main.bicep --stdout > /dev/null
           az bicep build-params -f infra/regions/westus2.bicepparam --stdout > /dev/null
 
+  # #10355: the relay publishes on its own full tests, not on the native release train. Not on a draft.
+  relay-tests:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: The relay's full tests
+        run: dotnet test tests/AgentBridge.Transport.Tests -c Release
+
   # Owner ruling Dec 12 (17:1x PT): every production rollout drops each connected host (1012), and a
   # push touching Transport (shared with the host) rolled it nine times that day. So production
   # follows the 4-hour train or a dispatch, never a push, and only when a path above changed since
@@ -115,7 +136,7 @@ jobs:
           if [ -z "$running" ] || ! git cat-file -e "$running^{commit}" 2> /dev/null; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "Production's version is unknown here; deploying $GITHUB_SHA."; exit 0
           fi
-          if git diff --quiet "$running" "$GITHUB_SHA" -- src/AgentBridge.Relay src/AgentBridge.Transport \
+          if git diff --quiet "$running" "$GITHUB_SHA" -- src/AgentBridge.Relay src/AgentBridge.Transport src/AgentBridge.Protocol src/AgentBridge.Roster \
             tools/AgentBridge.RelaySmoke infra nuget.config .github/workflows/relay.yml; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"; echo "No relay change since production's $running."
           else
@@ -140,7 +161,7 @@ jobs:
       github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' &&
       !startsWith(github.head_ref || github.ref_name, 'dependabot/') &&
       (github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' || needs.gate.outputs.deploy == 'true')
-    needs: [infra, gate]
+    needs: [infra, gate, relay-tests]
     runs-on: ubuntu-latest
     environment: staging
     permissions:
@@ -303,7 +324,7 @@ jobs:
             --relay "$RELAY_URL" --origin "$PWA_ORIGIN" --expect-version "$GITHUB_SHA" --expect-push --expect-blobs --wait 300
 
   production:
-    needs: [build, staging, gate]
+    needs: [build, staging, gate, relay-tests]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.gate.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     # Main only; no required reviewer (owner decision Dec 1, 2026, 10:51 PT).

@@ -161,6 +161,9 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public async Task DownloadAsync(UpdateRelease release, Action<int> progress, CancellationToken cancellationToken)
     {
+        // Refused before the download, not only at the install it is for: Velopack's download deletes every other *.nupkg
+        // in its folder, an active slot's cached package among them (Dec 18, 2026), and under slots the app does the installing.
+        RefuseNativeApplyUnderSlots();
         var found = Of(release);
         await found.Manager.DownloadUpdatesAsync(found.Info, progress, cancellationToken);
         found.Downloaded = true;
@@ -246,9 +249,17 @@ static class HostUpdateGate
         ? $"{others}, which cannot be stopped from here; install from the {Product.App} on this machine"
         : null;
 
-    // Another profile's host running from this installation, or one that cannot be looked at
-    // (not knowing is not permission), as the app's PackageProcesses sees them.
-    public static string? OtherHosts() => OtherHosts(AppContext.BaseDirectory, Environment.ProcessId, NativeHostProcesses.Running());
+    // Another profile's host, or a keeper, running anywhere under this installation's root (Velopack's apply ends every
+    // process under it, #10505), or one that cannot be looked at (not knowing is not permission), as the app's PackageProcesses sees them.
+    public static string? OtherHosts() => OtherHostsUnderRoot(AppContext.BaseDirectory, Environment.ProcessId, NativeHostProcesses.Running(), InstallRoot.For);
+
+    internal static string? OtherHostsUnderRoot(string payload, int ownPid, IEnumerable<NativeHostProcesses.Observed> running, Func<string, string?> rootOf)
+    {
+        string scope;
+        try { scope = rootOf(payload) ?? payload; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return $"the installation folder cannot be looked at ({e.Message})"; }
+        return OtherHosts(scope, ownPid, running);
+    }
 
     internal static string? OtherHosts(string appFolder, int ownPid, IEnumerable<NativeHostProcesses.Observed> running)
     {

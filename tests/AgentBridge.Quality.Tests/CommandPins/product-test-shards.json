@@ -1,4 +1,5 @@
 {"Order":100,"Args":["--wat","x"],"Code":null,"Text":"Expected unique product-test-shards options with values.","Usage":[
-  "  product-test-shards --target SOLUTION --shard N --of M [--plan FILE] [--filter FILTER] [--results DIR]",
-  "      Execute selected product projects with bounded workers, TRX validation and merged coverage."
+  "  product-test-shards --target SOLUTION --shard N --of M [--plan FILE] [--filter FILTER] [--results DIR] [--first-classes A,B]",
+  "      Execute selected product projects with bounded workers, TRX validation and merged coverage. --first-classes runs only those",
+  "      classes, where this shard's plan runs them, into TestResults/first-classes, and sets GITHUB_OUTPUT's test-filter for the rest."
 ]}

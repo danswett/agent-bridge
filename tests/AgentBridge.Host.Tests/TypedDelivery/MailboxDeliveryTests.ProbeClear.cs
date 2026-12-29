@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Protocol;
 using Xunit;
 
 public sealed partial class MailboxDeliveryTests
@@ -66,16 +67,59 @@ public sealed partial class MailboxDeliveryTests
         Assert.True(time.GetUtcNow() - start < TimeSpan.FromMinutes(14));
     }
 
-    // The dispatch pump's contract, without its timers: a pass while work is pending (retried on its backoff), else sleep until WakeAt.
-    async Task Pump(Rig rig, TimeSpan span)
+    // #8543 review: Claude has no own-text clear, so a probe whose Enter it never took is entered once more on an exact read (bounded
+    // like a clear), and a recovery that keys nothing still spends one of its tries: it never retries every pass, shadowing fresh probes.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_Claude_probe_left_in_an_idle_box_is_entered_again_or_its_keyless_recovery_is_bounded(bool reenters)
     {
-        var end = time.GetUtcNow() + span;
+        agent = AgentKind.Claude;
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        (composer.Holding, composer.Reenters) = (true, reenters); // its Enter went, but Claude never took the line; Clears false
+        await Pump(rig, DeliveryLaneScheduler.Reprobe - TimeSpan.FromMinutes(1));
+        Assert.Equal((reenters ? 1 : 2, !reenters), (composer.Reentered, composer.Holding));
+        Assert.Empty(typed); Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered);
+    }
+
+    // #8543 review: a Claude probe interrupted before its Enter, with nothing of ours to enter, clear or enter again, stays a leftover.
+    // Each recovery keys nothing yet still spends a try, so the lane is not selected every pass: after MaxSweeps it waits for Reprobe.
+    [Fact]
+    public async Task An_interrupted_Claude_probe_with_no_ownership_spends_its_tries_and_then_waits_for_the_next_probe()
+    {
+        agent = AgentKind.Claude;
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        composer.RefuseEnter = false; // Proof, Clears and Reenters all false: the words are not provably ours
+        await Pump(rig, DeliveryLaneScheduler.Reprobe - TimeSpan.FromMinutes(1));
+        Assert.Equal((3, 2, 2, 0), (composer.Prefixed, composer.Wiped, composer.Reentered, composer.Entered)); // the fresh probe, then two recoveries
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.True(rig.Lane.WakeAt(S) > time.GetUtcNow());
+        Assert.Empty(typed); Assert.Single(composer.Typed); Assert.True(composer.Holding); // no partial text submitted
+        // #8543 review Gz5ry: past Reprobe the owed fresh probe is refused by the words still in the box; each refusal renews the
+        // cooldown, so the lane is not retried every pass, and nothing is typed.
+        var passes = await Pump(rig, 3 * DeliveryLaneScheduler.Reprobe);
+        Assert.InRange(passes, 1, 6);
+        Assert.False(rig.Lane.HasPending(S)); Assert.True(rig.Lane.WakeAt(S) > time.GetUtcNow());
+        Assert.Empty(typed); Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered); Assert.True(composer.Holding);
+    }
+
+    // The dispatch pump's contract, without its timers: a pass while work is pending (retried on its backoff), else sleep until WakeAt.
+    // Returns the passes that delivered.
+    async Task<int> Pump(Rig rig, TimeSpan span)
+    {
+        var end = time.GetUtcNow() + span; var delivered = 0;
         for (var pass = 0; pass < 2000 && time.GetUtcNow() < end; pass++)
         {
-            if (rig.Lane.HasPending(S)) { await rig.Lane.DeliverNextAsync(S); time.Advance(TimeSpan.FromSeconds(2)); continue; }
+            if (rig.Lane.HasPending(S)) { delivered++; await rig.Lane.DeliverNextAsync(S); time.Advance(TimeSpan.FromSeconds(2)); continue; }
             var wake = rig.Lane.WakeAt(S) is { } at && at < end ? at : end;
             time.Advance(wake > time.GetUtcNow() ? wake - time.GetUtcNow() : TimeSpan.FromSeconds(1));
         }
+        return delivered;
     }
 
     [Fact]

@@ -8,7 +8,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Transport;
 
-public sealed record PresenceEntry(string Id, string Name, string Kind, DateTimeOffset Since);
+// Caps: what the host says it answers (PeerCaps), as the relay repeats it; null when it said nothing or the relay is older.
+public sealed record PresenceEntry(string Id, string Name, string Kind, DateTimeOffset Since, IReadOnlyList<string>? Caps = null);
 
 // One of the account's machines that is not connected, as the relay's roster remembers it
 // (docs/protocol/roster.md).
@@ -41,6 +42,10 @@ public sealed record PresenceSnapshot(IReadOnlyList<PresenceEntry> Presence, IRe
 }
 
 public sealed record PushResult(int Status, string? Error);
+
+// An account record reply (docs/protocol/devices.md, "Sealed record client operations"): Error is null
+// on success; a conflict carries the current Version; only a get returns Body.
+public sealed record RecordResult(string? Error, long Version, byte[]? Body);
 
 public sealed class RelayRefusedException(WebSocketCloseStatus? status, string? reason)
     : Exception($"relay closed the connection: {(int?)status} {reason}")
@@ -126,6 +131,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> rosterReads = new();
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> seatRequests = new();
+    readonly ConcurrentDictionary<long, (string Type, TaskCompletionSource<RecordResult> Done)> records = new();
 
     // Frames held for a handler that is not attached yet.
     internal int QueuedFrames => inbound.Reader.Count;
@@ -176,6 +182,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         return r.TryGetProperty("deleted", out var d) && d.ValueKind == JsonValueKind.True;
     }
 
+    // How long a blob request waits for the relay's answer. Test use: shorter.
+    internal TimeSpan BlobRequestFor { get; set; } = TimeSpan.FromSeconds(30);
+
     async Task<JsonElement> BlobRequestAsync(Func<long, object> message, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref nextPush);
@@ -184,7 +193,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         try
         {
             await SendTextAsync(message(id), ct);
-            var r = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            var r = await tcs.Task.WaitAsync(BlobRequestFor, ct);
             if (r.TryGetProperty("error", out var e) && e.GetString() is { } why) { throw new BlobRefusedException(why); }
             return r;
         }
@@ -296,6 +305,39 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         finally { seatRequests.TryRemove(id, out _); }
     }
 
+    // Account records (docs/protocol/devices.md, "Sealed record client operations"): only an approved person
+    // device under enforce is served; refusals come back as RecordResult.Error.
+    public Task<RecordResult> RecordGetAsync(string kind, string id, CancellationToken ct = default) =>
+        RecordRequestAsync("records.get-result", request => new { t = "records.get", kind, id, request }, ct);
+
+    // t stays first: the relay admits a large put only by its exact {"t":"records.put" prefix.
+    public Task<RecordResult> RecordPutAsync(string kind, string id, long expectedVersion, byte[] body, CancellationToken ct = default) =>
+        RecordRequestAsync("records.put-result", request => new { t = "records.put", kind, id, expectedVersion, body = Convert.ToBase64String(body), request }, ct);
+
+    // How long a record request may take, its send included. Test use: shorter.
+    internal TimeSpan RecordRequestFor { get; set; } = TimeSpan.FromSeconds(30);
+
+    async Task<RecordResult> RecordRequestAsync(string resultType, Func<long, object> message, CancellationToken ct)
+    {
+        var id = Interlocked.Increment(ref nextPush);
+        var tcs = new TaskCompletionSource<RecordResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        records[id] = (resultType, tcs);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(RecordRequestFor);
+        try
+        {
+            await SendTextAsync(message(id), deadline.Token);
+            return await tcs.Task.WaitAsync(deadline.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"{resultType} took longer than {RecordRequestFor}"); }
+        finally { records.TryRemove(id, out _); }
+    }
+
+    static RecordResult ParseRecordResult(JsonElement j) => new(
+        j.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null,
+        j.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) && n >= 0 ? n : 0,
+        j.TryGetProperty("body", out var b) && b.ValueKind == JsonValueKind.String && b.TryGetBytesFromBase64(out var bytes) ? bytes : null);
+
     // Ends, never faults, when the connection does; the caller then reconnects.
     public Task Completion => loop;
     public WebSocketCloseStatus? CloseStatus => ws.CloseStatus;
@@ -316,7 +358,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     }.Uri;
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false)
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false, IReadOnlyList<string>? caps = null)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -332,10 +374,13 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             // challenge after the hello, as always.
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
-            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
+            var hello = JsonSerializer.SerializeToNode(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
                 // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them: the host's serving connection (cut 6).
                 registry = registryShards ? (object)new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true, shards = true }
-                    : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
+                    : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } })!.AsObject();
+            // caps (#9133) only when there are some, so every other hello is as before.
+            if (caps is { Count: > 0 }) { hello["caps"] = JsonSerializer.SerializeToNode(caps); }
+            await c.SendTextAsync(hello, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);
             var eph = Wire.Unhex(challenge.GetProperty("eph").GetString()!);
             var nonce = Wire.Unhex(challenge.GetProperty("nonce").GetString()!);
@@ -523,9 +568,17 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
-                        // A custody message is answered as custody-result (subjectCustodyV1), on the same request IDs.
-                        case "seat-result" or "custody-result":
+                        // A custody message is answered as custody-result (subjectCustodyV1), and a launch-index message as launch-index-result, on the same request IDs.
+                        case "seat-result" or "custody-result" or "launch-index-result":
                             if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }
+                            else { Unhandled?.Invoke(j.Clone()); }
+                            break;
+                        case "records.get-result" or "records.put-result":
+                            if (j.TryGetProperty("request", out var qid) && qid.ValueKind == JsonValueKind.Number && qid.TryGetInt64(out var qkey)
+                                && records.TryGetValue(qkey, out var rec) && rec.Type == messageType && records.TryRemove(qkey, out _))
+                            {
+                                rec.Done.TrySetResult(ParseRecordResult(j));
+                            }
                             else { Unhandled?.Invoke(j.Clone()); }
                             break;
                         case "roster" or "roster-enforce-result":
@@ -591,6 +644,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         foreach (var p in registryPuts.Values) { p.TrySetException(new IOException("relay connection ended before registry publication completed")); }
         foreach (var r in rosterReads.Values) { r.TrySetException(new IOException("relay connection ended")); }
         foreach (var s in seatRequests.Values) { s.TrySetException(new IOException("relay connection ended")); }
+        foreach (var r in records.Values) { r.Done.TrySetException(new IOException("relay connection ended")); }
         if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
             try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, default); }
@@ -602,7 +656,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     {
         IReadOnlyList<PresenceEntry> presence = [.. j.GetProperty("devices").EnumerateArray().Select(d => new PresenceEntry(
             d.GetProperty("id").GetString()!, d.GetProperty("name").GetString()!,
-            d.GetProperty("kind").GetString()!, d.GetProperty("since").GetDateTimeOffset()))];
+            d.GetProperty("kind").GetString()!, d.GetProperty("since").GetDateTimeOffset(),
+            d.TryGetProperty("caps", out var cp) ? PeerCaps.Clean(cp) : null))];
         IReadOnlyList<KnownMachine>? known = j.TryGetProperty("known", out var k) && k.ValueKind == JsonValueKind.Array
             ? [.. k.EnumerateArray().Select(d => new KnownMachine(
                 d.GetProperty("id").GetString()!, d.GetProperty("name").GetString()!,

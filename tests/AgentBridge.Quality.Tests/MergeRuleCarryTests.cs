@@ -101,7 +101,7 @@ public partial class MergeRuleTests
     [InlineData("two-parents", "only parent is not 2222222")]
     [InlineData("other-parent", "only parent is not 2222222")]
     [InlineData("main-moved", "main has moved past 1111111")]
-    [InlineData("evidence", "main's evidence now hashes to generation ")]
+    [InlineData("evidence", "superseded: main's evidence now hashes to generation ")]
     [InlineData("no-checkpoint", "2222222's checkpoint does not name generation ")]
     [InlineData("foreign-checkpoint", "2222222's checkpoint does not name generation ")]
     [InlineData("failed-checkpoint", "2222222's checkpoint does not name generation ")]
@@ -167,6 +167,30 @@ public partial class MergeRuleTests
         Assert.Empty(run.Calls.Made);
         foreach (var extra in new[] { Array.Empty<string>(), ["--post", "--coalesce"], ["--post", "--allow-non-main"] })
             Assert.Contains("--carry MAIN,PR,GENERATION needs", Assert.ThrowsAny<ArgumentException>(() => Carry(config, generation, extra: extra)).Message, StringComparison.Ordinal);
+    }
+
+    // Late carry (Eng Lead, Dec 18): main's CI fails (G2, recorded), then a late G1 success checkpoint arrives on the same
+    // commit. The merge step's recompute hashes main's evidence as a sweep does, so it reads G2, not the checkpoint's G1, and
+    // refuses (MergeStepTests); the next coalesced sweep sees G1 is not its generation and restores G2.
+    [Fact]
+    public void A_late_G1_success_over_a_failed_G2_is_refused_by_the_recompute_and_restored_by_the_sweep()
+    {
+        var config = CarryRules();
+        var g1 = Recorded(config);
+        Assert.Equal(g1, MergeRuleCommand.MainGeneration(new FakeGitHub(GraphQLPullRequest(Head)), config, "danswett/agent-bridge", _ => null, new StringWriter()));
+        var github = new FakeGitHub(GraphQLPullRequest(Head), listed: []) { CurrentRuns = MainRuns((2, "completed", "failure", 1)) };
+        MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], new StringWriter(), github, OnMain);
+        var g2 = github.Checkpoints[^1].Generation;
+        Assert.NotEqual(g1, g2);
+
+        github.Checkpoints.Add((MainCommit, "success", g1));
+        Assert.Equal(g2, MergeRuleCommand.MainGeneration(github, config, "danswett/agent-bridge", _ => null, new StringWriter()));
+
+        using var log = new StringWriter();
+        MergeRuleCommand.Run(["--all", "--coalesce", "--post", "--config", config], log, github, OnMain);
+        var restored = github.Checkpoints.Skip(github.Checkpoints.LastIndexOf((MainCommit, "success", g1)) + 1).ToList();
+        Assert.Equal([(MainCommit, "pending", g2), (MainCommit, "success", g2)], restored);
+        Assert.Contains($"merge-rule: restoring generation {g2[..16]} over {g1[..16]}, which main's evidence no longer hashes to.", log.ToString(), StringComparison.Ordinal);
     }
 
     // Rule inputs, defined once: every sensitive path (the evaluator's linked sources among them, CatalogTests) and every global trigger.

@@ -76,11 +76,12 @@ public sealed class ClaudeAskedTests
     {
         Assert.Null(Source.Asked(Guid.NewGuid()));
         var (turn, id, _) = await Open(Ask(Colour));
-        // Opened, but it could not be shown whole in the contract's shape (a tool call id that is only white space): not asked at all.
+        // A request that could not be shown whole in the contract's shape (a tool call id that is only white space) is never open:
+        // what is open can be asked, and what cannot is said as unopened (ClaudeReviewFixTests).
         claude.Say(Ask(Toppings, request: "44444444-4444-4444-8444-444444444444", tool: "  "));
         await claude.Handled();
-        var blank = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Snapshot.OpenQuestions.Single(q => q != id);
-        Assert.Equal((true, null, true), (adapter.Question(blank) is not null, Source.Asked(blank), Source.Asked(id) is not null));
+        var now = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Snapshot;
+        Assert.Equal((id, 1, true), (Assert.Single(now.OpenQuestions), now.Unshown, Source.Asked(id) is not null));
         if (how == "result") { claude.Result("success", [turn]); }
         if (how == "withdrawn") { claude.Say("""{"type":"control_cancel_request","request_id":"REQUEST"}""".Replace("REQUEST", Request)); }
         if (how == "stream-closed") { claude.Close(); }

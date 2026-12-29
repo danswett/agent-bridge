@@ -180,6 +180,26 @@ public sealed class CiCachePolicyTests
     public void The_build_server_shutdown_is_the_last_step()
         => Assert.NotEmpty(Check(Ci("product", PerJob + "\n" + Shutdown + "\n      - run: echo after\n", Guarded)));
 
+    // Q11 R2 P1 on #8262: app-gate runs quality-gate's fingerprinted steps, so it may take the release pool without a
+    // shutdown step; the same steps under any other name still need one.
+    [Fact]
+    public void App_gate_shares_quality_gates_build_server_allowance_and_only_by_name()
+    {
+        string Gate(string name)
+        {
+            var stream = new YamlStream();
+            stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+            var root = (YamlMappingNode)stream.Documents[0].RootNode;
+            var job = ((YamlMappingNode)root["jobs"])["app-gate"];
+            root.Children[new YamlScalarNode("jobs")] = new YamlMappingNode { { name, job } };
+            using var writer = new StringWriter();
+            stream.Save(writer, false);
+            return writer.ToString();
+        }
+        Assert.Empty(Check(Gate("app-gate")));
+        Assert.Contains(Check(Gate("other-gate")), problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Planning_can_disable_build_servers_without_stopping_colocated_jobs()
     {

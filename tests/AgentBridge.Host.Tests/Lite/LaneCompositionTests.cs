@@ -15,7 +15,7 @@ public sealed class LaneCompositionTests : IDisposable
     readonly string root = Path.Combine(Path.GetTempPath(), "lane-comp-" + Guid.NewGuid().ToString("N"));
     readonly List<string> log = [];
     readonly FakeTimeProvider clock = new();
-    bool flag = true, kill = true;
+    bool flag = true, kill = true, unreadable;
     (bool? Idle, bool? Empty) screen = (true, true);
     Func<DeliveryJournal>? open;
 
@@ -34,7 +34,7 @@ public sealed class LaneCompositionTests : IDisposable
     public void Dispose() => Directory.Delete(root, true);
 
     LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false, DeliveryGate? gate = null) => new(
-        () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
+        () => unreadable ? throw new IOException("settings") : new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
         () => kill, gate ?? new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
         recovery: recover ? _ => (() => true, () => false) : null);
 
@@ -360,5 +360,23 @@ public sealed class LaneCompositionTests : IDisposable
         Assert.Equal(LaneStatus.Off, lane.Resolve().Status);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync("t"));
         Assert.True(lane.HasPending("t"));
+    }
+
+    // #8082 review: turning the lane off, or settings that cannot be read, does not deliver the built lane's accepted mail, so a conversion
+    // to headless still counts and fences it; with the settings unreadable it refuses.
+    [Fact]
+    public void A_conversion_to_headless_still_counts_the_built_lane_when_the_lane_is_off_or_its_settings_cannot_be_read()
+    {
+        open = Memory;
+        using var lane = Create();
+        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true).State);
+        flag = false;
+        Assert.Equal(("the session still has 1 message(s) waiting for its console; try again once they are delivered", null), lane.HoldForHeadless("t"));
+        unreadable = true;
+        Assert.Equal(("the session's waiting console mail could not be read; try again later", null), lane.HoldForHeadless("t"));
+        unreadable = false;
+        var (refusal, hold) = lane.HoldForHeadless("idle");
+        Assert.Null(refusal);
+        hold!.Dispose();
     }
 }

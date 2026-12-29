@@ -8,7 +8,14 @@ public enum TurnKind { User, Notification, Scheduled, Unknown }
 // What a history part is. A client skips a part whose kind it does not know: drawn as some other
 // kind, a newer host's part would be shown as something it is not.
 [UnknownAs(Unknown)]
-public enum HistoryPartKind { Response, Reasoning, Tool, Delegate, Question, Unknown }
+public enum HistoryPartKind { Response, Reasoning, Tool, Delegate, Question, Plan, Unknown }
+
+// A plan entry's state and priority, as the agent's plan gives them (ACP `plan`, #8288 row 16). Unknown is shown as neither.
+[UnknownAs(Unknown)]
+public enum PlanEntryStatus { Pending, InProgress, Completed, Unknown }
+
+[UnknownAs(Unknown)]
+public enum PlanEntryPriority { High, Medium, Low, Unknown }
 
 // A delegate starting, or reporting back to the main agent (#661). Unknown is skipped.
 [UnknownAs(Unknown)]
@@ -36,6 +43,9 @@ public static class HistoryLimits
     public const int QuestionsPerTurn = 20;
     // Response parts, and reasoning parts, each.
     public const int TextsPerTurn = 50;
+    // A plan part's entries, the first kept, and each entry's content, its start kept.
+    public const int PlanEntries = 50;
+    public const int PlanEntry = 512;
     public const int MaxCursorBytes = 256;
     public const int MaxIdBytes = 64;
     public const int MaxReasonBytes = 256;
@@ -50,6 +60,8 @@ public sealed record HistoryRequest
     public required string Id { get; init; }
     public string? Before { get; init; }
     public int? Limit { get; init; }
+    // True asks for ReplyCount, LastReply and LastReplyTurn; only to a host that offers RepliesCapability (#9100).
+    public bool? Replies { get; init; }
 }
 
 // One page of a session's history, or why there is none: Missing (the session is not listed),
@@ -67,6 +79,12 @@ public sealed record HistoryResult
     public bool? Missing { get; init; }
     public bool? Stale { get; init; }
     public string? Unavailable { get; init; }
+    // Only for a request with replies and no before, once the host has read the session's transcript whole:
+    // how many of the main agent's replies had words, each a response part; the id of the newest one's
+    // record, which its parts' ids start with followed by "."; and the turn here holding it, absent when none does.
+    public long? ReplyCount { get; init; }
+    public string? LastReply { get; init; }
+    public string? LastReplyTurn { get; init; }
 
     public static readonly HistoryResult Gone = new() { Missing = true };
     public static readonly HistoryResult StaleCursor = new() { Stale = true };
@@ -97,6 +115,8 @@ public sealed record HistoryTurn
     public int? PartsMore { get; init; }
     public bool? Truncated { get; init; }
     public bool? Unreadable { get; init; }
+    // A headless session's turn still running, served from its keeper (#8288 row 16): more may follow.
+    public bool? Running { get; init; }
 }
 
 // What started a turn. From and Label as activity.userMessageFrom and userMessageLabel (#489):
@@ -111,7 +131,7 @@ public sealed record HistoryPrompt
 }
 
 // One thing in a turn after its prompt. Which fields it has depends on Kind: Text (response,
-// reasoning), Tool, Delegate, or Question with Outcome, Answer and AnsweredAt.
+// reasoning), Tool, Delegate, Question with Outcome, Answer and AnsweredAt, or Plan.
 public sealed record HistoryPart
 {
     [Strict(Strictness.Identity)]
@@ -128,6 +148,16 @@ public sealed record HistoryPart
     public QuestionOutcome? Outcome { get; init; }
     public string? Answer { get; init; }
     public DateTimeOffset? AnsweredAt { get; init; }
+    // The agent's latest plan in this turn, whole: each update replaces it (#8288 row 16).
+    public IReadOnlyList<PlanEntry>? Plan { get; init; }
+}
+
+// One entry of an agent's plan.
+public sealed record PlanEntry
+{
+    public required string Content { get; init; }
+    public PlanEntryPriority? Priority { get; init; }
+    public PlanEntryStatus? Status { get; init; }
 }
 
 // One of the main agent's own delegates starting or reporting back (#661).
@@ -145,6 +175,7 @@ public static class HistoryProtocol
 {
     public const string Op = "session.history";
     public const string Capability = "sessions.history";
+    public const string RepliesCapability = "sessions.history.replies";
 
     // Null when the host takes the request; otherwise why not.
     public static string? Check(HistoryRequest r)
@@ -157,7 +188,7 @@ public static class HistoryProtocol
 }
 
 // Every turn as sent fits HistoryLimits.MaxTurnBytes (v1-history.md, Caps): tools, reasoning,
-// earlier responses and delegate events go first, oldest first; then questions' messages and
+// earlier responses, delegate events and plans go first, oldest first; then questions' messages and
 // fields and answers; then the last response to 4 KiB and the prompt to 2 KiB. Ids, times, the
 // prompt's sender, outcomes and flags are never trimmed. Everything dropped is counted in
 // PartsMore, and the turn marked Truncated.
@@ -201,7 +232,8 @@ public static class HistoryBudget
         DropOldest((p, _) => p.Kind == HistoryPartKind.Reasoning);
         DropOldest((p, _) => p.Kind == HistoryPartKind.Response && p.Id != lastResponseId);
         DropOldest((p, _) => p.Kind == HistoryPartKind.Delegate);
-        Change(p => p.Question is not null, p => p with { Question = p.Question! with { Message = Limits.KeepStart(p.Question.Message, 2 * 1024)!, Truncated = true } });
+        DropOldest((p, _) => p.Kind == HistoryPartKind.Plan);
+        Change(p => p.Question is not null, p => p with { Question = p.Question! with { Message = Limits.KeepStart(p.Question.Message, 2 * 1024)!, Input = null, Truncated = true } });
         Change(p => p.Question is { Fields.Count: > 0 }, p => p with { Question = p.Question! with { Fields = [], Truncated = true } });
         Change(p => p.Answer is not null, p => p with { Answer = null, Truncated = true });
         Change(p => p.Id == lastResponseId, p =>

@@ -981,6 +981,31 @@ public sealed class IntakeTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_f.CodexRegistrations, "s.json")));
     }
 
+    // #6584: the session watch hears an ended registration's clean exit before it is deleted, bound to its process.
+    [Fact]
+    public void An_ended_Codex_registration_is_reported_with_its_process_before_it_is_pruned()
+    {
+        _f.CodexRegistration("s", 63, null, updated: Fixture.T0.AddMinutes(-5));
+        Spooled("0001", "codex", "hook", new { session_id = "s", hook_event_name = "SessionEnd" });
+        var pruned = new List<(AgentKind, string, int, bool)>();
+        var path = Path.Combine(_f.CodexRegistrations, "s.json");
+        var intake = new HookIntake(new HookIntakeOptions
+        {
+            RuntimeRoot = _f.Runtime,
+            ClaudeHome = _f.ClaudeHome,
+            UseFileSystemWatcher = false,
+            PruneInterval = TimeSpan.Zero,
+            EndedPruned = (agent, id, pid) => pruned.Add((agent, id, pid, File.Exists(path))),
+        }, _f.Processes, _f.Time, _log.Add);
+        _intakes.Add(intake);
+
+        intake.Pass();
+        intake.Pass();
+
+        Assert.False(File.Exists(path));
+        Assert.Equal([(AgentKind.Codex, "s", 63, true)], pruned);
+    }
+
     // Copilot on #813: standing back because the claim failed is not standing back for the daemon.
     // Nobody here took the spool in, so a SessionEnd still in it leaves Codex's endings unsettled.
     [Fact]
@@ -2067,6 +2092,126 @@ public sealed class IntakeTests : IDisposable
             kept.Select(e => $"{e.Version}|{e.Exception!.Type}").Order(StringComparer.Ordinal));
         Assert.All(kept, e => Assert.Equal((JournalFamily.Crash, JournalOutcome.Failed), (e.Family, e.Outcome)));
         Assert.Equal([other], Directory.GetFiles(folder));
+    }
+
+    // #5847: a note is journaled once however its handoff is interrupted, and one past its age is dropped unjournaled.
+    [Fact]
+    public void Hook_failure_notes_are_journaled_once_across_interrupted_handoffs_and_expire()
+    {
+        var journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(_f.Time);
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, Journal = journal }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        int Journaled() => journal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries.Count(e => e.Kind == JournalKind.HookFailed);
+        var folder = SpoolContract.FailureDirectory(_f.Runtime);
+        // A scanner may briefly hold a removed note, which delays the next handoff of its slot to a later pass.
+        void Settle() { for (var i = 0; i < 200 && Directory.GetFiles(folder).Length > 0; i++) { intake.Pass(); Thread.Sleep(10); } }
+
+        // A pass stopped after taking slot 0 left its claim; slot 0 has a new note since.
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.Exception", Fixture.T0, 1));
+        File.Move(SpoolContract.FailureSlot(folder, 0), SpoolContract.FailureClaim(folder, 0));
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.IO.IOException", Fixture.T0, 2));
+        // A note that cannot be taken yet is not journaled until it is, and then once.
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.InvalidOperationException", Fixture.T0, 3));
+        var held = SpoolContract.FailureSlot(folder, 1);
+        using (new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            intake.Pass();
+            if (OperatingSystem.IsWindows()) { Assert.True(File.Exists(held) && Journaled() <= 2); }
+        }
+        Settle();
+        Assert.Equal(3, Journaled());
+        Assert.Empty(Directory.GetFiles(folder));
+
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.TimeoutException", Fixture.T0, 4));
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 0), (_f.Time.GetUtcNow() - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        Settle();
+        Assert.Equal(3, Journaled());
+        Assert.Empty(Directory.GetFiles(folder));
+    }
+
+    // #8183: a claim another pass has open is left to it: the two never both read it, so it is journaled once.
+    [Fact]
+    public void A_claim_another_pass_holds_open_is_not_journaled_again()
+    {
+        var journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(_f.Time);
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, Journal = journal }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        int Journaled() => journal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries.Count(e => e.Kind == JournalKind.HookFailed);
+        var folder = SpoolContract.FailureDirectory(_f.Runtime);
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.Exception", Fixture.T0, 1));
+        var claim = SpoolContract.FailureClaim(folder, 0);
+        File.Move(SpoolContract.FailureSlot(folder, 0), claim);
+
+        using (new FileStream(claim, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            intake.Pass();
+            Assert.Equal(0, Journaled());
+            Assert.True(File.Exists(claim));
+        }
+        intake.Pass();
+
+        Assert.Equal(1, Journaled());
+        Assert.Empty(Directory.GetFiles(folder));
+    }
+    // #7449: a hook killed mid-write leaves a .json.tmp nothing reads; a prune removes it once an hour old, and nothing else.
+    [Fact]
+    public void A_partial_left_by_a_killed_hook_is_removed_once_an_hour_old()
+    {
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, PruneInterval = TimeSpan.Zero }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        var spool = SpoolContract.SpoolDirectory(_f.Runtime);
+        var notes = SpoolContract.FailureDirectory(_f.Runtime);
+        Directory.CreateDirectory(spool);
+        Directory.CreateDirectory(notes);
+        string Leave(string folder, string name, TimeSpan age)
+        {
+            var path = Path.Combine(folder, name);
+            File.WriteAllText(path, "{");
+            File.SetLastWriteTimeUtc(path, (_f.Time.GetUtcNow() - age).UtcDateTime);
+            return path;
+        }
+        var oldEvent = Leave(spool, "00000000000000000001-1-aa.json.tmp", TimeSpan.FromHours(2));
+        var oldNote = Leave(notes, "00000000000000000001-2-bb.json.tmp", TimeSpan.FromHours(2));
+        var writing = Leave(spool, "00000000000000000002-3-cc.json.tmp", TimeSpan.FromMinutes(5));
+        var other = Leave(spool, "keep.tmp", TimeSpan.FromHours(2));
+
+        intake.Pass();
+
+        Assert.False(File.Exists(oldEvent));
+        Assert.False(File.Exists(oldNote));
+        Assert.True(File.Exists(writing));
+        Assert.True(File.Exists(other));
+    }
+
+    // #7449: a hook failing on every event is journaled once a window, not once a note, and every note is still taken.
+    [Fact]
+    public void A_repeated_hook_failure_is_journaled_once_a_window()
+    {
+        var journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(_f.Time);
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, Journal = journal }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        var folder = SpoolContract.FailureDirectory(_f.Runtime);
+        List<string> Journaled() => journal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries
+            .Where(e => e.Kind == JournalKind.HookFailed).Select(e => $"{e.Version}|{e.Exception!.Type}").Reverse().ToList();
+        void Fail(string type, int times)
+        {
+            for (var i = 0; i < times; i++) { SpoolContract.RecordFailure(_f.Runtime, "0.1.42", type, _f.Time.GetUtcNow(), i); }
+            intake.Pass();
+            Assert.Empty(Directory.GetFiles(folder));
+        }
+
+        Fail("System.InvalidOperationException", 3);
+        _f.Time.Advance(TimeSpan.FromMinutes(5));
+        Fail("System.InvalidOperationException", 2);
+        Assert.Equal(["0.1.42|System.InvalidOperationException"], Journaled());
+
+        Fail("System.IO.IOException", 2);
+        Assert.Equal(["0.1.42|System.InvalidOperationException", "0.1.42|System.IO.IOException"], Journaled());
+
+        _f.Time.Advance(TimeSpan.FromMinutes(6));
+        Fail("System.InvalidOperationException", 1);
+        Fail("System.IO.IOException", 1);
+        Assert.Equal(["0.1.42|System.InvalidOperationException", "0.1.42|System.IO.IOException", "0.1.42|System.InvalidOperationException"], Journaled());
     }
 
     // #7449: the daemon found while the spool drains owns the failure notes too.

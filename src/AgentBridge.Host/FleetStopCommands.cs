@@ -22,6 +22,36 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     // Owner, Dec 13 (Phase 1 is grantless): an end by launch record whose --target is another host of this account is sent there (G10).
     internal Func<string?, bool>? IsRemote { get; init; }
     internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
+    // #10503: the Chief is a live session credential that holds the Chief seat for the role this host's agents.chiefRole names, as the
+    // incarnation seated (S2: a person's Make Chief press, or its predecessor's handoff), or, while no seat exists, whose own session a person's launch
+    // recorded in that role. One holder: once there is a seat, only the seat counts. Only a person sets chiefRole or seats a Chief, and an
+    // agent's launch records no role, so no agent grants it to itself. An unreadable setting, record or seat is no Chief.
+    internal bool Chief(AgentCredential caller)
+    {
+        try
+        {
+            if (caller.Kind != "session" || !credentials.IsLive(caller)) { return false; }
+            var (settings, problem) = HostSettings.Load(folder);
+            if (problem is not null || settings.SectionProblems.Any() || settings.Agents.ChiefRole is not { Length: > 0 } role) { return false; }
+            var (seat, readable) = ChiefSeat.Read(folder);
+            if (!readable) { return false; }
+            return seat is { } s && s.Role == role
+                ? string.Equals(s.Session, caller.Session, StringComparison.OrdinalIgnoreCase) && sessions.HoldsSeat(caller, s.Pid, s.Started)
+                : sessions.IsChief(caller, role);
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return false; }
+    }
+    // #10503 (Jz-5u): this machine's own off-switches, read for an end sent to another host too; null while they are on.
+    internal string? MachineOff()
+    {
+        try
+        {
+            var (settings, problem) = HostSettings.Load(folder);
+            return problem is not null || settings.SectionProblems.Any() ? "settings" : SwitchedOff(settings) ? "kill-switch" : null;
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return "settings"; }
+    }
+    bool SwitchedOff(HostSettings settings) => settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled;
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
         EndWhenIdleRequest(requests, session, launchedBy) is not null;
@@ -29,8 +59,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     // null otherwise or unreadable.
     internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
         Latest(requests, session, launchedBy) is { EndWhenIdle: true } r ? r.Id : null;
+    // A reviewer launched with endWhenIdle stated false is kept (Chief S55, Dec 19): the reviewer idle end is only for one left unsaid or true.
     internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
-        Latest(requests, session, launchedBy) is { DisplayRole: "reviewer" } r ? r.Id : null;
+        Latest(requests, session, launchedBy) is { DisplayRole: "reviewer", EndWhenIdle: not false } r ? r.Id : null;
     // The session's record: one launched under it, or (reaper, Dec 15) one whose launch answered unconfirmed and so recorded no session, when
     // launchedBy proves that very launch started this session (its launch record binds the session's process, as the host's idle end checks).
     static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy)
@@ -62,7 +93,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     static string Short(string? id) => id is null ? "-" : id.Length > 8 ? id[..8] : id;
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
-    readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
+    readonly GrantStore store = new(folder, key, new(folder) { LockTiming = stopAudit?.LockTiming }, new([], [], [], [], [], [], [], []));
     readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -101,17 +132,19 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         AgentAuditEntry? intent = null;
         Session? recoverySession = null;
         var recovery = false;
-        // The Chief's standing override (#6860): denied to anyone else, used only when the final check needs it, audited once either way.
+        // The Chief's standing (#6860, #10503): the Chief ends by record at any scope; the flag from anyone else is refused; audited once either way.
         bool chiefDenied = false, chiefOverride = false, chiefAudited = false;
-        var standingBy = "chief-override";
+        var standingBy = "chief";
         // The check behind a "policy" refusal, a fixed word for the host log: the wire keeps the one code older clients know.
         string? why = null;
         string Policy(string check) { why = check; return "policy"; }
+        // #9129: the same for "scope", which a peer that does not know the finer codes must still receive.
+        string Scope(string check) { why = check; return "scope"; }
         FleetStopReceipt Noted(FleetStopReceipt receipt, string? session)
         {
             if (receipt.Outcome != "ended")
             {
-                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason == "policy" && why is not null ? $" ({why})" : "")}");
+                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason is "policy" or "scope" && why is not null ? $" ({why})" : "")}");
             }
             return receipt;
         }
@@ -144,14 +177,29 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || input.Force is not null && (input.Force != true || input.Grant != Guid.Empty)
                 || input.Grant == Guid.Empty && !FleetSessionId.IsCanonical(input.Session)
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
-                    && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+                    && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                // The stop journal reads a refusal naming its own request as its target as unbound (SessionReaperStopIntents).
+                || input.Request.ToString("N").StartsWith(input.Session.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
             { input = null; return Refused("bad-argument"); }
+            // #10503: the Chief (the person's launch recorded it in agents.chiefRole, and it is a live lead) ends by record at whatever scope
+            // its launch gave it, restrictions on or off; it is rechecked at dispatch (Machine). The flag asserts it: from anyone else, refused.
+            if (input.Grant == Guid.Empty && caller.Credential is { } asked && Chief(asked)) { chiefOverride = true; }
+            else if (input.ChiefOverride == true) { chiefDenied = true; return Refused(Policy("chief-override")); }
+            // #10240: ending another session by record needs read+reply+launch whether restrictions are on or off, here or sent on.
+            if (caller.Credential is { } cc && input.Grant == Guid.Empty && cc.Scope != AgentProtocol.ScopeReadReplyLaunch && !chiefOverride)
+            { return Refused(Policy("caller-scope")); }
             // Owner (Dec 15): another host of this account is sent the end, signed by this host for its caller; the target's own rule (the
             // same as here: any session, only a working one needs force), switches and audit then decide.
             if (caller.Credential is { } sender && RemoteEnd is { } remoteEnd && IsRemote?.Invoke(input.Target) == true)
             {
                 if (input.Grant != Guid.Empty) { return Refused("scope"); }
-                return await remoteEnd(sender, input);
+                if (MachineOff() is { } off) { return Refused(off == "settings" ? Policy("settings") : off); }
+                // The Chief's use is recorded here before it is sent; the sender re-reads the role before and after signing.
+                if (chiefOverride && !audit.Append(new(caller.Path, input.Request.ToString(), principal, caller.Chain, "fleet.end.chief-override",
+                    input.Session, "attempted", standingBy)))
+                { return Refused("audit-unavailable"); }
+                // The Chief's admission goes with it, so the sender refuses rather than sends it as an ordinary end once the role is gone.
+                return await remoteEnd(sender, input with { ChiefOverride = chiefOverride ? true : null });
             }
             if (!ownsLeases)
             {
@@ -164,7 +212,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             try
             {
                 subject = caller.Remote is { } remote ? RemoteSubject(remote)
-                    : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!, byRecord && HostSettings.RestrictionsOff(folder));
+                    : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!, byRecord && (chiefOverride || HostSettings.RestrictionsOff(folder)));
             }
             catch (FleetLaunchDenied)
             {
@@ -176,11 +224,13 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 var (settings, problem) = HostSettings.Load(folder);
                 if (problem is not null || settings.SectionProblems.Any()) { return Policy("settings"); }
                 if (caller.Credential is { } live && !credentials.IsLive(live)) { return Policy("caller-credential"); }
+                // Clearing agents.chiefRole (or the Chief's record or lead process changing) refuses an end the Chief had admitted.
+                if (chiefOverride && !Chief(caller.Credential!)) { return Policy("chief-revoked"); }
                 // The restrictions-off opening for a nested caller is rechecked at dispatch, so turning restrictions on refuses one already admitted.
-                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
-                return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
+                if (byRecord && !chiefOverride && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch && c.Scope != AgentProtocol.ScopeReadReplyLaunch)) { return Policy("restrictions-caller"); }
+                return SwitchedOff(settings) ? "kill-switch" : null;
             }
-            var (rows, complete) = GateAuditProjection.Load(folder);
+            var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
             if (!complete) { return Refused("audit-unavailable"); }
             // The request id is bound by its durable intent row, so a restart (an empty in-memory memory) never
             // dispatches it again, and a retry after the stop ended returns what was recorded instead of
@@ -260,8 +310,12 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
-                if (found is null || target is not null && target != found || source.Held is not null
-                    || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || !FleetGrantLaunch.Local(input.Target, device)) { return "scope"; }
+                // #9129: a discovery hold (an unrecognised process somewhere on this machine) refuses only a target the host cannot place;
+                // one whose process the host knows is ended as a person's end is, StopService checking its process again before dispatch.
+                if (found is null) { return Scope(source.Held is not null ? "discovery-held" : "no-process"); }
+                if (target is not null && target != found) { return Scope("process-changed"); }
+                if (string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
+                if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
                 return input.Force != true && (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null)) is { Status: SessionStatus.Working } busy && !StopService.Recoverable(busy)
@@ -361,7 +415,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 (pid, at) => Dispatch(pid, at, false), principal: principal, onReplay: () => replayed = true,
-                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery);
+                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery, byRecord: byRecord);
             var uncertainRecovery = recovery && intent is not null && result.Outcome != StopOutcome.Ended;
             var reason = uncertainRecovery ? denial == "audit-unavailable" ? denial : "still-running"
                 : denial ?? (result.Outcome == StopOutcome.Confirm || result.Reason == StopService.ComposerRefusal ? "person-required"

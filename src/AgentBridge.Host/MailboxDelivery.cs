@@ -72,6 +72,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal TimeProvider Time { get; init; } = TimeProvider.System;
     // #6191: the session's current bound incarnation (null: none or unknown); the transcript and screen are that one's.
     internal Func<string, DoorbellTarget?>? Current { get; init; }
+    // #10374 (C): who owns a session's input; an inbox-owned one is never named unproven (DoorbellOff).
+    internal IInputOwnership? Ownership { get; init; }
     internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, (string Ring, string Reason)> parkedBlockers = new(StringComparer.Ordinal);
@@ -87,9 +89,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy) { return null; }
         var setting = mode(); var kind = agent(session);
         return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Format(new(0, 1, 1, 1, session)) is not null
-            // Only Copilot is probed (Unproven): an unproven Claude incarnation was not found proven there, so its proof is asked here
-            // and it keeps the typed route until its reader registers (#8149), never a hold no probe would end.
-            && (kind == AgentKind.Copilot && Doorbell.Probe(session) is not null || readers.Proven(target)) ? target : null;
+            // Every ringing agent is probed (Unproven, #8536), so a covered unproven incarnation is held for its probe, never typed.
+            && (MailboxRouting.Rings(kind) && Doorbell.Probe(session) is not null || readers.Proven(target)) ? target : null;
     }
 
     // Mailbox-default PR2 (section 5): the live bound incarnation of a session the setting covers, on a healthy mailbox, with no proven reader.
@@ -97,8 +98,23 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     {
         if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
         var setting = mode(); var kind = agent(session);
-        // The probe is Copilot's (ProbeReady): an unproven Claude incarnation is never held for one and keeps the typed route until its reader registers.
-        return kind == AgentKind.Copilot && MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
+        // #8536: Claude Code is probed as Copilot is. Before, an unproven Claude incarnation (its MCP disconnected, so it never read) kept
+        // the typed route silently and got every message typed in full; the probe names the CLI read, which needs no MCP.
+        return MailboxRouting.Rings(kind) && MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
+    }
+
+    // #8536: why a session the setting covers gets no doorbell, for the sender's receipt: its live incarnation has no proven reader now.
+    // A reader's proof is scoped to its open MCP pipes, so this is also a session that read its inbox and then disconnected (#8562 review):
+    // the code says unproven, never that it never read. Its mail is typed or held for a probe. Null when it rings, or the setting does not cover it.
+    // #10374 (C): null for an inbox-owned session too. Its keeper takes its mail from the inbox, never by a reader, so "unproven" there was
+    // false and sent people chasing a deafness that was not there.
+    internal string? DoorbellOff(string session)
+    {
+        if (Off || Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
+        if (Ownership?.Read(session) is { Owned: true, Unreadable: null }) { return null; }
+        var setting = mode(); var kind = agent(session);
+        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Format(new(0, 1, 1, 1, session)) is not null
+            ? Lite.LiteDoorbell.Unproven : null;
     }
 
     // Whether the session's typed backlog may move to its mailbox now (MayMigrate), as Migrate decides it.
@@ -127,6 +143,20 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         };
     }
 
+    internal bool AwaitingSighting(string session) => ringer.AwaitingSighting(session);
+
+    // Chief S54: keyless. Only the rung incarnation's transcript is read and only the ring's own words settle it; anything else
+    // (another prompt, an unknown read, a new incarnation) is left to Settle at the next pass.
+    internal bool Sight(string session)
+    {
+        if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring) { return false; }
+        var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
+        if (Current is not null && Current(session) != rung) { return false; }
+        if (Seen?.Invoke(rung) is not { Text: { } text } seen || !ringer.Sighted(rung, text, seen.Position)) { return false; }
+        clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _);
+        return true;
+    }
+
     // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
     // True defers this pass after a TTL batch; the move must wait for another journal millisecond. The store's own
     // refusal decides it, not a fresh clock read, so a clock tick during expiry persistence cannot let typed expiry run.
@@ -135,8 +165,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var setting = mode(); var kind = agent(session);
         if (Current?.Invoke(session) is not { } target ||
             !MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target)) { return false; }
-        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Id == target.Pid &&
-            item.Process.StartedAt?.UtcTicks == target.StartedAt && Current(session) == target ? item : null, out var deferred);
+        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Is(target.Pid, target.StartedAt) && Current(session) == target ? item : null, out var deferred);
         return deferred;
     }
 
@@ -150,7 +179,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
         var current = Current is null ? rung : Current(session);
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
-        if (current is not null && current != rung)
+        if (current is not null && !rung.Same(current))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
         // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
         if (current is null && !ended)
@@ -162,16 +191,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var (target, seen) = (rung, Seen?.Invoke(rung));
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return "ring-settled"; }
-        var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
+        var rang = Doorbell.Forms(new(ring.Tag, ring.N, ring.First, ring.Last, session)); // #10113: any line it may have been typed as
         // #6191: a prompt consumed after the ring ends its episode (the box may hold a recall), so recovery ownership is given up for good.
         bool Owned((string? Text, long Position)? s) { if (s?.Position > ring.Position) { ringer.Relinquish(ring.Id); return false; } return true; }
-        Owned(seen); bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
+        Owned(seen); bool? unconsumed = seen is { Text: { } said } ? !rang.Contains(said) : null;
         var now = Time.GetUtcNow();
         var clear = !ended && idle == true && empty == true && unconsumed == true;
         var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
         if (!clear) { clearSince.TryRemove(session, out _); }
-        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target)
-            && (Seen is null || Seen(target) is { Text: { } fresh } again && fresh != rang && Owned(again))); // #6191: and its transcript, read again, shows it not taken
+        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || target.Same(Current(session)))
+            && (Seen is null || Seen(target) is { Text: { } fresh } again && !rang.Contains(fresh) && Owned(again))); // #6191: and its transcript, read again, shows it not taken
         if (result == "doorbell-parked")
         {
             return Parked(idle is null ? "idle-unknown" : idle != true ? "not-idle" :
@@ -251,8 +280,14 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
     // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
-        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && new DoorbellTarget(session, pid,
-            start) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && Bound(new DoorbellTarget(session, pid,
+            start)) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+    // #8927 review: a record names the start its host estimated then; a restarted host's live bound incarnation within StartSlack is that
+    // same process, so the proof, the ring and its key fences are judged against the live one.
+    DoorbellTarget Bound(DoorbellTarget recorded) => Current?.Invoke(recorded.Session) is { } live && recorded.Same(live) ? live : recorded;
+    // #10113: the session's filed, unread mail and its oldest acceptance; null when there is none.
+    internal (int Count, DateTimeOffset Oldest)? Unread(string session) =>
+        journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Accepted.Header.At).ToArray() is { Length: > 0 } at ? (at.Length, at.Min()) : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>
