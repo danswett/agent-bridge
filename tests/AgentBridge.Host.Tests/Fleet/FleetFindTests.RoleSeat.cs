@@ -42,6 +42,49 @@ public sealed partial class FleetFindTests
         Assert.Equal((RoleSeatId.For("chief"), 3), (result.GetProperty("seat").GetProperty("roleId").GetString(), result.GetProperty("seat").GetProperty("epoch").GetInt32()));
     }
 
+    // #10434: the host's own send to a role (the compaction-cap alert) routes as fleet.find { role } does: the seat's holder, its machine,
+    // and the seat it went through, so the relay admits the put only for that seat.
+    [Fact]
+    public async Task The_host_routes_a_role_to_its_seat_holders_machine_and_names_the_seat()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, RoleSeatId.For("chief"), Uuid, 3));
+        var row = new FleetSession(Node, "Chief", "idle", Started, SessionId: Uuid);
+
+        var route = await WithSeats(seats, DiscoveryMachine("other", row) with { Verified = true }).RouteRoleAsync("chief", default);
+
+        Assert.Equal(("other", Uuid, new AgentBridge.Host.Lite.RoleSeatPut(RoleSeatId.For("chief"), 3, Uuid)), route);
+    }
+
+    // Null only when the role provably has no holder: the cap's alert is then unrouted for good, so a seat or registry it cannot read
+    // now is refused instead, and the alert is tried again.
+    [Theory]
+    [InlineData(Uuid, 3, "ended")]
+    [InlineData(null, 0, "idle")]
+    public async Task The_host_routes_nowhere_a_role_whose_holder_is_gone_or_missing(string? holder, int epoch, string state)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, RoleSeatId.For("chief"), holder, epoch));
+        var row = new FleetSession(Node, "Chief", state, Started, SessionId: Uuid);
+
+        Assert.Null(await WithSeats(seats, DiscoveryMachine("other", row) with { Verified = true }).RouteRoleAsync("chief", default));
+    }
+
+    [Theory]
+    [InlineData("unavailable", true, "seat unavailable")]
+    [InlineData(null, false, FleetLookupOutcome.TargetUnreachable)]
+    public async Task A_role_the_host_cannot_route_now_is_refused_not_called_holderless(string? error, bool online, string says)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(error, RoleSeatId.For("chief"), Uuid, 3));
+        var row = new FleetSession(Node, "Chief", "idle", Started, SessionId: Uuid);
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            WithSeats(seats, DiscoveryMachine("other", row) with { Verified = true, Online = online }).RouteRoleAsync("chief", default));
+
+        Assert.Contains(says, refused.Message);
+    }
+
     [Theory]
     [InlineData("unavailable", null, "seat unavailable")]
     [InlineData(null, null, "has no holder")]

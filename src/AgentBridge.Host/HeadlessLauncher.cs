@@ -29,6 +29,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Func<string?> copilot;
     readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
     readonly Func<KeeperProcess, bool>? alive;
+    // Proven gone (true), proven running (false), or not known (null): what a headless resume is admitted on (KeeperProcesses.Exited).
+    readonly Func<KeeperProcess, bool?>? exited;
     // #9855 review: whether a keeper is proven exited; one that cannot be read is not. Null: from alive (a test's exact fake).
     readonly Func<KeeperProcess, bool>? gone;
     // Ends a keeper given up unnamed (F25 #7807); true when it was ended. Null: a keeper is only ever watched, never ended.
@@ -42,7 +44,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Until its keeper names a session, however long that takes: a commit after the launch stopped waiting still hands over the first prompt.
     readonly ConcurrentDictionary<Guid, Pending> pending = new();
     // #8945 (c): launches a person's update holds now: suspended, but not to be resumed (their hold gives them back, or the update suspends them).
-    readonly ConcurrentDictionary<Guid, byte> holding = new();
+    // #10374: each with when it was first held, for MaxHeld.
+    readonly ConcurrentDictionary<Guid, DateTimeOffset> holding = new();
+    // #10374: keepers an update gave back early (Wake, MaxHeld), each with its session: not held again while that session is Undrained.
+    readonly ConcurrentDictionary<Guid, (string Session, DateTimeOffset At)> released = new();
+    // #10374: held keepers a person's message asked to wake; the update's wait gives them back at its next check.
+    readonly ConcurrentDictionary<Guid, byte> waking = new();
     // Launches given up (one byte each, for the host's life): a late keeper.session is refused (GivenUp), never committed after the give-up.
     readonly ConcurrentDictionary<Guid, byte> abandoned = new();
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
@@ -57,6 +64,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         public volatile string? Held;
         // A resume's: the suspended session its keeper loads.
         public string? Resume { get; init; }
+        // A headless resume of an ended session (ruling A): the nonce its keeper was spawned at, from which a failed load is marked.
+        public Guid? ResumeNonce;
+        // That resume's: its spawn settings are kept as a new launch's are, so an app update can resume it again.
+        public bool Reopens { get; init; }
         // Commit and give-up both take this (CommitClaimed, Abandon): one launch is either accepted or given up, never both.
         public readonly Lock Claim = new();
         public bool Accepted;
@@ -95,6 +106,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
     // False: the prompt could not be held, so the launch is refused before a keeper is started.
     public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
+    // #8257 review: lets go of a held first prompt when the launch is refused after the hold, so it stops counting against the inbox.
+    public Action<Guid>? ReleaseFirstPrompt { get; set; }
+    // Whether a first prompt is held for the launch already, so an attempt refused after HoldFirstPrompt lets go only of a hold it took.
+    public Func<Guid, bool>? FirstPromptHeld { get; set; }
     // #8288 row 11: a launch with attachments holds them with its first prompt (claimed now, staged into its append); null when held, else
     // why not, and the launch is refused before a keeper is started. Unset: this host's inbox side takes none, so such a launch is refused.
     public Func<Guid, string, string, IReadOnlyList<AttachmentRef>, string?>? HoldAttachedFirstPrompt { get; set; }
@@ -113,8 +128,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
         Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null,
         Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null,
-        Func<KeeperProcess, bool>? gone = null)
+        Func<KeeperProcess, bool?>? exited = null, Func<KeeperProcess, bool>? gone = null)
     {
+        this.exited = exited;
         this.enabled = enabled;
         this.store = store;
         this.account = account;
@@ -134,7 +150,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public string? SessionOf(Guid request) => Existing()?.Launch(request)?.Session;
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
-    (HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
+    (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
     {
         if (Existing() is not { } current) { return null; }
         lock (gate)
@@ -150,7 +166,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
                 _ = SweepAsync(launch, current);
             }
-            return (held.Launch, held.Registration);
+            return held;
         }
     }
 
@@ -175,12 +191,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         // watching it (each pass a grace apart), so no row is left inbox-owned forever.
         // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart. A pass that ran
         // before the grace (the wall clock set back meanwhile) handles none and leaves them waiting: it is waited out again, not counted.
+        // #8257 review: loading rows are looked at every pass until each confirms or its keeper is proven gone; a failed read is retried.
+        var loading = true;
         var inherited = current.LoadingLaunches().Select(l => l.Row.Nonce).ToHashSet();
         for (var failures = 0; failures < 3;)
         {
             try
             {
                 await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
+                if (loading) { loading = RecoverLoading(); }
                 if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
                 if (!launch.Waiting) { break; }
             }
@@ -220,13 +239,26 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
+
+    // #8257 review: after a restart, each resume whose keeper registered but never confirmed its load, and whose keeper is gone, is marked
+    // resume-failed, so it is neither reported running nor left resuming. One whose keeper may still run is left to confirm (or end).
+    // True while any is still loading (its keeper may still run), so the sweep looks again.
+    bool RecoverLoading()
+    {
+        if (Existing() is not { } current) { return false; }
+        var rows = current.LoadingLaunches();
+        var failed = rows.Count(x => FailedLoading(x.Request, x.Row));
+        if (failed > 0) { log($"headless: {failed} resume(s) a host restart left loading had ended unconfirmed and are marked {LaunchRow.ResumeFailedCode}"); }
+        return rows.Count > failed;
+    }
+
     public KeeperRegistration? Registration() => Compose()?.Registration;
 
     // What a registered keeper is told (none of it secret), known after a host restart so a keeper that outlived it registers again.
     public KeeperHostDetails? Details() =>
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
-    public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
+    public string? Named(Guid key) => Existing()?.Launch(key) is { Registered: true, Session: { } named } ? named : null;
 
     // What LaunchAsync would refuse a new launch for before spawning anything, read without starting or persisting.
     // A store that cannot be opened or measured is a fixed reason, never a throw: the caller then launches typed.
@@ -304,14 +336,54 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public async Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
-        if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
-        // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started.
-        if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        if (Compose() is not var (home, headless, _)) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
+        // #8257 review: a request id whose row names another session (reused after a restart) never answers or acts for that row.
+        if (start.Request.Resume is { } asked && store()?.Launch(start.Key) is { Session: { } held } && !string.Equals(held, asked, StringComparison.OrdinalIgnoreCase))
+        { return new(LaunchOutcome.Refused, ResumeRefusal("stale-source")!); }
+        // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started. A
+        // resume's row holds its session from birth (born suspended), so it counts only once a keeper registered at its nonce.
+        if (store()?.Launch(start.Key) is { Session: { } named } replayed && (start.Request.Resume is null || replayed.Registered))
+        { return new(LaunchOutcome.Started) { Session = named }; }
+        // #8257 review: a resume whose keeper registered but never confirmed its load (a host restart lost that wait) never reports success:
+        // its keeper gone, the row is failed now; else it is still loading.
+        if (start.Request.Resume is not null && store()?.Launch(start.Key) is { Loading: true } loading && !pending.ContainsKey(start.Key))
+        {
+            return FailedLoading(start.Key, loading) ? new(LaunchOutcome.Failed, ResumeRefusal(LaunchRow.ResumeFailedCode)!)
+                : new(LaunchOutcome.Unconfirmed, "the resumed headless keeper has not confirmed its session loaded yet; check again later");
+        }
+        // Headless resume (ruling A): only an ended headless session, whose launch holds no live keeper; checked before anything is held.
+        AdoptSource source = default;
+        if (start.Request.Resume is { } reopened && store()?.Launch(start.Key) is null)
+        {
+            var (why, from) = ResumeSource(reopened);
+            // No store or nothing composed: refused below as NotComposed, as before.
+            if (why is not null and not "no-store") { return new(LaunchOutcome.Refused, ResumeRefusal(why) ?? why); }
+            // Its holders read last (nothing awaits from here to the adopt): a session another runtime holds now stays under its old launch.
+            if (start.Holder?.Invoke() is { } holder) { return new(LaunchOutcome.Refused, holder); }
+            source = from;
+        }
         // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.
         if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
-        var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        // #8257 review: a replayed resume whose request already has a row spawns with the settings that row was adopted with, never the replay's.
+        // One whose settings cannot be read is refused, as recovery refuses that row, never spawned with the replay's.
+        if (start.Request.Resume is { } resuming && Existing()?.Launch(start.Key) is { Suspended: true })
+        {
+            if (ReadSpawn(start.Key, resuming) is not { } kept) { return new(LaunchOutcome.Refused, "its spawn settings were not kept, so it was not resumed"); }
+            // #8257 review: the folder and depth LaunchService checked and issued the credential at must be the kept ones; never swapped after.
+            if (!string.Equals(Path.TrimEndingDirectorySeparator(kept.Directory), Path.TrimEndingDirectorySeparator(start.Directory), StringComparison.OrdinalIgnoreCase)
+                || kept.Depth != start.Depth)
+            { return new(LaunchOutcome.Refused, "its kept folder or depth differs from the checked one, so it was not resumed"); }
+            // #9860 review: LaunchService checked the replay's own permissions; the kept ones decide, so a resume kept to ask needs a host that answers.
+            if (!kept.AllowAll && !AnswersPermissions)
+            { return new(LaunchOutcome.Refused, "a headless session cannot answer permission prompts yet; its kept permissions ask, so it was not resumed"); }
+            start = start with { Directory = kept.Directory, Model = kept.Model, AllowAll = kept.AllowAll, Depth = kept.Depth };
+        }
+        var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = start.Request.Resume, Reopens = start.Request.Resume is not null };
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         abandoned.TryRemove(start.Key, out _);
+        // #8257 review: whether this attempt is the one taking the first prompt's hold, so a refusal below lets go of a hold it took (a replay
+        // of a row whose original never held one too) but never of one an earlier attempt still owes its row.
+        var tookHold = start.Request.Prompt is { Length: > 0 } && FirstPromptHeld is { } isHeld && !isHeld(start.Key);
         // #7803: a prompt that was not held (the account signed out under the launch, or as many launches as are kept already wait for
         // their keepers) was only logged, and the launch went on to answer Started for a session that then sat idle with no instructions.
         if (start.Request.Attachments is { Count: > 0 } refs)
@@ -328,13 +400,80 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             pending.TryRemove(new(start.Key, waiting));
             return new(LaunchOutcome.Refused, NotHeld);
         }
-        var reply = await headless.LaunchAsync(start.Key, ct);
+        LaunchReply reply;
+        string? heldLate = null;
+        if (start.Request.Resume is { } session)
+        {
+            // #8257 review: one guard from the claim to the adopt, so a store or holder failure anywhere before the keeper starts leaves no claim
+            // behind, and an adoption that did not commit leaves no prompt or settings.
+            // HwXmu: the claim is let go last, so a retry arriving during the cleanup is refused rather than losing its prompt or settings to it.
+            // #9860 review (P1): only the store this attempt adopts into proves the adoption did not commit; once another account's is current
+            // (a sign-in meanwhile disposes it) or it cannot be read, nothing is proven and the settings the suspended row needs are kept.
+            bool Unadopted()
+            {
+                try { return ReferenceEquals(Existing(), home) && home.Launch(start.Key) is null; }
+                catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+            }
+            void Unclaim()
+            {
+                try
+                {
+                    var fresh = Unadopted();
+                    if (fresh || tookHold) { ReleaseFirstPrompt?.Invoke(start.Key); }
+                    if (fresh)
+                    {
+                        try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    }
+                }
+                finally { pending.TryRemove(new(start.Key, waiting)); }
+            }
+            Guid? nonce;
+            try
+            {
+                // Kept before the adopt commits, so a host that stops after it resumes the row at its next start as an update's (ResumeSuspended):
+                // a crash anywhere leaves the session ended-and-resumable under its old launch, or adopted and resumable under this one.
+                // #8257 review: only a fresh adoption writes them; a replay of a request already adopted keeps the settings its row was adopted
+                // with, and the adopt below answers it (stale-source for another session) without touching them.
+                if (Existing()?.Launch(start.Key) is null && !KeepSpawn(new(start.Key, "", start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort, start.Context)))
+                {
+                    Unclaim();
+                    return new(LaunchOutcome.Refused, "its spawn settings could not be kept, so it was not resumed");
+                }
+                // #8257 review: its holders and slot proof read again after the prompt hold and the kept spawn, for a replay too, last before
+                // the adopt commits, so a stale one leaves the source (or the suspended row) intact rather than refusing after the handover.
+                if ((start.Holder?.Invoke() ?? start.StillFresh?.Invoke()) is { } holderNow)
+                {
+                    // A replay's row may still owe the original its prompt; Unclaim releases a fresh adoption's, or a hold this attempt took.
+                    Unclaim();
+                    return new(LaunchOutcome.Refused, holderNow);
+                }
+                // #8257 review: the same holder and freshness reads run again inside the store's transaction, after any store wait.
+                string? Recheck() => heldLate = start.Holder?.Invoke() ?? start.StillFresh?.Invoke();
+                (reply, nonce) = await headless.ResumeEndedAsync(start.Key, session, source, ct, Recheck);
+            }
+            catch
+            {
+                Unclaim();
+                throw;
+            }
+            waiting.ResumeNonce = nonce;
+            if (nonce is null && Unadopted())
+            {
+                try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        else { reply = await headless.LaunchAsync(start.Key, ct); }
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
-            pending.TryRemove(new(start.Key, waiting));
-            return new(LaunchOutcome.Refused, $"the headless launch was refused ({reply.Refused})");
+            try
+            {
+                if (start.Request.Resume is not null && (tookHold || Existing()?.Launch(start.Key) is null)) { ReleaseFirstPrompt?.Invoke(start.Key); }
+            }
+            finally { pending.TryRemove(new(start.Key, waiting)); }
+            if (start.Request.Resume is not null && reply.Refused is { } said && said == heldLate) { return new(LaunchOutcome.Refused, said); }
+            return new(LaunchOutcome.Refused, ResumeRefusal(reply.Refused) ?? $"the headless launch was refused ({reply.Refused})");
         }
         // F25 #7807: raced against the keeper's exit, so a keeper that dies before naming a session fails the launch now, not at CommitWait.
         var deadline = Task.Delay(CommitWait, ct);
@@ -347,7 +486,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 log($"launch {start.Key.ToString("D")[..8]}: the headless keeper ended without naming a session");
                 Tell(start.Key, waiting);
-                return new(LaunchOutcome.Failed, KeeperEnded);
+                return FailedLoad(start.Key, waiting) ? new(LaunchOutcome.Failed, ResumeRefusal(LaunchRow.ResumeFailedCode)!) : new(LaunchOutcome.Failed, KeeperEnded);
             }
             if (!deadline.IsCompleted) { continue; }
             log($"launch {start.Key.ToString("D")[..8]}: headless keeper named no session within {CommitWait.TotalSeconds:0} s");
@@ -359,7 +498,81 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public const string KeeperEnded = "the headless keeper ended without naming a session";
 
-    bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper);
+    // #8257 review: a resume's keeper counts as gone only once it is proven exited (a failed open is not proof), since a resume's end is
+    // recorded permanently as resume-failed. Proven by exited when wired, else by gone (#10271: a keeper still ending or unreadable is not gone).
+    bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper)
+        && (!(waiting.Reopens || waiting.Resume is not null) || (exited is null ? gone?.Invoke(keeper) == true : exited(keeper) == true));
+
+    // A headless resume's keeper gone before naming its session could not load it: its row, at the nonce it was spawned at, is marked
+    // resume-failed (FailResume), so it is never loaded again. False for a new launch, or once another state won.
+    bool FailedLoad(Guid request, Pending waiting)
+    {
+        if (!waiting.Reopens || waiting.ResumeNonce is not { } nonce) { return false; }
+        try { if (Existing()?.FailResume(request, nonce) != true) { return false; } }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its row could not be marked resume-failed: {e.GetType().Name}"); return false; }
+        var resumed = waiting.Resume ?? "";
+        log($"launch {request.ToString("D")[..8]}: session {resumed[..Math.Min(8, resumed.Length)]} could not be loaded, so it is marked {LaunchRow.ResumeFailedCode}");
+        // #8257 review: the prompt held for it is never delivered, so it is released, not left held.
+        ReleaseFirstPrompt?.Invoke(request);
+        return true;
+    }
+
+    // A loading row (a resumed keeper registered, its load unconfirmed) whose keeper has exited, with no wait of this host on it: marked
+    // resume-failed at the row's nonce, its spawn settings removed and its session's error raised (as GiveUpResume). False while its keeper
+    // may still run (or cannot be told), or once another state won. exited when wired, else gone (ResumeSource).
+    bool FailedLoading(Guid request, LaunchRow row)
+    {
+        if (pending.ContainsKey(request) || row.Keeper is not { } identity || Process(identity) is not { } keeper
+            || (exited is not null ? exited(keeper) : gone?.Invoke(keeper)) != true) { return false; }
+        try { if (Existing()?.FailResume(request, row.Nonce) != true) { return false; } }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its row could not be marked resume-failed: {e.GetType().Name}"); return false; }
+        var session = row.Session ?? "";
+        log($"launch {request.ToString("D")[..8]}: session {session[..Math.Min(8, session.Length)]} was not confirmed loaded before its keeper ended, so it is marked {LaunchRow.ResumeFailedCode}");
+        try { File.Delete(SpawnFile(request)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        try { ResumeFailed?.Invoke(session, "its keeper ended before the resumed session was confirmed loaded"); }
+        catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its session's error could not be raised: {e.GetType().Name}"); }
+        return true;
+    }
+
+    // Where an ended headless session's resume comes from: the one launch that names it, read as the store holds it, and only while no keeper
+    // of it can be running; else why not, as a refusal code (ResumeRefusal). Eng's conditions 1, 5 and 7 (m827).
+    (string? Refusal, AdoptSource Source) ResumeSource(string session)
+    {
+        if (Compose() is null || Existing() is not { } current) { return ("no-store", default); }
+        if (current.LaunchOf(session) is not { } request || current.Launch(request) is not { Keeper: { } column, Session: { } named } row || named != session)
+        { return ("not-headless", default); }
+        if (current.OwnerOf(session) != InputOwner.Inbox) { return ("session-released", default); }
+        if (row.ResumeFailed || row.Loading && FailedLoading(request, row)) { return (LaunchRow.ResumeFailedCode, default); }
+        if (row.Loading || pending.ContainsKey(request)) { return ("resuming", default); }
+        KeeperProcess? keeper;
+        if (row.Registered) { keeper = Stored(request); }
+        // #10372 review (Jvzvx): a reopen's adoption left suspended (refused, or cut off by a restart) is taken over by a live retry, but only
+        // with no keeper started for it, or the one started proven gone; one marked but not recorded, or a spawn file not read, is unknown.
+        else if (!row.Suspended) { return ("resuming", default); }
+        else if (Spawned(request) is not { } spawned) { return ("keeper-unknown", default); }
+        else if (spawned is not (true, var started)) { return ("resuming", default); }
+        else if (started is null) { return (null, new(request, $"{column} {named}")); }
+        else { keeper = Process(started); }
+        if (keeper is null) { return ("keeper-unknown", default); }
+        // exited when wired (unknown stays unknown); else gone, which proves only an end, never liveness.
+        bool? ended = exited is not null ? exited(keeper) : gone?.Invoke(keeper);
+        if (ended is not { } over) { return ("keeper-unknown", default); }
+        if (!over) { return (exited is not null || alive?.Invoke(keeper) == true ? "live" : "keeper-unknown", default); }
+        return (null, new(request, $"{column} {named}")); // the keeper column as stored: identity, then session
+    }
+
+    // Each refusal of a headless resume in words (Eng's condition 7: named answers), led by its code.
+    static string? ResumeRefusal(string? code) => code switch
+    {
+        "not-headless" => "not-headless: that session was never a headless session here, so it cannot be resumed headless; resume it typed, or convert it to headless first",
+        "session-released" => "session-released: that session's input went back to its console, so it cannot be resumed headless; resume it typed",
+        LaunchRow.ResumeFailedCode => "resume-failed: that session's last resume could not load it, so it is not loaded again",
+        "resuming" => "resuming: that session is being resumed already",
+        "keeper-unknown" => "keeper-unknown: this host cannot tell whether that session's keeper still runs, so it was not resumed",
+        "live" => "live: that session's keeper is still running; two keepers on one session would corrupt it",
+        "stale-source" => "stale-source: that session's launch changed while the resume was asked; ask again",
+        _ => null,
+    };
 
     void Tell(Guid request, Pending waiting)
     {
@@ -426,21 +639,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model, waiting.Resume,
             Effort: start.Effort, Context: start.Context);
         // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
-        // so it is not told Ended, which means a keeper that was started) (#7338 follow-up).
-        if (start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
+        // so it is not told Ended, which means a keeper that was started) (#7338 follow-up). #8257 review: a resume's proof was checked inside
+        // the adopt's transaction, its commit fence; once committed its keeper is owed, so a refusal here would leave its row unrecoverable.
+        if (waiting.Resume is null && start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
         {
             waiting.Refusal = stale;
             log($"launch {request.ToString("D")[..8]}: its slot proof is no longer fresh; no headless keeper was started");
             throw new InvalidOperationException("the launch's slot proof is no longer fresh");
         }
-        if (start.Holder?.Invoke() is { } holder && pending.TryRemove(new(request, waiting)))
+        if ((start.Holder?.Invoke() ?? (waiting.Resume is not null ? start.StillFresh?.Invoke() : null)) is { } holder && pending.TryRemove(new(request, waiting)))
         {
             waiting.Held = holder;
             log($"launch {request.ToString("D")[..8]}: its session is held ({holder}); no headless keeper was started and it stays suspended");
             throw new InvalidOperationException("the launch's session is held");
         }
         KeeperProcess keeper;
-        try { keeper = startKeeper(start, arguments.ToArguments()); }
+        try
+        {
+            // A reopen's resume marks its spawn file before the keeper starts, so a restart never takes for none a keeper it may have started.
+            if (waiting.Resume is not null) { MarkKeeper(start.Key, ""); }
+            keeper = startKeeper(start, arguments.ToArguments());
+        }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             // Nothing was started: the launch is told now, not left waiting on a keeper that never ran.
@@ -454,6 +673,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         keepers[request] = keeper;
         if (waiting.Resume is null) { KeepSpawn(new(start.Key, "", start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort, start.Context)); }
+        else
+        {
+            try { MarkKeeper(start.Key, keeper.Identity); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { log($"launch {request.ToString("D")[..8]}: its keeper could not be recorded, so it is not taken over: {e.GetType().Name}"); }
+        }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
@@ -464,13 +688,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // resumed. Effort and context are written only when set, so a file kept before them reads as none.
     string SpawnFile(Guid key) => Path.Combine(root, "launches", key.ToString("N") + ".json");
 
-    bool KeepSpawn(HeadlessSuspended s)
+    bool KeepSpawn(HeadlessSuspended s, bool adopted = false)
     {
         var key = s.Key;
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "launches"));
             var json = new JsonObject { ["cwd"] = s.Directory, ["model"] = s.Model, ["allowAll"] = s.AllowAll, ["depth"] = s.Depth };
+            if (adopted) { json["adopted"] = true; }
             if (s.Effort is not null) { json["effort"] = s.Effort; }
             if (s.Context is not null) { json["context"] = s.Context; }
             File.WriteAllText(SpawnFile(key), json.ToJsonString());
@@ -493,7 +718,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             if (Compose() is null || Existing() is not { } current) { return "no inbox store is open"; }
-            refused = KeepSpawn(s)
+            refused = KeepSpawn(s, from is not null)
                 ? current.Adopt(s.Key, Guid.NewGuid(), s.Session, from, holder) : "its spawn settings could not be kept";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { refused = $"the inbox store could not adopt it ({e.GetType().Name})"; }
@@ -530,18 +755,30 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is not OutOfMemoryException) { return $"the inbox store could not adopt it ({e.GetType().Name})"; }
     }
 
-    // The one launch naming an ended session whose keeper is proven gone; else a fixed code.
-    (string? Refusal, AdoptSource Source) ResumeSource(string session)
+    // A reopen's spawn file (adopted) and the keeper a resume of it started: none, "" before its start, then its identity. Only a missing file
+    // reads as not adopted; one that cannot be read throws (#10372 review Jxzv5), so it is never taken for a file with no keeper started.
+    (bool Adopted, string? Keeper) SpawnedKeeper(Guid key)
     {
-        if (Compose() is null || Existing() is not { } current) { return ("no-store", default); }
-        if (current.LaunchOf(session) is not { } request || current.Launch(request) is not { Keeper: { } column, Session: { } named } row || named != session)
-        { return ("not-headless", default); }
-        if (current.OwnerOf(session) != InputOwner.Inbox) { return ("session-released", default); }
-        if (row.ResumeFailed) { return (LaunchRow.ResumeFailedCode, default); }
-        if (!row.Registered || pending.ContainsKey(request)) { return ("resuming", default); }
-        if (Stored(request) is not { } keeper || gone is null) { return ("keeper-unknown", default); }
-        if (!gone(keeper)) { return (alive?.Invoke(keeper) == true ? "live" : "keeper-unknown", default); }
-        return (null, new(request, $"{column} {named}"));
+        string text;
+        try { text = File.ReadAllText(SpawnFile(key)); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (false, null); }
+        var json = JsonNode.Parse(text);
+        return (json?["adopted"]?.GetValue<bool>() == true, json?["keeper"]?.GetValue<string>());
+    }
+
+    // SpawnedKeeper, or null when its spawn file cannot be read.
+    (bool Adopted, string? Keeper)? Spawned(Guid key)
+    {
+        try { return SpawnedKeeper(key); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
+    }
+
+    // A spawn file that cannot be read throws (SpawnedKeeper): before the start the keeper is then not started, after it it stays unknown.
+    void MarkKeeper(Guid key, string keeper)
+    {
+        if (SpawnedKeeper(key) is not (true, _) || JsonNode.Parse(File.ReadAllText(SpawnFile(key))) is not JsonObject json) { return; }
+        json["keeper"] = keeper;
+        File.WriteAllText(SpawnFile(key), json.ToJsonString());
     }
 
     HeadlessSuspended? ReadSpawn(Guid key, string session)
@@ -558,6 +795,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
     }
+
+    public bool Adopting(Guid key) => Existing()?.Launch(key) is { Suspended: true };
+    public bool ResumeOwned(Guid key) => Existing()?.Launch(key) is { Suspended: true } or { Loading: true };
+    public bool HasLaunch(Guid key) => Existing()?.Launch(key) is not null;
 
     string? Optional(JsonNode? json, string name, Guid key)
     {
@@ -578,7 +819,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.ContainsKey(key) || !take(key)) { continue; }
+            // #8257 review: an adopted row is suspended until its keeper registers; one a launch here still waits on is not recovery's.
+            if (holding.ContainsKey(key) || pending.ContainsKey(key) || !take(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -620,16 +862,25 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
+        // Another attempt owns the row (a resume waiting on its keeper): it is left as it is, never failed under a fresh nonce.
         if (!pending.TryAdd(start.Key, waiting)) { return IHeadlessLauncher.AlreadyStarting; }
+        abandoned.TryRemove(start.Key, out _);
         var nonce = Guid.NewGuid();
         bool started;
         string? held = null;
-        try { started = await headless.ResumeAsync(start.Key, nonce, ct, start.Holder, h => held = h); }
+        // #8257 review: the session's holders are read inside the nonce update, so one that took it after the caller's check refuses here.
+        try { started = await headless.ResumeAsync(start.Key, nonce, ct, start.Holder, said => held = said); }
         catch
         {
             // The row was not changed (or only its nonce): it stays suspended, for the next host start.
             pending.TryRemove(new(start.Key, waiting));
             throw;
+        }
+        if (held is not null)
+        {
+            // Its row is left suspended, untouched: the caller decides whether a holder gives it up.
+            pending.TryRemove(new(start.Key, waiting));
+            return held;
         }
         if (!started)
         {
@@ -645,22 +896,59 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             await Task.WhenAny(waiting.Session.Task, Task.Delay(KeeperCheck, ct));
             if (waiting.Session.Task.IsCompleted) { break; }
-            var why = waiting.Keeper is { } keeper && alive is not null && !alive(keeper) ? "its keeper ended without loading the session"
+            var why = Gone(waiting) ? "its keeper ended without loading the session"
                 : clock() >= until ? $"it was not loaded within {ResumeWait.TotalSeconds:0} s" : null;
             // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure.
-            if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
+            // r5082180867: the claim holds pending until Failed's nonce-fenced resuspend, so a loading recovery never fails a row this attempt owns.
+            if (why is not null && Abandon(start.Key, waiting) && pending.TryGetValue(start.Key, out var mine) && ReferenceEquals(mine, waiting))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
-                if (!Gone(waiting) && waiting.Keeper is { } slow) { End(start.Key, slow, "loaded no session in time"); }
-                return Failed(why, nonce);
+                // A keeper not proven exited may still load (termination is async; unreadable is unknown): a retry would start a second load,
+                // so the row is left as it is.
+                if (!Gone(waiting) && waiting.Keeper is { } slow)
+                {
+                    End(start.Key, slow, "loaded no session in time");
+                    if (start.Retry)
+                    {
+                        for (var i = 0; i < 5 && !Gone(waiting); i++) { await Task.WhenAny(Task.Delay(KeeperCheck, ct)); }
+                        if (!Gone(waiting))
+                        {
+                            log($"launch {start.Key.ToString("D")[..8]}: its still loading keeper is not proven ended; its row is left as it is");
+                            pending.TryRemove(new(start.Key, waiting));
+                            return why + "; its keeper could not be ended";
+                        }
+                    }
+                }
+                try { return Failed(why, nonce); } finally { pending.TryRemove(new(start.Key, waiting)); }
             }
         }
         return null;
 
-        string Failed(string why, Guid? at = null) { GiveUpResume(start.Key, session, why, at); return why; }
+        string Failed(string why, Guid? at = null)
+        {
+            if (!start.Retry) { GiveUpResume(start.Key, session, why, at); return why; }
+            try // A retried resume stays suspended for the next attempt: a keeper that registered is put back, the nonce is turned over.
+            {
+                if (Existing() is { } s && !(at is { } nonceAt && s.Resuspend(start.Key, nonceAt, Guid.NewGuid()))
+                    && s.Launch(start.Key) is { Suspended: true } row && (at is null || row.Nonce == at)) { s.Resume(start.Key, row.Nonce, Guid.NewGuid()); }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {start.Key.ToString("D")[..8]}: its suspended row could not be kept ({e.GetType().Name})"); }
+            log($"launch {start.Key.ToString("D")[..8]}: not resumed yet, {why}");
+            return HeadlessStart.RetryPrefix + why;
+        }
     }
 
-    public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
+    // A row a pending attempt owns (a resume waiting on its keeper) is not given up from outside it: that attempt marks its own failure.
+    // #8257 review: the give-up holds the request's claim while it marks the row, so a replay arriving meanwhile is refused as already
+    // starting, never left running an attempt whose nonce the give-up then fails.
+    public void GiveUpResume(Guid key, string session, string reason)
+    {
+        var reserved = new Pending(new HeadlessStart(new LaunchRequest { Request = key.ToString("D") }, key, "", "", "", null, false, new Dictionary<string, string?>()),
+            new(TaskCreationOptions.RunContinuationsAsynchronously));
+        if (!pending.TryAdd(key, reserved)) { log($"launch {key.ToString("D")[..8]}: not given up, a launch here still waits on it ({reason})"); return; }
+        try { GiveUpResume(key, session, reason, null); }
+        finally { pending.TryRemove(new(key, reserved)); }
+    }
 
     // An app update's stop, deliveries already held: the keepers it stops are suspended and asked to end, so the update can replace their
     // files; the new host resumes their sessions. The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper the
@@ -677,7 +965,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             // Holds an earlier refused update kept are given back first, before the keepers are listed (Q23): this stop suspends every
             // keeper itself, and a keeper still held then would be left out of it.
-            if (held is null && Interlocked.Exchange(ref carried, null) is { } carry) { GiveBack(carry.Store, carry.Holds); }
+            if (held is null && TakeCarried() is { } carry) { GiveBack(carry.Store, carry.Holds); }
             if (Existing() is not { } current) { return new([], true); }
             // #9855: a keeper still loading a resumed session is not connected yet, so it would be left out; the update waits for it.
             if (Loading(current) is > 0 and var loading)
@@ -704,7 +992,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     var why = $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
                     log($"not stopping for the update yet: {why}");
-                    throw new TurnsBusyException(1, why);
+                    throw new TurnsBusyException(1, why, inTurn: [busy]);
                 }
                 suspended = [.. all];
             }
@@ -720,7 +1008,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     log($"not stopping for the update yet: {busy.Count} headless session(s) began a turn while it waited");
                     GiveBack(current, holds);
                     throw new TurnsBusyException(busy.Count,
-                        $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
+                        $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true, inTurn: busy);
                 }
                 // 7HWbt-: a press gives back an idle keeper outside the installation, as it leaves one in a turn there running (it registers
                 // again with the new host); only one inside it (or unreadable) is suspended and asked to end.
@@ -900,8 +1188,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     // Q2: the candidate was taken before the claim; a keeper a person's end (claimed and released first) already asked to end, or
                     // that closed since, is exiting, never resumed. A reconnect since on the current release needs no refresh.
-                    if (!Channels.Live(request) || !Channels.Releases(current).Older.Contains(request)) { continue; }
-                    if (Channels.TurnOf(session, now) is null)
+                    if (!Channels.Releases(current).Older.Contains(request)) { continue; }
+                    if (Channels.Idle(request, now) is { } idle)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
                         // #9368: given up on any outcome but a keeper still up (never exited, or a throw while it runs): that one resumes at the next host start.
@@ -915,7 +1203,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                             {
                                 notIdle.TryRemove(request, out _);
                                 bool? resumed = false;
-                                try { resumed = await EndRefreshedAsync(request, keeper, ct); }
+                                try { resumed = await EndRefreshedAsync(request, keeper, idle, ct); }
                                 // A throw (a send or a wait cancelled, a failed resume) keeps the launch while its keeper is still up, so a
                                 // bulk resume never starts the session beside it; that one resumes at the next host start.
                                 catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
@@ -943,20 +1231,25 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's). Null when a keeper
             // that can be asked to end only between turns (#9148) answered that a turn is open: it is not ending. Asked or sent, the end is
             // bounded by EndSend; unanswered or unreached, the keeper may be ending, so its exit is waited for as after keeper.end.
-            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            async Task<bool?> EndRefreshedAsync(Guid request, string keeper, AgentBridge.Transport.IProtocolChannel idle, CancellationToken ct)
             {
                 async Task<KeeperEndAnswer?> AskAsync()
                 {
                     using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     bound.CancelAfter(EndSend);
-                    try { return await Channels.EndIfBetweenAsync(request, bound.Token); }
+                    try { return await Channels.EndIfBetweenAsync(request, bound.Token, idle); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
                 }
                 var release = Channels.ReleaseOf(request) ?? "unknown";
                 if (!Channels.EndsBetween(request))
                 {
                     using var bound = new CancellationTokenSource(EndSend);
-                    await Channels.EndAsync(request, bound.Token);
+                    // #10271 Q36: a connection that replaced the idle one since is not between turns as far as the host knows.
+                    if (await Channels.EndAsync(request, idle, bound.Token) is null)
+                    {
+                        log($"[keeper-release] launch {request:D}: its keeper reconnected; it is not refreshed now");
+                        return null;
+                    }
                 }
                 else if (await AskAsync() is { Answered: true, Ending: false } answer)
                 {
@@ -1003,7 +1296,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // ones no retry adopts within CarryHolds are given back. Disposing the hold, or a cancelled wait, gives them back at once.
     public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default, bool overTurns = false)
     {
-        var carry = Interlocked.Exchange(ref carried, null);
+        var carry = TakeCarried();
         if (Existing() is not { } current)
         {
             if (carry is not null) { GiveBack(carry.Store, carry.Holds); }
@@ -1022,33 +1315,40 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         try
         {
-            var (until, busy) = (clock() + wait, 0);
+            // busy names the sessions in a turn (#9044); total adds the resumes still loading (#9855), which have no name yet.
+            var (until, busy, total) = (clock() + wait, (IReadOnlyList<string>)[], 0);
             while (true)
             {
                 // The bound first (Q17): a last turn that ends only past it is gone over all the same.
-                if (busy > 0 && clock() >= until)
+                var at = clock();
+                if (total > 0 && at >= until)
                 {
                     // Q2: only a person's press (overTurns) goes on; an unattended install refuses, its holds kept for the retry.
                     if (!overTurns)
                     {
-                        log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
+                        log($"not stopping for the update: {total} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
                             + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)");
                         Carry(current, holds);
                         holds = [];
-                        throw new TurnsBusyException(busy, wait);
+                        throw new TurnsBusyException(total, wait, busy);
                     }
-                    log($"stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min");
+                    log($"stopping for the update: {total} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min");
                     return new(this, current, holds, overTurns);
                 }
                 // Ha3Fr: a launch a refresh owns is left to it (its replacement may be registered but not yet named); the update's own
-                // suspension waits on the refresh (suspending) and then finds it again.
-                var (inTurn, held) = current.SuspendIdle([.. Connected(current)
-                    .Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                // suspension waits on the refresh (suspending) and then finds it again. #10374: one given back early is waited for like a
+                // turn until its mail is read, so the next try does not deafen it again. Freed after the bound, so a hold that reaches
+                // MaxHeld as a press goes on (PersonTurnWait is MaxHeld too) is used rather than given back and taken again.
+                holds = Free(current, holds, at);
+                var keepers = Connected(current).Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).ToList();
+                var reading = keepers.Select(k => Reading(current, k.Key, at)).OfType<string>().ToList();
+                var (inTurn, held) = current.SuspendIdle([.. keepers.Where(k => !released.ContainsKey(k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
-                busy = inTurn.Count + Loading(current);
-                TurnWaiting = busy == 0 ? null : (busy, until);
-                if (busy == 0) { return new(this, current, holds, overTurns); }
+                busy = [.. inTurn, .. reading];
+                total = busy.Count + Loading(current);
+                TurnWaiting = total == 0 ? null : (total, until);
+                if (total == 0) { return new(this, current, holds, overTurns); }
                 await Task.Delay(KeeperCheck, ct);
             }
         }
@@ -1080,27 +1380,67 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             try { if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
         }
-        foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
+        foreach (var h in holds) { holding.TryRemove(h.Request, out _); waking.TryRemove(h.Request, out _); }
         if (lost.Count == 0) { return null; }
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
         return [.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()];
     }
-    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding[h.Request] = 0; } }
+    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding.TryAdd(h.Request, clock()); } }
+
+    // #10374 (B, Eng R8): the longest an update holds a keeper, carried across its tries or not. Past it the keeper is given back to read its
+    // mail; an unattended update that never finds every session idle at once held some sessions deaf for hours.
+    public static readonly TimeSpan MaxHeld = TimeSpan.FromMinutes(10);
+
+    // Holds past MaxHeld or woken by a person's message, given back and kept from the next hold until their mail is read; the rest returned.
+    List<KeeperHold> Free(InboxStore current, List<KeeperHold> holds, DateTimeOffset now)
+    {
+        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var since) && now - since >= MaxHeld)).ToList();
+        if (free.Count == 0) { return holds; }
+        foreach (var h in free) { released[h.Request] = (h.Session, now); }
+        log($"{free.Count} headless session(s) held for the update are given back to read their mail (a person wrote, or held {MaxHeld.TotalMinutes:0.#} min)");
+        GiveBack(current, free);
+        return [.. holds.Except(free)];
+    }
+
+    // The session of a keeper given back early whose mail is still unread (not to be held yet); null once it is read, and forgotten then.
+    // Only for MaxHeld after its release: mail the dispatcher parks for good (a revision limit, a sequence gap) stays queued, and must not
+    // refuse every later unattended update.
+    string? Reading(InboxStore current, Guid request, DateTimeOffset now)
+    {
+        if (!released.TryGetValue(request, out var r)) { return null; }
+        if (now - r.At < MaxHeld && current.Undrained(r.Session)) { return r.Session; }
+        released.TryRemove(request, out _);
+        return null;
+    }
+
+    // #10374 (A, Eng R8): a person's message to a session an update holds gives that hold back, at the wait's next check or, between an
+    // unattended update's tries, now. Agent mail waits for the update (or MaxHeld) as before.
+    public void Wake(string session)
+    {
+        if (Existing()?.LaunchOf(session) is not { } request || !holding.ContainsKey(request)) { return; }
+        waking[request] = 0;
+        // Under carryGate, so a retry adopting the carry meanwhile finds either all of it or what is still held, never none.
+        lock (carryGate) { if (Interlocked.Exchange(ref carried, null) is { } carry) { Carry(carry.Store, Free(carry.Store, carry.Holds, clock())); } }
+    }
+    Carried? TakeCarried() { lock (carryGate) { return Interlocked.Exchange(ref carried, null); } }
 
     // Holds an update refused past its bound kept for its retry (the app retries within 5 min), so sessions held then start no turn
-    // meanwhile; given back if no retry adopts them within CarryHolds.
+    // meanwhile; given back if no retry adopts them within CarryHolds, or by the first one's MaxHeld.
     public TimeSpan CarryHolds { get; set; } = TimeSpan.FromMinutes(10);
     sealed record Carried(InboxStore Store, List<KeeperHold> Holds);
     Carried? carried;
+    readonly object carryGate = new();
     void Carry(InboxStore current, List<KeeperHold> holds)
     {
         if (holds.Count == 0) { return; }
         var carry = new Carried(current, holds);
         if (Interlocked.Exchange(ref carried, carry) is { } older) { GiveBack(older.Store, older.Holds); }
-        _ = Task.Delay(CarryHolds).ContinueWith(_ =>
+        var due = holds.Select(h => holding.TryGetValue(h.Request, out var since) ? since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
+        _ = Task.Delay(due > TimeSpan.Zero ? due : TimeSpan.Zero).ContinueWith(_ =>
         {
             if (Interlocked.CompareExchange(ref carried, null, carry) != carry) { return; }
-            log($"no retry of the update came within {CarryHolds.TotalMinutes:0.#} min; the {carry.Holds.Count} headless session(s) held for it are given back");
+            log($"no retry of the update came within {due.TotalMinutes:0.#} min; the {carry.Holds.Count} headless session(s) held for it are given back");
+            foreach (var h in carry.Holds) { released[h.Request] = (h.Session, clock()); }
             GiveBack(carry.Store, carry.Holds);
         }, TaskScheduler.Default);
     }
@@ -1108,7 +1448,19 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public Action<IReadOnlyList<KeeperProcess>>? LinkLost { get; set; }
 
     // While a person's update waits out turns (#8864): how many headless sessions are still in one, and until when it waits.
-    public (int Busy, DateTimeOffset Until)? TurnWaiting { get; private set; }
+    public (int Busy, DateTimeOffset Until)? TurnWaiting
+    {
+        get => turnWaiting;
+        private set
+        {
+            if (turnWaiting == value) { return; }
+            turnWaiting = value;
+            TurnWaitingChanged?.Invoke();
+        }
+    }
+    (int Busy, DateTimeOffset Until)? turnWaiting;
+    // host.status carries TurnWaiting (#10449), so the app's Updating screen says what it waits for.
+    public event Action? TurnWaitingChanged;
 
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
     // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.
@@ -1159,6 +1511,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (Gone(waiting) && Abandon(request, waiting) && pending.TryRemove(new(request, waiting)))
             {
                 log($"launch {request.ToString("D")[..8]}: {KeeperEnded}");
+                FailedLoad(request, waiting);
                 Tell(request, waiting);
                 return;
             }
@@ -1175,10 +1528,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
 // HeadlessLauncher.HoldTurnsAsync past its bound (#8864): how many headless sessions were still in a turn; the holds are kept for the retry.
 // SuspendForUpdateAsync (#9039): the turn that refused the stop, named, rather than the plain DeliveryBusy.
-public sealed class TurnsBusyException : Exception
+public sealed class TurnsBusyException : SessionsInTurnException
 {
-    public TurnsBusyException(int busy, TimeSpan wait) : base(HostStopRequest.TurnsBusy(busy, wait)) { Busy = busy; }
-    public TurnsBusyException(int busy, string why, bool resumed = false) : base(HostStopRequest.TurnBusyNow(why, resumed)) { Busy = busy; }
+    // #9044: inTurn, the sessions in a turn by id, go beside the refusal's reason on the wire.
+    public TurnsBusyException(int busy, TimeSpan wait, IReadOnlyList<string>? inTurn = null) : base(HostStopRequest.TurnsBusy(busy, wait), inTurn ?? []) { Busy = busy; }
+    public TurnsBusyException(int busy, string why, bool resumed = false, IReadOnlyList<string>? inTurn = null)
+        : base(HostStopRequest.TurnBusyNow(why, resumed), inTurn ?? []) { Busy = busy; }
     public int Busy { get; }
 }
 

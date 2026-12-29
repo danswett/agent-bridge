@@ -183,3 +183,41 @@ test('installed on an iPhone, long unbroken tokens wrap and the transcript does 
     expect({ ...seen, pan: ['hidden', 'clip'].includes(seen.pan) }, `at ${width}px`).toEqual({ doc: 0, wide: [], out: [], pan: true });
   }
 });
+
+// #10241: a short time ("9:41") keeps a 44px-wide target (ui.md §6.4, A11). The target grows inward from the
+// time's anchored edge, so it never crosses the visible column.
+const timeTargets = (page) => page.evaluate(() => {
+  const col = [...document.querySelectorAll('.stream-scroll')].find((e) => e.getClientRects().length && e.getBoundingClientRect().width > 0);
+  const box = col.getBoundingClientRect();
+  return [...col.querySelectorAll('.msg-time')].filter((e) => e.getClientRects().length).map((el) => {
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    const y = r.top + r.height / 2;
+    let lo = null; let hi = null;
+    for (let x = Math.max(0, Math.floor(r.left - 60)); x <= Math.min(innerWidth - 1, Math.ceil(r.right + 60)); x += 1) {
+      if (document.elementFromPoint(x, y)?.closest('.msg-time') === el) { lo ??= x; hi = x; }
+    }
+    return { text: el.textContent, w: Math.round(r.width), span: lo === null ? 0 : hi - lo + 1, inside: lo !== null && lo >= box.left - 0.5 && hi <= box.right + 0.5 };
+  });
+});
+
+test('installed on an iPhone, a short message time keeps a 44px-wide target inside the column', async ({ page }) => {
+  await installed(page, { long: false });
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    await frame(page);
+    // Shorten the first visible time to a clock time ("9:41"), which renders narrower than 44px.
+    const shortened = await page.evaluate(() => {
+      const col = [...document.querySelectorAll('.stream-scroll')].find((e) => e.getClientRects().length && e.getBoundingClientRect().width > 0);
+      const el = col && [...col.querySelectorAll('.msg-time')].find((e) => e.getClientRects().length);
+      if (!el) return false;
+      (el.querySelector('time') || el).textContent = '9:41';
+      return true;
+    });
+    expect(shortened, `a visible time at ${width}px`).toBe(true);
+    const seen = await timeTargets(page);
+    expect(seen.length, `times at ${width}px`).toBeGreaterThan(0);
+    expect(seen.some((t) => t.w < 44), `a short time at ${width}px: ${JSON.stringify(seen)}`).toBe(true);
+    expect(seen.filter((t) => t.span < 44 || !t.inside), `at ${width}px`).toEqual([]);
+  }
+});

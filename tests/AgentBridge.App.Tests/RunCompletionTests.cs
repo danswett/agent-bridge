@@ -153,6 +153,7 @@ public sealed class RunCompletionTests : IDisposable
             class Fake : IDisposable, IAsyncDisposable {
                 public bool Queued, Fail; public string SelfTest => null;
                 public Fake AppWindow => this; public Fake DispatcherQueue => this; public Fake Order => this;
+                public Fake State => this; public DateTimeOffset? Installing => null;
                 public void Stop() { } public void StopClock() { } public void Flush() { } public void SavePlacement() { }
                 public void Quit(TimeSpan wait, Action<string> log) { } public void Unregister(object state) { }
                 public void Dispose() { } public ValueTask DisposeAsync() => ValueTask.CompletedTask;
