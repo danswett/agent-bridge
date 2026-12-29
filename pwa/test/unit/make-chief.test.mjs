@@ -107,6 +107,29 @@ test('a retry that sends nothing after a lost reply keeps the may-now-be-Chief w
   assert.equal(calls, 2);
 });
 
+// r5082037511: after a lost reply, a retry that fails before it is sent (the route went stale while it was signed, or signing failed)
+// keeps the warning; only an answer from the machine clears it.
+test('a retry that fails locally after a lost reply keeps the may-now-be-Chief warning', async () => {
+  let calls = 0;
+  let fail = () => Object.assign(new Error('no answer from the machine'), { fromHost: false });
+  const view = new MakeChief({ machineName: 'Test PC', confirm: () => true, make: () => { calls++; throw fail(); } });
+  view.update({ offered: true });
+  await view.press();
+  fail = () => new Error('the session list changed while the press was signed; nothing was sent');
+  await view.press();
+  assert.equal(view.status.textContent, 'Not sent: the session list changed while the press was signed; nothing was sent. The earlier press may have made this session Chief on Test PC; Make Chief again to check.');
+  assert.equal(view.status.dataset.tone, 'warn');
+  await view.press();
+  assert.match(view.status.textContent, /may have made this session Chief/);
+  fail = () => Object.assign(new Error('refused'), { fromHost: true });
+  await view.press();
+  assert.equal(view.status.textContent, 'Not made Chief on Test PC: refused.');
+  fail = () => new Error('signing failed');
+  await view.press();
+  assert.equal(view.status.textContent, 'Not made Chief on Test PC: signing failed.');
+  assert.equal(calls, 5);
+});
+
 // r5080624013: the opener stays focusable while the sheet is open, so the sheet can give focus back to it.
 test('the button stays focusable while its sheet is open and pressing it again then does nothing', async () => {
   let calls = 0;
