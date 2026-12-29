@@ -1712,8 +1712,9 @@ agent is always refused.
 
 The host appends an audit row (`principal` `person:local` or `person:<device id>`, `request`,
 `target` the session, `reason` "<action>" or "<action>: <why>", outcome `attempted`) before the
-lane sees the request, and a second row with the result. An audit that cannot be written refuses
-the action. An entry being handed off now is refused, one no longer waiting is `gone`, and every
+lane sees the request, and a second row with the result. An `attempted` row that cannot be written
+refuses the action. The result row is written after the action has happened, so failing to write it
+does not change the outcome; an `attempted` row with no result row shows that gap. An entry being handed off now is refused, one no longer waiting is `gone`, and every
 action is refused while the delivery journal is uncertain.
 
 - `discard` drops the entry. The sender's status then reads `Dropped` with code `discarded`, and its
