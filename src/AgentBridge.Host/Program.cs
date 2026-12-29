@@ -636,7 +636,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var sessionTitles = new AgentBridge.Host.Fleet.SessionTitles(identity.Folder);
     await using var source = new SessionSource(options, processes, drivers: drivers, answerAttempted: attempts.IsClaimed, hostId: machine.Id);
     source.DisplayTitle = sessionTitles.Get;
-    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
+    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder, hostMeter.Time.For("FleetNames"), Log);
     attempts.Changed += source.AnswerAttemptsChanged;
     // A prompt held or let go is listed again at once, as an answer attempt is.
     if (claudeApprovals is not null) { claudeApprovals.Changed = _ => source.AnswerAttemptsChanged(); }
@@ -651,6 +651,14 @@ async Task<int> ServeAsync(HostHandover handover)
     var keeperAttentions = new KeeperAttentions { Changed = id => _ = source.KeeperAttentionChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted) };
     // Shown only while the session is inbox-owned: not once released, nor under another account's store.
     source.KeeperAttention = id => keeperAttentions.Get(id) is { } raised && Owned(id) ? raised : null;
+    // #10391: a session past the compaction cap is flagged (session.compactionCap), shown at once and kept across restarts.
+    var compactionCap = new CompactionCapWatch(Path.Combine(identity.Folder, CompactionCapWatch.FileName), hostMeter.Time.For("CompactionCapWatch"), Log)
+    {
+        Changed = source.CompactionCapChangedAsync,
+        // #10484: neither tells nor alerts until Send and Remote are both wired, below.
+        Ready = false,
+    };
+    source.CompactionCap = compactionCap.Get;
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
@@ -679,6 +687,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // (#780): what an interrupted run left is never shown again as asked after a host restart.
     RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
     await source.StartAsync(stop.Token);
+    _ = compactionCap.RunAsync(source.Snapshot, stop.Token);
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
     using var relayBlobs = new RelayBlobs();
     // Set once the hook intake starts; until then, and until it has settled the markers, a Codex
@@ -894,6 +903,24 @@ async Task<int> ServeAsync(HostHandover handover)
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
     plannedStops.StopAborted = () => liteDeliver.Pump?.AbortStop();
     using var laneComposition = liteDeliver.Composition;
+    // #10391 S2a: the cap's tell and alert are host mail (sender agent-bridge-host, never the owner, so a keeper held for a person is not
+    // woken by it): an inbox append for an inbox-owned session, else the lane, as the stuck-mailbox flag reaches the Chief (LiteComposition).
+    // Each attempt is a new request: the lane keeps a refusal under its request id and answers a retry of it with the same refusal.
+    compactionCap.AlertRoles = () => HostSettings.Load(identity.Folder).Settings.Agents.CompactionCapAlert;
+    compactionCap.Seats = role => [.. source.Snapshot().Where(s => s.Status != SessionStatus.Ending && launcher.LaunchRole(s.Id) == role).Select(s => s.Id)];
+    compactionCap.Send = async (to, text) =>
+    {
+        var request = Guid.NewGuid();
+        var sender = new DeliverySender("agent-bridge-host");
+        if (Owned(to))
+        {
+            var taken = await inboxDelivery.ReplyAsync(new ReplyRequest { Id = to, Request = request.ToString(), Text = text, Sender = sender }, null, stop.Token);
+            return taken.Outcome is AnswerOutcome.Queued or AnswerOutcome.Delivered;
+        }
+        if (laneComposition is null || source.ProcessOf(to) is not { } process) { return false; }
+        var item = new DeliveryQueueItem(request, to, to, sender, text, identity.Account?.AccountId ?? "", process, DateTimeOffset.UtcNow);
+        return laneComposition.Offer(request, to, sender, text, () => true, durable: item).State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped);
+    };
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
     source.MailboxStuck = laneComposition is null ? null : laneComposition.ReadStuck;
     await using var lanePump = liteDeliver.Pump;
@@ -1093,6 +1120,10 @@ async Task<int> ServeAsync(HostHandover handover)
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf, doorbell: (id, _) => { try { return laneComposition?.DoorbellOff(id); } catch (Exception) { return null; } },
         // #4972 R4a: read fresh for each publish; only a person sets it (config set), so turning it off withdraws the next record.
         launchOrigin: launcher.LaunchOf, shareMetadata: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.RosterShareMetadata: true },
+        // #4972 R4b: the row activation's held assignment, under the same consent.
+        assignmentOf: fleetAssignments.Read,
+        // #4971 R3b-2: the name the row carries, with who set it, under the same consent.
+        nameOf: fleetNames.Source,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1375,6 +1406,7 @@ async Task<int> ServeAsync(HostHandover handover)
         PathWarning = () => PathHealth.Capture().Warning,
         SenderCustody = () => senderOutbox?.StatusLine(),
         InboxStore = () => hostInbox.Attention,
+        UpdateTurnWait = () => headless.TurnWaiting is { } w ? new UpdateTurnWait(w.Busy, w.Until) : null,
         Agents = agentReadiness,
         AgentSetup = agentSetup,
         AgentInstall = agentInstall,
@@ -1431,6 +1463,7 @@ async Task<int> ServeAsync(HostHandover handover)
     personRoster.Changed += control.Refresh;
     // An inbox store fault raised or cleared (#7788) changes the Settings host line.
     hostInbox.Changed += control.Refresh;
+    headless.TurnWaitingChanged += control.Refresh;
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.
@@ -1575,9 +1608,29 @@ async Task<int> ServeAsync(HostHandover handover)
             notify: resendNotices is null ? null : (s, k, t) => resendNotices.Notify(s, k, t).Outcome != SystemNoticeOutcome.Unavailable)
             .RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token);
     }
-    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
+    var fleetList = new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
         SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit),
-        Assign = new AgentBridge.Host.Fleet.FleetAssign(agentCredentials, fleetActivations, fleetAssignments, replyMarkers.Incarnation, agentAudit, source.ProcessOf) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
+        Assign = new AgentBridge.Host.Fleet.FleetAssign(agentCredentials, fleetActivations, fleetAssignments, replyMarkers.Incarnation, agentAudit, source.ProcessOf) };
+    // #10434 (S2b): a lead role held on no session here is alerted through its relay seat, routed as fleet.find { role } and sent as the
+    // host's own read+reply principal host:compaction-cap (it can launch nothing; a session name can never contain ':'). The receiver sees
+    // agent:<machine>/host:compaction-cap, never the owner, so no keeper is woken. The watch retries on its own clock, so no send limits.
+    if (agentCredentials is not null)
+    {
+        compactionCap.Remote = async (role, capped, text) =>
+        {
+            (string Machine, string Session, AgentBridge.Host.Lite.RoleSeatPut Seat)? found;
+            try { found = await fleetList.RouteRoleAsync(role, stop.Token); }
+            catch (InvalidOperationException e) { return (false, e.Message); }
+            if (found is not { } route) { return (null, $"role {role} has no live holder"); }
+            if (route.Session == capped) { return (null, "its holder is the capped session"); }
+            var caller = agentCredentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
+            var sent = await liteSender.SendAsync(caller, new(route.Machine, route.Session, text, Request: Guid.NewGuid().ToString("D")) { Seat = route.Seat }, stop.Token);
+            return sent.Kind is AgentBridge.Host.Lite.LiteKind.Delivered or AgentBridge.Host.Lite.LiteKind.Queued or AgentBridge.Host.Lite.LiteKind.Pending
+                ? (true, "") : (false, $"{sent.Kind.ToString().ToLowerInvariant()}{(sent.Code is { } code ? $": {code}" : "")}");
+        };
+    }
+    compactionCap.Ready = true;
+    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, fleetList, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
@@ -1804,6 +1857,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsDoorbell: relay.Capabilities.Contains(RosterDoorbell.RelayCapability),
                 // #4972 R4a: the envelope and its launch group, both on this connection.
                 relaySupportsMetadataLaunch: AgentBridge.Host.Fleet.FleetPublisher.LaunchGroupOffered(relay.Capabilities),
+                relaySupportsMetadataAssignment: AgentBridge.Host.Fleet.FleetPublisher.AssignmentGroupOffered(relay.Capabilities),
+                relaySupportsMetadataName: AgentBridge.Host.Fleet.FleetPublisher.NameGroupOffered(relay.Capabilities),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),

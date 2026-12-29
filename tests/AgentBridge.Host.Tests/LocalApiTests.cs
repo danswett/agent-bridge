@@ -286,7 +286,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body))).Message); }
         else { await handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body); }
         // A refusal leaves the bound assignment exactly as it was.
-        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : target, assignments.Read(target)!.By);
+        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : AgentBridge.Host.Fleet.FleetAssignments.Launch, assignments.Read(target)!.By);
         Assert.Equal(accepted ? [9062] : [8000], assignments.Read(target)!.Assignment!.WorkItems);
     }
 

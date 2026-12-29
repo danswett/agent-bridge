@@ -86,6 +86,7 @@ public sealed class AppUpdateViewModel : Observable
     readonly Func<bool> waiting;
     readonly Action? cancel;
     readonly Func<bool> older;
+    readonly Func<UpdateTurnWait?> turnWait;
     readonly Func<Task<string?>>? rebootstrap;
     string? problem;
     bool restarting;
@@ -101,9 +102,10 @@ public sealed class AppUpdateViewModel : Observable
     // current updater (SlotMigration.Older), and the press that updates them (SlotMigration.Rebootstrap), null once done.
     public AppUpdateViewModel(Func<string?> ready, Func<Func<string, Task<bool>>?, Task<string?>> restart, Func<string?>? updating = null,
         Func<(string? App, string? Host)>? versions = null, Action<string>? refused = null, Func<bool>? waiting = null, Action? cancel = null,
-        Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null)
+        Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null, Func<UpdateTurnWait?>? turnWait = null)
     {
         this.older = older ?? (() => false);
+        this.turnWait = turnWait ?? (() => null);
         this.rebootstrap = rebootstrap;
         this.ready = ready;
         this.restart = restart;
@@ -116,7 +118,7 @@ public sealed class AppUpdateViewModel : Observable
 
     public static AppUpdateViewModel For(AutoUpdater auto, Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null) =>
         new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions, auto.LogManualRefusal, () => auto.WaitingForDelivery, auto.CancelDeliveryWait,
-            older, rebootstrap);
+            older, rebootstrap, () => auto.TurnWait);
 
     // The Updating screen (#1167): the window's content while the release is handed to Velopack,
     // only where the window was open when the install began. Its words are the screen's whole say:
@@ -124,7 +126,10 @@ public sealed class AppUpdateViewModel : Observable
     public string? UpdatingTo => updating();
     public bool IsUpdating => UpdatingTo is not null;
     public string UpdatingTitle => UpdatingTo is { } v ? $"Updating to version {v}" : "";
-    public static string UpdatingBody { get; } = $"{Product.Name} closes for a moment and opens again by itself. Your agents keep running.";
+    public string UpdatingBody => turnWait() is { } w
+        ? $"Waiting up to {w.Until.ToLocalTime():t} for {(w.Busy == 1 ? "1 session" : $"{w.Busy} sessions")} to finish a turn. {Restarts}"
+        : Restarts;
+    static readonly string Restarts = $"{Product.Name} closes for a moment and opens again by itself. Your agents keep running.";
 
     // The new version's first start, where the window was open for the update (#1167): a success
     // bar the person can close, with What's new.
