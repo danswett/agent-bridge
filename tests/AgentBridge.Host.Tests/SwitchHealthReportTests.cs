@@ -348,6 +348,37 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["session c1: a transcript record was dropped"], Written!.Unresolved);
     }
 
+    // A relay that comes up, drops and comes back is judged once: the report reads a pass searched after the wait, or does
+    // not count the relay accepted, never the pass from before the wait (Q35 R1 DELTA on #10560).
+    [Fact]
+    public async Task A_relay_flapping_after_the_wait_does_not_pass_the_pass_from_before_it()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.Combine(f.ClaudeHome, "projects"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+        relay = null;
+        var asked = 0;
+        whileWaiting = () =>
+        {
+            if (time.GetUtcNow() < Now.AddSeconds(2)) { return; }
+            if (asked++ == 0)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+                File.WriteAllText(f.ClaudeTranscript("c1"), "{ not json\n");
+            }
+            relay = asked == 2 ? null : Up;
+        };
+
+        await Drive(Report(source: source));
+
+        Assert.True(!Written!.RelayAccepted || Written.Unresolved.SequenceEqual(["session c1: a transcript record was dropped"]),
+            $"relay accepted with unresolved [{string.Join("; ", Written.Unresolved)}]");
+    }
+
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
