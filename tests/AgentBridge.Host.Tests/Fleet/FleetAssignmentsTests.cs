@@ -33,9 +33,37 @@ public sealed class FleetAssignmentsTests : IDisposable
         Assert.Equal(AssignmentWrite.Written, Open().Bind(A, Work));
         var read = Open().Read(A);
         Same(Work, read!.Assignment);
-        Assert.Equal(A, read.By);
+        Assert.Equal(FleetAssignments.Launch, read.By);
         Assert.True(read.Revision > 0);
         Assert.Null(Open().Read(B));
+        Assert.Empty(logs);
+    }
+
+    // #10104 review: a launch bind keeps the activation in `by`, as the store before the marker wrote it, so a host rolled back
+    // to that reader still loads the file; the marker is an optional member that reader ignores.
+    [Fact]
+    public void A_launch_bind_stays_readable_by_the_store_before_the_marker()
+    {
+        Assert.Equal(AssignmentWrite.Written, Open().Bind(A, Work));
+        using var saved = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllBytes(File));
+        var entry = saved.RootElement.GetProperty("entries").GetProperty(A);
+        Assert.Equal(A, entry.GetProperty("by").GetString());
+        Assert.True(entry.GetProperty("launched").GetBoolean());
+    }
+
+    // #4972 R4b: a store written before the launch marker kept the activation as By; it loads unchanged, as the session's own.
+    [Fact]
+    public void A_store_from_before_the_launch_marker_loads_unchanged()
+    {
+        Directory.CreateDirectory(root);
+        System.IO.File.WriteAllText(File, """
+            {"schema":"agent-bridge.fleet-assignments/v1","dropped":0,"entries":{"@A":{"assignment":{"project":"slipgates","repository":"danswett/agent-bridge","workItems":[9062],"prs":[9657]},"by":"@A","revision":1,"writtenAt":"2026-12-01T08:59:00.0000000+00:00"}}}
+            """.Replace("@A", A));
+        var store = Open();
+        Assert.True(store.Usable);
+        Assert.Equal(A, store.Read(A)!.By);
+        Assert.Throws<ArgumentException>(() => store.Claim(A, Other, FleetAssignments.Launch));
+        Assert.Throws<ArgumentException>(() => store.Release(A, FleetAssignments.Launch));
         Assert.Empty(logs);
     }
 
@@ -94,6 +122,10 @@ public sealed class FleetAssignmentsTests : IDisposable
     [InlineData("not json")]
     [InlineData("""{"schema":"agent-bridge.fleet-assignments/v1","dropped":0,"entries":{"0123456789abcdef0123456789abcdef":{"assignment":{"project":"a b","repository":"o/r","workItems":[],"prs":[]},"by":"person","revision":1,"writtenAt":"2026-12-01T09:00:00.0000000+00:00"}}}""")]
     [InlineData("""{"schema":"agent-bridge.fleet-assignments/v1","dropped":0,"entries":{"0123456789abcdef0123456789abcdef":{"assignment":null,"by":"person","revision":1,"writtenAt":"2027-12-01T09:00:00.0000000+00:00"}}}""")]
+    // #10104 review: the write paths never produce a launch-marked release or a session claim written by another activation.
+    [InlineData("""{"schema":"agent-bridge.fleet-assignments/v1","dropped":0,"entries":{"0123456789abcdef0123456789abcdef":{"assignment":null,"by":"0123456789abcdef0123456789abcdef","launched":true,"revision":1,"writtenAt":"2026-12-01T09:00:00.0000000+00:00"}}}""")]
+    [InlineData("""{"schema":"agent-bridge.fleet-assignments/v1","dropped":0,"entries":{"0123456789abcdef0123456789abcdef":{"assignment":null,"by":"fedcba9876543210fedcba9876543210","revision":1,"writtenAt":"2026-12-01T09:00:00.0000000+00:00"}}}""")]
+    [InlineData("""{"schema":"agent-bridge.fleet-assignments/v1","dropped":0,"entries":{"0123456789abcdef0123456789abcdef":{"assignment":null,"by":"person","launched":true,"revision":1,"writtenAt":"2026-12-01T09:00:00.0000000+00:00"}}}""")]
     public void An_unusable_file_is_unknown_and_never_overwritten(string content)
     {
         Directory.CreateDirectory(root);

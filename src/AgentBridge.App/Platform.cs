@@ -29,6 +29,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     UpdateManager? manager;
     UpdateInfo? pending;
     string? source;
+    DiscoveredGithubSource? github;
     readonly DownloadMark mark = new(Path.Combine(Paths.AppData, "update-downloaded.txt"));
     PackageHandoff? Handoff => profileFolder is null ? null : new(mark, Path.Combine(profileFolder, "app-update"));
 
@@ -39,6 +40,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     public string? CheckSource => source is { } key && key.StartsWith('|') ? discovery.Source : null;
     public int? GitHubRemaining => source is { } key && key.StartsWith('|') ? discovery.GitHubRemaining : null;
     public DateTimeOffset? GitHubQuotaAt => source is { } key && key.StartsWith('|') ? discovery.GitHubQuotaAt : null;
+    public string? SkippedPrerelease => source is { } key && key.StartsWith('|') ? github?.Skipped : null;
     public Task<ReleaseProbe?> ProbeAsync() => source is { } key && key.StartsWith('|') ? discovery.ProbeAsync(CancellationToken.None) : Task.FromResult<ReleaseProbe?>(null);
 
     public string? InstalledVersion
@@ -69,8 +71,9 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         var feed = File.Exists(FeedFile) ? File.ReadAllText(FeedFile).Trim() : "";
         var key = $"{feed}|{prereleases()}";
         if (manager is not null && source == key) { return manager; }
-        IUpdateSource from = feed.Length == 0
-            ? new DiscoveredGithubSource(Repository, prereleases(), discovery, downloader, installed: Installed)
+        github = feed.Length == 0 ? new DiscoveredGithubSource(Repository, prereleases(), discovery, downloader, installed: Installed) : null;
+        IUpdateSource from = github is not null
+            ? github
             : Uri.TryCreate(feed, UriKind.Absolute, out var u) && u.Scheme is "http" or "https"
                 ? new SimpleWebSource(feed, downloader)
                 : new SimpleFileSource(new DirectoryInfo(feed));

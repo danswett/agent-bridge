@@ -115,6 +115,37 @@ private final class GroupStore: SessionOrderStorage {
     #expect(records["groups"]?["blank"] == nil)
 }
 
+@Test func editsAreRefusedOnceACounterReachesTheRecordBound() {
+    let store = GroupStore()
+    let text = #"""
+    {"sort":"yours","pinned":[],"order":[],"groupRecords":{
+    "groups":{"g":{"value":"G","counter":9007199254740991,"deviceTag":"01"}},
+    "membership":{"n":{"value":"g","counter":4,"deviceTag":"01"}}}}
+    """#
+    store.values[SessionOrder.storageKey] = text
+    let order = SessionOrder(storage: store)
+    let kept = store.kept
+    #expect(order.groups == [SessionGroup(id: "g", name: "G")])
+    #expect(throws: SessionGroupError.counterExhausted) { try order.createGroup("New") }
+    #expect(throws: SessionGroupError.counterExhausted) { try order.renameGroup("g", to: "H") }
+    #expect(throws: SessionGroupError.counterExhausted) { try order.setGroup("n", nil) }
+    #expect(throws: SessionGroupError.counterExhausted) { try order.deleteGroup("g") }
+    #expect(order.groups == [SessionGroup(id: "g", name: "G")] && order.groupOf("n") == "g")
+    #expect(store.kept == kept)
+}
+
+@Test func groupOrderFollowsTheTextWhenItsJsonIsSpaced() {
+    let store = GroupStore()
+    store.values[SessionOrder.storageKey] = #"""
+    {"sort":"yours","pinned":[],"order":[],"groupRecords":{ "groups" : {
+      "zz" : {"value":"Zed","counter":2,"deviceTag":"01"},
+      "aa"
+        : {"value":"Ay","counter":1,"deviceTag":"01"} }, "membership" : {} } }
+    """#
+    let order = SessionOrder(storage: store)
+    #expect(order.groups.map(\.id) == ["zz", "aa"])
+}
+
 @Test func deletingAGroupLiftsItsRowsAndLeavesADatedTombstone() throws {
     let store = GroupStore()
     let order = SessionOrder(storage: store) { Date(timeIntervalSince1970: 69 * 86400 + 5) }

@@ -38,6 +38,8 @@ const ICONS = {
   // Codex: a terminal prompt.
   codex: [['rect', { x: 3, y: 4, width: 18, height: 16, rx: 3 }], ['path', { d: 'M7 9l3 3-3 3M12 15h5' }]],
   unknown: [['circle', { cx: 12, cy: 12, r: 8 }], ['path', { d: 'M12 8v5M12 16v.5' }]],
+  // Urgent (#6850): a bolt.
+  urgent: [['path', { d: 'M13 3L5 14h6l-1 7 8-11h-6z' }]],
   file: [['path', { d: 'M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z' }], ['path', { d: 'M14 3v5h5M9 13h6M9 17h6' }]],
 };
 

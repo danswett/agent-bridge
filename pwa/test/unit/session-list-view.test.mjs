@@ -205,7 +205,7 @@ test('Fleet cards take Running rows and Health only from a live roster record, n
   const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
     renderMachines: (_list, o) => { options = o; return 1; },
     renderMachineTabs() {},
-    rosterCard: (e) => e.live ? { sessions: [{ id: 's', title: 'From the roster' }], health: { word: 'healthy' }, complete: true, total: null } : null,
+    rosterCard: (e) => e.live ? { sessions: [{ id: 's', title: 'From the roster' }], health: { word: 'healthy' }, complete: true, total: null, verified: true } : null,
   }, { filename: 'sessions-page.js' });
   const facts = () => null;
   const page = {
@@ -217,7 +217,7 @@ test('Fleet cards take Running rows and Health only from a live roster record, n
   assert.deepEqual(options.sessions('a').map((s) => s.title), ['From the roster']);
   assert.equal(options.facts, facts, 'the status line stays on the host facts');
   assert.equal(options.health('a').word, 'healthy');
-  assert.deepEqual({ ...options.roster('a') }, { complete: true, total: null }, 'a known-empty roster is not missing data');
+  assert.deepEqual({ ...options.roster('a') }, { complete: true, total: null, verified: true }, 'a known-empty roster is not missing data');
   for (const id of ['b', 'unknown']) {
     assert.equal(options.sessions(id).length, 0, "a host's own list is never shown");
     assert.equal(options.health(id), null);
