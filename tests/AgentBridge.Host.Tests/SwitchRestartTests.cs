@@ -37,14 +37,14 @@ public sealed class SwitchRestartTests : IDisposable
     public async Task A_switch_restart_leaves_only_once_its_baseline_is_written(string data, string? refusal, bool leaves)
     {
         var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
-        var restarted = false;
+        var restarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         (string, long)? asked = null;
         var control = new HostControl(new HostControlOptions
         {
             Profile = "test", Folder = folder, Version = "0.1.0", Machine = new MachineInfo("test", "Test", "windows", "0.1.0"),
             Running = new HostSettingsView(true),
             SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
-            Stop = () => throw new NotSupportedException(), Restart = () => restarted = true,
+            Stop = () => throw new NotSupportedException(), Restart = () => restarted.TrySetResult(),
             SwitchBaseline = (t, g) => { asked = (t, g); return refusal == "io" ? throw new IOException("the disk is full") : refusal; },
         }, _ => { });
         await using var server = LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(null!, control, new AppCaller(), _ => { }));
@@ -52,7 +52,8 @@ public sealed class SwitchRestartTests : IDisposable
         using var body = JsonDocument.Parse(data);
 
         var call = ch.CallAsync(HostOps.Restart, body.RootElement);
-        if (leaves) { await call; }
+        // The answer goes before the restart is called, so a success waits for it; a refusal is answered without one.
+        if (leaves) { await call; await restarted.Task.WaitAsync(TimeSpan.FromSeconds(30)); }
         else
         {
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => call);
@@ -64,9 +65,8 @@ public sealed class SwitchRestartTests : IDisposable
                 _ => refusal,
             }), refused.Message);
         }
-        await Task.Delay(200);
 
-        Assert.Equal(leaves, restarted);
+        Assert.Equal(leaves, restarted.Task.IsCompleted);
         if (refusal is not null || leaves) { Assert.Equal((Txn, 7L), asked); } else { Assert.Null(asked); }
     }
 
@@ -75,13 +75,13 @@ public sealed class SwitchRestartTests : IDisposable
     public async Task A_host_that_cannot_write_a_baseline_refuses_every_switch()
     {
         var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
-        var restarted = false;
+        var restarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var control = new HostControl(new HostControlOptions
         {
             Profile = "test", Folder = folder, Version = "0.1.0", Machine = new MachineInfo("test", "Test", "windows", "0.1.0"),
             Running = new HostSettingsView(true),
             SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
-            Stop = () => throw new NotSupportedException(), Restart = () => restarted = true,
+            Stop = () => throw new NotSupportedException(), Restart = () => restarted.TrySetResult(),
         }, _ => { });
         await using var server = LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(null!, control, new AppCaller(), _ => { }));
         await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
@@ -89,8 +89,7 @@ public sealed class SwitchRestartTests : IDisposable
 
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Restart, body.RootElement));
         Assert.Contains("switch-baseline-refused", refused.Message);
-        await Task.Delay(200);
-        Assert.False(restarted);
+        Assert.False(restarted.Task.IsCompleted);
     }
 
     sealed class AppCaller : ICallerGuard
@@ -110,13 +109,13 @@ public sealed class SwitchRestartTests : IDisposable
     {
         var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
         var observer = Path.Combine(root, "agent-bridge-hostw.exe");
-        var restarted = false;
+        var restarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var control = new HostControl(new HostControlOptions
         {
             Profile = "test", Folder = folder, Version = "0.1.0", Machine = new MachineInfo("test", "Test", "windows", "0.1.0"),
             Running = new HostSettingsView(true),
             SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
-            Stop = () => throw new NotSupportedException(), Restart = () => restarted = true,
+            Stop = () => throw new NotSupportedException(), Restart = () => restarted.TrySetResult(),
             SwitchBaseline = (_, _) => null,
         }, _ => { });
         PeerProcess self = new(4100, Now, who == "other" ? Path.Combine(root, "other.exe") : observer);
@@ -126,11 +125,10 @@ public sealed class SwitchRestartTests : IDisposable
         await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
         using var body = JsonDocument.Parse(switching ? """{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""" : "{}");
 
-        if (reaches) { await ch.CallAsync(HostOps.Restart, body.RootElement); }
+        if (reaches) { await ch.CallAsync(HostOps.Restart, body.RootElement); await restarted.Task.WaitAsync(TimeSpan.FromSeconds(30)); }
         else { await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Restart, body.RootElement)); }
-        await Task.Delay(200);
 
-        Assert.Equal(reaches, restarted);
+        Assert.Equal(reaches, restarted.Task.IsCompleted);
     }
 
     // Nothing else: the observer cannot launch a session, stop the host, read its settings, status or roster, or list sessions.
