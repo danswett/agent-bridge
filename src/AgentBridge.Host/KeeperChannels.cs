@@ -63,6 +63,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
 
     void Register(Guid request, IProtocolChannel channel, string? release)
     {
+        var replaced = false;
         // One lock for registering and for a close's forgetting (#8649): an old connection's close never takes a reconnect's release or turn.
         lock (gate)
         {
@@ -70,11 +71,13 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
             // #10271 Q36: a connection that had not reported since its replacement, or that closed with a turn open or unreported, hands that
             // on, however many reconnects follow and whether or not it closed first.
             var held = unreported.TryGetValue(request, out var mark) && !ReferenceEquals(mark, channel) && (!channels.TryGetValue(request, out var now) || ReferenceEquals(now, mark));
-            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { held |= turns.TryRemove(request, out var _); Forget(request); }
+            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { held |= turns.TryRemove(request, out var _); Forget(request); replaced = openQuestions.TryRemove(request, out var _); }
             if (held) { unreported[request] = channel; }
             channels[request] = channel;
             releases[request] = release;
         }
+        // #10017 review: the old connection's open form is forgotten with it; the new one reports its own.
+        if (replaced) { OpenQuestionChanged?.Invoke(request); }
         _ = channel.Closed.ContinueWith(_ =>
         {
             var forgot = false;

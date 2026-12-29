@@ -489,6 +489,29 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.OpenQuestionOf(Session, now));
     }
 
+    // #10017 CCR: a connection replacing another takes none of its open form report: until the new keeper reports, the form is unknown, and the
+    // change is said so the list is made again; the old connection's close, landing later, says nothing more.
+    [Fact]
+    public void A_reconnect_forgets_the_old_connections_open_form_report()
+    {
+        var channels = Channels();
+        var old = new Chan();
+        channels.Registered(request, old);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var none = KeeperTurnReport.Payload(request, null);
+        none["openQuestion"] = null;
+        channels.Report(old, JsonSerializer.SerializeToElement(none), now);
+        Assert.Equal(Guid.Empty, channels.OpenQuestionOf(Session, now));
+        var changed = new List<Guid>();
+        channels.OpenQuestionChanged = changed.Add;
+
+        channels.Registered(request, new Chan());
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+        Assert.Equal([request], changed);
+        old.Closing.SetResult();
+        Assert.Equal([request], changed);
+    }
+
     // #10009 CCR: a close landing between a report's registration check and its writes forgets the connection first, so the report is refused
     // and caches nothing a closed connection could leave behind.
     [Fact]
