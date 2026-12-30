@@ -2236,30 +2236,34 @@ test.describe('the cached choices', () => {
     await expect(launchButton(page)).toBeDisabled();
   });
 
-  // #7707: a host that announces changes is not asked each time the page opens.
+  // #7707: a host that announces changes is asked in full only when it names a change; #7697 H2: opening the page asks only whether
+  // its answer changed (PATH, git, folders and profiles change with no notice).
   test.describe('from a host that announces changes', () => {
     const asks = (page) => page.evaluate(() => window.agentBridgeDemo.calls.filter((c) => c === 'launch.options').length);
+    const unchanged = (page) => page.evaluate(() => window.agentBridgeDemo.host.unchangedAnswers);
     const add = (page) => page.evaluate(() => {
       const h = window.agentBridgeDemo.host;
       h.changeLaunchOptions({ workspaces: [...h.launchOptions.workspaces, { label: 'fresh', path: 'C:\\fresh' }] });
     });
     const offered = (page) => field(page, 'workspace').locator('option', { hasText: 'fresh' });
 
-    test('opening Launch again asks nothing, and shows no age, until the machine says its choices changed', async ({ page }) => {
+    test('opening Launch again asks only whether its choices changed, and shows no age, until the machine says they did', async ({ page }) => {
       await openDemo(page, '&notice=1');
       await settled(page);
-      const before = await asks(page);
+      const [before, same] = [await asks(page), await unchanged(page)];
       await openPanel(page);
       await go(page, 'settings');
       await openPanel(page);
-      expect(await asks(page)).toBe(before);
+      await expect.poll(() => unchanged(page)).toBe(same + 2);
+      expect(await asks(page)).toBe(before + 2);
       await expect(age(page)).toBeHidden();
 
       await go(page, 'settings');
       await add(page);
       await openPanel(page);
       await expect(offered(page)).toHaveCount(1);
-      expect(await asks(page)).toBe(before + 1);
+      expect(await asks(page)).toBe(before + 3);
+      expect(await unchanged(page)).toBe(same + 2);
     });
 
     test('a change announced while Launch shows is asked for at once', async ({ page }) => {

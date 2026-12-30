@@ -402,12 +402,10 @@ export class LaunchPanel {
     if (!open) { this.#follow.stop(); this.#cancelJump(); }
     // Every time it opens: a workspace approved, a session ended, or a folder-trust question
     // begun at the machine since. The form is already on screen from the cache; this only
-    // renews it, so nothing waits on it. Not when its host announces changes and has announced
-    // none since the answer shown (#7707): that answer is what it offers now.
-    if (open && this.#target && !this.#loading) {
-      // The other machines' sessions it could bring are theirs to change: those are asked again either way.
-      if (this.#current()) { this.#askRemotes(this.#target); } else { this.refresh({ join: true }); }
-    }
+    // renews it, so nothing waits on it. Even when its host announces changes (#7707): PATH, git,
+    // folders and profiles change with no notice, so it is asked whether the answer kept changed,
+    // which an unchanged answer says in a few bytes (#7697 H2).
+    if (open && this.#target && !this.#loading) { this.refresh({ join: true }); }
   }
 
   // The machine said what it can launch changed (launch.options.changed, #7707): asked again at

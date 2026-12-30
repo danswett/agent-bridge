@@ -31,7 +31,8 @@ export class LaunchOptionsCache {
   // fn(hostId) after an ask of a machine settles, whichever way.
   watch(fn) { this.#watchers.add(fn); return () => this.#watchers.delete(fn); }
 
-  // Asks the machine now, or joins the ask already on its way. load() is launch.options.
+  // Asks the machine now, or joins the ask already on its way. load(ifVersion) is launch.options, naming the version of the answer
+  // kept from the channel open now, if any (#7697 H2): an unchanged answer keeps that answer.
   // fresh: the caller needs an answer to a question put after something happened (a launch
   // outcome, a reconnect), so an ask sent before it is not joined; it is superseded, and its
   // late answer is dropped rather than stored over the newer one.
@@ -40,7 +41,12 @@ export class LaunchOptionsCache {
     if (e.pending && !fresh && !e.fenced) { return e.pending; }
     e.fenced = false;
     const gen = ++e.gen;
-    const pending = e.pending = Promise.resolve().then(load).then((options) => {
+    const held = e.options && e.answered > e.dropped && Number.isSafeInteger(e.options.version) ? e.options : null;
+    const pending = e.pending = Promise.resolve().then(() => load(held?.version ?? null)).then((got) => {
+      if (got?.unchanged !== true) { return got; }
+      if (got.version !== held?.version) { throw new Error('the machine answered unchanged for a version it was not asked about'); }
+      return held;
+    }).then((options) => {
       if (gen === e.gen) {
         e.options = options;
         e.answered = gen;

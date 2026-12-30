@@ -1140,7 +1140,7 @@ export class SessionsPage {
       ?? choices.find((m) => !m.disabled && entry(m.hostId))?.hostId ?? can[0]?.id ?? null;
     // Every machine that launches and is open is asked in the background, so its form is ready before it is picked.
     // Raw ask, not launchTarget().load: that one goes through the cache, which would wait on itself.
-    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id), notice: l.capabilities.includes(LAUNCH.notice) })));
+    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: (ifVersion) => this.#askMachine(l.id, ifVersion), notice: l.capabilities.includes(LAUNCH.notice) })));
     panel.setMachines(choices, pick);
     panel.setTarget(pick ? this.launchTarget(pick) : null);
     // The others shown only for their questions: a question on one lights the Launch way too.
@@ -1176,14 +1176,14 @@ export class SessionsPage {
     const keptOf = (id) => { const c = cache.get(id); return c?.options && !c.error ? c.options : Promise.reject(new Error(c?.error ?? 'not asked yet')); };
     return transferSourcesOf({
       presence: (this.connection.presence ?? []).filter((d) => !only || d.id === only), shown: hosts.links().map((l) => l.id).filter((id) => !only || id === only), skip: [this.me, targetId], linkOf: (id) => hosts.link(id), nameOf: (id) => hosts.nameOf(id),
-      read: (id) => (kept ? keptOf(id) : cache.current(id) ? cache.get(id).options : cache.ask(id, () => this.#askMachine(id))),
+      read: (id) => (kept ? keptOf(id) : cache.current(id) ? cache.get(id).options : cache.ask(id, (ifVersion) => this.#askMachine(id, ifVersion))),
       unlinked: kept ? () => null : unlinked,
     }).filter(Boolean);
   }
 
-  #askMachine(id) {
+  #askMachine(id, ifVersion = null) {
     const client = this.hosts.link(id)?.client;
-    return client ? client.launchOptions() : Promise.reject(new Error('not connected'));
+    return client ? client.launchOptions({ ifVersion }) : Promise.reject(new Error('not connected'));
   }
 
   // What the launch panel is told about a machine: a new object each time, for the same machine,
@@ -1204,7 +1204,7 @@ export class SessionsPage {
       os: link?.machine?.os ?? null,
       held,
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
-      load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
+      load: ({ fresh = false } = {}) => this.launchOptions.ask(id, (ifVersion) => this.#askMachine(id, ifVersion), { fresh }),
       cached: () => this.launchOptions.get(id),
       // Whether that answer is what it offers now, by its own change notices (#7707).
       current: () => !held && this.launchOptions.current(id),

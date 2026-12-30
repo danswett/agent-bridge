@@ -586,22 +586,23 @@ public sealed partial class LaunchViewModel : Observable
         shown = true;
         // How long ago an offline machine was seen, as of now.
         MachinesUpdated();
-        if (machine is not null && !loading) { _ = RefreshAsync(force: false); }
+        if (machine is not null && !loading) { _ = RefreshAsync(force: false, opened: true); }
     }
 
-    // Left for another page: the choices are asked for again when it is opened (a host that announces its changes only if one came),
-    // not as machines come and go meanwhile. launch.options is costly at the host (profiles, resumable folders).
+    // Left for another page: the choices are asked for again when it is opened (#7697 H2: naming the version held, so an unchanged
+    // answer is a few bytes), not as machines come and go meanwhile. launch.options is costly at the host (profiles, resumable folders).
     public void Closed()
     {
         shown = false;
         StopBusy();
     }
 
-    // force: false (the page opened, or another machine picked) takes the held answer while it is fresh (LaunchOptionsCache); every
-    // other reason (a launch's outcome, a trust answer, a busy machine's wait) asks the machine again.
+    // force: false (the page opened, or another machine picked) takes the held answer while it is fresh (LaunchOptionsCache), except on
+    // opening, which asks whether it changed (#7697 H2: PATH, git, folders and profiles change with no notice); every other reason (a
+    // launch's outcome, a trust answer, a busy machine's wait) asks the machine again. Each ask names the version held from this link.
     // everywhere (Reload) also reads every other machine's sessions again, fresh or not (Copilot review, #9498).
     // others: false leaves what the other machines offer as it is.
-    public async Task RefreshAsync(bool force = true, bool everywhere = false, bool others = true)
+    public async Task RefreshAsync(bool force = true, bool everywhere = false, bool others = true, bool opened = false)
     {
         var m = machine;
         if (m is null) { return; }
@@ -615,16 +616,10 @@ public sealed partial class LaunchViewModel : Observable
         LaunchOptions? got = null;
         string? failed = null;
         var cache = m.Host.LaunchOptionsCache;
-        if (!force && cache.Fresh(m.Host.Can(LaunchProtocol.Notice)) && cache.Options is { } held) { got = Known(held); }
+        if (!force && !opened && cache.Fresh(m.Host.Can(LaunchProtocol.Notice)) && cache.Options is { } held) { got = Known(held); }
         else
         {
-            try
-            {
-                var asked = cache.Generation;
-                var read = await m.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout);
-                cache.Offer(read, asked);
-                got = Known(read);
-            }
+            try { got = Known(await cache.ReadAsync(data => m.Host.CallAsync(LaunchProtocol.Options, data, OptionsTimeout))); }
             catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException) { cache.Failed(); failed = e.Message; }
         }
         // This machine's pipe lists its folder-trust questions read-only: whether this app may
