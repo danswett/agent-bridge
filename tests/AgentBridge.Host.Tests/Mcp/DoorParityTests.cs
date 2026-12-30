@@ -32,7 +32,7 @@ public sealed partial class DoorParityTests
             ["machine"] = "--target", ["resume"] = "--resume", ["replaces"] = "--replaces", ["name"] = "--name", ["prompt"] = "--prompt",
             ["request"] = "--request", ["agent"] = "--agent", ["workspace"] = "--workspace", ["profile"] = "--launch-profile", ["model"] = "--model",
             ["effort"] = "--effort", ["context"] = "--context", ["role"] = "--role", ["headless"] = "--headless", ["permissions"] = "--permissions",
-            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role",
+            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role", ["brief_role"] = "--brief-role", ["provider"] = "--provider",
         }),
         ["read_launch_result"] = new("launches status", "LaunchStatusCommands.cs", new() { ["machine"] = null, ["request"] = "--request" }),
         ["get_launch_options"] = new("fleet options", "FleetOptionsCommands.cs", new() { ["machine"] = "--target" }),
