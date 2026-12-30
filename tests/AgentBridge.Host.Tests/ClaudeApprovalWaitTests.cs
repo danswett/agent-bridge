@@ -26,18 +26,13 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     readonly Fixture fixture = new();
     readonly Callers callers = new() { Kind = CallerKind.Agent };
     readonly ClaudeApprovalBroker broker;
-    readonly ClaudeApprovalQuestions questions;
     readonly List<LocalServer> servers = [];
     AgentCredentials store = null!;
     SessionSource source = null!;
     SessionService sessions = null!;
     static DateTimeOffset Started { get { using var p = Process.GetCurrentProcess(); return p.StartTime.ToUniversalTime(); } }
 
-    public ClaudeApprovalWaitTests()
-    {
-        broker = new ClaudeApprovalBroker(clock, TimeSpan.FromSeconds(100));
-        questions = new ClaudeApprovalQuestions(broker, clock);
-    }
+    public ClaudeApprovalWaitTests() => broker = new ClaudeApprovalBroker(clock, TimeSpan.FromSeconds(100));
 
     public async Task InitializeAsync()
     {
@@ -64,7 +59,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         var folder = Path.Combine(root, on ? "on" : "off");
         Directory.CreateDirectory(folder);
         servers.Add(LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(sessions, null!, callers, logs.Add, credentials: store,
-            approvalWait: on ? new ClaudeApprovalWait(questions) : null)));
+            approvalWait: on ? new ClaudeApprovalWait(broker) : null)));
         return folder;
     }
 
@@ -116,10 +111,10 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         Assert.Fail("the prompt was never registered");
     }
 
-    // The broker registers a prompt before ClaudeApprovalQuestions lists it (#9716 CCR): wait for the listing, not the registration.
-    async Task<AgentBridge.Protocol.Question> Published()
+    // The text the session's approval is listed with (SessionTracker: QuestionMapper.Approval over the held prompt's shown text).
+    async Task<string> Published()
     {
-        for (var i = 0; i < 400; i++) { if (questions.For(Session) is { } q) { return q; } await Task.Delay(25); }
+        for (var i = 0; i < 400; i++) { if (broker.Held(Session) is { } held) { return held.Shown; } await Task.Delay(25); }
         throw new TimeoutException("the prompt was never listed");
     }
 
@@ -363,9 +358,9 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         await Waiting(Id(command, tool, input: input));
 
         var listed = await Published();
-        Assert.Equal(ShownText.Reveal(Listed(input ?? command, tool), rightToLeft: true), listed.Message);
-        Assert.False(ShownText.HasMisleadingReference(listed.Message));
-        Assert.True(ApprovalShape.DrawsAsWritten(ShownText.Reveal(listed.Message, rightToLeft: true)));
+        Assert.Equal(ShownText.Reveal(Listed(input ?? command, tool), rightToLeft: true), listed);
+        Assert.False(ShownText.HasMisleadingReference(listed));
+        Assert.True(ApprovalShape.DrawsAsWritten(ShownText.Reveal(listed, rightToLeft: true)));
         Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id(command, tool, input: input), Shown(input ?? command, tool), "deny"));
         Assert.Equal("deny", Verdict(await asking));
     }
@@ -381,7 +376,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         var asking = ch.CallAsync(Op, new { @event = Event(command) });
         await Waiting(Id(command));
 
-        Assert.False(ApprovalShape.DrawsAsWritten(ShownText.Reveal((await Published()).Message, rightToLeft: true)));
+        Assert.False(ApprovalShape.DrawsAsWritten(ShownText.Reveal(await Published(), rightToLeft: true)));
         Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id(command), Shown(command), "deny"));
         Assert.Equal("deny", Verdict(await asking));
     }
