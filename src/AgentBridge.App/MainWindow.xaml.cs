@@ -112,6 +112,8 @@ public sealed partial class MainWindow : Window
         SessionsView.ViewModel = viewModel;
         SessionsView.Launch = launch;
         SessionsView.NewRequested += () => ShowPage("launch");
+        // Into Settings' own Add folder: its picker and confirmation (Cancel default), nothing approved by the press.
+        launch.ApproveFolderRequested += () => { ShowPage("settings"); SettingsPane.AddFolder(); };
         Nav.SelectedItem = SessionsItem;
         viewModel.OpenRequested += Reveal;
         FollowAppUpdate();
@@ -194,6 +196,7 @@ public sealed partial class MainWindow : Window
     }
 
     void OnUpdatingHeadingLostFocus(object sender, RoutedEventArgs e) => UpdatingHeading.IsTabStop = false;
+    void OnSessionNoticeClosed(InfoBar sender, InfoBarClosedEventArgs args) => ViewModel.DismissNotice();
 
     void OnCloseUpdated(InfoBar sender, object args) => ViewModel.AppUpdate.CloseUpdated();
 
@@ -206,6 +209,7 @@ public sealed partial class MainWindow : Window
 
     // In front and visible: a toast would only repeat what the window shows.
     public bool IsInFront => active && AppWindow.IsVisible;
+    public bool IsShown => AppWindow.IsVisible;
 
     internal SessionsPage Sessions => SessionsView;
     internal SettingsView SettingsPage => SettingsPane;
@@ -248,6 +252,7 @@ public sealed partial class MainWindow : Window
         recoveryOffer = new(previous, availability);
         createRecoveryDialog = create;
         TryShowRecovery();
+        RecoveryWaits?.Invoke();
     }
 
     // #2756: the other architecture's build, said once on an interactive start when the window is in front; the recovery
@@ -281,7 +286,7 @@ public sealed partial class MainWindow : Window
             architectureAnswered?.Invoke();
         }
         catch (Exception e) when (e is COMException or InvalidOperationException) { AppLog.Write($"architecture notice: cannot open dialog: {e.GetType().Name}"); }
-        finally { architectureNotices.Closed(notice, answered)?.Invoke(); }
+        finally { architectureNotices.Closed(notice, answered)?.Invoke(); RecoveryWaits?.Invoke(); }
     }
 
     internal void TryShowRecovery()
@@ -304,8 +309,13 @@ public sealed partial class MainWindow : Window
 
     async Task ShowRecoveryAsync(PreviousRun run, Func<PreviousRun, FeedbackDialog> create)
     {
-        if (!await ShowFeedbackAsync(() => create(run))) { recoveryOffer.Retry(run); }
+        if (!await ShowFeedbackAsync(() => create(run))) { recoveryOffer.Retry(run); RecoveryWaits?.Invoke(); }
     }
+
+    // A start-up notice or the recovery offer waits for the screen to be free (#7700): while one does, the
+    // app's tick tries again each second, and RecoveryWaits says when one starts waiting.
+    internal bool RecoveryWaiting => architectureNotices.Pending || recoveryOffer.Pending;
+    internal event Action? RecoveryWaits;
 
     internal async Task<bool> ShowFeedbackAsync(Func<FeedbackDialog>? create = null)
     {
@@ -356,11 +366,12 @@ public sealed partial class MainWindow : Window
         Program.Marker?.NotePage(tag);
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         MachinesPage.Visibility = Ui.Show(tag == "machines");
-        SyncSessionsOnScreen();
         UsagePane.Visibility = Ui.Show(tag == "usage");
         LaunchPane.Visibility = Ui.Show(tag == "launch");
-        if (tag == "launch") { Launch.Opened(); } else { Launch.Closed(); }
         SettingsPane.Visibility = Ui.Show(tag == "settings");
+        // Each page's bindings current again before it opens (#7700).
+        SyncSessionsOnScreen();
+        if (tag == "launch") { Launch.Opened(); } else { Launch.Closed(); }
         if (tag == "settings") { SettingsPane.Opened(); }
     }
 
@@ -409,8 +420,18 @@ public sealed partial class MainWindow : Window
     {
         if (RowOf(sender)?.Update is { } update) { await ViewModel.InstallMachineUpdateNowAsync(update, ConfirmMachineUpdateAsync); }
     }
+    async void OnUpdateAll(object sender, RoutedEventArgs e) => await ViewModel.UpdateAllAsync(ConfirmMachineUpdateAsync);
 
+    // One confirmation at a time (#7774): WinUI shows one ContentDialog per XamlRoot, so a second press's (or a run's) waits for
+    // the first to close, and one withdrawn meanwhile is not shown.
+    readonly SemaphoreSlim confirming = new(1, 1);
     async Task<bool> ConfirmMachineUpdateAsync(MachineUpdateNowPrompt prompt)
+    {
+        await confirming.WaitAsync();
+        try { return !prompt.Cancelled && await ShowMachineUpdateConfirmAsync(prompt); }
+        finally { confirming.Release(); }
+    }
+    async Task<bool> ShowMachineUpdateConfirmAsync(MachineUpdateNowPrompt prompt)
     {
         var sheet = prompt.Sheet ?? throw new InvalidOperationException("The update confirmation is no longer available.");
         var lines = sheet.Sessions.Select(s => $"{s.Name}: {s.State}")
@@ -490,9 +511,15 @@ public sealed partial class MainWindow : Window
     void SyncSessionsOnScreen()
     {
         var shown = AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        var was = open;
         open = shown;
+        if (was != shown) { OnScreenChanged?.Invoke(shown); }
         ViewModel.FleetShown = MachinesPage.Visibility == Visibility.Visible && shown;
         feedbackDialog?.OnScreen(shown);
+        // The other pages listen to their models only while on screen (#7700).
+        UsagePane.Shown = UsagePane.Visibility == Visibility.Visible && shown;
+        LaunchPane.Shown = LaunchPane.Visibility == Visibility.Visible && shown;
+        SettingsPane.Shown = SettingsPane.Visibility == Visibility.Visible && shown;
         if (SessionsView.Layout is { } layout)
         {
             layout.OnScreen = SessionsView.Visibility == Visibility.Visible && shown;
@@ -504,6 +531,8 @@ public sealed partial class MainWindow : Window
     // only for a window someone could be looking at.
     volatile bool open;
     public bool IsOpen => open;
+    // Shown, or hidden or minimised (#7700): the app ticks only while it is shown.
+    public event Action<bool>? OnScreenChanged;
     // A toast, the tray or the search box asked for a session: it is MainViewModel.Selected
     // already, so the Sessions page shows it, its row scrolled into view.
     void Reveal(SessionCardViewModel card) => Nav.SelectedItem = SessionsItem;
@@ -623,7 +652,8 @@ public sealed partial class MainWindow : Window
         RelayoutAfterCycle();
     }
 
-    void Place() => Place(WindowPlacement.Load(placementFile));
+    // Also as a take-over shows (#8404): the old window saved its place as it let go.
+    internal void Place() => Place(WindowPlacement.Load(placementFile));
 
     // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
     // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed

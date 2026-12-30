@@ -10,7 +10,10 @@ namespace AgentBridge.Host;
 // HostCli: this host's own program beside it, run by a person outside any agent session, as
 // `agent-bridge-host migrate` and `rollback` are. It may restart the host, which they must to
 // hand the hook spool over and back (docs/migration.md), and nothing else the app may.
-public enum CallerKind { App, Agent, Other, HostCli }
+// UpdateObserver: this installation's own root launcher (root\agent-bridge-hostw.exe beside Update.exe), outside any agent
+// session, which runs only its update modes (no-restart-update-architecture.md section 5 step 3). It may ask this host for
+// host.restart for a switch, bound to the installation's pending transaction (SwitchBaseline), and nothing else.
+public enum CallerKind { App, Agent, Other, HostCli, UpdateObserver }
 
 // Who a local connection is, for what it may do: the Agent Bridge app, something running
 // inside an agent session, or anything else of the same user. Description says which, for a
@@ -46,7 +49,7 @@ public interface ICallerGuard
 // mistake, through the obvious door: the agent-ha-bridge incident, not an attacker.
 public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string? appImage, IReadOnlyList<string>? agentNames = null, TimeProvider? time = null,
     Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null,
-    Func<string?>? activeApp = null, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null) : ICallerGuard
+    Func<string?>? activeApp = null, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null, string? observerImage = null) : ICallerGuard
 {
     // The desktop shell (GetShellWindow's process), for callers that require it (desktopShell).
     public static PeerProcess? DesktopShell()
@@ -127,6 +130,11 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
             if (desktopShell is null && NoPerson(chain) is { } why) { return new Caller(CallerKind.Other, $"host command line with no person present ({why})"); }
             return new Caller(CallerKind.HostCli, $"agent-bridge-host's command line (pid {self.Id})");
         }
+        if (observerImage is not null && self.Image is { } observer && Path.IsPathFullyQualified(observer)
+            && string.Equals(Path.GetFullPath(observer), Path.GetFullPath(observerImage), StringComparison.OrdinalIgnoreCase))
+        {
+            return new Caller(CallerKind.UpdateObserver, $"this installation's update observer (pid {self.Id})");
+        }
         return new Caller(CallerKind.Other, $"{(AgentAncestry.FileName(self.Image) is { Length: > 0 } file ? file : "a process")} (pid {self.Id}), which is not the {Product.App} beside this host");
     }
 
@@ -144,13 +152,12 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     {
         if (sessionOf is null) { return null; }
         var tasks = scheduler?.Invoke();
-        PeerProcess? launcher = null;
         string? why = null;
         foreach (var process in chain.Skip(1))
         {
             var file = AgentAncestry.FileName(process.Image);
             if (file is null) { continue; }
-            if (PersonSide.Contains(file)) { launcher = process; break; }
+            if (PersonSide.Contains(file)) { break; }
             if (Unattended.Contains(file)) { why = $"started by {file}, pid {process.Id}"; break; }
             // Any svchost ends the walk: only the Task Scheduler's is nobody; above every svchost sit services and wininit.
             if (file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
@@ -161,10 +168,33 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         }
         // Session 0 has no desktop. A caller whose session cannot be read has most likely gone, ssh or not.
         if (sessionOf(chain[0].Id) is not { } session) { return "its session could not be read"; }
-        var ssh = launcher is not null && string.Equals(AgentAncestry.FileName(launcher.Image), "sshd.exe", StringComparison.OrdinalIgnoreCase);
-        if (session == 0 && !ssh) { return "session 0"; }
+        if (session == 0 && !UnderSsh(chain)) { return "session 0"; }
         return why;
     }
+
+    // #8813: a console opened inside an ssh login sits between the caller and sshd, so look past the
+    // nearest launcher for sshd. Anything unattended, any svchost, a parent that cannot be read (or only by name), or an
+    // sshd.exe that is not the one Windows OpenSSH installs, first, means it is not a login's.
+    static readonly string Sshd = (OperatingSystem.IsWindows() ? Environment.SystemDirectory : @"C:\Windows\System32") + @"\OpenSSH\sshd.exe";
+
+    static bool UnderSsh(IReadOnlyList<PeerProcess> chain)
+    {
+        foreach (var process in chain.Skip(1))
+        {
+            if (AgentAncestry.FileName(process.Image) is not { Length: > 0 } file) { return false; }
+            // A parent whose image query failed keeps only its snapshot name (ProcessChain.Windows): that is unreadable too.
+            if (!WindowsRooted(process.Image!)) { return false; }
+            if (file.Equals("sshd.exe", StringComparison.OrdinalIgnoreCase)) { return string.Equals(process.Image, Sshd, StringComparison.OrdinalIgnoreCase); }
+            if (Unattended.Contains(file) || file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase)) { return false; }
+        }
+        return false;
+    }
+
+    // Images are Windows paths; Path.IsPathFullyQualified rejects "C:\..." on Linux, where the tests also run.
+    static bool WindowsRooted(string image) =>
+        OperatingSystem.IsWindows()
+            ? Path.IsPathFullyQualified(image)
+            : image.Length >= 3 && char.IsAsciiLetter(image[0]) && image[1] == ':' && image[2] is '\\' or '/';
 
     // The Terminal Services session a process runs in, or null when it cannot be read.
     public static uint? SessionOf(int pid) =>

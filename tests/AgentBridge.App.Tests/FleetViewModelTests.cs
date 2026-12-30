@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.App.Core.FleetView;
+using AgentBridge.Protocol;
 using Xunit;
 
 // Fleet F1 (#7650): the Windows Fleet page's view model, from the roster only (ui.md §6.6, §6.6.1).
@@ -57,6 +58,29 @@ public sealed class FleetViewModelTests
         Assert.Null(FleetRoster.Read(Page(1), Page(0)));                   // out of order
         Assert.Null(FleetRoster.Read(Page(0), Page(1, snapshot: "s2")));   // two snapshots
         Assert.Null(FleetRoster.Read(Page(0, rows: 3), Page(1, rows: 3))); // rows not all there
+        // Machines come from the last page: the host re-checks them per page and drops health that expired meanwhile.
+        JsonElement Pending(int index) => JsonDocument.Parse($$"""
+            { "machines": [ { "machine": "{{A}}", "state": "online", "complete": true,
+                "health": { "updateState": { "value": "pending", "observedAt": "2026-12-15T20:59:50Z" } } } ],
+              "sessions": [ { "machine": "{{A}}", "node": "n{{index}}", "state": "idle" } ],
+              "page": { "snapshot": "s1", "index": {{index}}, "count": 2, "rows": 2, "next": null } }
+            """).RootElement;
+        Assert.Null(FleetRoster.Read(Pending(0), Page(1))!.Machines[0].UpdateState);
+        Assert.Equal("pending", FleetRoster.Read(Page(0), Pending(1))!.Machines[0].UpdateState);
+    }
+
+    // The machine list is not optional: a reply without one is a failed read, never an empty fleet; an explicit [] is one.
+    [Fact]
+    public void A_reply_without_a_machine_list_is_a_failed_read()
+    {
+        JsonElement Reply(string machines, int index = -1) => JsonDocument.Parse("{ " + machines + " \"sessions\": []"
+            + (index < 0 ? "" : ", \"page\": { \"snapshot\": \"s1\", \"index\": " + index + ", \"count\": 2, \"rows\": 0, \"next\": null }") + " }").RootElement;
+        Assert.Null(FleetRoster.Read(Reply("")));
+        Assert.Null(FleetRoster.Read(Reply("\"machines\": {},")));
+        Assert.Empty(FleetRoster.Read(Reply("\"machines\": [],"))!.Machines);
+        Assert.Null(FleetRoster.Read(Reply("\"machines\": [],", 0), Reply("", 1)));
+        Assert.Null(FleetRoster.Read(Reply("", 0), Reply("\"machines\": [],", 1)));                // every page has one
+        Assert.Null(FleetRoster.Read(Reply("\"machines\": {},", 0), Reply("\"machines\": [],", 1)));
     }
 
     [Fact]
@@ -127,5 +151,105 @@ public sealed class FleetViewModelTests
         var vm = page.Cards.Single(c => c.Name == "VM");
         Assert.Equal(((string?)null, "Offline"), (vm.Line2, vm.OfflineLine));
         Assert.Equal("2 machines · 0 online", page.Summary);
+    }
+
+    // F4 (#7653, ui.md §6.6): the update line is the roster's word, the version only when confirmed; "pending" and "failed" offer Update now (a retry).
+    // Offline, Launch here's absence is said in words, and no update line is shown (rule 12).
+    [Fact]
+    public void The_update_line_and_Update_now_come_from_the_roster_update_state()
+    {
+        using var doc = JsonDocument.Parse($$"""
+            { "machines": [ { "machine": "{{A}}", "state": "online", "health": {
+                "updateState": { "value": "failed", "observedAt": "2026-12-15T20:59:50Z" } } } ], "sessions": [] }
+            """);
+        Assert.Equal("failed", FleetRoster.Read(doc.RootElement)!.Machines[0].UpdateState);
+
+        FleetCard Card(string? update, bool complete = true, bool online = true) =>
+            FleetViewModel.Build(new([new(A, online, "Studio", Now, complete, "0.1.14156", UpdateState: update)], []), Now).Cards[0];
+        Assert.Equal(("Up to date · 0.1.14156", false), (Card("current").Updates, Card("current").UpdateOffered));
+        Assert.Equal(("Update available · running 0.1.14156", true), (Card("pending").Updates, Card("pending").UpdateOffered));
+        Assert.Equal("Update available", Card("pending", complete: false).Updates);
+        Assert.Equal(("The last update failed", true), (Card("failed").Updates, Card("failed").UpdateOffered)); // the release is still there to retry
+        Assert.Equal(FleetViewModel.UpdatesNotReported, Card(null).Updates);
+        Assert.Null(Card("current").LaunchWhy);
+        var offline = Card("pending", online: false);
+        Assert.Equal(((string?)null, false, "Offline: it can't start sessions now."), (offline.Updates, offline.UpdateOffered, offline.LaunchWhy));
+    }
+
+    // F3 (#7652, §6.6.1 rule 3): Health is the host's band word from the roster's health.load. A stale, unavailable, missing or junk
+    // band says "Not measured yet", never a guess; offline keeps its Offline line, not a band from before it went away.
+    [Theory]
+    [InlineData("""{ "value": "healthy", "state": "fresh", "measuredAt": "2026-12-15T20:59:40Z", "observedAt": "2026-12-15T20:59:50Z" }""", "Healthy")]
+    [InlineData("""{ "value": "tight", "state": "partial", "measuredAt": "2026-12-15T20:59:40Z", "observedAt": "2026-12-15T20:59:50Z" }""", "Tight")]
+    [InlineData("""{ "value": "full", "state": "fresh", "measuredAt": "2026-12-15T20:59:40Z", "observedAt": "2026-12-15T20:59:50Z" }""", "Full")]
+    [InlineData("""{ "value": "not-measured", "state": "fresh", "measuredAt": "2026-12-15T20:59:40Z", "observedAt": "2026-12-15T20:59:50Z" }""", "Not measured yet")]
+    [InlineData("""{ "value": "not-measured", "state": "stale", "measuredAt": "2026-12-15T20:40:00Z", "observedAt": "2026-12-15T20:59:50Z" }""", "Not measured yet")]
+    [InlineData("""{ "value": "not-measured", "state": "unavailable", "observedAt": "2026-12-15T20:59:50Z" }""", "Not measured yet")]
+    [InlineData("""{ "value": "healthy", "state": "stale", "measuredAt": "2026-12-15T20:40:00Z", "observedAt": "2026-12-15T20:59:50Z" }""", "Not measured yet")]
+    [InlineData("""{ "value": "busy", "state": "fresh", "measuredAt": "2026-12-15T20:59:40Z", "observedAt": "2026-12-15T20:59:50Z" }""", "Not measured yet")]
+    [InlineData(null, "Not measured yet")]
+    public void Health_is_the_rosters_band_word_and_not_measured_when_it_has_none(string? load, string word)
+    {
+        FleetCardViewModel Card(bool online)
+        {
+            var health = load is null ? "{}" : $$"""{ "load": {{load}} }""";
+            using var doc = JsonDocument.Parse($$"""
+                { "machines": [ { "machine": "{{A}}", "state": "{{(online ? "online" : "offline")}}", "complete": true,
+                  "lastSeen": "2026-12-15T20:58:00Z", "health": {{health}} } ], "sessions": [] }
+                """);
+            return new(FleetViewModel.Build(FleetRoster.Read(doc.RootElement)!, Now).Cards[0], narrow: false);
+        }
+        Assert.Equal(word, Card(online: true).HealthText);
+        Assert.Equal("Offline · last seen 2m ago", Card(online: false).HealthText);
+    }
+
+    // #8544: a session whose mail rings no doorbell says why, from the roster row only; a junk code is not a code.
+    // A Codex row needs no code: its mailbox never covers it, so it has no doorbell at all.
+    [Fact]
+    public void A_doorbell_off_row_says_why_mail_rings_no_doorbell()
+    {
+        using var doc = JsonDocument.Parse($$"""
+        { "machines": [ { "machine": "{{A}}", "state": "online", "complete": true } ],
+          "sessions": [
+            { "machine": "{{A}}", "node": "n1", "state": "idle", "name": "a", "model": "m", "agentKind": "copilot", "doorbell": "doorbellOff:readerUnproven" },
+            { "machine": "{{A}}", "node": "n2", "state": "idle", "name": "b", "agentKind": "codex" },
+            { "machine": "{{A}}", "node": "n3", "state": "idle", "name": "c", "agentKind": "claude", "doorbell": "doorbellOff:other" },
+            { "machine": "{{A}}", "node": "n4", "state": "idle", "name": "d" } ] }
+        """);
+        var roster = FleetRoster.Read(doc.RootElement)!;
+        Assert.Equal(["doorbellOff:readerUnproven", null, null, null], roster.Sessions.Select(s => s.Doorbell));
+        Assert.Equal(["copilot", "codex", "claude", null], roster.Sessions.Select(s => s.AgentKind));
+        var rows = FleetViewModel.Build(roster, Now).Cards[0].Running!.Rows;
+        Assert.Equal(["m · doorbell off: reader unproven", "doorbell: none (Codex)", null, null], rows.Select(r => r.Line2));
+    }
+
+    [Fact]
+    public void Update_all_machines_words_its_summary_and_follows_each_press_to_the_machines_own_result()
+    {
+        Assert.Null(UpdateAll.Summary([]));
+        Assert.Equal("Update all machines: 2 updated, 1 not sent, 1 waiting to go.",
+            UpdateAll.Summary([UpdateAll.Waiting, UpdateAll.Updated, UpdateAll.NotSent, UpdateAll.Updated]));
+
+        UpdateResult Last(string request, UpdateOutcome outcome) => new() { Outcome = outcome, Request = request, At = Now };
+        UpdateAllTurn Turn(string phase = UpdateAll.UnderWay) => new("desk") { Phase = phase, Request = "r1" };
+        var turn = Turn();
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r0", UpdateOutcome.Updated) });
+        Assert.Equal(UpdateAll.UnderWay, turn.Phase);
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r1", UpdateOutcome.Updated) });
+        Assert.Equal(UpdateAll.Updated, turn.Phase);
+        turn = Turn(UpdateAll.NoAnswer);
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r1", UpdateOutcome.Failed) });
+        Assert.Equal(UpdateAll.NotUpdated, turn.Phase);
+
+        // A newer Update now replaces it only once this machine was seen carrying ours out; a refusal already ended is kept.
+        turn = Turn();
+        UpdateAll.Follow(turn, new UpdateState { RequestNow = true, Request = "r2" });
+        Assert.Equal(UpdateAll.UnderWay, turn.Phase);
+        UpdateAll.Follow(turn, new UpdateState { RequestNow = true, Request = "r1" });
+        UpdateAll.Follow(turn, new UpdateState { RequestNow = true, Request = "r2" });
+        Assert.Equal(UpdateAll.NotUpdated, turn.Phase);
+        turn = Turn(UpdateAll.NotSent);
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r1", UpdateOutcome.Updated) });
+        Assert.Equal(UpdateAll.NotSent, turn.Phase);
     }
 }

@@ -29,7 +29,7 @@ public sealed partial class InboxStore
         command.CommandText = "PRAGMA user_version";
         var version = (long)command.ExecuteScalar()!;
         if (version is >= 1 and <= 4) { return false; }
-        if (version is not (5 or 6)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        if (version is not (5 or 6 or 7)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
         command.CommandText = "SELECT 1 FROM sessions WHERE session = $s LIMIT 1";
         command.Parameters.AddWithValue("$s", logicalSession);
         return command.ExecuteScalar() is not null;
@@ -48,9 +48,15 @@ public sealed partial class InboxStore
             if (next == InputOwner.Inbox)
             {
                 if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
+                Exec("DELETE FROM ended WHERE session = $0", logicalSession);
                 Exec("INSERT INTO sessions VALUES($0, $1)", logicalSession, clock().UtcTicks);
             }
-            else { Exec("DELETE FROM sessions WHERE session = $0", logicalSession); }
+            else
+            {
+                // #8288 row 1 (N1c): a session that leaves the inbox takes its keeper schedules with it; none is re-armed for it again.
+                Exec("DELETE FROM sessions WHERE session = $0", logicalSession);
+                Exec("DELETE FROM keeper_schedules WHERE session = $0", logicalSession);
+            }
             Commit();
             return (string?)null;
         });

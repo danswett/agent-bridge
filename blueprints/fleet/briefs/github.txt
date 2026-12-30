@@ -1,0 +1,4 @@
+PROVIDER: GitHub
+- Pull requests, issues and commit statuses live on GitHub; use gh with --repo and --body-file.
+- CI re-runs (LANE-CI only): gh run rerun <id> --failed. Arming uses --match-head-commit.
+- Review status: gh api as danswett (AGENTS.md rule 5), context independent-review (GPT) or independent-review-2 (Sonnet), target_url = the receipt comment.

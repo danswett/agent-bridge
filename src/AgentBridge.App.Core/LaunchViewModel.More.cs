@@ -2,7 +2,7 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
-// The short form's More options (ui.md 6.15 rule 1, #7719): one disclosure for Resume, Profile, Model, Effort, Context, Permissions,
+// The short form's More options (ui.md 6.15 rule 1, #7719): one disclosure for Resume, Model, Effort, Context, Permissions,
 // Headless, May start agents and Role, closed the first time and remembered open or closed for every machine (the app's preferences).
 // While it is closed, a choice in it that differs from the machine's default for the agent is named on one line beside it.
 public sealed partial class LaunchViewModel
@@ -11,7 +11,7 @@ public sealed partial class LaunchViewModel
     internal const int SummaryRoom = 80;
     static readonly HashSet<string> SummaryInputs =
     [
-        nameof(Resume), nameof(Profile), nameof(Model), nameof(Effort), nameof(Context), nameof(Permissions), nameof(Headless),
+        nameof(Resume), nameof(Model), nameof(Effort), nameof(Context), nameof(Permissions), nameof(Headless),
         nameof(ShowHeadless), nameof(MayStartAgents), nameof(ShowMayStartAgents), nameof(CoordinatorRole), nameof(ShowForm),
     ];
 
@@ -44,7 +44,7 @@ public sealed partial class LaunchViewModel
     void WatchSummary() => PropertyChanged += (_, e) => { if (e.PropertyName is { } n && SummaryInputs.Contains(n)) { RaiseSummary(); } };
     void RaiseSummary() { Raise(nameof(MoreSummary)); Raise(nameof(MoreDescription)); Raise(nameof(ShowMoreSummary)); }
 
-    // In More options' order. The defaults themselves (Allow all, Headless on, the default profile) are never listed.
+    // In More options' order. The defaults themselves (Allow all, Headless on) are never listed.
     List<string> Differences()
     {
         if (options is not { } o || !ShowForm) { return []; }
@@ -52,12 +52,10 @@ public sealed partial class LaunchViewModel
         var list = new List<string>();
         if (Resumed is { } r) { list.Add($"Resume: {r.Title}"); }
         else if (Brought is { } b) { list.Add($"Bring over: {b.Session.Title}"); }
-        if (ShowProfile && profile is { } p && p.Value != (a?.Defaults?.Profile ?? AgentDefault)) { list.Add($"Profile {p.Label}"); }
         if (ShowModel && model is { } m && m.Value != (a?.Defaults?.Model ?? AgentDefault)) { list.Add($"Model {m.Label}"); }
         if (ShowEffort && effort is { } e && e.Value != (a?.Defaults?.Effort ?? AgentDefault)) { list.Add($"Effort {e.Label}"); }
         if (ShowContext && context is { } c && c.Value != (a?.Defaults?.Context ?? AgentDefault)) { list.Add($"Context {c.Label}"); }
-        var allow = o.Defaults.Permissions == LaunchProtocol.AllowAll;
-        if (permissions is { } pm && (pm.Value == LaunchProtocol.AllowAll) != allow) { list.Add(pm.Label); }
+        if (permissions is { Value: not LaunchProtocol.AllowAll } pm) { list.Add(pm.Label); }
         if (ShowHeadless && !headless) { list.Add("Headless off"); }
         if (ShowMayStartAgents && !mayStartAgents) { list.Add("May not start agents"); }
         if (ShowCoordinatorRole && coordinatorRole.Trim() is { Length: > 0 } role) { list.Add($"Role {role}"); }

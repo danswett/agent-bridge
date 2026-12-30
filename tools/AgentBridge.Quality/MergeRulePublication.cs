@@ -93,7 +93,8 @@ internal static partial class MergeRuleCommand
                     try
                     {
                         // Every open pull request now on this head, not only those judged: one opened since (a draft) counts too.
-                        var (onHead, cut) = FetchOnHead(session, sha, null);
+                        // Only this head: a stack's top on another head has its own publication, so it is not read here to be thrown away.
+                        var (onHead, cut) = FetchOnHead(session, sha, null, tops: false);
                         var after = Judged(onHead.Select(pr => Reread(session, pr)).ToList(), sha, cut ?? listCut);
                         // A re-read cut short that found nothing proves nothing: the success can't stand on it.
                         if (after.Count == 0 && cut is not null)

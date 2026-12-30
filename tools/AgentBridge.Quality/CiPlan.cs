@@ -41,16 +41,16 @@ static partial class CiPlan
         [PublishGate] = [Gate],
         ["sign"] = [PublishGate],
         ["publish"] = [PublishGate, "sign"],
-        ["attest"] = ["publish"],
+        ["attest"] = [PublishGate, "publish"],
         ["relay-image-sarif"] = ["product"],
         ["ring-drift"] = [Gate, AppGate],
     };
     static readonly HashSet<string> Delivery = new(DeliveryNeeds.Keys, StringComparer.Ordinal);
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
-    // A pull request's or main push's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
+    // A pull request's, a main push's or the release train's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
     static string RunnerList(IEnumerable<string> runners) => $"'[{string.Join(",", runners.Select(r => $"\"{r}\""))}]'";
     static readonly string ProductOsBinding =
-        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
+        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     // Windows x64 runs quality/test-shards-windows.json's nine shards; Linux runs quality/test-shards.json's four.
     internal static int ProductShards(string os) => os == "windows-latest" ? 9 : 4;
@@ -159,7 +159,7 @@ static partial class CiPlan
         foreach (var id in ShadowJobs.Where(jobs.ContainsKey))
         {
             if (id == "app-shards" && (!Needs(jobs[id]).ToHashSet().SetEquals(["plan", "app-pack"]) ||
-                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'"))
+                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true' && github.event_name != 'workflow_dispatch'"))
                 Add("ci.yml app-shards must follow app-pack and run only when the plan selects app");
             if (Scalar(jobs[id], "continue-on-error") != "true")
                 Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");

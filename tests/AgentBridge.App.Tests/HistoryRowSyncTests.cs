@@ -51,6 +51,28 @@ public sealed class HistoryRowSyncTests
         Assert.All(changes, c => Assert.Equal(NotifyCollectionChangedAction.Add, c.Action));
     }
 
+    // #4581: the stored history bringing only the last reply's time (words and earlier end unchanged)
+    // replaces the row, so its label shows the time rather than staying blank.
+    [Fact]
+    public void A_reply_time_arriving_alone_replaces_the_row()
+    {
+        HistoryRow[] Drawn(DateTimeOffset last) => HistoryDraw.Rows([new HistoryTurn
+        {
+            Id = "t1",
+            At = T0,
+            Prompt = new HistoryPrompt { Text = "prompt 1" },
+            Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, At = T0.AddMinutes(1), Text = "First." },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, At = last, Text = "Last." }],
+        }], null).ToArray();
+        var (shown, _) = Shown(Drawn(default));
+        Assert.Null(shown[0].Times!.Reply);
+
+        Assert.True(HistoryRowSync.Apply(shown, Drawn(T0.AddMinutes(4))));
+
+        Assert.Equal(T0.AddMinutes(4), shown[0].Times!.Reply!.At);
+    }
+
     [Fact]
     public void The_same_rows_drawn_again_change_nothing()
     {

@@ -1,6 +1,10 @@
 # No-restart update architecture (#6371)
 
 Status: design for review (Opus writes; gpt-6-astra reviews before build slices, owner 21:07 PT Dec 8).
+**Superseded in part by [#8397](https://github.com/danswett/agent-bridge/issues/8397):** its decision D1
+(owner, Dec 18, 2026, [#8400](https://github.com/danswett/agent-bridge/issues/8400)) gives every machine one
+layout with no on/off setting, so the slot activation in §7 and U10 ("the owner turns `SlotActivation` on")
+will not happen. The owner's requirements quoted below still stand.
 Epic: [#6362](https://github.com/danswett/agent-bridge/issues/6362). S4 [#6367](https://github.com/danswett/agent-bridge/issues/6367) and
 S5 [#6368](https://github.com/danswett/agent-bridge/issues/6368) stay HELD for approved design/census; S4 also needs timings.
 Doc only: §6 check/pins/test selection and §5a journal/outbox/queue/restart tests need explicit scope
@@ -30,7 +34,7 @@ The target removes the remaining session waits, not the schedule.
 Locked files block `current` replacement (DiagTrack's `mscordaccore.dll`, #3343; Restart Manager's
 10/20/40/60-minute wait is only a fallback); install needs the app (S5); host restart is not session-safe.
 Consoles outlive the host; instance ids hash machine/session/pid/process start (agent-principals.md:156, :321).
-`RestoreRecorder` reloads settings (agent-resume.md:74), but VM4 lost its lists about 19:35 PT Dec 8
+`RestoreRecorder` reloads settings (agent-resume.md:74), but one machine lost its lists about 19:35 PT Dec 8
 and its machine `lastSeen` froze for 85 minutes (#6362, #6308; docs/protocol/roster.md:55-64).
 
 **On main, disabled or unwired (#2869):** `SlotPayloadRules`, `SlotPreparation`, `HostwBundle`,
@@ -153,6 +157,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    non-replay latch; composer equality never authorizes Enter or draft deletion.
    **Baseline.** Quiesce registry writes; persist an immutable transaction baseline: each live
    session/instance id and console pid/start time, bound to its durable queue, then release the lock.
+   U4b's old host writes it on a switch's `host.restart` (`SwitchBaseline`), before it leaves: every
+   session with its process, or nothing (discovery held, a process unknown) and the host stays.
    Baseline mutations revalidate transaction identity/phase/deadline under it. Later registrations/
    discoveries are durably queued, not refused, until health commit AND registry-writer handoff,
    one serialized boundary. The new host replays before health; replay completion alone never
@@ -234,6 +240,16 @@ Future long-lived workers drain and restart individually and receive a §6 row.
 
    The new host's **health result file** binds transaction generation/slot and its own pid/start.
    The root alias ignores any result that does not match all of these.
+   U4b's new host writes it once it serves (`SwitchHealthReport`): only a slot host with a baseline in
+   its root, of the profile whose old host wrote that baseline (it marks its profile's next host the
+   successor first, since each profile has its own host and the result file is the installation's),
+   while a connection the relay accepted is still up (a closed one does not count, though the host's relay view stays
+   Connected until it reconnects) and after a complete discovery pass begun once its headless sessions are set up
+   (it runs one), or by its 20 s budget with what holds; its
+   pipe must answer a request within what is left of that budget, and anything unsettled (a session's
+   process unknown, its transcript not read or any of it not applied: a record dropped or malformed, or skimmed or
+   skipped by a long one's bounded first read, failed closed until #10563 narrows it before U4c, or gone or shorter than the baseline's recorded length; restore not started, failed, or its record unreadable, which is not Restored) is
+   named unresolved. U4 queues nothing, so replay is trivially done (U5).
    `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
    baseline for another switch, or a live baseline session not listed once under its ids fails by name.
    `SwitchCompletion` (U4c) composes steps 3-7 after publication: exit, then the health gate until the cutoff
@@ -441,6 +457,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.FeedbackInbox` | cloud worker | no | no | A separate worker outside the machine package (docs/feedback-inbox.md). |
 | `AgentBridge.FeedbackDispatch` | cloud function | no | no | An Azure Function outside the machine package that dispatches the feedback workflows (docs/feedback-inbox.md). |
 | `AgentBridge.ScriptRun` | library | no | no | Only tests reference it today. It gets a real row when a shipped exe loads it. |
+| `AgentBridge.Blueprint` | library | with AgentBridge.Host | with AgentBridge.Host | The fleet launch brief pack and composer (docs/design/shared-launch-brief.md). The host composes `fleet launch --brief-role` with it (T2). |
 | `AgentBridge.Inbox` | library | no | no | The Copilot ACP inbox adapter (#6432). Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Relay` | cloud service | no | no | An Azure Container Apps revision swap with staging, prod and smoke rollback (docs/relay-deploy.md). Hosts reconnect. |
 | `pwa` | web assets | no | no | Pages. The new service worker fills its cache whole, then the app offers Reload (pwa/sw.js). |
@@ -455,7 +472,7 @@ Pins: Restart now = App/Host/HostLauncher/Injector; Target = Host; S7 also adds 
 ## 7. (e) How S4 and S5 get there: ordered slices
 
 - **Review.** Every slice starts red-first under its size cap; update/install/signing need two families (Quality).
-- **Activation.** `SlotActivation` stays off when absent, owner-only on, until U10.
+- **Activation.** `SlotActivation` stays off when absent, owner-only on, until U10. Superseded: #8400 removes the setting (D1, one layout).
 - **Filing.** Before closing #6371, the lead files/links U2-U11 under #6362 and records S7's explicit U1 scope.
 - **Prerequisites, not U10 paperwork:** S0 census in #6362 before implementation; S4/U4-U6 also need
   S1 timings and owner-approved, gpt-6-astra-reviewed design. S5/U7 needs design/census; design work may continue.
@@ -494,7 +511,7 @@ app-closed to U7, host-start to U5; every other hit gets an eliminating slice, n
 **S1** ([#6364](https://github.com/danswett/agent-bridge/issues/6364)): post read-only two-VM check/download/install/
 restart/re-adopt timings before S4/U4-U6. Measure host stop-to-serving, restore and relay connect
 (`VersionSkewHeal` is the closest sample); set U4/U5 budgets from this.
-Investigate VM4's 19:35 PT Dec 8 list loss before U10; cover its cause in restored-session health.
+Investigate the 19:35 PT Dec 8 list loss before U10; cover its cause in restored-session health.
 U10 needs every census failure class mapped to a fix slice; it does not defer S0/S1.
 
 ## 9. Open questions

@@ -41,7 +41,7 @@ static partial class CachePolicy
     // ci.yml plan and gate (quality-gate, app-gate) changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
         "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release, a pull request on ab-ci-pr-light)
-        "D14F749B3E100EBD07278D34773C70F2F51F076F5BA6F962E911E4C756517141", // Manual admission (bash; gh reads only, the train commit's compares included)
+        "4DAC5D1A2326A1C595EFCE93BDD789FE68A2B8D7C9CD9A0A822431C9737D10AA", // Manual admission (bash; gh reads only, the train commit's compares and the daily ring's reads included; a Ring exits early)
         "6425924A4A446D86B183F99EE9811BDA9A06ACA7B96D2A8C34563E19D2742035", // One release at a time: a waited dispatch that is already out (gh reads only)
         "35EE2A0922839EBE43651863B657B19F1BF5F4702393FDC8C1F9370CB3D0D423", // PR tree equality (bash)
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
@@ -60,6 +60,7 @@ static partial class CachePolicy
         "A2C734A7B111B55CA9888EECCA78B6AA6F4D424AA080F3E23913F648D8C159F3", // Product-complete on the release pool (marker)
         "4355EC3D1AE6E11A5D579C9D96F5296F4D2C8020BE11ECC914307DA2356E910C", // Shadow PR-result reuse
         "A514E1F3142F8FC61E7A68F1C6AA16980B3D11AB720E7EBA442CC19FBF0C05DA", // Silent-revert
+        "A7BA4AA82407096CF5E0334CA7B0D11254D36EF5E365DEF0EB495D4A44F9A36A", // Gate: within the size cap (reads the plan's output only, #10412)
         "A936E85188C6A4964565F465683609EEBBB988B70A0CAA27B78F61BF615350E8", // Release evidence (runs the built tool only)
         "ADC324601FA4D4555BAEC3C13B9354CBFAB101A340BDC9D522A4C3CC6E85F8A3", // Native plan
         "22B43367CC0022583CFEE4FFCCDF83E85A05609CE7924ADB459CA41C1CAA6F30", // Gate: waiver build

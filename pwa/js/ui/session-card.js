@@ -9,7 +9,8 @@
 // new-activity dot does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
-// Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
+// Details, or at three panes the inspector's toggle in its place (#1247), or on a phone Back and
+// an overflow menu), then the
 // conversation (your last message as a bubble, or a prompt you didn't type as a collapsed line in
 // agent colour (#489), the main agent's label and reply with its
 // reasoning behind "Show reasoning", the question as a Needs you card) over the reply box; and
@@ -28,7 +29,7 @@ import { h } from './dom.js';
 import { displayName } from '../protocol.js';
 import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
-import { copyText, renderMarkdown } from '../markdown.js';
+import { copyText } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
 import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel, statusWithoutQueue } from '../status.js';
 import { awayWords, compactionText, detailRows } from '../details-rows.js';
@@ -41,12 +42,13 @@ import { EndSession } from './stop-view.js';
 import { SessionWindow } from './session-window.js';
 import { ClearInput, confirmClear } from './clear-input.js';
 import { ToHeadless, confirmHeadless } from './to-headless.js';
+import { MakeChief } from './make-chief.js';
 import { SessionInbox, confirmInbox } from './inbox-view.js';
 import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
 import { RowMenu } from './row-menu.js';
 import { DelegateDetail, DelegatesBlock, DelegateStrip } from './delegates-view.js';
-import { aloud, backgroundCounts, delegateEvents, delegateFold, delegateList, eventParts, liveVoice } from '../attribution.js';
+import { aloud, backgroundCounts, delegateFold, delegateGaps, delegateList, earlierLabel, eventParts, liveVoice } from '../attribution.js';
 import { delegateOf } from '../needs-you.js';
 import { enter, leave, scrollBehavior, slide, stopTravel } from './motion.js';
 import { CollapsingHeader, PHONE } from './collapse-header.js';
@@ -55,7 +57,7 @@ import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { PromptMemory, disclosureName, promptOrigin } from '../prompt-origin.js';
 import { holdKey } from './hold.js';
 import { CONNECTION_CHANGED } from '../channels.js';
-import { HistoryView, currentReply, liveMessageTimes } from './history-view.js';
+import { HistoryView, currentReplies, drawReplies, liveMessageTimes } from './history-view.js';
 import { holdTimeFocus, setTime, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage, setSentMessage } from './sent-message.js';
 import { HISTORY, closedQuestionIds } from '../history.js';
@@ -416,6 +418,15 @@ export function watchMoves({ holder, controls, also = [], skip = () => false, mo
     },
     // Where they are now, as the place to measure moves from (a new set of answers drawn).
     settle() { was = null; read(false); },
+    // The app scrolled el by `by` where the browser doesn't anchor (WebKit), to keep what a reader
+    // sees in place or to pin the latest: not a scroll to take off, as anchoring isn't. Whatever moved anyway (something
+    // that changed between the top of the view and the answers) is read now. Says whether it moved.
+    kept(el, by) {
+      let i = 0;
+      for (let below = holder; below.parentElement && below.parentElement !== el; below = below.parentElement) { i += 1; }
+      if (was && wasBy[i]) { wasBy[i][0] += by; }
+      return read(true) === true;
+    },
     // Read now, as a click comes (#491): something laid out since the last frame's read (an update
     // in the task just before the click) is found before the click is let through, not a frame
     // later. Nothing the person did is exempt here. Says whether it found a move.
@@ -496,6 +507,7 @@ export class SessionCard {
   #clear = null;
   #headless = null;
   #inbox = null;
+  #chief = null;
   #selected = false;
   #pinned = false;
   #tab = 'conversation';
@@ -540,9 +552,19 @@ export class SessionCard {
   // A prompt the person didn't type (#489): remember a schedule's repeats and the disclosure state.
   #prompts = new PromptMemory();
   #promptOpen = false;
-  // The keys of the delegate event lines drawn, or null before the first: only a line arriving
-  // after that fades in.
-  #eventKeys = null;
+  // Each gap's group keeps the keys of the lines it drew, or null before the first: only a line
+  // arriving after that fades in.
+  #live = null;
+  #earlier = null;
+  // A focused control whose line went to a gap not yet drawn, and where; given it once it is.
+  #lostFocus = null;
+  // Gaps after an earlier message's turn, by that turn's id; the marks (turn ids and sent times)
+  // they are placed by, and whether the session's start is shown (§6.4, D1/D4).
+  #gapGroups = new Map();
+  #gapCount = 0;
+  #gapShape = '';
+  #marks = [];
+  #marksStart = false;
   #messageTimes;
   // The Delegates tab's count on a phone (#629): what the last update counted, and the width that shows it.
   #tabCounts = { running: 0, asking: 0 };
@@ -561,7 +583,7 @@ export class SessionCard {
     Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, machineNameOf, labelled, answering, onSelect, onPin, onBack, layout, viewing });
     this.#stale = stale;
     const n = ++seq;
-    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, prompt: `s${n}-prompt`, events: `s${n}-events` };
+    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, inspector: `s${n}-inspector`, prompt: `s${n}-prompt`, events: `s${n}-events` };
     this.#buildRow();
     this.#buildView();
     this.#stopSpinners = pauseCardSpinners(this.view.ownerDocument, [this.element, this.view]);
@@ -609,7 +631,7 @@ export class SessionCard {
     e.statusLine = h('p', { class: 'status-line' }, e.glyph, e.meta);
     e.pin = h('button', { type: 'button', class: 'icon-button pin', 'aria-pressed': 'false', 'aria-label': 'Pin', title: 'Pin', onclick: () => this.onPin(this, !this.#pinned) }, designIcon('pin', { cls: 'ab-icon-20' }));
     e.detailsButton = h('button', { type: 'button', class: 'icon-button details-button', 'aria-pressed': 'false', 'aria-controls': this.ids.details, 'aria-label': 'Details', title: 'Details', onclick: () => this.showDetails() }, designIcon('inspector', { cls: 'ab-icon-20' }));
-    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide inspector', title: 'Hide inspector', onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
+    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide the inspector', title: 'Hide the inspector', 'aria-expanded': 'true', 'aria-controls': this.ids.inspector, onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
     e.more = h('button', { type: 'button', class: 'icon-button more', 'aria-haspopup': 'menu', 'aria-label': 'More', title: 'More', onclick: () => this.#openMore() }, designIcon('more', { cls: 'ab-icon-20' }));
     e.actions = h('div', { class: 'header-actions' }, e.pin, e.detailsButton, e.inspectorButton);
     e.header = h('header', { class: 'session-header' }, h('div', { class: 'header-main' }, e.titleText, e.statusLine), e.actions);
@@ -684,8 +706,6 @@ export class SessionCard {
     e.reasoningText = h('p', { class: 'plain' });
     e.reasoning = h('details', { class: 'reasoning', hidden: true }, h('summary', null, 'Show reasoning'), e.reasoningText);
     e.reasoning.addEventListener('toggle', () => {
-      // Reading a disclosure spends any pending initial-history placement.
-      this.#placed = true;
       e.reasoning.querySelector('summary').textContent = e.reasoning.open ? 'Hide reasoning' : 'Show reasoning';
     });
     e.truncated = h('p', { class: 'note truncated', hidden: true }, 'Earlier text not shown: the response was longer than the machine sends.');
@@ -699,18 +719,11 @@ export class SessionCard {
     // name opening it; after its words and before what it is running now. Two or more lines
     // fold into one (D3): its button, the chevron ending it, then a link of its own to the
     // earliest delegate still working.
-    e.events = h('ol', { class: 'delegate-events', 'aria-label': 'Delegates started and finished', hidden: true });
-    e.foldText = h('span', { class: 'delegate-fold-label' });
-    // The button's name is the whole summary (aria-label); the chevron only shows which way it is.
-    e.foldToggle = h('button', { type: 'button', class: 'delegate-fold-toggle', 'aria-expanded': 'false', 'aria-controls': this.ids.events, onclick: () => this.#toggleEventFold() },
-      e.foldText, h('span', { class: 'delegate-fold-chevron', 'aria-hidden': 'true' }, designIcon('chevron', { size: 16 })));
-    e.foldWorking = h('button', { type: 'button', class: 'delegate-link delegate-fold-working', hidden: true, onclick: () => this.openDelegate(e.foldWorking.dataset.id) });
-    e.foldLines = h('ol', { class: 'delegate-fold-lines', id: this.ids.events, hidden: true });
-    e.fold = h('li', { class: 'delegate-fold' },
-      h('div', { class: 'delegate-fold-line' },
-        h('span', { class: 'delegate-event-mark' }, designIcon('delegate', { size: 16 })),
-        h('span', { class: 'delegate-fold-text' }, e.foldToggle, e.foldWorking)),
-      e.foldLines);
+    // Lines in the gap before an earlier message go after that message's turn (D1), each gap with
+    // its own list and fold; those older than the oldest message shown, in the Earlier line (D4).
+    this.#live = this.#eventGroup(this.ids.events);
+    ({ events: e.events, fold: e.fold, foldText: e.foldText, foldToggle: e.foldToggle, foldWorking: e.foldWorking, foldLines: e.foldLines } = this.#live);
+    this.#earlier = this.#eventGroup(`${this.ids.events}-earlier`, 'earlier');
     e.agentBlock = h('div', { class: 'agent-block' }, e.speaker, e.reasoning, e.truncated, e.dropped, e.response, e.events, e.tool);
     e.question = h('div', { class: 'question-slot' });
     this.#guardQuestion(e.question);
@@ -728,25 +741,55 @@ export class SessionCard {
       const before = sc.scrollHeight;
       const was = sc.scrollTop;
       const follow = this.#sticking() && this.#follow.canPin;
+      // What moved the answers before this change (an open fold drawn again in the same update) is
+      // found now, before the settle below takes where they are as the place to measure from.
+      this.#moves?.check();
+      // What is read is the first history node not wholly above the view: it is kept where it is, so
+      // what changes below it (a gap drawn or taken away) moves nothing. None: all of it is above.
+      // Taken from the oldest turn on: what is above it (the line at the top, a note, the delegate
+      // lines) stays put as older turns go in below it, so it cannot hold the place (WebKit has no
+      // scroll anchoring to do it for us).
+      const view = sc.getBoundingClientRect().top;
+      const at = (n) => n.getBoundingClientRect().top - view + sc.scrollTop;
+      const nodes = [...this.turns.element.children];
+      const first = nodes.findIndex((n) => n.classList.contains('history-turn'));
+      const read = follow || first < 0 ? null : nodes.slice(first).find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > view);
+      const from = read ? at(read) : 0;
+      // An open question below what is read moves when what changes is between them (#8904).
+      const asked = () => {
+        const q = this.#guarded?.isConnected ? this.#guarded.getBoundingClientRect() : null;
+        return q && (q.top || q.bottom) ? q : null;
+      };
+      const asking = asked();
       change();
       const grew = sc.scrollHeight - before;
+      const above = read?.isConnected && read.getClientRects().length ? at(read) - from : grew;
       if (grew !== 0) {
-        // Following the end, to the end (whatever has grown below it too); reading, by what grew (or shrank) above.
+        // Following the end, to the end (whatever has grown below it too); reading, by what grew (or shrank) above what is read.
         // A smooth scroll to a question is cut short by setting scrollTop, so it is started again.
         const keep = () => {
           // Set from where it was, not added to where it is: the browser may have kept the place already.
-          if (follow) { sc.scrollTop = sc.scrollHeight; } else { sc.scrollTop = Math.max(was + grew, 0); }
+          if (follow) { sc.scrollTop = sc.scrollHeight; } else { sc.scrollTop = Math.max(was + above, 0); }
           const r = this.#revealing;
           if (r?.view.isConnected) { r.view.scrollIntoView({ block: 'nearest', behavior: r.behavior }); }
         };
         if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
         this.#follow.remember();
-        // Our own scroll, keeping what is read where it was: not a move under a pointer.
+        // Our own scroll, keeping what is read where it was: not a move under a pointer. The answers
+        // still moved on screen if what changed is below what is read: that is one.
         this.#moves?.settle();
+        const asks = asking && asked();
+        if (asks && Math.abs(asks.top - asking.top) > 1) {
+          const v = sc.getBoundingClientRect();
+          if (Math.max(asking.bottom, asks.bottom) > v.top && Math.min(asking.top, asks.top) < v.bottom) { this.#movedUnder(); }
+        }
       }
     };
     this.turns.onSettled = () => this.#wantEarlier();
+    this.turns.onSliced = () => this.#retryLostFocus();
     this.turns.onLoadEarlier = () => this.#loadEarlier();
+    this.turns.gapNode = (id) => { const g = this.#gapGroups.get(id); return g && !g.events.hidden ? g.events : null; };
+    this.turns.leadNode = () => (this.#earlier.events.hidden ? null : this.#earlier.events);
     e.scroll = h('div', { class: 'stream-scroll' }, this.turns.element, e.stream);
     this.#watchHold(e.scroll);
     // An open question out of sight (#1657): one tap brings its card into view.
@@ -775,18 +818,29 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes('sessions.input.clear')) { throw new Error('clearing the input box is no longer available'); }
       return ctx.clearInput(this.#s.id, confirm);
     } });
+    // The page's notice, taken as the request goes: by its outcome the machine (and so answering()) may be gone too.
+    let notice = null;
     this.#headless = new ToHeadless({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes('sessions.to-headless')) { throw new Error('converting to headless is no longer available'); }
+      const title = displayName(this.#s);
+      notice = ctx.report ? (text, tone, speak) => ctx.report(`${title}: ${text}`, tone, speak) : null;
       return ctx.toHeadless(this.#s.id);
-    } });
+    }, report: (text, tone, speak) => notice?.(text, tone, speak) });
     this.#inbox = new SessionInbox({ machineName: this.machineName, confirm: (verb, signal) => confirmInbox(verb, this.machineName ?? 'the machine', signal), ask: (verb) => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
       return ctx.inbox(verb, this.#s.id);
     } });
+    // #10503 S2: Make Chief, the person's signed manage.agents.set { chiefSession } for this session's machine.
+    this.#chief = new MakeChief({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), make: () => {
+      const ctx = this.answering();
+      if (!this.#s || typeof ctx?.makeChief !== 'function') { throw new Error('Make Chief is no longer available'); }
+      // Sent only on the session list's route, before and after signing (sendChief, r5081109094, r5081519394).
+      return ctx.makeChief(this.#s.id);
+    } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#headless.element, this.#inbox.element, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#headless.element, this.#inbox.element, this.#chief.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -806,7 +860,7 @@ export class SessionCard {
       idBase: this.ids.delegate,
     });
     // The delegate's pane is in the document only while one is open.
-    e.inspector = h('aside', { class: 'inspector', 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
+    e.inspector = h('aside', { class: 'inspector', id: this.ids.inspector, 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
 
     // The header floats over the conversation on a phone (CollapsingHeader); the bar first, so Back and
     // More come before the tabs.
@@ -854,6 +908,8 @@ export class SessionCard {
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
       onPosition: (state) => this.#syncLatest(state),
+      // Drawn mid-render: placed clear of the answers and the pills under it before the next paint.
+      onUnread: (button) => { this.#unread = button; if (button) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); } },
     });
     const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll, onCoverage: (height) => { const covered = `${height}px`; if (e.jumpRow.style.getPropertyValue('--jump-covered') !== covered) { e.jumpRow.style.setProperty('--jump-covered', covered); this.#placeJump(); } } });
     this.collapse = new CollapsingHeader({ view: this.view, head: e.head, top: e.top, bar: e.bar, scroller: e.scroll, foot });
@@ -906,7 +962,8 @@ export class SessionCard {
     this.historyStore?.live(this.hostId, s);
     if (this.#unwatch) { this.#drawTurns(); }
     const e = this.els;
-    const state = sessionStatus(s);
+    const figure = this.#figure(s);
+    const state = sessionStatus(figure);
     for (const el of [this.element, this.view]) {
       el.dataset.id = s.id;
       if (this.hostId) { el.dataset.hostId = this.hostId; }
@@ -947,7 +1004,7 @@ export class SessionCard {
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
     const drivenDrawn = rw.driven && !ATTENTION_RULES.has(rw.rule);
-    const queue = stale ? null : queueSummary(s);
+    const queue = queueSummary(figure);
     const laneBadge = stale ? null : s.queueDeferral?.laneError ? 'Lane parked' : s.status === 'errored' ? 'Errored' : null;
     const badgeFirst = !stale && s.status === 'errored';
     const firstFact = drivenDrawn ? 'Driven by an agent' : badgeFirst ? laneBadge : rw.facts[0];
@@ -969,7 +1026,7 @@ export class SessionCard {
     // does, or a driven row needing sign-in reads "Driven by an agent" over "Needs sign-in".
     // A status fact can carry a delegate's name, read without its commas there, as in the
     // glyph's name (§9.2).
-    const remaining = statusWithoutQueue(s, rw);
+    const remaining = statusWithoutQueue(figure, rw);
     this.#rowName = {
       drawn: [title, aloud(firstFact), this.labelled && this.machineName ? this.machineName : where, badgeFirst ? null : laneBadge, queue],
       unsaid: [
@@ -1011,7 +1068,7 @@ export class SessionCard {
     this.#renderStop(s);
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
-    const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
+    const response = currentReplies(this.historyStore?.get(this.hostId, displayed.id), displayed);
     this.#drawResponse(response, false, replyTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
@@ -1036,7 +1093,7 @@ export class SessionCard {
     // The rows, as the shared table sets them. What moves with the clock is drawn again by the
     // tick, in place, so only the rest, and which rows there are, decide a redraw. Started's own time
     // is in the key: another start is another <time>.
-    const rows = detailRows(s, { status: stale ? words.text : null, machine: this.machineName || null, away: !!stale });
+    const rows = detailRows(figure, { status: stale ? words.text : null, machine: this.machineName || null, away: !!stale });
     if (this.#changed('facts', rows.map((r) => (CLOCK_ROWS.has(r.kind) ? [r.kind, r.at] : [r.kind, r.text])))) {
       this.#renderFacts(rows);
     }
@@ -1104,70 +1161,152 @@ export class SessionCard {
 
   #eventState() {
     const key = `${this.hostId ?? ''}|${this.#s?.id ?? ''}`;
-    if (!EVENT_STATE.has(key)) { EVENT_STATE.set(key, { open: false, more: new Set() }); }
+    if (!EVENT_STATE.has(key)) { EVENT_STATE.set(key, { open: new Set(), more: new Set() }); }
     return EVENT_STATE.get(key);
   }
 
-  // The fold opened or closed (Disclosure, ui.md §5.3): its space opens at once and app.css
-  // settles its lines in; focus stays on its button.
-  #toggleEventFold() {
-    const st = this.#eventState();
-    st.open = !st.open;
+  // One gap's lines (D1): its list, and the fold a run of them folds into (D3); or the Earlier
+  // line (D4), the same fold with its own words. The button's name is the whole summary
+  // (aria-label); the chevron only shows which way it is.
+  #eventGroup(id, gap = null) {
+    const g = { gap, keys: null };
+    g.events = h('ol', { class: 'delegate-events', 'aria-label': gap === 'earlier' ? 'Delegates started and finished earlier' : 'Delegates started and finished', hidden: true });
+    g.foldText = h('span', { class: 'delegate-fold-label' });
+    g.foldToggle = h('button', { type: 'button', class: 'delegate-fold-toggle', 'aria-expanded': 'false', 'aria-controls': id, onclick: () => this.#toggleEventFold(g) },
+      g.foldText, h('span', { class: 'delegate-fold-chevron', 'aria-hidden': 'true' }, designIcon('chevron', { size: 16 })));
+    g.foldWorking = h('button', { type: 'button', class: 'delegate-link delegate-fold-working', hidden: true, onclick: () => this.openDelegate(g.foldWorking.dataset.id) });
+    g.foldLines = h('ol', { class: 'delegate-fold-lines', id, hidden: true });
+    g.fold = h('li', { class: 'delegate-fold' },
+      h('div', { class: 'delegate-fold-line' },
+        h('span', { class: 'delegate-event-mark' }, designIcon('delegate', { size: 16 })),
+        h('span', { class: 'delegate-fold-text' }, g.foldToggle, g.foldWorking)),
+      g.foldLines);
+    return g;
+  }
+
+  // A fold opened or closed (Disclosure, ui.md §5.3): its space opens at once and app.css
+  // settles its lines in; focus stays on its button. Each gap's fold is remembered apart.
+  #toggleEventFold(g) {
+    const open = this.#eventState().open;
+    const key = g.gap ?? '';
+    if (open.has(key)) { open.delete(key); } else { open.add(key); }
     this.#renderEvents(this.#s);
+  }
+
+  // Each line in the gap its time puts it in (D1): the latest message's under the live exchange,
+  // an earlier message's after that message's turn, and those older than the oldest message
+  // shown in the Earlier line at the top (D4).
+  #renderEvents(s, now = Date.now()) {
+    s = this.#follow.shown ?? s;
+    const liveId = this.#follow.shown?.activity.turn ?? null;
+    const { earlier, gaps } = delegateGaps(s, this.#marks, now, { start: this.#marksStart });
+    const st = this.#eventState();
+    const folds = [...gaps].map(([id, lines]) => [id, lines, delegateFold(lines)]);
+    if (!this.#changed('events', [liveId, this.#marks, this.#marksStart, earlier, folds, [...st.open], [...st.more]])) { return; }
+    // The control with keyboard focus, in whichever gap it is; its line may move to another. One
+    // that lost it because its line's gap wasn't drawn yet (its turn still coming) gets it there.
+    let from = [this.#live, this.#earlier, ...this.#gapGroups.values()].find((g) => g.events.contains(document.activeElement));
+    let had = from ? document.activeElement : null;
+    // A fold's control is its gap's, held by the gap it was drawn for before #live.gap moves on.
+    const foldOf = (g, el) => (el === g.foldToggle ? 'toggle' : el === g.foldWorking ? 'working' : null);
+    let where = had && { from, gap: from.gap, fold: foldOf(from, had), key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
+    const lost = this.#lostFocus;
+    this.#lostFocus = null;
+    if (!had && lost && (!document.activeElement || document.activeElement === document.body)) { ({ had, from } = lost); where = lost; }
+    this.#live.gap = liveId;
+    const draws = [[this.#live, gaps.get(liveId) ?? gaps.get(null) ?? []]];
+    for (const [id, lines] of gaps) {
+      if (id === null || id === liveId) { continue; }
+      if (!this.#gapGroups.has(id)) { this.#gapGroups.set(id, this.#eventGroup(`${this.ids.events}-${++this.#gapCount}`, id)); }
+      draws.push([this.#gapGroups.get(id), lines]);
+    }
+    for (const id of [...this.#gapGroups.keys()]) { if (id === liveId || !gaps.has(id)) { this.#gapGroups.delete(id); } }
+    draws.push([this.#earlier, earlier]);
+    // Focus goes with its line to the gap it is now in; a fold's own control goes with its gap, to the group now drawing it.
+    const holds = (lines) => where.key && lines.some((l) => l.key === where.key || l.was === where.key);
+    // Its line split (a shared line's delegates now in different gaps): to its delegate's own line, its own group's first.
+    const names = (lines) => where.id && lines.some((l) => l.names?.some((n) => n.id === where.id));
+    const to = !where ? null
+      : (where.fold ? draws.find(([g]) => g.gap === where.gap)?.[0]
+        : draws.find(([, lines]) => holds(lines))?.[0] ?? draws.find(([g, lines]) => g === from && names(lines))?.[0] ?? draws.find(([, lines]) => names(lines))?.[0])
+        ?? (draws.some(([g]) => g === from) ? from : this.#live);
+    const refocus = draws.map(([g, lines]) => this.#drawEvents(g, lines, st, g === to ? { had, ...where } : null));
+    const shape = JSON.stringify([[...this.#gapGroups.keys()], earlier.length > 0]);
+    if (shape !== this.#gapShape) {
+      this.#gapShape = shape;
+      this.turns.arrange();
+    }
+    // Only once every gap is in its place, so a gap just made can take it.
+    const retry = refocus.find((f) => f && !f());
+    if (retry) { this.#lostFocus = { had, ...where, retry }; }
   }
 
   // Drawn again as they change and as their ages move on, line by line by key (D2): a line that
   // changes is the same line, its words changed at once and its glyph cross-faded (setGlyph), and
   // only a line arriving fades in, so nothing beside it slides. A control with keyboard focus
-  // keeps it, or gives it to where its line went.
-  #renderEvents(s, now = Date.now()) {
-    s = this.#follow.shown ?? s;
-    const e = this.els;
-    const lines = delegateEvents(s, now);
-    const fold = delegateFold(lines);
-    const st = this.#eventState();
-    if (!this.#changed('events', [lines, fold, st.open, [...st.more]])) { return; }
-    const had = e.events.contains(document.activeElement) ? document.activeElement : null;
-    const where = had && { key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
-    const old = new Map([...e.events.querySelectorAll('li.delegate-event')].map((li) => [li.dataset.key, li]));
-    const drawn = this.#eventKeys;
+  // keeps it, or gives it to where its line went: focus is the control that had it, and where,
+  // when this gap is where its line now is; what it returns does that once every gap is placed.
+  #drawEvents(g, lines, st, focus = null) {
+    const label = g === this.#earlier ? earlierLabel(lines) : null;
+    // The Earlier line expands to its lines, which don't fold again.
+    const fold = g === this.#earlier ? (label && { button: label, label }) : delegateFold(lines);
+    const open = st.open.has(g.gap ?? '');
+    const had = focus?.had ?? null;
+    const where = focus;
+    const old = new Map([...g.events.querySelectorAll('li.delegate-event')].map((li) => [li.dataset.key, li]));
+    const drawn = g.keys;
     const keys = new Set(lines.map((l) => l.key));
     // A line keyed anew (a start another joined) is the same line, its old key no longer drawn.
     const was = (line) => (line.was && !keys.has(line.was) ? line.was : null);
     const items = lines.map((line) => this.#eventLine(old.get(line.key) ?? old.get(was(line)), line, st));
-    this.#eventKeys = keys;
+    g.keys = keys;
     if (fold) {
-      e.foldText.textContent = fold.button;
-      e.foldToggle.setAttribute('aria-label', fold.label);
-      e.foldToggle.setAttribute('aria-expanded', String(st.open));
-      e.foldWorking.hidden = !fold.link;
-      e.foldWorking.textContent = fold.link ?? '';
-      e.foldWorking.setAttribute('aria-label', fold.linkName ?? '');
-      e.foldWorking.dataset.id = fold.workingId ?? '';
-      e.fold.toggleAttribute('data-open', st.open);
-      e.foldLines.hidden = !st.open;
-      place(e.foldLines, items);
-      place(e.events, [e.fold]);
+      g.foldText.textContent = fold.button;
+      g.foldToggle.setAttribute('aria-label', fold.label);
+      g.foldToggle.setAttribute('aria-expanded', String(open));
+      g.foldWorking.hidden = !fold.link;
+      g.foldWorking.textContent = fold.link ?? '';
+      g.foldWorking.setAttribute('aria-label', fold.linkName ?? '');
+      g.foldWorking.dataset.id = fold.workingId ?? '';
+      g.fold.toggleAttribute('data-open', open);
+      g.foldLines.hidden = !open;
+      place(g.foldLines, items);
+      place(g.events, [g.fold]);
     } else {
-      place(e.events, items);
-      e.foldLines.replaceChildren();
+      place(g.events, items);
+      g.foldLines.replaceChildren();
     }
-    e.events.hidden = lines.length === 0;
+    g.events.hidden = lines.length === 0;
     if (drawn) { items.forEach((li, i) => { if (!drawn.has(lines[i].key) && !drawn.has(was(lines[i]))) { enter(li, 'listItem'); } }); }
+    if (!had) { return null; }
+    return () => this.#refocusEvents(g, lines, fold, open, had, where, was);
+  }
+
+  // Once the turns are drawn, the gap focus was waiting for takes it, unless focus went elsewhere.
+  #retryLostFocus() {
+    const lost = this.#lostFocus;
+    if (!lost) { return; }
+    if ((document.activeElement && document.activeElement !== document.body) || lost.retry()) { this.#lostFocus = null; }
+  }
+
+  #refocusEvents(g, lines, fold, open, had, where, was) {
     // A control no longer drawn has lost focus, whatever activeElement says (WebKit keeps a
-    // hidden one there).
-    if (!had || (document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length)) { return; }
+    // hidden one there). A fold control kept by a group that now draws another gap has too.
+    const moved = where.fold && g !== where.from;
+    if (!moved && document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length) { return true; }
     // Its line went into a closed fold: to the fold's button. Its name still drawn, in its line or
     // one of its own it moved to: to its name there. Else to what its line has left. The fold
     // gone from under its button or link: to the working delegate's name the link named, else
     // to the first line's.
     const key = (where.key && lines.find((l) => was(l) === where.key)?.key) ?? where.key;
-    const li = key ? [...e.events.querySelectorAll('li.delegate-event')].find((x) => x.dataset.key === key) : null;
+    const li = key ? [...g.events.querySelectorAll('li.delegate-event')].find((x) => x.dataset.key === key) : null;
     const byId = (root) => (where.id ? [...root.querySelectorAll('li.delegate-event .delegate-link')].find((b) => b.dataset.id === where.id) : null);
-    const target = had === e.foldToggle || had === e.foldWorking ? (fold ? e.foldToggle : byId(e.events) ?? e.events.querySelector('li.delegate-event .delegate-link'))
-      : (fold && !st.open) ? e.foldToggle
-        : (li && byId(li)) ?? byId(e.events) ?? (li && ((where.more ? li.querySelector('.delegate-more') : null) ?? li.querySelector('.delegate-link')));
+    const target = where.fold ? (fold ? (where.fold === 'working' && fold.link ? g.foldWorking : g.foldToggle) : byId(g.events) ?? g.events.querySelector('li.delegate-event .delegate-link'))
+      : (fold && !open) ? g.foldToggle
+        : (li && byId(li)) ?? byId(g.events) ?? (li && ((where.more ? li.querySelector('.delegate-more') : null) ?? li.querySelector('.delegate-link')));
     target?.focus({ preventScroll: true });
+    // A gap not drawn yet can't take it: false, to try again once it is.
+    return !target || target.isConnected;
   }
 
   // One line: the delegate icon for a start, the outcome's glyph once it reported back; its words
@@ -1359,7 +1498,7 @@ export class SessionCard {
   // while the machine is away), changed where they are, so a selection in another row stays.
   #tickFacts(s, now) {
     if (!this.#factCells?.size) { return; }
-    for (const row of detailRows(s, { status: this.#detailsStatus, machine: this.machineName || null, away: this.#detailsAway, now })) {
+    for (const row of detailRows(this.#figure(s), { status: this.#detailsStatus, machine: this.machineName || null, away: this.#detailsAway, now })) {
       const dd = CLOCK_ROWS.has(row.kind) ? this.#factCells.get(row.kind) : null;
       // Started's words are in its <time>, which keeps its datetime and its full timestamp's tooltip.
       const at = row.kind === 'started' ? dd?.firstElementChild ?? dd : dd;
@@ -1385,6 +1524,12 @@ export class SessionCard {
     if (same(stale, this.#stale)) { return; }
     this.#stale = stale ?? null;
     if (this.#s) { this.update(this.#s); }
+  }
+
+  // #6853: the queue figure is the host's word only while its machine is synced. Away, back but
+  // its snapshot still confirming, or in a return's grace, every surface drops it, Details too (#9769).
+  #figure(s) {
+    return this.#stale ? { ...s, queueDeferral: s.queueDeferral && { ...s.queueDeferral, pendingCount: null } } : s;
   }
 
   // ui.md §2.2 (#269), as facts (details-rows.js's awayWords).
@@ -1451,11 +1596,12 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
+      this.#drawResponse(currentReplies(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
         this.#placed = false;
+        this.#bottomed = false;
         this.#follow.open();
       }
       this.#openTurns();
@@ -1493,8 +1639,11 @@ export class SessionCard {
     if (this.#delegate && this.#wasInspector && !inspector && !this.layout().wide && this.#tab !== 'delegates') { this.setTab('delegates'); }
     this.#wasInspector = inspector;
     this.#linkDelegatesTab();
-    this.els.inspectorButton.setAttribute('aria-label', inspector ? 'Hide inspector' : 'Show inspector');
-    this.els.inspectorButton.title = this.els.inspectorButton.getAttribute('aria-label');
+    // Named for what it does, as the Windows app's is; expanded says whether the pane is open.
+    const toggle = this.els.inspectorButton;
+    toggle.setAttribute('aria-label', inspector ? 'Hide the inspector' : 'Show the inspector');
+    toggle.title = toggle.getAttribute('aria-label');
+    toggle.setAttribute('aria-expanded', inspector ? 'true' : 'false');
     this.#revealTools();
     this.detail.shown();
   }
@@ -1540,16 +1689,9 @@ export class SessionCard {
     this.collapse?.setPaused(this.#tab !== 'conversation');
   }
 
-  // Details: in the inspector, where it is a pane (shown, if it was hidden); otherwise in place
-  // of the conversation, and the button again goes back.
+  // Details in place of the conversation, and the button again goes back. Only below three panes:
+  // there Details is in the inspector, and the header has only its toggle (#1247).
   showDetails() {
-    if (this.layout().inspector) {
-      // A delegate open holds the inspector in Details' place: it gives way.
-      if (this.#delegate) { this.closeDelegate(); }
-      this.els.details.scrollIntoView({ block: 'nearest' });
-      this.focusDetails();
-      return;
-    }
     const opening = this.#tab !== 'details';
     this.setTab(opening ? 'details' : 'conversation');
     if (opening) { this.focusDetails(); }
@@ -1596,6 +1738,7 @@ export class SessionCard {
     this.#clear?.destroy();
     this.#headless?.destroy();
     this.#inbox?.destroy();
+    this.#chief?.destroy();
     this.#stop = null;
     this.#menu.close(false);
     this.#dropLeaving();
@@ -1623,6 +1766,8 @@ export class SessionCard {
   #historyPage = 0;
   #follow;
   #placed = false;
+  // A draw pinned this view; a disclosure read first spends #placed without pinning (#9573).
+  #bottomed = false;
 
   // Read input that reached the scroller before its scroll event was dispatched.
   #sticking() {
@@ -1645,8 +1790,21 @@ export class SessionCard {
     sc.addEventListener('keydown', (ev) => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(ev.key)) { gesture(); } });
     this.els.scroll.addEventListener('scroll', () => {
       this.#sticking();
+      // A placed view that comes back to the bottom may be pinned there again (#9697).
+      if (this.#placed && this.#follow.reading) { this.#bottomed = true; }
       if (performance.now() - gestureAt < 1000) { this.#nearTop(); }
-    }, { passive: true });
+    }, { passive: true });    // Any reasoning disclosure, live or stored, spends a pending initial placement. Opening one moves the
+    // view off the pin; closing one can return it to the bottom with no scroll event (WebKit) (#9697).
+    sc.addEventListener('toggle', (ev) => {
+      if (!ev.target.matches?.('details.reasoning, details.history-reasoning')) { return; }
+      this.#placed = true;
+      this.#bottomed = false;
+      if (!ev.target.open) {
+        this.#follow.read();
+        this.#bottomed = this.#follow.reading;
+      }
+    }, true);
+
     this.#unwatch = this.historyStore.watch(this.hostId, this.#s.id, (_snapshot, change) => {
       if (change.kind === 'newest') { this.#historyPage++; }
       this.#drawTurns();
@@ -1711,6 +1869,26 @@ export class SessionCard {
     return shown;
   }
 
+  // Without scroll anchoring (WebKit), what is at the top of a reader's view is kept there across
+  // change(), wherever the change was; a follower, or a browser that anchors, is left alone.
+  #pinRead(change) {
+    const sc = this.els.scroll;
+    const doc = sc.ownerDocument;
+    if (this.#sticking() || browserAnchors(doc) || !sc.getClientRects().length) { change(); return; }
+    const box = sc.getBoundingClientRect();
+    const probe = (doc.elementsFromPoint?.(box.left + box.width / 2, box.top + 1) ?? []).find((el) => el !== sc && sc.contains(el));
+    const at = probe?.getBoundingClientRect().top;
+    change();
+    // A probe hidden by the change has no box; its 0 is not a move (#9574).
+    if (!probe?.isConnected || !sc.contains(probe) || !probe.getClientRects().length) { return; }
+    const moved = probe.getBoundingClientRect().top - at;
+    if (Math.abs(moved) < 1) { return; }
+    const was = sc.scrollTop;
+    const keep = () => { sc.scrollTop = was + moved; };
+    if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
+    this.#follow.remember();
+    this.#moves?.kept(sc, sc.scrollTop - was);
+  }
   #drawTurns() {
     const full = this.historyStore.get(this.hostId, this.#s.id);
     const kept = this.#trimClosed(full.turns);
@@ -1726,24 +1904,36 @@ export class SessionCard {
     });
     this.#renderMessageTimes(full);
     const slot = this.els.question;
+    const asked = this.#s.question && this.#s.question.id !== this.#slotQuestion;
     if (this.#s.question) { this.#slotQuestion = this.#s.question.id; } else if (!slot.hasChildNodes()) { this.#slotQuestion = null; }
     const sc = this.els.scroll;
     const readAt = !this.turns.latest && !this.#sticking() ? sc.scrollTop : null;
+    // Only a view already at the bottom is re-pinned there; a reader at the top stays put, and a question just asked is brought into sight instead (#9652).
+    const pinned = this.#sticking() && this.#follow.following && sc.scrollTop > 0 && !asked;
     const records = new Map(this.#closed.map((r) => [r.questionId, r.element]));
     if (this.#receipt && this.#s.question && this.#receipt.questionId !== this.#s.question.id) { records.set(this.#receipt.questionId, this.#receipt.element); }
     const inline = { slot, questionId: this.#slotQuestion, activeId: this.#s.question?.id, records, kept };
-    const current = this.#follow.snapshot({ ...full, turns }, inline);
-    const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
-    // A scrolled reader keeps frozen message content, but not a stale question placement.
-    const shown = snapshot.turns.map((t) => {
-      const source = turns.find((x) => x.id === t.id);
-      const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
-      const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
-        || wanted.some((q) => q.question.id === p.question.id));
-      parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
-      return this.#withQuestionParts(t, parts);
+    // WebKit doesn't anchor: what a reader has at the top stays there while the live exchange and history redraw.
+    let drawn = false;
+    this.#pinRead(() => {
+      const current = this.#follow.snapshot({ ...full, turns }, inline);
+      const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
+      // A scrolled reader keeps frozen message content, but not a stale question placement.
+      const shown = snapshot.turns.map((t) => {
+        const source = turns.find((x) => x.id === t.id);
+        const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
+        const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
+          || wanted.some((q) => q.question.id === p.question.id));
+        parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
+        return this.#withQuestionParts(t, parts);
+      });
+      // The messages' sent times place each delegate line between them (§6.4, D1/D4).
+      this.#marks = shown.map((t) => ({ id: t.id, at: t.at ?? null }));
+      this.#marksStart = snapshot.phase === 'ready' && !snapshot.more && !!snapshot.start && !snapshot.start.limited;
+      this.#renderEvents(this.#s);
+      drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     });
-    const drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
+    this.#retryLostFocus();
     this.#syncStoredLatest();
     // Not in a turn (none holds it, or the history is not drawn): back where the live exchange ends.
     const questionHost = this.#follow.questionHost ?? this.els.stream;
@@ -1776,8 +1966,19 @@ export class SessionCard {
     // a pressed mouse or one resting on the view (ui.md §5.3): the view stays put.
     const held = this.#placed && (this.#touches || this.#pressing || this.#hovering);
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
-      this.#follow.after(!this.#placed);
-      if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
+      // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
+      // not the reader's scroll, so they take no click for a moment (#9554).
+      // Only a view this draw pinned re-pins: one a disclosure placed first stays put (#9573).
+      const repin = this.#placed && this.#bottomed && pinned && !(this.#s.question && this.collapse?.covered() > 0) && !browserAnchors(sc.ownerDocument);
+      const before = sc.scrollTop;
+      // A scroll the app makes leaves the header as it was.
+      const follow = () => this.#follow.after(!this.#placed || repin);
+      if (repin && this.collapse) { this.collapse.appScroll(follow); } else { follow(); }
+      if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
+      if (full.phase !== 'loading' || full.turns.length) {
+        if (!this.#placed) { this.#bottomed = true; }
+        this.#placed = true;
+      }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
     this.#keepRevealed();
@@ -1795,11 +1996,16 @@ export class SessionCard {
   // drawn at once, so its prompt is never shown beside the last turn's reply.
   #drawResponse(response, now, turn) {
     if (!this.#selected) { return; }
+    // The replies are a new list on every render: an equal one is the drawn one, so it neither draws nor holds back the next change.
+    const key = JSON.stringify(response);
+    if (key === this.#replies.key) { response = this.#replies.value; } else { this.#replies = { key, value: response }; }
     if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
+  #replies = { key: null, value: null };
   #response = new Coalesced((response) => {
     if (!this.#selected || !this.#changed('response', response)) { return; }
-    this.els.response.replaceChildren(renderMarkdown(response));
+    drawReplies(this.els.response, response);
+    this.#messageTimes.refresh();
     // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
     this.#keepRevealed();
   });
@@ -1811,8 +2017,11 @@ export class SessionCard {
     const s = this.#follow.shown ?? this.#s;
     const t = this.turns.latest;
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
+    // A focused time between two live replies: the stored reply sent then takes it if the live ones hide.
+    const active = e.response.ownerDocument.activeElement;
+    const replyAt = e.response.contains(active) ? active.closest('.reply-break .msg-time')?.dataset.at ?? null : null;
     const voice = liveVoice(s);
-    const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
+    const response = currentReplies(this.historyStore?.get(this.hostId, s.id), s);
     this.#drawResponse(response, false, replyTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
@@ -1823,8 +2032,14 @@ export class SessionCard {
     e.dropped.hidden = !voice.responseDropped;
     e.agentBlock.hidden = e.response.hidden && e.reasoning.hidden && !voice.responseDropped && !s.activity.currentTool && e.events.hidden;
     e.speaker.hidden = e.agentBlock.hidden;
-    if (t && focus.some(Boolean)) {
-      const stored = [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element;
+    const stored = t ? [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element : null;
+    if (stored && replyAt && e.response.hidden) {
+      const target = [...stored.querySelectorAll('.history-block .msg-time[data-at]')].find((b) => b.dataset.at === replyAt)
+        ?? [...stored.querySelectorAll('.history-block')].at(-1) ?? stored;
+      if (!target.matches('.msg-time')) { target.tabIndex = -1; }
+      target.focus({ preventScroll: true });
+    }
+    if (stored && focus.some(Boolean)) {
       const prompt = stored.querySelector('.history-prompt, .prompt-origin') ?? stored;
       focus[0]?.(prompt);
       focus[1]?.(prompt);
@@ -1854,6 +2069,8 @@ export class SessionCard {
       held: staleNote(ctx?.stale, this.machineName, 'cleared') });
     this.#headless.update({ offered: s.agent === 'copilot' && ctx?.capabilities?.includes('sessions.to-headless') && typeof ctx.toHeadless === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'converted') });
+    this.#chief.update({ offered: ctx?.capabilities?.includes('manage.agents') && typeof ctx.makeChief === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'made Chief') });
     this.#inbox.update({ offered: ctx?.capabilities?.includes(INBOX.capability) && typeof ctx.inbox === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'read') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
@@ -2077,25 +2294,40 @@ export class SessionCard {
 
   #placeJump() {
     cancelAnimationFrame(this.#jumpFrame);
-    const e = this.els, jump = e.jump;
-    if (jump.hidden) { return; }
-    const rect = jump.getBoundingClientRect(), base = rect.bottom + (parseFloat(jump.style.marginBottom) || 0);
-    let bottom = base;
-    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
-      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
-    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
-    jump.style.marginBottom = `${base - bottom}px`;
-    // A tall question can fill every safe position; its answers take precedence.
-    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
-    if (hidden && jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
-    jump.style.visibility = hidden ? 'hidden' : '';
+    const e = this.els;
+    // Each pill keeps clear of the question's answers; the unread button also of the pills under it.
+    let floor = (e.jump.hidden ? null : this.#clearOfAnswers(e.jump)) ?? Infinity;
+    if (this.#unread?.isConnected) {
+      if (!e.waiting.hidden) { floor = Math.min(floor, e.waiting.getBoundingClientRect().top - 8); }
+      this.#clearOfAnswers(this.#unread, floor);
+    }
     // Footer motion changes position, not size: keep checking until it settles.
     if (this.view.classList.contains('fanimating')) { this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
   }
 
+  // Where the pill ends at or under floor, lifted above any answer it would cover; then where a pill over it must end, or null if hidden.
+  #clearOfAnswers(pill, floor = Infinity) {
+    const e = this.els;
+    const rect = pill.getBoundingClientRect(), base = rect.bottom + (parseFloat(pill.style.marginBottom) || 0);
+    let bottom = Math.min(base, floor);
+    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
+    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
+    pill.style.marginBottom = `${base - bottom}px`;
+    // A tall question can fill every safe position; its answers take precedence.
+    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
+    if (hidden && pill === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    pill.style.visibility = hidden ? 'hidden' : '';
+    return hidden ? null : bottom - rect.height - 8;
+  }
+
+  #unread = null;
+
   #syncWaiting() {
     const e = this.els, hidden = !this.#s?.question || this.#questionSeen || !e.jump.hidden;
     if (hidden && e.waiting === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    // Watched, not measured (see the observer): the unread button is placed over it in the next frame.
+    if (e.waiting.hidden !== hidden && this.#unread) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
     e.waiting.hidden = hidden;
   }
 

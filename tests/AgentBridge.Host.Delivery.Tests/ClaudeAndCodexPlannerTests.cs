@@ -82,7 +82,7 @@ public partial class ClaudeAndCodexPlannerTests
     }
 
     [Fact]
-    public void An_empty_multi_select_is_refused_and_other_words_are_offered_only_for_a_question_asked_by_itself_with_one_choice()
+    public void An_empty_multi_select_is_refused_and_other_words_are_offered_alone_or_in_a_form_whose_questions_all_have_headers()
     {
         var input = Claude.Ask(("Which features?", true, ["Auth", "Billing"]));
         Assert.Contains("at least one", Refusal(input, new Dictionary<string, object> { ["Which features?"] = Array.Empty<string>() }));
@@ -95,13 +95,25 @@ public partial class ClaudeAndCodexPlannerTests
         Assert.Null(Answers.Check(alone.Question, CopilotPlannerTests.Answer(own)));
         Assert.True(ClaudeOther.Asked(alone.Form, CopilotPlannerTests.Answer(own)));
         Assert.Equal([("Which database?", "MySQL")], ClaudeOther.Expected(alone.Form, CopilotPlannerTests.Answer(own))!.Fields);
-        // A list of several choices, and a question among several, are not offered it, and its words are refused before any key.
-        Assert.All(Ask(input).Question.Fields, f => Assert.Null(f.AllowOther));
+        // A list of several choices asked by itself offers it too (#42), as words beside its ticks.
+        Assert.True(Assert.Single(Ask(input).Question.Fields).AllowOther);
+        var listed = CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which features?"] = new object[] { "Auth", new { other = "Search" } } });
+        Assert.Null(Answers.Check(Ask(input).Question, listed));
+        Assert.True(ClaudeOther.Asked(Ask(input).Form, listed));
         Assert.Contains("expected a list", Answers.Check(Ask(input).Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which features?"] = new { other = "Search" } })));
-        var two = Ask(Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite"]), ("Which size?", false, ["Small", "Large"])));
-        Assert.All(two.Question.Fields, f => Assert.Null(f.AllowOther));
-        Assert.Contains("no other answer", Answers.Check(two.Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" })));
-        Assert.False(ClaudeOther.Asked(two.Form, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" })));
+        // A form of several questions offers it in each (#42 part b), read back by their headers on its review screen.
+        var formed = Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite"]), ("Which size?", false, ["Small", "Large"]));
+        formed["questions"]![1]!["header"] = "Size";
+        var mixed = CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" });
+        var two = Ask(formed);
+        Assert.All(two.Question.Fields, f => Assert.True(f.AllowOther));
+        Assert.Null(Answers.Check(two.Question, mixed));
+        Assert.True(ClaudeOther.Asked(two.Form, mixed));
+        Assert.Equal([("Which database?", "MySQL"), ("Which size?", "Small")], ClaudeOther.Expected(two.Form, mixed)!.Fields);
+        // One without a header could not be read back, so none of that form's questions offers it.
+        formed["questions"]![1]!.AsObject().Remove("header");
+        Assert.All(Ask(formed).Question.Fields, f => Assert.Null(f.AllowOther));
+        Assert.Contains("no other answer", Answers.Check(Ask(formed).Question, mixed));
     }
 
     [Fact]
@@ -365,6 +377,11 @@ public class AttemptLedgerTests
         Assert.Contains(logged, l => l.Contains(aside!, StringComparison.Ordinal));
         Assert.True(ledger.IsClaimed(Waiting("early", -1)));
         Assert.False(ledger.IsClaimed(Waiting("late", 1)));
+        // A time the host only guessed (a line with none) may be later than the ask was: it counts as by the floor.
+        var guessed = Waiting("guessed", 1);
+        guessed = guessed with { Question = guessed.Question! with { AskedAtGuessed = true } };
+        Assert.True(ledger.IsClaimed(guessed));
+        Assert.Null(AttemptLedger.Asked(guessed.Question!));
         Assert.Contains("already typed", ledger.Claim(AttemptLedger.Key("claude", "s1", "early"), Guid.NewGuid(), Asked("early", -1)));
         Assert.Null(ledger.Claim(AttemptLedger.Key("claude", "s1", "late"), Guid.NewGuid(), Asked("late", 1)));
 
