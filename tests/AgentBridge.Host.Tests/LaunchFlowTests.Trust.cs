@@ -812,9 +812,12 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
     }
 
     // #10595: replies go out after their handlers return, so two whole answers on one link can be sent in either order. A link that had
-    // whole answers overlap is sent the whole answer next, whichever went last.
-    [Fact]
-    public async Task An_ask_after_whole_answers_overlapped_on_its_link_gets_the_whole_answer()
+    // whole answers overlap is sent the whole answer next, whichever went last. r5095917712: with the device's listing unchanged, the
+    // first answer's late stamp would match the ask's version and link, so only the overlap rule keeps it from being answered unchanged.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_ask_after_whole_answers_overlapped_on_its_link_gets_the_whole_answer(bool listedBetween)
     {
         ServeTrust(Trusting());
         var answers = new FolderTrustAnswers(host.Key, trustLauncher);
@@ -830,8 +833,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         };
         var ch = await OpenAsync();
         var version = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("version").GetInt32();
-        answers.Attach(host.Relay);
-        Assert.True((await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("bypass").GetBoolean());
+        if (listedBetween) { answers.Attach(host.Relay); }
+        var second = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Equal(listedBetween, second.TryGetProperty("bypass", out _));
+        Assert.Equal(version, second.GetProperty("version").GetInt32());
         if (wrapped) { await aSent.Task.WaitAsync(Patience); }
 
         var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = version });
