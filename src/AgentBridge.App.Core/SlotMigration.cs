@@ -97,7 +97,6 @@ public sealed class SlotMigration
     // name meanwhile), .migration.lock, then the pointer's writer lock (SlotPointer.Relocate), which is held only for
     // the replace: copies and digests come before it. Null when nothing a sweep could take is left, or the pointer
     // can't be read at all; otherwise why nothing may be downloaded now, said to the person and logged.
-    internal const string Unfinished = "an earlier update is recorded as unfinished (update-txn.json in the installation folder), or its record can't be read. Nothing in this release finishes or clears that record, so nothing is downloaded until the app is reinstalled from its Setup";
     public static string? Relocate(string root, Action<string>? log = null, Action<string>? checkpoint = null)
     {
         root = Path.GetFullPath(root);
@@ -144,8 +143,6 @@ public sealed class SlotMigration
             checkpoint?.Invoke("looked");
             using var install = Gate(Path.Combine(root, "packages", ".velopack_lock"));
             using var writer = Gate(Path.Combine(root, ".migration.lock"));
-            try { if (new UpdateTransaction(root).Read() is not null) { return Refused(Unfinished); } }
-            catch (Exception e) when (e is InvalidDataException or JsonException) { return Refused(Unfinished); }
             var locked = Named();
             if (locked is null || !Exposed(locked)) { return Rebind(locked); }
             var moved = locked.Distinct().ToDictionary(t => t, Moved);
