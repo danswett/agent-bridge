@@ -2241,6 +2241,26 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(adapter.TryCloseBetweenTurns(out _));
     }
 
+    // #10639: a stuck-turn recovery's end names the turn it judged: closed only while that same turn (id and start) is open, ours or one the
+    // runtime started; once it ended, or the runtime started its own since, that is live work and refused.
+    [Fact]
+    public async Task A_judged_end_closes_only_the_judged_turn_never_one_the_runtime_started_since()
+    {
+        var prompt = await Working("mine");
+        var (turn, since, _) = adapter.Running!.Value;
+        Assert.False(adapter.TryCloseBetweenTurns(out var open, (turn, since.AddTicks(1))));
+        Assert.Equal("acp-turn-1", open);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Runtime("session.idle");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open, (turn, since)));
+        Assert.Equal("acp-run-1", open);
+        var runtime = adapter.Running!.Value;
+        Assert.True(adapter.TryCloseBetweenTurns(out _, (runtime.Turn, runtime.Since)));
+    }
+
     // #9796 review: with no session yet, or after the transport is lost, whether a turn runs is unknown, so the keeper never closes.
     [Fact]
     public async Task End_if_between_refuses_before_the_session_is_known_and_after_the_transport_is_lost()

@@ -41,7 +41,7 @@ public static class KeeperServe
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
         Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null,
-        Func<CancellationToken, Task<bool>>? endIfBetween = null, Task? closed = null)
+        Func<(string Turn, DateTimeOffset Since)?, CancellationToken, Task<bool>>? endIfBetween = null, Task? closed = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
@@ -230,7 +230,7 @@ public static class KeeperServe
     }
     // True when the host asked the keeper to end, or to end between turns (#9148) and endIfBetween found none open (it answers the host
     // either way); false never (a closed connection leaves the keeper running until cancelled). Without endIfBetween that request is ignored.
-    static async Task<bool> Listen(ChannelReader<string> events, Action wake, Func<CancellationToken, Task<bool>>? endIfBetween, CancellationToken ct)
+    static async Task<bool> Listen(ChannelReader<string> events, Action wake, Func<(string Turn, DateTimeOffset Since)?, CancellationToken, Task<bool>>? endIfBetween, CancellationToken ct)
     {
         try
         {
@@ -238,7 +238,8 @@ public static class KeeperServe
             {
                 if (name == End) { return true; }
                 if (name == Wake) { wake(); }
-                if (name == EndIfBetween && endIfBetween is not null && await Asked(endIfBetween, ct)) { return true; }
+                // #10639: with the turn a stuck-turn recovery judged, if any (KeeperEndIfBetween.Heard).
+                if (KeeperEndIfBetween.Asks(name) && endIfBetween is not null && await Asked(c => endIfBetween(KeeperEndIfBetween.Judged(name), c), ct)) { return true; }
             }
         }
         // A connection that failed is a lost wake, never an end: the keeper keeps draining on its timer.

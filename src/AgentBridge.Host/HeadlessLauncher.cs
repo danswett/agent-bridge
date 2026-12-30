@@ -1234,7 +1234,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // closed by the host. Null, nothing changed, unless it still reports that turn and idle (a fresh reading) agrees; not reached, it is
     // registered again and failed told why.
     public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null,
-        Action<string>? failed = null, string? turnKeeper = null, DateTimeOffset? turnSince = null, Func<HeadlessSuspended, Task>? resume = null)
+        Action<string>? failed = null, string? turnKeeper = null, DateTimeOffset? turnSince = null, Func<HeadlessSuspended, Task>? resume = null,
+        Func<string?>? readOnly = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
             || Channels.TurnOf(session, clock())?.Turn is not { } open || open.Turn != turn
@@ -1268,22 +1269,37 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             failed?.Invoke("its keeper was already asked to end");
             return null;
         }
+        // #10639: asked to end only that turn (KeeperEndIfBetween.Judging), which a keeper that cannot be asked so would never be.
+        if (!Channels.EndsBetween(request))
+        {
+            failed?.Invoke("its keeper cannot be asked to end only that turn");
+            return null;
+        }
         if (!current.Suspend(request, keeper, out var suspended)) { return null; }
         recovering[request] = 0;
         try
         {
-            bool asked;
-            using (var bound = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            // #10414 review (G5): read-only can begin after the sweep began; then nothing is ended.
+            var why = readOnly?.Invoke() is { } reason ? $"the host serves read-only ({reason})" : null;
+            KeeperEndAnswer? answer = null;
+            if (why is null)
             {
-                bound.CancelAfter(EndSend);
-                asked = await Channels.EndAsync(request, bound.Token).ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default);
-                log($"launch {tag}: suspended for its stuck turn {turn}; its keeper was {(asked ? "asked to end" : "not reached")}");
+                // #10639: the keeper ends only while this turn, by id and start, is still the one open: one that ended, or a turn the runtime
+                // started since, is live work and refused. Nothing is marked ending unless it answers ending, so a try that timed out is retried.
+                try { answer = await Channels.EndIfBetweenAsync(request, ct, judged: (turn, since)); }
+                catch (OperationCanceledException) { }
+                log($"launch {tag}: suspended for its stuck turn {turn}; its keeper {answer switch { null => "was not reached", { Ending: true } => "is ending", { Answered: false } => "did not answer", var a => $"found turn {a.Turn ?? "?"} open" }}");
             }
-            if (!asked)
+            if (answer is not { Ending: true })
             {
                 var undone = current.Unsuspend(request, keeper, was, suspended);
                 log($"launch {tag}: {(undone ? "registered to its keeper again" : "its suspension had already changed")}; its stuck turn {turn} is tried again later");
-                failed?.Invoke("its keeper could not be reached to end it");
+                failed?.Invoke(why ?? answer switch
+                {
+                    null => "its keeper could not be reached to end it",
+                    { Answered: false } => "its keeper did not answer whether it ended that turn",
+                    var a => $"its keeper has another turn open ({a.Turn ?? "starting"})",
+                });
                 return null;
             }
             // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect.
@@ -1295,6 +1311,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 while (!(exited is not null ? exited(process) == true : gone is not null ? gone(process) : !alive(process)))
                 {
                     if (!told && waited.Elapsed >= StuckExit) { told = true; log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does"); }
+                    // #10414 review: never past RefreshExit holding the claim; left suspended, as a refresh's, until the next host start.
+                    if (waited.Elapsed >= StuckExit + RefreshExit)
+                    {
+                        refreshing[request] = 0;
+                        log($"launch {tag}: its keeper has still not exited; its session resumes at the next host start");
+                        failed?.Invoke("its keeper did not exit after it was asked to end");
+                        return null;
+                    }
                     await Task.Delay(KeeperCheck, ct);
                 }
             }

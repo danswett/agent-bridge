@@ -1732,7 +1732,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     since => source.TurnReading(session) is { } r && KeeperTurnWatch.Stuck(r.Session, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After)
                         && KeeperTurnWatch.Current(r.Consumed, r.Transcript, r.Anchor),
                     why => cause = why, turn.Keeper, turn.Since,
-                    async suspended => failed = await launcher.ResumeStuckAsync(suspended, retry: false, ct, ServeReadOnly)) is not null)
+                    async suspended => failed = await launcher.ResumeStuckAsync(suspended, retry: false, ct, ServeReadOnly), ServeReadOnly) is not null)
                 {
                     // Its keeper already ended: a refusal here is never retried as an end (RetryPrefix stripped).
                     return failed?.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal) == true ? failed[HeadlessStart.RetryPrefix.Length..] : failed;

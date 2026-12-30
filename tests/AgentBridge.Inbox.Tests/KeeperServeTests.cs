@@ -47,7 +47,7 @@ public sealed class KeeperServeTests
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
         ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween, closed.Task);
 
-    Func<CancellationToken, Task<bool>>? endIfBetween;
+    Func<(string Turn, DateTimeOffset Since)?, CancellationToken, Task<bool>>? endIfBetween;
 
     // #9148: the host's end-if-between is the keeper's to decide: a turn open (false) leaves the runtime and its drain running, and a later
     // request that finds the session between turns ends it as keeper.end does. A keeper without the decision ignores the request.
@@ -55,7 +55,8 @@ public sealed class KeeperServeTests
     public async Task End_if_between_ends_the_runtime_only_when_the_keeper_finds_no_turn_open()
     {
         var answers = new Queue<bool>([false, true]);
-        endIfBetween = _ => { lock (steps) { steps.Add("asked"); } return Task.FromResult(answers.Dequeue()); };
+        var judged = new List<(string, DateTimeOffset)?>();
+        endIfBetween = (j, _) => { lock (steps) { steps.Add("asked"); judged.Add(j); } return Task.FromResult(answers.Dequeue()); };
         var serving = Serve();
         await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
         Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("asked"); } }, TimeSpan.FromSeconds(10)));
@@ -63,9 +64,13 @@ public sealed class KeeperServeTests
         Assert.False(serving.IsCompleted);
         Assert.DoesNotContain("end", steps);
 
-        await events.Writer.WriteAsync(KeeperServe.EndIfBetween);
+        // #10639: a stuck-turn recovery's request carries the turn it judged through to the decision.
+        var since = new DateTimeOffset(2026, 12, 27, 9, 0, 0, TimeSpan.Zero).AddTicks(1234567);
+        await events.Writer.WriteAsync(KeeperEndIfBetween.Heard(KeeperServe.EndIfBetween,
+            System.Text.Json.JsonSerializer.SerializeToElement(KeeperEndIfBetween.Judging("acp-turn-7", since))));
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(["asked", "asked", "end", "dispose"], steps.Where(s => s is "asked" or "end" or "dispose"));
+        Assert.Equal([null, ("acp-turn-7", since)], judged);
     }
 
     [Fact]

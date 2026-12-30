@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace AgentBridge.Inbox.Keeper;
@@ -17,6 +19,23 @@ public static class KeeperEndIfBetween
         var data = new JsonObject { ["request"] = request.ToString("D"), ["result"] = ending ? Ending : TurnOpen };
         if (!ending && turn is not null) { data["turn"] = turn; }
         return data;
+    }
+
+    // #10639: a stuck-turn recovery asks with data {turn, since}, the turn it judged stuck: then the keeper ends only while that same turn (by
+    // id and start, its own or one the runtime started) is the one open, and answers turn-open otherwise. Without it, between turns only.
+    public static JsonObject Judging(string turn, DateTimeOffset since) => new() { ["turn"] = turn, ["since"] = since.ToString("O", CultureInfo.InvariantCulture) };
+    public static (string Turn, DateTimeOffset Since)? Judged(JsonElement data) =>
+        data.ValueKind == JsonValueKind.Object && data.TryGetProperty("turn", out var t) && t.ValueKind == JsonValueKind.String && t.GetString() is { Length: > 0 and <= 64 } turn
+        && data.TryGetProperty("since", out var s) && s.ValueKind == JsonValueKind.String
+        && DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var since) ? (turn, since) : null;
+    // The keeper's link carries event names only, so a judged turn rides after the name, on the next line.
+    public static string Heard(string name, JsonElement data) => name == Event && Judged(data) is not null ? $"{Event}\n{data.GetRawText()}" : name;
+    public static bool Asks(string heard) => heard == Event || heard.StartsWith(Event + "\n", StringComparison.Ordinal);
+    public static (string Turn, DateTimeOffset Since)? Judged(string heard)
+    {
+        if (!heard.StartsWith(Event + "\n", StringComparison.Ordinal)) { return null; }
+        using var data = JsonDocument.Parse(heard[(Event.Length + 1)..]);
+        return Judged(data.RootElement);
     }
 
     // The keeper's side: decide, then answer within AnswerWithin. The decision stands whatever happens to the answer: once closed, no prompt
