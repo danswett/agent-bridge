@@ -51,6 +51,30 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         Assert.Equal("receipt", File.ReadAllText(run));
     }
 
+    // A folder junction is another name for the folder: an output not yet written, named through it, is the other output.
+    [Fact]
+    public void Outputs_not_yet_written_that_meet_through_a_junctioned_folder_are_refused()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var lab = Directory.CreateDirectory(Path.Combine(scratch, "lab")).FullName;
+        var alias = Path.Combine(scratch, "alias");
+        using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{alias}\" \"{lab}\"") { UseShellExecute = false, RedirectStandardOutput = true }))
+        {
+            mklink!.WaitForExit();
+            if (mklink.ExitCode != 0) return;
+        }
+        File.WriteAllText(Path.Combine(scratch, "run.json"), "receipt");
+        string[] args = ["update-lab-verdict", "--run", Path.Combine(scratch, "run.json"), "--samples", Path.Combine(scratch, "s"), "--mode", "gate",
+            "--out", Path.Combine(lab, "sub", "result.md"), "--summary", Path.Combine(alias, "SUB", "result.md")];
+        try
+        {
+            using var writer = new StringWriter();
+            Assert.Equal("--out and --summary name the same file.", Assert.Throws<ArgumentException>(() => Program.Run(args, writer)).Message);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(lab));
+        }
+        finally { Directory.Delete(alias); } // The link alone, before the scratch folder is swept.
+    }
+
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
     static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
 
@@ -116,6 +140,12 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("{", "", "the harness left no run record that can be read")]
     [InlineData("""{"setup":[],"updates":[]}""", "", "the harness left no run record that can be read")]
     [InlineData("null", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":null,"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[null],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[{"name":null,"outcome":"pass"}],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[null],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":null,"offeredUtc":"2026-12-18T09:00:00Z","waitSeconds":1,"appAfter":"","hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":[{"name":"u","outcome":"pass","detail":null}]}""", "", "the harness left no run record that can be read")]
     [InlineData("", null, "the outside probe recorded nothing")]
     [InlineData("", "{\n{\n", "line 1 of the probe's readings is not a reading")]
     [InlineData("", """{"t":5,"utc":"2026-12-18T09:00:00Z","hostProcess":true,"hostPipe":true,"window":true}""" + "\n"

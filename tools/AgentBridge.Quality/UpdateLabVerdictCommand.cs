@@ -57,11 +57,23 @@ internal static class UpdateLabVerdictCommand
                     throw new ArgumentException($"--{named[i].name} and --{named[j].name} name the same file.");
     }
 
+    // Every existing part of the path is taken to its final target, so a file not yet written whose
+    // folder is reached through a junction or link resolves where it will land.
     static string Resolved(string path)
     {
         var full = Path.GetFullPath(path);
-        try { return new FileInfo(full).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? full; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return full; }
+        var at = Path.GetPathRoot(full)!;
+        foreach (var part in full[at.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            at = Path.Combine(at, part);
+            try
+            {
+                FileSystemInfo? entry = Directory.Exists(at) ? new DirectoryInfo(at) : File.Exists(at) ? new FileInfo(at) : null;
+                if (entry?.ResolveLinkTarget(returnFinalTarget: true) is { } target) at = target.FullName;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return at;
     }
 
     // The volume and file index of an existing file, which hard links share; null where it cannot be read
@@ -97,7 +109,7 @@ internal static class UpdateLabVerdictCommand
         {
             var text = File.ReadAllText(runFile);
             using (var document = JsonDocument.Parse(text)) record = document.RootElement.Clone();
-            run = JsonSerializer.Deserialize<UpdateLabRun>(text, UpdateLabProbe.Json) ?? throw new JsonException();
+            run = JsonSerializer.Deserialize<UpdateLabRun>(text, UpdateLabProbe.Json) is { } read && Complete(read) ? read : throw new JsonException();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -115,6 +127,13 @@ internal static class UpdateLabVerdictCommand
             return new(UpdateLabVerdict.Invalid, ["the outside probe's readings cannot be read"], [], 0, 0);
         }
     }
+
+    // The serializer lets an explicit or missing null into the non-nullable lists and strings; a record
+    // with one is as unreadable as a torn one.
+    static bool Complete(UpdateLabRun run) =>
+        run.Setup is { } setup && run.Updates is { } updates && run.After is { } after
+        && setup.Concat(after).All(phase => phase is { Name: not null, Outcome: not null, Detail: not null })
+        && updates.All(update => update is { Name: not null, Target: not null, AppAfter: not null, HostAfter: not null });
 
     internal static string Summary(UpdateLabResult result, string headline, long limit, JsonElement? record)
     {
