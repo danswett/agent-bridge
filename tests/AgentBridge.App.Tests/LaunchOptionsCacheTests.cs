@@ -85,6 +85,29 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
         Assert.Equal(3, asked);
     }
 
+    // #7697 H3: nothing changing for ten minutes asks a host that announces its changes nothing, with the page shown or not.
+    [Fact]
+    public async Task Ten_idle_minutes_ask_a_host_that_announces_its_changes_nothing_with_the_page_open_or_closed()
+    {
+        await StartAsync(announces: true);
+        Assert.Equal(1, asked);
+        async Task IdleAsync()
+        {
+            for (var minute = 0; minute < 10; minute++)
+            {
+                clock.Advance(TimeSpan.FromMinutes(1));
+                await Task.Delay(20);
+            }
+            await Task.Delay(200);
+        }
+
+        await IdleAsync();
+        Assert.Equal(1, asked);
+        ui.Post(launch.Closed);
+        await IdleAsync();
+        Assert.Equal(1, asked);
+    }
+
     [Fact]
     public async Task A_failed_reload_is_asked_again_when_the_page_opens_never_drawn_from_the_older_answer()
     {
