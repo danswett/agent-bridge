@@ -1473,10 +1473,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     {
         var open = Channels.Connected();
         var lost = holds.Where(h => !open.Contains(h.Request) || (alive is { } a && Process(h.Keeper) is { } p && !a(p))).ToList();
+        var failed = new List<KeeperHold>();
         foreach (var h in holds.Except(lost))
         {
-            try { if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
-            catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
+            try { BeforeUnsuspend?.Invoke(h); if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                failed.Add(h);
+                log($"a headless keeper held for the update could not be given back ({e.GetType().Name}); its session is resumed once the keeper exits");
+            }
         }
         BeforeHoldsReleased?.Invoke();
         lock (holdGate)
@@ -1485,8 +1490,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             {
                 waking.TryRemove(h.Request, out _);
                 if (!holding.TryGetValue(h.Request, out var hold) || hold.By != h) { continue; }
-                // #8974 (2): a lost one stays suspended, unresumed until its keeper has exited.
-                if (lost.Contains(h)) { holding.TryUpdate(h.Request, new(hold.Since, h.Keeper), hold); } else { holding.TryRemove(new(h.Request, hold)); }
+                // #8974 (2): a lost one, or one whose give-back threw, stays suspended, unresumed until its keeper has exited.
+                if (lost.Contains(h) || failed.Contains(h)) { holding.TryUpdate(h.Request, new(hold.Since, h.Keeper), hold); } else { holding.TryRemove(new(h.Request, hold)); }
             }
         }
         if (lost.Count == 0) { return null; }
@@ -1521,8 +1526,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         }
     }
     // Test seams: once GiveBack has unsuspended its holds, before it lets go of their entries; once HoldIdle has suspended, before it
-    // publishes; once a resume's claim is refused.
+    // publishes; once a resume's claim is refused; before each hold is given back.
     internal Action? BeforeHoldsReleased { get; set; }
+    internal Action<KeeperHold>? BeforeUnsuspend { get; set; }
     internal Action? BeforeHoldsPublished { get; set; }
     internal Action? AfterResumeRefused { get; set; }
 
@@ -1614,16 +1620,26 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         }
     }
 
-    // From the resume's nonce, or a still-suspended row's (taken now): marked resume-failed, so it is never loaded again. A keeper that
-    // registered meanwhile is ended. Another state having won (resumed, given up) changes nothing.
+    // From the resume's nonce only; without one (no resume owns it), a still-suspended row's, taken now under holdGate so a row an update
+    // holds is left to the hold: marked resume-failed, so it is never loaded again. A keeper that registered meanwhile is ended. Another
+    // state having won (resumed, given up, held) changes nothing.
     void GiveUpResume(Guid key, string session, string reason, Guid? nonce)
     {
-        bool marked;
+        var marked = false;
         try
         {
-            var current = Existing();
-            marked = current is not null && (nonce is { } at && current.FailResume(key, at)
-                || current.Launch(key) is { Suspended: true } && Guid.NewGuid() is var fresh && current.Resume(key, fresh) && current.FailResume(key, fresh));
+            if (Existing() is { } current)
+            {
+                if (nonce is { } at) { marked = current.FailResume(key, at); }
+                else
+                {
+                    lock (holdGate)
+                    {
+                        marked = !Holds(key) && current.Launch(key) is { Suspended: true } && Guid.NewGuid() is var fresh && current.Resume(key, fresh)
+                            && current.FailResume(key, fresh);
+                    }
+                }
+            }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {

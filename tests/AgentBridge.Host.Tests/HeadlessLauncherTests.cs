@@ -1587,6 +1587,64 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         }
     }
 
+    // #8976 (CCR 5052695890, 5052695925): a hold whose give-back threw, or whose suspend threw once its row committed, stays suspended and
+    // unresumed while its keeper runs; recovery resumes it once the keeper has exited.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_hold_whose_give_back_or_suspend_threw_is_not_resumed_beside_its_live_keeper(bool giveBack)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var named = await Named(headless);
+        if (giveBack)
+        {
+            headless.BeforeUnsuspend = _ => throw new IOException("disk full");
+            (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))).Dispose();
+        }
+        else
+        {
+            headless.BeforeHoldsPublished = () => throw new IOException("checkpoint failed");
+            await Assert.ThrowsAsync<IOException>(() => headless.HoldTurnsAsync(TimeSpan.FromMinutes(10)));
+        }
+        Assert.True(Store()!.Launch(named.Key)!.Suspended);
+        Assert.Empty(headless.Suspended());
+        Volatile.Write(ref running, false);
+        Assert.Equal([named.Key], headless.Suspended().Select(s => s.Key));
+    }
+
+    // #8976 (CCR 5052892624): a resume whose own nonce was turned over meanwhile fails only at that nonce; the row another attempt now owns is
+    // not claimed, marked resume-failed or stripped of its spawn settings.
+    [Fact]
+    public async Task A_failed_resume_never_gives_up_the_row_at_a_newer_nonce()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = (Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        var headless = Open(starts: () =>
+        {
+            Assert.True(Store()!.Resume(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Guid.NewGuid()));
+            throw new System.ComponentModel.Win32Exception(2);
+        });
+        Assert.Null(headless.Adopt(new HeadlessSuspended(key, session, @"C:\typed", null, true, 0)));
+        Assert.NotNull(await headless.ResumeAsync(Start(key), session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
+    // #8976 (CCR 5052892657): a give-up from outside a resume (an account check's refusal) leaves a row an update holds: the hold owns it.
+    [Fact]
+    public async Task A_give_up_from_outside_a_resume_leaves_a_held_row()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var named = await Named(headless);
+        using var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        headless.GiveUpResume(named.Key, named.Session, "the account check refused it");
+        Assert.Equal((true, false), (Store()!.Launch(named.Key)!.Suspended, Store()!.Launch(named.Key)!.ResumeFailed));
+        Assert.True(File.Exists(Path.Combine(root, "launches", named.Key.ToString("N") + ".json")));
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless, KeeperProcess? keeper = null)
     {
         var (key, _, launching) = await Begin(headless, keeper);
