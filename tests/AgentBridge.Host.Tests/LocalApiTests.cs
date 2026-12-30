@@ -61,6 +61,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
     Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
     TimeSpan? updateTurnWait;
+    readonly TurnWaits turnWaits = new();
 
     public LocalApiTests()
     {
@@ -124,7 +125,9 @@ public sealed class LocalApiTests : IAsyncLifetime
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
             Crashes = () => crashes,
+            UpdateTurnWait = HostTurnWait.Reader(turnWaits),
         }, m => { lock (logged) { logged.Add(m); } });
+        HostTurnWait.Push(turnWaits, control);
         authorization = new RemoteAuthorization(false, new TrustedPeerStore(profile, hostKey.Public, () => "acct"));
         server = LocalServer.Start(LocalEndpoint.For(profile), LocalApi.Handler(service, control, callers, m => { lock (logged) { logged.Add(m); } }, authorization));
         owned.Add(server);
@@ -838,6 +841,22 @@ public sealed class LocalApiTests : IAsyncLifetime
         Volatile.Write(ref haRefused, null);
         control.Refresh();
         Assert.Null((await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.HomeAssistant);
+    }
+
+    // #10469: the host's turn wait (#10449), wired as Program wires HeadlessLauncher's, reaches a subscriber in
+    // host.status as the wait starts, and is gone from it as the wait ends.
+    [Fact]
+    public async Task A_persons_update_waiting_out_turns_reaches_a_subscriber_as_it_starts_and_ends()
+    {
+        var ch = await ConnectAsync();
+        Assert.Null((await ch.CallAsync<HostStatus>(HostOps.Subscribe)).UpdateTurnWait);
+
+        var until = new DateTimeOffset(2026, 12, 29, 9, 3, 0, TimeSpan.Zero);
+        turnWaits.Set((2, until));
+        Assert.Equal(new UpdateTurnWait(2, until), (await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.UpdateTurnWait);
+
+        turnWaits.Set(null);
+        Assert.Null((await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.UpdateTurnWait);
     }
 
     [Fact]
@@ -1834,6 +1853,13 @@ public sealed class LocalApiTests : IAsyncLifetime
         await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport,
             new UpdateReport(new UpdateState { Current = "9.9.9", Installer = true })));
         Assert.NotEqual("9.9.9", updates.State().Current);
+    }
+
+    sealed class TurnWaits : ITurnWaiting
+    {
+        public (int Busy, DateTimeOffset Until)? TurnWaiting { get; private set; }
+        public event Action? TurnWaitingChanged;
+        public void Set((int Busy, DateTimeOffset Until)? to) { TurnWaiting = to; TurnWaitingChanged?.Invoke(); }
     }
 
     sealed class Callers : ICallerGuard

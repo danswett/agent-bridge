@@ -67,6 +67,10 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
     // I/O success does not recover state omitted by a skim or dropped line. Only a
     // restart that parses the entire transcript can establish complete evidence.
     public bool Complete { get; private set; }
+    // Something since the last restart was not applied to the session's state: a line dropped (oversized), skimmed (only
+    // counted) or skipped by a bounded cold read. A switch's health gate fails it closed (Q35 on #10559); telling a skimmed
+    // line that changed nothing apart from one that did is #10563, before U4c makes the gate bite.
+    public bool Dropped { get; private set; }
 
     // The sink was reset for a replay that has not yet parsed the transcript through: it holds no state to show, and the next
     // read replays again.
@@ -147,6 +151,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
             sink.Reset();
             Replaying = true;
             Complete = true;
+            Dropped = false;
             _offset = 0;
             _aligned = true;
             _anchorLength = 0;
@@ -164,6 +169,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         if (parseFrom > from)
         {
             Complete = false;
+            Dropped = true;
             var skimEnd = Math.Min(parseFrom, from + options.MaxSkimBytes);
             // Lines that start before the window are skimmed whole, so the line straddling
             // its edge is neither lost nor seen twice.
@@ -269,7 +275,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
                                 onLine(whole);
                             }
                         }
-                        if (oversized) { Complete = false; sink.Dropped(head.Line()); }
+                        if (oversized) { Complete = false; Dropped = true; sink.Dropped(head.Line()); }
                     }
                     dropping = false;
                     oversized = false;

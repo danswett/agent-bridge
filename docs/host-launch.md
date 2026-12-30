@@ -82,21 +82,14 @@ that gate. Builders and standing leads remain interactive by default.
 
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
-another machine is a launch too: [host-transfer.md](host-transfer.md). So is a press of Launch on
-agent-ha-bridge's card for a migrated machine: the Home Assistant connector hands it to the same
-launcher, as the peer `home-assistant` ([ha-connector.md](ha-connector.md#stage-5-launch)). The settings
+another machine is a launch too: [host-transfer.md](host-transfer.md). Home Assistant cards no
+longer launch: since HA retirement H3 (#7686) the connector publishes status only. The settings
 they draw on are the profile's `config.json` ([host-config.md](host-config.md)). The code is
 `src/AgentBridge.Host.Delivery/Launch/`.
 
-For an HA-enabled receiving host, launches explicitly overlay `AGENT_HA_URL` with
-that host's configured `homeAssistant.baseUrl` plus `/api`, replacing any inherited
-URL. An existing trailing `/api` or `/api/` is normalized to a single `/api`.
-No caller environment or User-scope URL is needed. A missing endpoint or one with a
-query, fragment or userinfo refuses the launch with "reply path is not ready", even
-when settings validation disabled the connector. Credential-issuance and process-start
+A launch sets no Home Assistant address in the agent's environment, and `homeAssistant` settings
+never refuse a launch (HA retirement H3, #7686). Credential-issuance and process-start
 errors log only the exception type, never its potentially credential-bearing message.
-Non-HA launches and all credential handling stay unchanged;
-providing this URL does not itself establish that an HA agent credential is available.
 
 Every launch also sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`, replacing any inherited
 value, so Claude Code does not show its grayed-out prompt suggestions in the sessions the host
@@ -108,6 +101,8 @@ The variable wins over a person's `promptSuggestionEnabled` setting. A Claude se
 did not start keeps the person's own setting.
 
 ## Home Assistant launch busy holder
+
+*Historical: retired by HA retirement H3 (#7686).*
 
 The connector's production busy gate has a named `HaConnectorOptions.LaunchHolderTimeout`
 (10 minutes by default, longer than the normal 60-second registration answer).

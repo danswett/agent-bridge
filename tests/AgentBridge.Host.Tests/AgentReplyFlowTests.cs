@@ -149,10 +149,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     static string Typed(KeyPlan plan) => string.Concat(plan.Sends.Select(s => s.Text));
 
-    // #8962 review: a withdrawal's keys, Ctrl+U up to the proved cursor, then Ctrl+E to show nothing is left past it.
-    static bool Withdrawing(KeyPlan plan) => Typed(plan) is "\u0015" or "\u0005";
+    // #8962 review: a withdrawal's keys, Ctrl+U up to the proved cursor, then Ctrl+E to show nothing is left past it; Codex's
+    // one real Ctrl+U (#8504, SubmitKey.Clear).
+    static bool Withdrawing(KeyPlan plan) => Typed(plan) is "\u0015" or "\u0005" || plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }];
     void AssertWithdrew() => Assert.Equal(["\u0015", "\u0005"], console.Plans.TakeLast(2).Select(p => Typed(p.Plan)));
-    static bool Clears(KeyPlan plan) => Typed(plan).Contains('\u0015');
+    static bool Clears(KeyPlan plan) => Typed(plan).Contains('\u0015') || plan.Sends.Any(s => s.Submit == SubmitKey.Clear);
 
     // What the agent does only after the reply has looked at it once more, as it was typed into.
     // Real delays and Task.Run raced the reply's 25 ms looks; a timer on the reply's own clock could
@@ -1075,11 +1076,13 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     // #8504: a handoff whose reserved text stops being proven part way takes its own words back out, says which check
     // failed, and hands the lane a resume that offers it again; past MaxWithdrawals in a row the send just stays unconfirmed.
-    // Codex is never pressed (it ignores control characters sent as characters), so only Claude's are taken out.
-    [Fact]
-    public async Task A_stopped_lane_handoff_takes_its_fragment_back_out_names_the_check_and_offers_the_send_again()
+    // Claude takes Ctrl+U typed as a character; Codex ignores that, so its words come out with the real key (SubmitKey.Clear),
+    // and its footer's "? for shortcuts", shown only while nothing at all is typed, proves the box empty without a Ctrl+E look.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_stopped_lane_handoff_takes_its_fragment_back_out_names_the_check_and_offers_the_send_again(string id)
     {
-        const string id = ClaudeId;
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
@@ -1092,7 +1095,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             var typed = "";
             console.OnInject = plan =>
             {
-                if (Withdrawing(plan)) { typed = ""; console.Rows = ClaudeCleared(); return; }
+                if (Withdrawing(plan)) { typed = ""; console.Rows = id == ClaudeId ? ClaudeCleared() : Shows(""); return; }
                 // The box never draws the last words of the first part, so the reserved text is never proven.
                 typed += Typed(plan);
                 console.Rows = Shows(typed[..^10]);
@@ -1100,9 +1103,18 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             var result = await HandOffAsync(service, id, frame);
             Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
             Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
-            Assert.Equal(3, console.Plans.Count);
-            AssertWithdrew();
-            Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+            if (id == ClaudeId)
+            {
+                Assert.Equal(3, console.Plans.Count);
+                AssertWithdrew();
+                Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+            }
+            else
+            {
+                Assert.Equal(2, console.Plans.Count);
+                Assert.True(console.Plans[^1].Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]);
+                Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.DoesNotContain(s.Submit, new[] { SubmitKey.Enter, SubmitKey.Queue, SubmitKey.Tab }));
+            }
             Assert.Equal("", typed);
             Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("check=holds", StringComparison.Ordinal)
                 && l.Contains("withdraw cleared", StringComparison.Ordinal));
@@ -1111,10 +1123,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         }
     }
 
-    // #8504 P1: Codex ignores Ctrl+E/Ctrl+U sent as characters, so a stopped Codex handoff presses nothing: its words are
-    // marked, the send is not offered again, and nothing is typed on the end of them.
+    // #8504: a Codex box that ignores the Clear key (it never takes its words out) is pressed at most a bounded number of
+    // times, never with text or Enter, and its words stay marked: the send is not offered again and nothing joins them.
     [Fact]
-    public async Task A_stopped_Codex_lane_handoff_presses_nothing_and_marks_its_fragment()
+    public async Task A_stopped_Codex_lane_handoff_whose_box_ignores_the_clear_key_is_marked_and_never_offered_again()
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
@@ -1125,12 +1137,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var service = Replier();
         var result = await HandOffAsync(service, CodexId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Single(console.Plans);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
+        Assert.True(console.Plans.Count > 1);
+        Assert.All(console.Plans.Skip(1), p => Assert.True(p.Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]));
         Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        var pressed = console.Plans.Count;
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
-        Assert.Single(console.Plans);
+        Assert.Equal(pressed, console.Plans.Count);
     }
 
     // #8504: words in the box that are not the start of the handoff (the owner typed on) are never cleared, and
@@ -1162,25 +1176,33 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     // #8527 P1 (GPT review): a box that holds the handoff's words with its spacing changed (joined, doubled, or after a leading
     // space) is not the host's own typed text, whatever its letters: it is never pressed on, and the send is not offered again.
+    // #8742 P1 (Q17): Codex too, now that its real Clear key is pressed: a space put inside a word is a person's edit.
     [Theory]
-    [InlineData("joined")]
-    [InlineData("double")]
-    [InlineData("leading")]
-    public async Task A_stopped_lane_handoff_leaves_its_words_alone_once_their_spacing_differs(string change)
+    [InlineData(ClaudeId, "joined")]
+    [InlineData(ClaudeId, "double")]
+    [InlineData(ClaudeId, "leading")]
+    [InlineData(ClaudeId, "spaced")]
+    [InlineData(CodexId, "joined")]
+    [InlineData(CodexId, "double")]
+    [InlineData(CodexId, "leading")]
+    [InlineData(CodexId, "spaced")]
+    public async Task A_stopped_lane_handoff_leaves_its_words_alone_once_their_spacing_differs(string id, string change)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        console.Rows = Shows("");
         var frame = "journal envelope q12 harmless words " + new string('x', 110);
         string Changed(string typed) => change switch
         {
             "joined" => typed.Replace("journal envelope", "journalenvelope", StringComparison.Ordinal),
             "double" => typed.Replace("journal envelope", "journal  envelope", StringComparison.Ordinal),
+            "spaced" => typed.Replace("journal envelope", "journal enve lope", StringComparison.Ordinal),
             _ => " " + typed,
         };
         var typed = "";
-        console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(Changed(typed)); };
-        var result = await HandOffAsync(Replier(), ClaudeId, frame);
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = Shows(Changed(typed)); };
+        var result = await HandOffAsync(Replier(), id, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
@@ -1479,6 +1501,53 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(["\u0015", "\u0005"], console.Plans.Where(p => Withdrawing(p.Plan)).Select(p => Typed(p.Plan)));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
         Assert.Equal("journal", console.Rows[5][2..].TrimEnd());
+    }
+
+    // #8742 P1 (Q17): a Codex box is read back only within what its interrupted send wrote, as Claude's is: a person's matching
+    // characters past that count are not the host's, so the real Clear key is never pressed; exactly that count comes out.
+    // #8537 review: nor is a person's trailing non-ASCII space after it, which a Unicode trim would read as padding.
+    // #10593 review (Q40): nor an ASCII one, which the row's padding trim hides; only the console's cursor shows it.
+    [Theory]
+    [InlineData("journal ", false)]
+    [InlineData("journ", true)]
+    [InlineData("journ ", false)]
+    [InlineData("journ\u00A0", false)]
+    [InlineData("journ\u3000", false)]
+    public async Task A_stopped_Codex_lane_handoff_takes_out_only_what_its_interrupted_send_wrote(string shown, bool cleared)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        console.OnInject = plan => console.Rows = Withdrawing(plan) ? CodexIdle() : CodexIdle(shown);
+        console.Result = plan => Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal)
+            && l.Contains(cleared ? "withdraw cleared" : "withdraw foreign-draft", StringComparison.Ordinal));
+        Assert.Equal(cleared, console.Plans.Any(p => Clears(p.Plan)));
+    }
+
+    // #10593 review (Q40): "? for shortcuts" is not probed to hide whenever anything is typed, so a Codex box showing anything
+    // but the placeholder it showed before the handoff (the handoff's words, or a person's) never counts as emptied, whatever
+    // its footer says: the send is not offered again on top of it.
+    [Theory]
+    [InlineData("journ")]
+    [InlineData("hello there")]
+    public async Task A_stopped_Codex_lane_handoff_whose_box_still_shows_words_under_an_empty_footer_is_not_offered_again(string left)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        console.OnInject = plan => console.Rows = Withdrawing(plan) ? [.. CodexIdle(left)[..^1], CodexIdle()[^1]] : CodexIdle("journ");
+        console.Result = plan => Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
@@ -2284,7 +2353,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         }
 
         // The one cursor both a read and the worker's checks at the keys see, as the worker reads it with the rows.
-        ScreenCell? At(List<string> rows) => Cursor ?? (NoCursor ? null : ClaudeCaret(rows));
+        ScreenCell? At(List<string> rows) => Cursor ?? (NoCursor ? null : ClaudeCaret(rows) ?? CodexCaret(rows));
 
         // The console cursor the worker reports with the rows; none by default, as a host before #8003.
         public ScreenCell? Cursor;
@@ -2306,5 +2375,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             return rows[top + 1][2..] is "Press up to edit queued messages" or ['T', 'r', 'y', ' ', '"', ..] ? null : new ScreenCell(rows[bottom - 1].Length, bottom - 1);
             static bool IsRule(string row) => row.Length >= 10 && row.All(c => c == '─');
         }
+
+        // Codex's, as it draws its own: on the placeholder's first cell, or just past a typed row's last character, padding included.
+        static ScreenCell? CodexCaret(List<string> rows) => rows.FindLastIndex(r => r.StartsWith("› ", StringComparison.Ordinal)) is var at and >= 0
+            ? new ScreenCell(rows[at] == "› Ask Codex to do anything" ? 2 : rows[at].Length, at) : null;
     }
 }

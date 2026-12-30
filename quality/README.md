@@ -454,13 +454,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `AgentBridge.Protocol` reaches every test project but `transport` and `hooks`. A change to
    `AgentBridge.Relay` reaches `transport`, and through it `app-core` and `host`, because
    App.Tests and Host.Tests reference Transport.Tests, which references Relay (plus the relay's
-   container and staging suites). The graph today, each project with what it references:
+   container and staging suites). A change to `AgentBridge.App.Core` reaches `host` too, since the
+   host reads a pending switch with the observer's own reader (#10556). The graph today, each project with what it references:
 
    ```
    Host.Core     -> Protocol, Hooks          Local     -> Protocol, Transport
    Host.Delivery -> Protocol, Host.Core      Relay     -> Transport
    HomeAssistant -> Host.Core                App.Core  -> Protocol, Local, Host.Core
-   Host          -> Host.Core, Host.Delivery, Transport, Local, HomeAssistant
+   Host          -> Host.Core, Host.Delivery, Transport, Local, HomeAssistant, App.Core
    Transport.Tests -> Transport, Relay, RelaySmoke
    App.Tests     -> App.Core, Transport.Tests      Host.Tests -> Host, Transport.Tests
    ```
