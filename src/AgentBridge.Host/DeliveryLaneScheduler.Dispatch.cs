@@ -515,7 +515,7 @@ internal sealed partial class DeliveryLaneScheduler
                 refusedSince.Remove(session);
                 var box = screen(session);
                 agent = Adapter(session);
-                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent", head.Sender == DeliveryClass.Owner);
+                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
                 NoteReadiness(session, box, selected is not null);
                 if (selected is not { } key)
                 { return LaneResult.Waiting; }
@@ -565,7 +565,7 @@ internal sealed partial class DeliveryLaneScheduler
                     // After handoff ReplyService owns the fresh, complete composer and Enter fence.
                     Adapter(session) == agent &&
                     (handedOff.Count > 0 ||
-                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent", item.Sender == DeliveryClass.Owner) == submit);
+                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
             }
         }
         bool OwnerWaiting()
@@ -610,9 +610,7 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
-                // #6805: an owner on an agent that can enqueue has its key chosen after the paste (Enter idle, Ctrl+Q if a turn started).
-                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab) &&
-                    !(item.Sender == DeliveryClass.Owner && QueueSubmitPolicy.CanEnqueue(agent, DeliveryTerminalKind.Unknown, owner: true)),
+                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
                 StillCurrent = Current, RefreshStillCurrent = RefreshScreen is { } refresh ? () => refresh(session) : null, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
