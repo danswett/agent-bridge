@@ -31,6 +31,9 @@ public sealed partial class SessionView : UserControl
     string? words;
     // Listening to the card only while on screen (SessionRow says why).
     bool attached;
+    // Off screen (#7700) the view's bindings stop listening to its session; its own handlers keep
+    // the question, the reply and the reading place as they are, and the bindings catch up once.
+    readonly ShownBindings bindings;
     PaneLayoutViewModel? layout;
     bool showingTab;
     bool replyComposing;
@@ -38,6 +41,7 @@ public sealed partial class SessionView : UserControl
     public SessionView()
     {
         InitializeComponent();
+        bindings = new(() => ReceiptMarkView.Hushed(Bindings.Update), () => Bindings.StopTracking(), () => attached);
         ConversationList.LayoutOwner = DuringConversationLayout;
         ReplyBox.TextCompositionStarted += (_, _) => replyComposing = true;
         ReplyBox.TextCompositionEnded += (_, _) => replyComposing = false;
@@ -256,7 +260,8 @@ public sealed partial class SessionView : UserControl
             layout = value;
             if (layout is not null) { layout.PropertyChanged += OnLayout; layout.QuestionWanted += OnQuestionWanted; layout.ConversationShifted += OnConversationShifted; }
             TabDelegate.Layout = value;
-            Bindings.Update();
+            MoveStrip.Shown = layout?.OnScreen ?? true;
+            bindings.Update();
             ShowTab();
         }
     }
@@ -290,7 +295,7 @@ public sealed partial class SessionView : UserControl
         // Another session's answers: measured from where they are drawn, held as they appear.
         answers.Forget();
         SyncQuestion();
-        ReceiptMarkView.Hushed(Bindings.Update);
+        bindings.Update();
         Settle();
         // Another session: nothing the last one was doing (a push, a tab's fade) carries over.
         Motion.Settle(ViewRoot);
@@ -311,7 +316,7 @@ public sealed partial class SessionView : UserControl
         WatchReply();
         answers.Start();
         SyncQuestion();
-        ReceiptMarkView.Hushed(Bindings.Update);
+        bindings.Update();
         ShowResponse(reset: false);
         WatchHistory();
         Settle();
@@ -485,6 +490,7 @@ public sealed partial class SessionView : UserControl
 
     void OnLayout(object? sender, PropertyChangedEventArgs e)
     {
+        if (layout is not null) { MoveStrip.Shown = layout.OnScreen; bindings.Shown = layout.OnScreen; }
         if (e.PropertyName is nameof(PaneLayoutViewModel.ShownTab) or "" or null) { ShowTab(); }
         if (e.PropertyName is nameof(PaneLayoutViewModel.ViewingConversation) or "" or null) { SyncQuestionBar(); }
         // The conversation back (its tab picked again, the session pushed in, the window shown):
@@ -533,15 +539,43 @@ public sealed partial class SessionView : UserControl
         if (sender is FrameworkElement { Tag: string id } && id.Length > 0) { layout?.OpenDelegate(id); }
     }
 
+    // "N more" on a line of three or more started together: names them all in place, and focus goes
+    // to the first name it brought, as the PWA's does.
+    void OnDelegateMore(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: DelegateEventPart part } button
+            || Card?.Delegates.Events.FirstOrDefault(l => l.Parts.Contains(part)) is not { } line || line.Names.Count < 3) { return; }
+        DependencyObject? list = button;
+        while (list is not null and not ItemsControl) { list = VisualTreeHelper.GetParent(list); }
+        var first = line.Names[2].Id;
+        line.Expanded = true;
+        DispatcherQueue.TryEnqueueGuarded(() =>
+        {
+            if (list is not null && LinkTo(list, first) is { } link) { link.Focus(FocusState.Programmatic); }
+        });
+    }
+
+    static HyperlinkButton? LinkTo(DependencyObject root, string id)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is HyperlinkButton { Visibility: Visibility.Visible, Tag: string tag } link && tag == id) { return link; }
+            if (LinkTo(child, id) is { } found) { return found; }
+        }
+        return null;
+    }
+
     // The delegate events' fold (ui.md §6.4, Runs fold): its lines are drawn under a rule from the
     // icon's centre, as the PWA's are.
     public static Thickness RuleMargin(bool folded) => folded ? new(7, 4, 0, 0) : new(0);
     public static Thickness RulePadding(bool folded) => folded ? new(16, 0, 0, 0) : new(0);
     public static Thickness RuleThickness(bool folded) => folded ? new(1, 0, 0, 0) : new(0);
 
-    // A start line's "· 19m" comes after the name's link, a piece of its own: it is drawn as near the
-    // name as "back" is to the "·" in "reported back · 19m" (a space), not a whole piece away.
-    public static Thickness AgeMargin(string? after) => after is ['·', ..] ? new(-2.5, 0, 0, 0) : new(0);
+    // A line's "· 19m" comes after the name's link, a piece of its own: it is drawn as near the name
+    // as "back" is to the "·" in "reported back · 19m" (a space), not a whole piece away. A comma
+    // after a name sits against it.
+    public static Thickness PartMargin(string text, bool glued) => glued ? new(-4, 0, 0, 0) : text is ['·', ..] ? new(-2.5, 0, 0, 0) : new(0);
 
     // The fold opened or closed (Disclosure, §5.3): the chevron turns, and the lines settle in 4
     // down into a space opened at once; closing is at once but for the chevron turning back.
@@ -580,9 +614,8 @@ public sealed partial class SessionView : UserControl
     }
 
     // Its line is drawn a pass after the fold goes (the lines were hidden, and one changed words in
-    // place), so it is looked for again for a moment. A line with no name to go to (two started
-    // within a minute are one "Started 2 delegates" line) sends focus where those delegates are
-    // listed, the strip or the Delegates tab, rather than leave it with nothing.
+    // place), so it is looked for again for a moment. With no line to go to, focus goes where the
+    // delegates are listed, the strip or the Delegates tab, rather than be left with nothing.
     async void FocusFirstDelegate(int tries)
     {
         if (!NamedLines())
@@ -597,8 +630,7 @@ public sealed partial class SessionView : UserControl
         }
     }
 
-    // Whether any line names a delegate to go to: two started within a minute are one "Started 2
-    // delegates" line, with no name.
+    // Whether any line names a delegate to go to: every line does (#661 D3), once one is drawn.
     bool NamedLines() => Card?.Delegates.Events.Any(l => l.HasName) == true;
 
     // Where the delegates are listed, for focus to go to when no line has a name: the strip at three

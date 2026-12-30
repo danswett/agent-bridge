@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Blueprint.Briefs;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
@@ -214,8 +215,27 @@ public sealed class FleetLaunchCommandsTests
             if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
             return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null }) : new { }, ProtocolJson.Options));
         });
-        if (withWorkspace) { Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent)); return; }
+        if (withWorkspace)
+        {
+            Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent));
+            // #8247 review: a resume-rule refusal names resume, as the equivalent JSON input does.
+            Assert.Equal("resume", result.Json.GetProperty("field").GetString());
+            Assert.Contains("fleet launch: bad field resume", result.Error);
+            return;
+        }
         Assert.Equal((resumed, "", "resume " + resumed), (sent!.Resume, sent.Workspace, sent.Name));
+    }
+
+    // shared-launch-brief.md: a resume is not a new assignment, so --resume refuses a launch brief before any host call.
+    [Theory]
+    [InlineData("--brief-role", "builder", "--provider", "github")]
+    [InlineData("--provider", "github", "--prompt", "Fix #42.")]
+    public async Task Resume_refuses_a_launch_brief(params string[] extra)
+    {
+        string[] flags = ["fleet", "launch", "--request", Request.ToString(), "--agent", "copilot", "--resume", Guid.NewGuid().ToString("D"), .. extra];
+        var result = await Run(flags, (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, "bad-argument"), (result.Exit, result.Json.GetProperty("reason").GetString()));
+        Assert.Contains("not a new assignment", result.Error, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -387,6 +407,25 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, FleetLaunchCommands.WatchOp }, channels[1].Calls);
         Assert.True(channels.All(c => c.Disposed));
         Assert.Contains("resolving by request id", error.ToString());
+    }
+
+    // #9072: fleet launch --help (or -h) prints the usage, exits 0 and sends nothing.
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    public async Task Help_prints_the_usage_and_sends_nothing(string flag)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await FleetLaunchCommands.RunAsync(["fleet", "launch", flag], "unused", output, error, "fixture",
+            (_, _) => throw new InvalidOperationException("sent"), new StringReader("")));
+        Assert.StartsWith("usage: fleet launch ", output.ToString());
+        Assert.Contains("--request", output.ToString());
+        // #9080 review: the exclusive modes are alternatives, not one combined synopsis.
+        Assert.Contains("(--name <name> --workspace <name|path> | --resume <session id> [--name <name>])", output.ToString());
+        Assert.Contains("or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]", output.ToString());
+        Assert.DoesNotContain("[--resume", output.ToString());
+        Assert.Empty(error.ToString());
     }
 
     sealed class LostReplyChannel(bool loses) : IClientChannel
@@ -727,7 +766,6 @@ public sealed class FleetLaunchCommandsTests
     [InlineData(new[] { "--effort", "high" }, 2, "role builder launches with effort medium, not high")]
     [InlineData(new[] { "--role", "tester" }, 2, "role tester is not in the role catalog (fleet.roles)")]
     [InlineData(new[] { "--role", "broken" }, 2, "role catalog unavailable: fleet.roles")]
-    [InlineData(new[] { "--headless" }, 2, "--headless takes no effort or context yet")]
     [InlineData(new[] { "--json", "-" }, 2, "stage=arguments reason=bad-argument")]
     public async Task Role_takes_the_catalogs_launch_settings_or_refuses_before_any_host_call(string[] extra, int exit, string expected)
     {
@@ -753,6 +791,31 @@ public sealed class FleetLaunchCommandsTests
                 Assert.False(sent!.Value.TryGetProperty("role", out _));
             }
             else { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected, result.Error); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // Owner S54: a lead class takes its seat on this host only; a --target host may predate seatRole, so none is sent there.
+    [Theory]
+    [InlineData(false, "chief")]
+    [InlineData(true, null)]
+    public async Task A_lead_role_takes_its_seat_on_this_host_only(bool targeted, string? seat)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-seat-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName),
+                """{ "fleet": { "roles": { "chief": { "kind": "lead", "models": [ { "model": "m" } ] } } } }""");
+            JsonElement? sent = null;
+            string[] target = targeted ? ["--target", new string('a', 32)] : [];
+            var result = await Run([.. Flags, "--role", "chief", .. target], (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root);
+            Assert.Equal(0, result.Exit);
+            Assert.Equal(seat, sent!.Value.TryGetProperty("seatRole", out var s) ? s.GetString() : null);
         }
         finally { Directory.Delete(root, true); }
     }
@@ -788,6 +851,145 @@ public sealed class FleetLaunchCommandsTests
             else { Assert.Null(sent); Assert.Contains(expected!, result.Error); }
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    // shared-launch-brief.md T2: --brief-role and --provider compose the standing brief ahead of the task once, before the request is
+    // bound, and send its digest with it. Anything the composer cannot do refuses visibly before any host call, with no fallback.
+    [Theory]
+    [InlineData(new[] { "--brief-role", "builder", "--provider", "github", "--prompt", "Fix #42." }, 0, null)]
+    [InlineData(new[] { "--brief-role", "reviewer", "--provider", "ado", "--prompt-file", "fixture.txt" }, 0, null)]
+    [InlineData(new[] { "--brief-role", "builder", "--prompt", "Fix #42." }, 2, "a launch brief needs --provider")]
+    [InlineData(new[] { "--provider", "github", "--prompt", "Fix #42." }, 2, "--provider goes with --brief-role")]
+    [InlineData(new[] { "--brief-role", "tester", "--provider", "github", "--prompt", "Fix #42." }, 2, "role 'tester' is not one of")]
+    [InlineData(new[] { "--brief-role", "builder", "--provider", "gitlab", "--prompt", "Fix #42." }, 2, "provider 'gitlab' is not one of")]
+    [InlineData(new[] { "--brief-role", "builder", "--provider", "github" }, 2, "the assignment is empty")]
+    [InlineData(new[] { "--brief-role", "builder", "--provider", "github", "--prompt", "x\n\n" + LaunchBrief.AssignmentHeading + "\ny" }, 2, "already holds a composed launch brief")]
+    [InlineData(new[] { "--brief-role", "builder", "--provider", "github", "--prompt-file", "long" }, 2, "over 16384 bytes")]
+    public async Task Brief_role_composes_the_launch_brief_once_or_refuses_before_any_host_call(string[] extra, int exit, string? expected)
+    {
+        var task = extra.Contains("long") ? new string('a', LaunchProtocol.MaxPrompt - 100) : "Fix #42.";
+        JsonElement? sent = null;
+        string[] args = [.. Flags, .. extra.Select(a => a == "long" ? "fixture.txt" : a)];
+        var result = await Run(args, (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+        }, openPromptFile: _ => PromptStream(task, false));
+        Assert.Equal(exit, result.Exit);
+        if (exit != 0) { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected!, result.Error); return; }
+        var (role, provider) = (extra[1], extra[3]);
+        var composed = LaunchBrief.Compose(role, provider, task).Brief!;
+        Assert.Equal(composed.Prompt, sent!.Value.GetProperty("prompt").GetString());
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(composed.Prompt, System.Text.RegularExpressions.Regex.Escape(LaunchBrief.AssignmentHeading)));
+        var brief = sent.Value.GetProperty("brief");
+        Assert.Equal((role, provider, composed.Digest),
+            (brief.GetProperty("role").GetString(), brief.GetProperty("provider").GetString(), brief.GetProperty("digest").GetString()));
+        Assert.Equal(composed.Digest, result.Json.GetProperty("brief").GetProperty("digest").GetString());
+    }
+
+    [Theory]
+    [InlineData("catalog")]
+    [InlineData("json")]
+    [InlineData("empty-catalog")]
+    public async Task Brief_role_refuses_beside_a_catalog_brief_or_a_json_request(string beside)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-brief-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName),
+                """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "m" } ], "brief": """ + (beside == "empty-catalog" ? "\"\"" : "\"Work your lane.\"") + """ } } } }""");
+            string[] brief = ["--brief-role", "builder", "--provider", "github"];
+            string[] args = beside == "json" ? ["fleet", "launch", "--json", "-", .. brief] : [.. Flags, "--role", "builder", .. brief, "--prompt", "Fix #42."];
+            var result = await Run(args, (_, _) => throw new Exception("must not connect"), root: root);
+            Assert.Equal((2, "bad-argument"), (result.Exit, result.Json.GetProperty("reason").GetString()));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // Eng R3 ruling (T2): a catalog class may name its briefRole as data, so --role alone selects that brief; an explicit --brief-role
+    // must match it, the provider is always stated, and a class with no briefRole and no flag launches with no brief, as before.
+    [Theory]
+    [InlineData("lane", new[] { "--provider", "github" }, 0, "builder")]
+    [InlineData("lane", new[] { "--brief-role", "builder", "--provider", "ado" }, 0, "builder")]
+    [InlineData("lane", new[] { "--brief-role", "reviewer", "--provider", "github" }, 2, "role lane launches with brief role builder, not reviewer")]
+    [InlineData("lane", new string[0], 2, "a launch brief needs --provider")]
+    [InlineData("plain", new string[0], 0, null)]
+    [InlineData("plain", new[] { "--provider", "github" }, 2, "--provider goes with --brief-role")]
+    [InlineData("plain", new[] { "--brief-role", "quality", "--provider", "github" }, 0, "quality")]
+    public async Task A_catalog_brief_role_selects_the_one_brief_or_refuses(string role, string[] extra, int exit, string? expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-class-brief-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName), 
+                """{ "fleet": { "roles": { "lane": { "kind": "builder", "models": [ { "model": "m" } ], "briefRole": "builder" }, "plain": { "kind": "builder", "models": [ { "model": "m" } ] } } } }""");
+            JsonElement? sent = null;
+            var result = await Run([.. Flags, "--role", role, .. extra, "--prompt", "Fix #42."], (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root);
+            Assert.Equal(exit, result.Exit);
+            if (exit != 0) { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected!, result.Error); return; }
+            if (expected is null)
+            {
+                Assert.Equal("Fix #42.", sent!.Value.GetProperty("prompt").GetString());
+                Assert.False(sent.Value.TryGetProperty("brief", out _));
+                return;
+            }
+            var provider = extra[Array.IndexOf(extra, "--provider") + 1];
+            var composed = LaunchBrief.Compose(expected, provider, "Fix #42.").Brief!;
+            Assert.Equal(composed.Prompt, sent!.Value.GetProperty("prompt").GetString());
+            Assert.Equal((expected, composed.Digest), (sent.Value.GetProperty("brief").GetProperty("role").GetString(), sent.Value.GetProperty("brief").GetProperty("digest").GetString()));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // A composed prompt arriving in a request (a remote host's, or --json) is received as bound: its digest must match, it is never
+    // composed again, and the brief is part of what the request id binds.
+    [Fact]
+    public void A_request_brief_is_received_as_bound_never_recomposed()
+    {
+        var composed = LaunchBrief.Compose("builder", "github", "Fix #42.").Brief!;
+        JsonElement Request(string? prompt, object? brief) => JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["version"] = 1, ["request"] = Guid.NewGuid(), ["grant"] = Guid.Empty, ["name"] = "n", ["workspace"] = "w", ["agent"] = "copilot",
+            ["prompt"] = prompt, ["brief"] = brief,
+        }.Where(p => p.Value is not null).ToDictionary(), ProtocolJson.Options);
+        var good = new { role = "builder", provider = "github", digest = composed.Digest };
+        var input = FleetGrantLaunch.Parse(Request(composed.Prompt, good));
+        Assert.Equal((composed.Prompt, new LaunchBriefDigest("builder", "github", composed.Digest)), (input.Prompt, input.Brief));
+        Assert.NotEqual(FleetGrantLaunch.Bind(input), FleetGrantLaunch.Bind(input with { Brief = null }));
+        Assert.Null(FleetGrantLaunch.Parse(Request("Fix #42.", null)).Brief);
+        var at = composed.Prompt.IndexOf(LaunchBrief.AssignmentHeading, StringComparison.Ordinal);
+        var other = composed.Prompt[..^"Fix #42.".Length] + "Fix #43.";
+        Assert.Equal(other, FleetGrantLaunch.Parse(Request(other, good)).Prompt);
+        foreach (var (prompt, brief) in new (string?, object)[]
+        {
+            ("x" + composed.Prompt, good),
+            (composed.Prompt[..(at - 2)], good),
+            ("Fix #42.", good),
+            (null, good),
+            (composed.Prompt, new { role = "tester", provider = "github", digest = composed.Digest }),
+            (composed.Prompt, new { role = "builder", provider = "gitlab", digest = composed.Digest }),
+            (composed.Prompt, new { role = "builder", provider = "github", digest = "sha256:00" }),
+            // Valid role and provider, but not the ones the standing text was composed for.
+            (composed.Prompt, new { role = "reviewer", provider = "github", digest = composed.Digest }),
+            (composed.Prompt, new { role = "builder", provider = "ado", digest = composed.Digest }),
+        })
+        {
+            Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(Request(prompt, brief)));
+        }
+        // A resume is not a new assignment: a request resuming a session carries no brief.
+        JsonElement Resume(object? brief) => JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["version"] = 1, ["request"] = Guid.NewGuid(), ["grant"] = Guid.Empty, ["name"] = "n", ["workspace"] = "", ["agent"] = "copilot",
+            ["resume"] = "abc", ["prompt"] = composed.Prompt, ["brief"] = brief,
+        }.Where(p => p.Value is not null).ToDictionary(), ProtocolJson.Options);
+        Assert.Equal("abc", FleetGrantLaunch.Parse(Resume(null)).Resume);
+        Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(Resume(good)));
     }
 
     [Theory]
@@ -887,25 +1089,52 @@ public sealed class FleetLaunchCommandsTests
         Assert.Contains("\"headless\":false", JsonSerializer.Serialize(sent, ProtocolJson.Options));
     }
 
+    [Fact]
+    public async Task Typed_then_headless_refuses_naming_headless()
+    {
+        var result = await Run([.. HeadlessFlags[..^1], "--typed", "--headless"], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, "headless"), (result.Exit, result.Json.GetProperty("field").GetString()));
+        Assert.Contains("fleet launch: bad field headless", result.Error);
+    }
+
     [Theory]
     [InlineData("--headless")]
     [InlineData("--typed")]
     [InlineData("--isolated")]
     [InlineData("--grant b7e5a0de-4f3c-4a52-8e1f-2d9c6a1b7c33")]
-    [InlineData("--effort high")] // its ACP runtime applies only the model: refused, never dropped
-    [InlineData("--context long_context")]
-    public async Task Headless_given_twice_isolated_granted_or_with_effort_or_context_refuses_without_contacting_the_host(string extra)
+    public async Task Headless_given_twice_isolated_or_granted_refuses_without_contacting_the_host(string extra)
     {
         var result = await Run([.. HeadlessFlags, .. extra.Split(' ')], (_, _) => throw new Exception("must not connect"));
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+        // #8247 review: the flag refusal names headless, as the equivalent JSON input does.
+        if (extra.Split(' ')[0] is "--effort" or "--context" or "--typed")
+        {
+            Assert.Equal("headless", result.Json.GetProperty("field").GetString());
+            Assert.Contains("fleet launch: bad field headless", result.Error);
+        }
+    }
+
+    // Owner P1 (#8288 headless parity): --headless takes an effort and a context; the keeper's runtime applies them.
+    [Fact]
+    public async Task Headless_sends_its_effort_and_context()
+    {
+        FleetLaunchInput? sent = null;
+        var result = await Run([.. HeadlessFlags, "--effort", "high", "--context", "long_context"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal((true, "high", "long_context"), (sent!.Headless, sent.Effort, sent.Context));
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(sent, ProtocolJson.Options));
+        Assert.Equal(("high", "long_context"), (FleetGrantLaunch.Parse(document.RootElement).Effort, FleetGrantLaunch.Parse(document.RootElement).Context));
     }
 
     [Theory]
     [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"claude","headless":true}""")]
-    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","effort":"high","headless":true}""")]
-    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","context":"long_context","headless":true}""")]
-    public void Headless_input_for_another_agent_or_with_effort_or_context_is_a_bad_argument(string json)
+    public void Headless_input_for_another_agent_is_a_bad_argument(string json)
     {
         using var document = JsonDocument.Parse(json);
         Assert.Equal("bad-argument", Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(document.RootElement)).Message);
@@ -962,6 +1191,9 @@ public sealed class FleetLaunchCommandsTests
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
         Assert.False(result.Json.TryGetProperty("remaining", out _));
         Assert.Equal(0, calls);
+        // #8247 review: a NUL path is refused as --json before File.OpenText, so the refusal names it.
+        Assert.Equal("--json", result.Json.GetProperty("field").GetString());
+        Assert.Contains("fleet launch: bad field --json", result.Error);
     }
 
     [Theory]
@@ -1039,6 +1271,69 @@ public sealed class FleetLaunchCommandsTests
             input: json.ToJsonString());
         Assert.Equal(2, result.Exit);
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(field, result.Json.GetProperty("field").GetString());
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+    }
+
+    [Theory]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","workspace":"repo","agent":"claude"}""", "name")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","agent":"copilot"}""", "agent")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"copilot","headless":true,"isolated":true}""", "headless")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","isolated":"yes"}""", "isolated")]
+    [InlineData("""{"request":""", "--json")]
+    [InlineData("""[1]""", "launch")]
+    public async Task Bad_json_names_its_field_without_serializer_text(string json, string field)
+    {
+        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"), input: json);
+        Assert.Equal((2, "bad-argument", field), (result.Exit, result.Json.GetProperty("reason").GetString(),
+            result.Json.GetProperty("field").GetString()));
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+        Assert.DoesNotContain("Path:", result.Error);
+    }
+
+    [Theory]
+    [InlineData(new[] { "--wait", "0" }, "--wait")]
+    [InlineData(new[] { "--bogus", "x" }, "--bogus")]
+    [InlineData(new[] { "--target", "nowhere" }, "target")]
+    // #8247 review: a known hyphenated flag is named by its trusted field name, which the sanitizer keeps.
+    [InlineData(new[] { "--launch-profile", "a", "--launch-profile", "b" }, "launchProfile")]
+    [InlineData(new[] { "--display-role", "a", "--display-role", "b" }, "displayRole")]
+    [InlineData(new[] { "--prompt-file", "" }, "promptFile")]
+    public async Task Bad_flags_name_their_flag(string[] extra, string field)
+    {
+        var result = await Run([.. Flags, .. extra], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, field), (result.Exit, result.Json.GetProperty("field").GetString()));
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+    }
+
+    [Fact]
+    public async Task A_field_name_from_input_is_kept_only_when_short_and_plain()
+    {
+        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"),
+            input: """{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","bad field\n":1,"bad field\n":2}""");
+        Assert.Equal(2, result.Exit);
+        Assert.False(result.Json.TryGetProperty("field", out _));
+        Assert.DoesNotContain("bad field", result.Error);
+    }
+
+    [Fact]
+    public async Task Json_without_grant_or_version_launches_grantless_version_1()
+    {
+        var expected = Input with { Grant = Guid.Empty };
+        var launches = 0;
+        var result = await Run(["fleet", "launch", "--json", "-"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(expected, Assert.IsType<FleetLaunchInput>(data));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        }, input: $$"""{"request":"{{Request}}","name":"{{Input.Name}}","workspace":"repo","agent":"claude"}""");
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+        Assert.False(result.Json.TryGetProperty("field", out _));
     }
 
     [Theory]
@@ -1074,6 +1369,29 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(ungranted, result.Json.GetProperty("registered").GetBoolean());
         Assert.Equal(grant.ToString(), result.Json.GetProperty("grant").GetString());
         Assert.False(result.Json.TryGetProperty("remaining", out _));
+    }
+
+    [Theory]
+    [InlineData("ask")]
+    [InlineData("allowAll")]
+    public async Task Legacy_started_replay_preserves_registration_and_permissions_without_inventing_remaining(string permissions)
+    {
+        var receipt = Receipt(true) with { Caps = null, Reason = "policy", Permissions = permissions };
+        var launches = 0;
+        var result = await Run(Flags, (op, _) =>
+        {
+            if (op == LaunchProtocol.Launch) { launches++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal("started", result.Json.GetProperty("outcome").GetString());
+        Assert.True(result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(Session.ToString("D"), result.Json.GetProperty("sessionId").GetString());
+        Assert.Equal(permissions, result.Json.GetProperty("permissions").GetString());
+        Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.False(result.Json.TryGetProperty("remaining", out _));
+        Assert.Equal(1, launches);
     }
 
     [Theory]
@@ -1222,6 +1540,47 @@ public sealed class FleetLaunchCommandsTests
             op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
         Assert.Equal(5, result.Exit);
         Assert.Equal(("refused", reason), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+    }
+
+    sealed class Rejecting(int status) : AgentBridge.Host.Core.Usage.IUsageHttp
+    {
+        public Task<AgentBridge.Host.Core.Usage.UsageHttpResponse> GetAsync(Uri uri, IReadOnlyList<KeyValuePair<string, string>> headers, CancellationToken ct) =>
+            Task.FromResult(new AgentBridge.Host.Core.Usage.UsageHttpResponse(status, ""));
+    }
+
+    // #9088 (#9624's review): a target's rejected COPILOT_GITHUB_TOKEN reaches the fleet CLI with its cause beside the code: the
+    // account check's text, through the target's receipt and the sending host, naming the credential, the machine and GitHub's 401.
+    [Fact]
+    public async Task A_rejected_copilot_token_reaches_the_cli_with_its_cause()
+    {
+        const string token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+        var account = await new AgentBridge.Host.Delivery.CopilotLaunchAccount(new Rejecting(401), () => token, machine: "box-a").CheckAsync(null, CancellationToken.None);
+        var refused = new LaunchResult(LaunchOutcome.Refused, account.Refusal) { Code = LaunchService.CopilotAccountCode };
+        var result = await Run(Flags, (op, data) =>
+        {
+            if (op != LaunchProtocol.Launch) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            var input = Assert.IsType<FleetLaunchInput>(data);
+            var sent = AgentBridge.Host.Lite.FleetRemoteLaunchSender.Normalize(FleetGrantLaunch.Receipt(null, refused, input, FleetGrantLaunch.Reason(refused)), input);
+            return Task.FromResult(JsonSerializer.SerializeToElement(sent, ProtocolJson.Options));
+        });
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", "copilot-account"), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+        Assert.StartsWith("COPILOT_GITHUB_TOKEN on box-a was rejected by GitHub (401)", result.Json.GetProperty("detail").GetString());
+        Assert.DoesNotContain(token, result.Json.GetRawText());
+    }
+
+    // A detail is only a Copilot account refusal's, and never one that is long, multi-line or carries anything shaped like a token.
+    [Theory]
+    [InlineData("copilot-account", "the Copilot CLI's sign-in on box-a was rejected by GitHub (403)", true)]
+    [InlineData("policy", "the Copilot CLI's sign-in on box-a was rejected by GitHub (403)", false)]
+    [InlineData("copilot-account", "token ghp_0123456789abcdefghijklmnopqrstuvwxyzAB was rejected", false)]
+    [InlineData("copilot-account", "token github_pat_11AAAAAAA was rejected", false)]
+    [InlineData("copilot-account", "launch.agents.copilot.account names token 'sk-short1', which is not listed", false)]
+    [InlineData("copilot-account", "line one\nline two", false)]
+    public void A_receipt_detail_is_kept_only_when_bounded_and_token_free(string code, string text, bool kept)
+    {
+        Assert.Equal(kept ? text : null, FleetLaunchCommands.Detail(code, text));
+        Assert.Null(FleetLaunchCommands.Detail(code, new string('a', 20) + " " + new string('b', 301)));
     }
 
     [Fact]

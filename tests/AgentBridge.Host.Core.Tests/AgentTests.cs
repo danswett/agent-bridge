@@ -24,12 +24,12 @@ public class ClaudeTests
         public readonly string Transcript;
         public readonly AgentBridge.Host.Core.SessionSource Source;
 
-        public Session_(string? hookStatus = null, DateTimeOffset? hookAt = null)
+        public Session_(string? hookStatus = null, DateTimeOffset? hookAt = null, Func<string, AgentBridge.Host.Core.HeldApproval?>? claudeApprovals = null)
         {
             Transcript = F.ClaudeTranscript(Id);
             F.ClaudeRegistration(Id, 900, Transcript, hookStatus, hookAt);
             F.Processes.Run(AgentKind.Claude, 900);
-            Source = F.Source();
+            Source = F.Source(claudeApprovals: claudeApprovals);
         }
 
         public async Task<Session> After(params string[] lines)
@@ -207,6 +207,67 @@ public class ClaudeTests
         Assert.True(s1.Question.AnswerAtMachine);
     }
 
+    // #1003 C1: a prompt the host holds itself (permissions.claudeApproval) is listed answerable under the id made for it, with the exact text
+    // shown, in place of the Notification hook's mirror; once it is let go the mirror is back.
+    [Fact]
+    public async Task A_prompt_the_host_holds_is_listed_answerable_under_its_own_id_in_place_of_the_hooks_mirror()
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(hookStatus: "waiting", hookAt: Fixture.T0.AddSeconds(30), claudeApprovals: id => id == Id ? held : null);
+        var shown = "Bash: echo \\u202E safe";
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", shown, [(11, 6)], Fixture.T0.AddSeconds(31));
+
+        var s1 = await s.After(Claude.User("deploy", 1), Claude.Assistant(2, "tool_use", Claude.ToolUse("tu9", "Bash", new JsonObject { ["command"] = "echo \u202E safe" })));
+
+        Assert.Equal(SessionStatus.Waiting, s1.Status);
+        var q = s1.Question!;
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval, shown, (bool?)null), (q.Id, q.Kind, q.Message, q.AnswerAtMachine));
+        Assert.NotNull(q.Escaped);
+
+        held = null;
+        Assert.Equal(("tu9", (bool?)true), (await s.After()).Question is { } mirror ? (mirror.Id, mirror.AnswerAtMachine) : default);
+    }
+
+    // #9077 review: with parallel tool calls the hook waits on the host for a held prompt while an AskUserQuestion is also unanswered.
+    // The held prompt is listed, so it can be answered before its hook times out; once it settles, the form is listed again.
+    [Fact]
+    public async Task A_prompt_the_host_holds_is_listed_ahead_of_an_unanswered_AskUserQuestion_which_returns_once_it_settles()
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(claudeApprovals: id => id == Id ? held : null);
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", "Bash: deploy.sh", [], Fixture.T0.AddSeconds(3));
+        var ask = Claude.Ask(("Which one?", false, ["x", "y"]));
+
+        var s1 = await s.After(Claude.User("plan it", 1),
+            Claude.Assistant(2, "tool_use", Claude.ToolUse("ask1", "AskUserQuestion", ask), Claude.ToolUse("tu9", "Bash", new JsonObject { ["command"] = "deploy.sh" })));
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval), (s1.Question!.Id, s1.Question.Kind));
+
+        held = null;
+        Assert.Equal(("ask1", QuestionKind.Form), (await s.After()).Question is { } form ? (form.Id, form.Kind) : default);
+    }
+
+    // #9516 P2a: the permission prompt the host holds is the one on screen even while an AskUserQuestion is pending, from the transcript
+    // or only from the claude/ask hook, so it is listed in that form's place; once it is let go the form is listed again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_prompt_the_host_holds_is_listed_in_place_of_a_pending_form(bool hookOnly)
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(claudeApprovals: id => id == Id ? held : null);
+        var ask = Claude.Ask(("Ship it?", false, ["Yes", "No"]));
+        if (hookOnly) { s.F.ClaudeAskMarker(Id, "ask1", ask); }
+        else { await s.After(Claude.User("go", 1), Claude.Assistant(2, "tool_use", Claude.ToolUse("ask1", "AskUserQuestion", ask))); }
+        Assert.Equal("ask1", (await s.After()).Question?.Id);
+
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", "Bash: ls", [], Fixture.T0.AddSeconds(31));
+        var q = (await s.After()).Question!;
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval, (bool?)null), (q.Id, q.Kind, q.AnswerAtMachine));
+
+        held = null;
+        Assert.Equal("ask1", (await s.After()).Question?.Id);
+    }
+
     [Fact]
     public async Task An_AskUserQuestion_the_keys_cannot_drive_is_answered_at_the_machine()
     {
@@ -368,6 +429,84 @@ public class CodexTests
         Assert.Equal("**Filling**\nthen pouring", s.Activity.Reasoning);
         Assert.Equal("Fill the five.", s.Activity.Response);
         Assert.Equal(("echo hi", ToolStatus.Done), (Assert.Single(s.Activity.History!).Summary, s.Activity.History![0].Status));
+    }
+
+    // #7947: Codex's blocking question (request_user_input, Plan mode), as codex-cli 0.172.0 writes it to its rollout (captured
+    // live, Dec 16): a function_call whose arguments are a JSON string, closed by its function_call_output. Nothing answers it
+    // from here yet, so it is listed to be answered at the machine; before this the session sat "working" with nothing shown.
+    const string SizeAsk = """{"questions":[{"header":"Size","id":"size","question":"Which size should the banner be?","options":[{"label":"Small","description":"compact"},{"label":"Large","description":"roomy"}]}]}""";
+
+    [Fact]
+    public async Task A_Codex_question_waits_as_a_form_to_answer_at_the_machine_until_its_call_returns()
+    {
+        using var f = new Fixture();
+        var rollout = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 950, rollout);
+        f.Processes.Run(AgentKind.Codex, 950);
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, 1),
+            Codex.Item(new { type = "function_call", name = "request_user_input", arguments = SizeAsk, call_id = "call9" }, 2));
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+        var waiting = source.Get(Id)!;
+        Assert.Equal(SessionStatus.Waiting, waiting.Status);
+        var question = waiting.Question!;
+        Assert.Equal(("call9", QuestionKind.Form, true), (question.Id, question.Kind, question.AnswerAtMachine));
+        // Named by the question's own id, which is what Codex records the answer under; its header as the title.
+        var field = Assert.Single(question.Fields);
+        Assert.Equal(("size", "Size", FieldType.Choice), (field.Name, field.Title, field.Type));
+        Assert.Equal(["Small", "Large"], field.Options!.Select(o => o.Value));
+        Assert.Null(field.AllowOther);
+        Assert.Contains("Which size should the banner be?", question.Message);
+        Assert.Contains("**Small**: compact", question.Message);
+
+        Fixture.Append(rollout, Codex.Item(new { type = "function_call_output", call_id = "call9", output = """{"answers":{"size":{"answers":["Large"]}}}""" }, 3));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Question);
+    }
+
+    // The other question tool, request_user_input_async, is no prompt: it returns at once, prints the question as text and ends
+    // the turn, and the person answers with an ordinary message. Nothing waits. Nor does a call whose arguments cannot be read.
+    [Theory]
+    [InlineData("request_user_input_async", SizeAsk)]
+    [InlineData("request_user_input", "not json")]
+    [InlineData("request_user_input", """{"questions":[]}""")]
+    [InlineData("request_user_input", """{"questions":[{"id":"size","question":"Which size?","options":[]}]}""")]
+    [InlineData("request_user_input", """{"questions":[{"question":"Which size?","options":["S","L"]}]}""")]
+    [InlineData("request_user_input", """{"questions":[{"id":"a","question":"One?","options":["S"]},{"id":"a","question":"Two?","options":["L"]}]}""")]
+    [InlineData("exec_command", SizeAsk)]
+    public async Task What_is_not_a_readable_blocking_Codex_question_lists_none(string tool, string arguments)
+    {
+        using var f = new Fixture();
+        var rollout = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 950, rollout);
+        f.Processes.Run(AgentKind.Codex, 950);
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, 1),
+            Codex.Item(new { type = "function_call", name = tool, arguments, call_id = "call9" }, 2));
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Null(source.Get(Id)!.Question);
+    }
+
+    [Fact]
+    public async Task A_Codex_question_interrupted_at_the_machine_is_no_longer_asked()
+    {
+        using var f = new Fixture();
+        var rollout = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 950, rollout);
+        f.Processes.Run(AgentKind.Codex, 950);
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, 1),
+            Codex.Item(new { type = "function_call", name = "request_user_input", arguments = SizeAsk, call_id = "call9" }, 2));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Assert.NotNull(source.Get(Id)!.Question);
+
+        Fixture.Append(rollout, Codex.Event(new { type = "turn_aborted", reason = "interrupted" }, 3));
+        await source.RefreshAsync();
+
+        Assert.Null(source.Get(Id)!.Question);
     }
 
     [Fact]

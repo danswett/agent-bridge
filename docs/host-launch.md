@@ -82,21 +82,14 @@ that gate. Builders and standing leads remain interactive by default.
 
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
-another machine is a launch too: [host-transfer.md](host-transfer.md). So is a press of Launch on
-agent-ha-bridge's card for a migrated machine: the Home Assistant connector hands it to the same
-launcher, as the peer `home-assistant` ([ha-connector.md](ha-connector.md#stage-5-launch)). The settings
+another machine is a launch too: [host-transfer.md](host-transfer.md). Home Assistant cards no
+longer launch: since HA retirement H3 (#7686) the connector publishes status only. The settings
 they draw on are the profile's `config.json` ([host-config.md](host-config.md)). The code is
 `src/AgentBridge.Host.Delivery/Launch/`.
 
-For an HA-enabled receiving host, launches explicitly overlay `AGENT_HA_URL` with
-that host's configured `homeAssistant.baseUrl` plus `/api`, replacing any inherited
-URL. An existing trailing `/api` or `/api/` is normalized to a single `/api`.
-No caller environment or User-scope URL is needed. A missing endpoint or one with a
-query, fragment or userinfo refuses the launch with "reply path is not ready", even
-when settings validation disabled the connector. Credential-issuance and process-start
+A launch sets no Home Assistant address in the agent's environment, and `homeAssistant` settings
+never refuse a launch (HA retirement H3, #7686). Credential-issuance and process-start
 errors log only the exception type, never its potentially credential-bearing message.
-Non-HA launches and all credential handling stay unchanged;
-providing this URL does not itself establish that an HA agent credential is available.
 
 Every launch also sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`, replacing any inherited
 value, so Claude Code does not show its grayed-out prompt suggestions in the sessions the host
@@ -108,6 +101,8 @@ The variable wins over a person's `promptSuggestionEnabled` setting. A Claude se
 did not start keeps the person's own setting.
 
 ## Home Assistant launch busy holder
+
+*Historical: retired by HA retirement H3 (#7686).*
 
 The connector's production busy gate has a named `HaConnectorOptions.LaunchHolderTimeout`
 (10 minutes by default, longer than the normal 60-second registration answer).
@@ -154,8 +149,19 @@ Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from t
 running image does not hold the installation; each keeps its version until its next start. An update
 still waits for every headless keeper to be between turns, then suspends them and the new host resumes
 their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy keeper delays it, never
-interrupted. A copy already in the cache is used only when every file is present at its source's length;
-a damaged one is moved aside and copied again. When the copy cannot be prepared, a capped launch refuses,
+interrupted. A person's Update press waits for turns only up to its bound, then goes on: a keeper still in a turn that runs
+outside the installation is left running (it registers again with the new host), while one running from the
+installation, or one whose image cannot be read is suspended over its turn and asked to
+end, and the new host resumes it (#9043). The stopping host keeps a record of every keeper and its open turn
+(`update-turns.json` in the inbox folder, replaced at every stop, kept only once the stop goes ahead); the next
+host reads it once and says, in its log (`[keeper-update-turn]`) and to the account's devices, what became of
+each keeper: the same process connected again (and whether its turn is still open), resumed under another
+keeper (the turn did not carry over; its outcome unknown), not yet resumed, could not be resumed, silent (its keeper has not connected again and is not proven exited: it may still be running, its turn's outcome unknown), or gone
+(resume it from Launch). No receipt is touched; an abandoned stop says nothing (#8396). The app installs only once every such keeper running anywhere under the installation root (`current\` or any slot; #10398) has exited; one still running past its keeper wait (its host crashed or never got the Stop) refuses the install, so a live turn is never ended without a resume record (#10128). A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
+so a copy cut short, partly deleted or altered at the same length is moved aside and copied again. The host
+hashes a copy once per process, then holds every file open shared only for reading until its package changes,
+so on Windows the verified copy cannot be written, deleted or moved while that host may start it; other
+platforms hash it at every start. When the copy cannot be prepared, a capped launch refuses,
 while an uncapped console or a keeper starts from the installation and logs one line, and then blocks app
 updates while it runs.
 Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
@@ -211,8 +217,9 @@ or unknown id, a held host, a kill switch or an excluded workspace refuses (`sco
 person-only. A no-grant end naming another host (`--target`) is sent by this host with the caller's signed
 subject, and the target applies these same rules to its own launch record ([fleet-grants.md](design/fleet-grants.md), G10).
 
-Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0
-and not adopted (the same subject check as a granted launch). Phase 1 is grantless (owner, Dec 15, "don't make it overly
+Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0,
+adopted or not (#10155; the same subject check as a granted launch). A `read` or `read+reply` caller is refused
+`policy` whether `agents.restrictions` is on or off, for a local end and one sent to another host alike (#10240); a batch end by record refuses it before reserving any Standing entry, so nothing leaks (#10262). The one exception is the Chief (#10503): a live session that a person's launch recorded in the role `agents.chiefRole` names, running as that launch's lead, may end by record at whatever scope its launch gave it, with restrictions on or off, here or sent to another host of the account. Each such end writes a `fleet.end.chief-override` row first, and the role is read again before dispatch (and before and after signing a sent one), so clearing `agents.chiefRole` revokes it. `--chief-override` from anyone else is refused `policy` with a refused row. No agent can make itself the Chief: only the person sets `agents.chiefRole` or seats a session with the app's **Make Chief** tap, and an agent's launch records no role. The seat (`chief-seat.json`, one holder) replaces the person's launch once it exists; it holds the incarnation it seated (the launch-recorded process, never a one-shot), so a resumed session is not the Chief until a person seats it or the Chief hands it on; the Chief moves it by launching its successor with `--role` set to that role, which writes `fleet.chief.handoff` rows; anyone else's launch moves nothing, and an unreadable seat means nobody is the Chief. Phase 1 is grantless (owner, Dec 15, "don't make it overly
 restrictive"): any such session may end any session on this host whose process the host knows, whoever started it. No launch
 record, role, display role, standing, workspace or provenance is asked for, and uncommitted or unpushed work does not refuse it.
 The only guard is a working (mid-turn) session: it is refused `working` unless the end says `force` (`fleet end --force`). A
@@ -276,7 +283,8 @@ own-lane enforcement exists. No enabling step is supplied.
 Copilot's own store lacks. With Agency installed, Copilot's store's sessions are listed under Agency,
 ranked by transcript activity (the `events.jsonl` last-write time), leaving out any with an empty or
 missing transcript, as Agency's list did; with Copilot alone they are listed under Copilot, as before.
-`resumablePending` is no longer sent. Agency is still asked for profiles, on a separate turn (#4711);
+`resumablePending` is no longer sent, and the host holds no code that asks for the list (#6719).
+Agency is still asked for profiles, on a separate turn (#4711);
 this does not bound that lookup or the resume folder checks. A person's explicit session id, like a
 resume the host runs itself (a restore, `fleet.resume`, the deaf-session resume), is looked up beyond
 the newest 200 and with `launch.resumeCount` 0, and a Copilot session is resumed under Agency when it
@@ -461,11 +469,11 @@ differences, each deliberate:
 | A batch-file agent (npm's `copilot.cmd`, `codex.cmd`) | Quoted for `CommandLineToArgvW` only, so `cmd.exe` acts on `&`, `|`, `%VAR%` in the prompt | `cmd.exe /e:ON /v:OFF /d /c` with each argument quoted as Rust's standard library does since CVE-2024-24576: `%` cannot expand and nothing can leave its quotes. Tested end to end through `cmd.exe` |
 | Folder trust | Answered by the bridge on a person's second press | **Never answered on its own.** The outcome says the agent is asking, with the question (folder, repository root, the agent's words), and a person answers it at the machine or, with `launch.remoteFolderTrust` on, from their phone, browser or Windows app with a command that device signs (`launch.trust.answer`, below). Never on a press of Launch, from Home Assistant, the MCP server or an agent. Copilot's own "Confirm folder trust" is recognised too. Launches are `busy` while it shows, for up to two minutes |
 | Worker MCP servers | Copilot loads every server in the owner's `mcp-config.json` into every session it starts | A direct `copilot` launch that carries a `role` has every owner server not listed for that role in `launch.workerMcp` disabled by name, and the built-in servers off unless listed. The coordinator MCP tool now supplies `default` when the role is omitted: Copilot workers keep none unless `launch.workerMcp.default` lists them, except the `slipgates` messaging server, which every worker keeps. Coordinators that relied on full MCP must request an explicit listed role. Null or blank roles are refused by the tool; caller-supplied origin fields are ignored. Person-started launches without a role stay unchanged. This is a cost/context control, not a security boundary or new launch authority: the host still narrows only on a role, direct Copilot only; Claude and Codex are not narrowed, and Agency still uses `--profile-only` when a profile is set. The local pipe's agent-launch refusal is unchanged. A restore does not carry the role yet, so a restored worker starts with the owner's list ([host-config.md](host-config.md)) |
-| Copilot account | The session uses whichever login Copilot has stored | A Copilot or Agency launch passes the user-level `COPILOT_GITHUB_TOKEN` to the child and first checks the account with the host's own calls, before a worktree or process exists. No token, a bad one, a different login than `launch.copilotAccount`, or an identity check that cannot finish is refused with a plain reason; a stored login is never a fallback. Quota never refuses: none left or unreadable is logged and the launch goes ahead. The Agency profile never picks the account ([host-config.md](host-config.md)) |
+| Copilot account | The session uses whichever login Copilot has stored | A Copilot or Agency launch passes the user-level `COPILOT_GITHUB_TOKEN` to the child and first checks the account with the host's own calls, before a worktree or process exists. On the Copilot CLI's own sign-in (`launch.copilotAuth`) it checks and hands over the token that sign-in stored for its github.com `lastLoggedInUser` instead. No credential, a bad one, a different login than `launch.copilotAccount`, or an identity check that cannot finish is refused with a plain reason that names what is missing; a token that fails is never swapped for the sign-in. Quota never refuses: none left or unreadable is logged and the launch goes ahead. The Agency profile never picks the account ([host-config.md](host-config.md)) `launch.agents.copilot.account` (and `launch.agents.agency.account`, since Agency wraps the Copilot CLI) can choose the stored login instead (no check; every token override cleared in the child) or a named token from `launch.tokens`, read from the credential store at launch and checked the same way |
 | Followed | One launch at a time; a newer press stops following the last | Each launch is followed on its own; starting (worktree, process) is one at a time |
 | Codex binding | The first Codex registration written after the launch | A new Codex session whose process is the one started or runs under it (a process-tree walk, start times checked so a recycled id does not count). Timing alone only when the process cannot be traced and no other Codex launch could claim the session; a session is bound to one launch at most |
 | Resuming twice | Prevented by following one launch at a time | A session a launch started an agent on is not resumable while that agent runs, checked again under the start lock, so two presses from two devices start one agent |
-| Agency as a batch file | Run through PowerShell | `agency.cmd` is asked for its profiles and sessions through `cmd.exe` with the same quoting as a launch |
+| Agency as a batch file | Run through PowerShell | `agency.cmd` is asked for its profiles through `cmd.exe` with the same quoting as a launch |
 | The answer | Intermediate notes, then `started`, `failed` or `unconfirmed` | One result, after up to 60 s: `started` with the session id, else `unconfirmed` (still followed for 10 minutes, to release its worktree lock once it registers), `failed`, `busy` or `refused` |
 | Models | Discovered by starting each agent headless (Copilot's JSON-RPC, Claude's SDK, Codex's app-server) | Not discovered: the configured list, else built-in plus live-session models; the configured default is also offered. The [account-scoped discovery design](design/launch-model-discovery.md) specifies event-driven asks, labeled fallback and missing capture evidence; it does not enable probes. An effort a model does not take is not moved to one it does |
 | `auto` | The installed agent used most recently, then signed in | The first installed, in order (Agency, Copilot, Claude, Codex) |

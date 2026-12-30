@@ -13,6 +13,8 @@ Authenticated person-app Copilot text replies now enter the existing durable typ
 including while working or while the composer cannot be read. `outcome: "queued"` means
 the protected payload and journal accepted the reply, not that any key was sent.
 The lane waits for its existing verified-empty safe point; this does not relax a submit guard.
+The lane types each reply as written, one reply per turn, as the direct path does: the
+`[ab:…]` kernel frame stays in the journal and never reaches the person's transcript.
 Retries bind the request UUID to its sender, target and normalized body.
 Restart recovery revalidates the accepted host account, exact process incarnation and
 original person pin generation (or the original local/pins-off admission), not agent grants.
@@ -67,7 +69,9 @@ unacknowledged sessions: one checkpoint remains for each until an authoritative 
 The checkpoint is stored as the session's receipt 1 (its hash is the chain, plus a `Covered` count) and later receipts renumber
 from 2, so a build without checkpoints still loads the file and at most logs the folded prefix as inconsistent evidence.
 
-Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
+After each whole read of a Copilot transcript, the receipt pass also records how many replies had words and the newest one's record, which history serves as `replyCount` and `lastReply` ([v1-history](protocol/v1-history.md#replies), #9100); it keeps no text.
+
+Remaining: Claude/Codex and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
 
 ## Which agents
 
@@ -449,7 +453,7 @@ arrived as about 300 typed and a `[Pasted text]` block, and one of 4514 lost its
 the host wrote whole, in one `WriteConsoleInput`). Replies, Lite and relay messages alike are therefore
 typed as chunks of at most 100 UTF-16 units (`AgentReply.ChunkUnits`, never ending inside a surrogate
 pair), 40 ms apart (`ChunkPauseMs`), the Enter only on the last. They go to the worker as one plan
-(`agent-bridge-keys 3`: each chunk is a `send` with its pause), the screen check on the first
+(`agent-bridge-keys 4`: each chunk is a `send` with its pause), the screen check on the first
 send only. 4500 characters took about 3 s and arrived whole in the probe below. Copilot and Codex are
 typed as before, and a reply of 100 units or fewer is one send. Bracketed paste was not used: Claude
 would hold a `[Pasted text]` placeholder, and the recorded prompt could no longer be matched to the
@@ -476,7 +480,9 @@ not need chunking. A single burst of 400 characters shows as typed; of 1000, as 
 its own paste buffering, two to four seconds later (nothing at 1.5 s). Chunked 100/40 ended the same. A reader of
 the box a second after typing therefore sees it empty. Codex also ignores a control character sent as a character
 (the injector's Ctrl+U, Backspace): only real key events (virtual-key code set) edit its box, so the probe clears it
-with those.
+with those. A stopped Codex handoff is taken back the same way ([#8504](https://github.com/danswett/agent-bridge/issues/8504)):
+the submit key `Clear` is one real Ctrl+U, held to the box and cursor, pressed only while the box begins with exactly what the
+sends wrote; its footer's `? for shortcuts`, shown only while nothing is typed, then proves the box empty.
 
 **Enter again.** Claude takes a long burst as a paste and can swallow the Enter after it
 (the reason for `Confirm-DaemonClaudeSubmit`); Codex was seen live to make it a new line in
@@ -762,8 +768,8 @@ A reply refused because a complete, non-shell Copilot box holds words (refusal `
 also returns `input`: the box as the host shows it (hidden characters escaped, host `marks`),
 capped at 500 characters, `truncated`, `mode: "text"`, the SHA-256 `digest` of the whole
 escaped box, and `clearable`. Only a reply classified as a person's (the same `Steer` provenance the clear requires) gets `input` and the draft in `reason`; an agent, an MCP child or an unclassified sender gets the reason with the draft's length only (`ReplyReasons.Shared`). **Lite never shows the box:** the Lite refusal stays the content-free `composerNotEmpty`, because the box may hold a person's draft that an agent must not read; it may later say only that a person can clear it. Slice 2 only showed. `clearable` is true only for a person-class reply, for a one-row box that fits whole, to a relay device the policy `replies.clearAndSend` and the approved devices accept (slice 3b below); otherwise false. In slice 2 no key is
-sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode,
-Claude and Codex boxes carry no `input` yet. The signed clear and policy follow in later slices.
+sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode carries no `input` yet. A full Claude or Codex box refused as `Occupied` returns the same `input` to a
+person-class reply, with `clearable` always false, since only a Copilot box is cleared (#5802); everyone else gets no `input`. The signed clear and policy follow in later slices.
 
 ### Clear and send is wired (#804 slice 3b)
 

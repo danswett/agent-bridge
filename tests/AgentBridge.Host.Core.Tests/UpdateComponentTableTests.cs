@@ -12,7 +12,7 @@ public sealed class UpdateComponentTableTests
     [
         .. Both("AgentBridge.App", "AgentBridge.App.Core", "AgentBridge.FeedbackEnvelope"),
         .. Both("AgentBridge.Host", "AgentBridge.Host.Core", "AgentBridge.Host.Delivery", "AgentBridge.HomeAssistant", "AgentBridge.Local",
-            "AgentBridge.Transport", "AgentBridge.Protocol", "AgentBridge.Roster", "AgentBridge.AgentEnvelope"),
+            "AgentBridge.Transport", "AgentBridge.Protocol", "AgentBridge.Roster", "AgentBridge.AgentEnvelope", "AgentBridge.Blueprint"),
         .. Both("AgentBridge.Hook", "AgentBridge.Hooks"),
         "AgentBridge.HostLauncher target with AgentBridge.Host",
     ];

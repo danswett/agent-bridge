@@ -30,4 +30,27 @@ public sealed partial class MailboxDeliveryTests
             Assert.Single(typed);
         }
     }
+    // #8536: a Claude Code session whose reader is unproven (its MCP disconnected, so it never read its inbox) was typed every message in
+    // full, the route behind the #8504 cut-offs. It is now probed like Copilot: its agent mail is held, never typed (owner HOLD), the probe
+    // names the CLI read, which needs no MCP, and once that read proves the reader its mail is filed and rung, never typed.
+    [Fact]
+    public async Task An_unproven_Claude_incarnation_is_probed_and_holds_its_mail_until_its_read_then_rings()
+    {
+        agent = AgentKind.Claude;
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig).State);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(Doorbell.Probe(S), Assert.Single(composer.Typed));
+        Assert.Empty(typed);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed);
+        Assert.Contains($"mailbox hold: session={S} reason=reader-unproven held=1", logged);
+        doors.Advertise(target);
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, "other words").State); // proven: filed, not typed
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S)); // the held head (this rig has no queue store to migrate it)
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.NotNull(Doorbell.Parse(composer.Typed[^1]));
+        Assert.Empty(typed);
+    }
 }

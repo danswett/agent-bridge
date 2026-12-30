@@ -449,12 +449,23 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
     }
 
     // Whether the request is remembered now, pending or settled. Reads only: nothing is started.
-    public bool Knows(Guid key)
+    public bool Knows(Guid key, string? scope = null)
     {
         lock (gate)
         {
             Forget();
-            return requests.ContainsKey((key, null));
+            return requests.ContainsKey((key, scope));
+        }
+    }
+
+    // Forgets a settled outcome its owner's next Once must not be answered with (stale says so), so that Once runs again; a request
+    // still running, or another owner's, is kept.
+    public void Retire(Guid key, object owner, Func<T, bool> stale)
+    {
+        lock (gate)
+        {
+            if (requests.TryGetValue((key, null), out var entry) && entry.Settled is not null && Equals(entry.Owner, owner)
+                && entry.Outcome.Task.IsCompletedSuccessfully && stale(entry.Outcome.Task.Result)) { requests.Remove((key, null)); }
         }
     }
 

@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
@@ -208,6 +209,11 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         internal bool Pending, Fail, QueueTimeout;
         internal Action? BeforeStart, BeforeDispatch, BeforeTerminal, RegisterLate, BeforeLook;
         internal int Looks;
+        // As LaunchService keeps the process first seen at a request's accepted registration.
+        readonly Dictionary<Guid, StopTarget> firstRegistered = [];
+        public bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) =>
+            firstRegistered.TryGetValue(request, out var first) && first.Session == session
+            && process == new SessionProcess(first.ProcessInstance.Pid, first.ProcessInstance.StartedAt);
         public bool Available => true;
         public LaunchConfig FleetConfig => LaunchConfig.Default with { Workspaces = [new("API", "unused", true)] };
         public event Action<Guid>? RequestNotStarted;
@@ -244,7 +250,14 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
             }
             if (registrations++ != 0) { CurrentTarget = new(Guid.NewGuid().ToString("D"), new(43 + registrations, DateTimeOffset.UnixEpoch)); }
             var target = CurrentTarget;
-            RegisterLate = () => { RegisterSession?.Invoke(target); BeforeTerminal?.Invoke(); registered(target.Session); };
+            var id = Guid.Parse(request.Request);
+            RegisterLate = () =>
+            {
+                RegisterSession?.Invoke(target);
+                firstRegistered.TryAdd(id, target);
+                BeforeTerminal?.Invoke();
+                registered(target.Session);
+            };
             if (!Pending) { RegisterLate(); }
             return Task.FromResult(Pending ? new LaunchResult(LaunchOutcome.Unconfirmed)
                 : new LaunchResult(LaunchOutcome.Started) { Session = target.Session });

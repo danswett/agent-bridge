@@ -106,6 +106,15 @@ public static class OrderRecord
         return host;
     }
 
+    // Valid JSON read as the protocol reads it, keeping lone surrogates for the caller's range checks.
+    internal static JsonNode? ParseKeeping(byte[] bytes)
+    {
+        using var syntax = JsonDocument.Parse(bytes);
+        var reader = new Utf8JsonReader(bytes);
+        reader.Read();
+        return Read(ref reader);
+    }
+
     public static JsonObject ParseOrder(string? text)
     {
         if (text is null) { Refuse("bad-json"); }

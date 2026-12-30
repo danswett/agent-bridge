@@ -58,14 +58,30 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
 
     public long Offset => _offset;
 
+    // The bytes just before Offset as last read (KeeperTurnWatch.Current tells a same-size rewrite by them).
+    internal byte[] Anchor => _anchor[.._anchorLength];
+
+    // A new one each time the parser is reset, before any I/O that can fail.
+    internal Guid Epoch => _readEpoch;
+
     // I/O success does not recover state omitted by a skim or dropped line. Only a
     // restart that parses the entire transcript can establish complete evidence.
     public bool Complete { get; private set; }
+    // Something since the last restart was not applied to the session's state: a line dropped (oversized), skimmed (only
+    // counted) or skipped by a bounded cold read. A switch's health gate fails it closed (Q35 on #10559); telling a skimmed
+    // line that changed nothing apart from one that did is #10563, before U4c makes the gate bite.
+    public bool Dropped { get; private set; }
+
+    // The sink was reset for a replay that has not yet parsed the transcript through: it holds no state to show, and the next
+    // read replays again.
+    internal bool Replaying { get; private set; }
 
     // Tests: how many times the file was opened.
     internal int Opens { get; private set; }
     // Tests: run once a read has parsed what it found, before it notes where it stopped.
     internal Action? AfterParse { get; set; }
+    // Tests: run once a replay has parsed what it found, before it counts as parsed through.
+    internal Action? BeforeReplayEnd { get; set; }
     // Tests: the wall clock a look is timed by, compared with the file system's own times.
     internal Func<DateTime> UtcNow { get; set; } = static () => DateTime.UtcNow;
 
@@ -124,7 +140,8 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         var restart = !_started;
         if (_started)
         {
-            if (length < _offset || !AnchorStillMatches(stream)) { restart = true; }
+            // A read that parsed and then failed before capturing its anchor has none: a same-size rewrite could not be told, so it is read again.
+            if (Replaying || length < _offset || (_anchorLength == 0 && _offset > 0) || !AnchorStillMatches(stream)) { restart = true; }
             else if (length == _offset) { return TailOutcome.Unchanged; }
         }
         if (restart)
@@ -132,7 +149,9 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
             _readKind = _started ? TranscriptReadKind.ResetReplay : TranscriptReadKind.ColdReplay;
             _readEpoch = Guid.NewGuid();
             sink.Reset();
+            Replaying = true;
             Complete = true;
+            Dropped = false;
             _offset = 0;
             _aligned = true;
             _anchorLength = 0;
@@ -150,6 +169,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         if (parseFrom > from)
         {
             Complete = false;
+            Dropped = true;
             var skimEnd = Math.Min(parseFrom, from + options.MaxSkimBytes);
             // Lines that start before the window are skimmed whole, so the line straddling
             // its edge is neither lost nor seen twice.
@@ -166,6 +186,8 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         // A trailing line with no newline yet stays unread: the offset stops just past the
         // last newline, so it is read whole once it is finished.
         (_offset, _aligned) = Scan(stream, position, length, aligned, stopAtLineStart: long.MaxValue, sink.Parse, sink);
+        BeforeReplayEnd?.Invoke();
+        Replaying = false;
         AfterParse?.Invoke();
         _anchorLength = ReadAnchor(stream, _offset, _anchor);
         return restart ? TailOutcome.Restarted : TailOutcome.Appended;
@@ -253,7 +275,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
                                 onLine(whole);
                             }
                         }
-                        if (oversized) { Complete = false; sink.Dropped(head.Line()); }
+                        if (oversized) { Complete = false; Dropped = true; sink.Dropped(head.Line()); }
                     }
                     dropping = false;
                     oversized = false;

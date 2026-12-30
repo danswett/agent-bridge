@@ -88,24 +88,36 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
         lock (gate) { return held.Find(t => t.Id == id)?.Parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)); }
     }
 
-    // A turn changed is a new record in its place, so its replies are joined once for each (#7703 P8):
+    // A turn changed is a new record in its place, so its replies are read once for each (#7703 P8):
     // the card reads them for several properties on every update.
     internal string RepliesFor(string? id)
     {
         lock (gate)
         {
+            var parts = ReplyPartsFor(id);
+            return ReferenceEquals(parts, joinedOf) ? joined : joined = string.Join("\n\n", (joinedOf = parts).Select(p => p.Text));
+        }
+    }
+    IReadOnlyList<HistoryPart>? joinedOf;
+    string joined = "";
+
+    // The turn's replies, each with when it was sent, so the live turn draws them apart (#4581).
+    internal IReadOnlyList<HistoryPart> ReplyPartsFor(string? id)
+    {
+        lock (gate)
+        {
             var turn = held.Find(t => t.Id == id);
-            if (turn is null) { return ""; }
+            if (turn is null) { return []; }
             if (!ReferenceEquals(turn, repliesOf))
             {
-                replies = string.Join("\n\n", turn.Parts.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).Select(p => p.Text));
+                replies = [.. turn.Parts.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text))];
                 repliesOf = turn;
             }
             return replies;
         }
     }
     HistoryTurn? repliesOf;
-    string replies = "";
+    IReadOnlyList<HistoryPart> replies = [];
 
     internal HistoryPrompt? PromptFor(string? id)
     {
