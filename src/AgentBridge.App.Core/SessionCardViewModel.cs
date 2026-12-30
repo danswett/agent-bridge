@@ -46,6 +46,8 @@ public sealed class CardContext
     public Func<DateTimeOffset, StatusLine?> Away { get; internal set; } = _ => null;
     // Set by MainViewModel: what an action on a session says once its card has gone (Convert to headless), over every page.
     public Action<string, Tone> Notice { get; internal set; } = (_, _) => { };
+    // Set by MainViewModel: a card's next time change moved sooner than the timer was armed for (a delegate chosen).
+    public Action TimesMoved { get; internal set; } = () => { };
 }
 
 public sealed record ToolRow(StatusGlyph Glyph, string Status, string Name, string? Summary, string When);
@@ -99,8 +101,11 @@ public sealed partial class SessionCardViewModel : Observable
     string? wholeDigest;
     string? wholeWhy;
     long wholeAskedOn = -1;
+    long wholeRetriedOn = -1;
     // The connection the whole or its failure came on: another one may be another host process.
     long wholeOn = -1;
+    // What became of the last ask for the whole, for a test's timeout to say (#10581).
+    internal string WholeFetch { get; private set; } = "not asked";
     // The whole question's form as it was when a reconnect dropped back to the cut listing, which may
     // have no fields at all: its draft goes back on when the same question comes whole again (#9122).
     QuestionViewModel? heldDraft;
@@ -317,7 +322,8 @@ public sealed partial class SessionCardViewModel : Observable
     // When the main agent last wrote what is shown: own.at for its own text beside a delegate's,
     // which moves the session's updatedAt without touching the main agent's answer; else the
     // session's age, as on its row.
-    public string ResponseAgeText => Words.Age(ResponseByDelegate && session.Activity.Own?.At is { } at ? at : session.UpdatedAt, ctx.Time.GetUtcNow());
+    public string ResponseAgeText => Words.Age(ResponseAt, ctx.Time.GetUtcNow());
+    DateTimeOffset ResponseAt => ResponseByDelegate && session.Activity.Own?.At is { } at ? at : session.UpdatedAt;
     // Since when a Not responding session (rule 12) has been silent: when the host last heard from
     // the agent (lastEventAt), else since it said so; null for any other row (#878, ui.md §6.13).
     public DateTimeOffset? SilentSince => View == "stalled" && AuthState.Of(session) is { Kind: AuthState.NotResponding } a ? a.LastEventAt ?? a.Since : null;
@@ -652,6 +658,7 @@ public sealed partial class SessionCardViewModel : Observable
         if (wholeWhy is null && ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
         {
             wholeAskedOn = host.ConnectionNumber;
+            WholeFetch = $"asked on {wholeAskedOn}";
             _ = FetchWholeAsync(host, wholeListed, wholeAskedOn);
         }
         return (listed, null, wholeWhy);
@@ -661,11 +668,26 @@ public sealed partial class SessionCardViewModel : Observable
     {
         QuestionResult? result;
         try { result = await host.ReadAsync<QuestionResult>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
-        catch (Exception e) when (e is not OutOfMemoryException) { return; }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // An ask that failed is not an answer: the next change asks again, once a connection, rather than only on the
+            // next connection; a host that keeps failing it is not asked at every change (#10581).
+            (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
+            {
+                if (ReferenceEquals(wholeListed, listed) && wholeAskedOn == on && wholeRetriedOn != on) { wholeRetriedOn = on; wholeAskedOn = -1; }
+                WholeFetch = $"failed on {on}: {e.GetType().Name}: {e.Message}";
+            });
+            return;
+        }
+        WholeFetch = $"answered on {on}";
         (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
         {
             // A reply on a connection since replaced is dropped: the next one asks again.
-            if (!ReferenceEquals(wholeListed, listed) || result is null || host.ConnectionNumber != on) { return; }
+            if (!ReferenceEquals(wholeListed, listed) || result is null || host.ConnectionNumber != on)
+            {
+                WholeFetch = $"dropped on {on}: listing changed {!ReferenceEquals(wholeListed, listed)}, empty {result is null}, now on {host.ConnectionNumber}";
+                return;
+            }
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
             // The digest covers Waiting, so a whole for another Waiting is a different answer target (#9122).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
@@ -676,7 +698,12 @@ public sealed partial class SessionCardViewModel : Observable
             { wholeWhy = $"Whole, this question is {Kb(bytes)}, more than the {Kb(max)} one message from the machine can carry, so it can't be answered from here."; }
             else if (result.Outcome == QuestionProtocol.Cut)
             { wholeWhy = "The machine itself gave only part of this question, so it can't be answered from here."; }
-            else { return; }
+            else
+            {
+                WholeFetch = $"not taken on {on}: question {result.Question?.Id ?? "none"}, waiting {result.Question?.Waiting} for {listed.Waiting}, digest {(result.Digest is { Length: > 0 } ? "yes" : "no")}, outcome {result.Outcome ?? "none"}";
+                return;
+            }
+            WholeFetch = $"taken on {on}";
             wholeOn = on;
             Sync();
             RaiseAll();
@@ -909,6 +936,26 @@ public sealed partial class SessionCardViewModel : Observable
     void OnDelivery(Delivery e)
     {
         if (e.Key == receiptKey) { UpdateReceipt(); }
+    }
+
+    // When RefreshTimes next draws something different (#7700): now for what counts in seconds or isn't
+    // modelled here (a session at work, a machine away, a running delegate, an open queue rail, an
+    // error's "last activity"), else the soonest of its ages and the date in "Started" (next midnight).
+    internal DateTimeOffset? NextTimeChange(DateTimeOffset now)
+    {
+        if (View != "idle" || Away || Queue.RailVisible || AuthState.Of(session) is { Kind: AuthState.Error }) { return now; }
+        var next = Words.NextChange(session.UpdatedAt, now);
+        void Sooner(DateTimeOffset? at) { if (at is { } a && a < next) { next = a; } }
+        Sooner(Words.NextAgeChange(RowAt, now));
+        Sooner(Words.NextAgeChange(ResponseAt, now));
+        if (promptSeen.At is { } prompt) { Sooner(Words.NextAgeChange(prompt, now)); }
+        if (session.StartedAt is not null)
+        {
+            var midnight = TimeZoneInfo.ConvertTime(now, ctx.Time.LocalTimeZone).Date.AddDays(1);
+            Sooner(new DateTimeOffset(midnight, ctx.Time.LocalTimeZone.GetUtcOffset(midnight)));
+        }
+        Sooner(Delegates.NextChange(now));
+        return next;
     }
 
     public void RefreshTimes()

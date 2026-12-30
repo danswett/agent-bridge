@@ -404,7 +404,9 @@ public sealed class SessionOrder
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
         var fresh = entries.Where(e => !placed.Contains(K(e.Key))).ToList();
         fresh.Sort(Newer);
+        var clean = !Dirty;
         changed = Groups.Remember(liveEntries, settled) || fresh.Count > 0 || changed;
+        if (clean && Dirty) { Dirtied?.Invoke(); }
         state.Order.InsertRange(0, fresh.Select(e => K(e.Key)).Distinct(StringComparer.Ordinal));
         foreach (var e in all)
         {
@@ -532,7 +534,9 @@ public sealed class SessionOrder
     {
         if (string.IsNullOrEmpty(responseTurn) || (state.SeenTurns.TryGetValue(key, out var seen) && seen == responseTurn)) { return; }
         state.SeenTurns[key] = responseTurn;
+        var clean = !Dirty;
         seenDirty = true;
+        if (clean) { Dirtied?.Invoke(); }
     }
 
     // Writes seen turns and exact group listing times: every few seconds and when the app quits.
@@ -540,6 +544,15 @@ public sealed class SessionOrder
     {
         if (seenDirty || Groups.ListingDirty) { Save(); }
     }
+
+    // A Flush has something to write (#7700: the sweep is due for it).
+    public bool Dirty => seenDirty || Groups.ListingDirty;
+
+    // It became Dirty: a Flush is due within the sweep's five seconds.
+    public event Action? Dirtied;
+
+    // When each ended session ended: its "ended 3m ago" moves on with the clock.
+    public IEnumerable<DateTimeOffset> EndedTimes => ended.Select(e => e.EndedAt);
 
     // A session a host removed has ended.
     public void Ended(string machine, Session session)

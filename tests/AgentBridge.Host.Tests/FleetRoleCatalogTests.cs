@@ -15,7 +15,7 @@ public sealed class FleetRoleCatalogTests : IDisposable
         { "version": 1, "fleet": { "share": true, "roles": {
           "builder": { "kind": "builder", "agent": "copilot", "models": [ { "model": "claude-opus-5.5", "effort": "medium", "context": "long_context" } ],
             "handover": { "transcriptMB": 30 }, "brief": "Work your lane.\nOne PR at a time." },
-          "reviewer": { "kind": "reviewer", "models": [ { "model": "gpt-6.1-sol", "effort": "high" }, { "model": "claude-sonnet-5.5", "effort": "medium" } ] },
+          "reviewer": { "kind": "reviewer", "briefRole": "reviewer", "models": [ { "model": "gpt-6.1-sol", "effort": "high" }, { "model": "claude-sonnet-5.5", "effort": "medium" } ] },
           "chief": { "kind": "lead", "models": [ { "model": "claude-opus-5.5" } ], "handover": { "tokens": 250000, "transcriptMB": 20, "compactions": 15 } }
         } } }
         """;
@@ -34,7 +34,7 @@ public sealed class FleetRoleCatalogTests : IDisposable
             (builder.Kind, builder.Agent, builder.Handover, builder.Brief));
         Assert.Equal([new FleetRoleModel("claude-opus-5.5", "medium", "long_context")], builder.Models);
         Assert.Equal(["gpt-6.1-sol", "claude-sonnet-5.5"], roles[1].Models.Select(m => m.Model));
-        Assert.Equal((null, null), (roles[1].Agent, roles[1].Brief));
+        Assert.Equal((null, null, "reviewer", null), (roles[1].Agent, roles[1].Brief, roles[1].BriefRole, builder.BriefRole));
         Assert.Equal(new FleetRoleHandover(20, 15, 250000), roles[2].Handover);
     }
 
@@ -65,6 +65,9 @@ public sealed class FleetRoleCatalogTests : IDisposable
     [InlineData("\"builder\": { \"kind\": \"builder\", \"models\": [ { \"model\": \"m\" } ] }, \"builder\": { \"kind\": \"helper\", \"models\": [ { \"model\": \"m\" } ] }")]
     [InlineData("\"builder\": { \"kind\": \"builder\", \"kind\": \"helper\", \"models\": [ { \"model\": \"m\" } ] }")]
     [InlineData("\"builder\": { \"kind\": \"builder\", \"models\": [ { \"model\": \"m\" } ], \"brief\": \"\\uD800\" }")]
+    [InlineData("\"builder\": { \"kind\": \"builder\", \"models\": [ { \"model\": \"m\" } ], \"briefRole\": \"tester\" }")]
+    [InlineData("\"builder\": { \"kind\": \"builder\", \"models\": [ { \"model\": \"m\" } ], \"briefRole\": \"Builder\" }")]
+    [InlineData("\"builder\": { \"kind\": \"builder\", \"models\": [ { \"model\": \"m\" } ], \"briefRole\": \"builder\", \"brief\": \"Work.\" }")]
     [InlineData("\"builder\\n\": { \"kind\": \"builder\", \"models\": [ { \"model\": \"m\" } ] }")]
     public void One_bad_entry_leaves_the_whole_catalog_unavailable_and_no_other_setting(string roles)
     {
@@ -130,6 +133,7 @@ public sealed class FleetRoleCatalogTests : IDisposable
         Assert.Equal(("Work your lane.\nOne PR at a time.\n\nFix #42.", null), FleetRoleCatalog.WithBrief(builder, "Fix #42."));
         Assert.Equal(("Work your lane.\nOne PR at a time.", null), FleetRoleCatalog.WithBrief(builder, null));
         Assert.Equal(("Fix #42.", null), FleetRoleCatalog.WithBrief(reviewer, "Fix #42."));
+        Assert.Equal((null, "reviewer"), (builder.BriefRole, reviewer.BriefRole));
         Assert.Equal((null, null), FleetRoleCatalog.WithBrief(null, null));
         var (composed, problem) = FleetRoleCatalog.WithBrief(builder, new string('x', AgentBridge.Protocol.LaunchProtocol.MaxPrompt - 20));
         Assert.Null(composed);

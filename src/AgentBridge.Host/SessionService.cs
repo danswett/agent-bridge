@@ -480,8 +480,21 @@ public sealed class SessionService
             case Ops.PushList:
                 return new PushListResult([]);
             case LaunchProtocol.Options when launcher is not null:
-                var options = await launcher.OptionsAsync();
-                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q))] };
+                // #7697 H2: ifVersion only as a whole JSON number, and only the version last sent on this link: a restarted host numbers
+                // its answers from 1 again, so the same number from another link (or from before a restart) may name other content.
+                // Copilot r5090092446: what this link is offered (Bypass, which questions it may answer) follows the relay's presence too,
+                // which no version tracks, so the answer is unchanged only while that reading is also the one last sent here.
+                var sent = optionsSent.GetOrCreateValue(channel);
+                var bypass = BypassOffered(channel);
+                var who = NotAPerson(channel);
+                var link = $"{bypass}|{who}";
+                int? since = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("ifVersion", out var held) && held.ValueKind == JsonValueKind.Number
+                    && held.TryGetInt32(out var v) && Volatile.Read(ref sent.Value) == new OptionsSent(v, link) ? v : null;
+                var options = since is { } ifVersion ? await launcher.OptionsSinceAsync(ifVersion) : await launcher.OptionsAsync();
+                if (options is null) { return new LaunchOptionsUnchanged { Version = since!.Value }; }
+                if (options.Version is { } version) { Volatile.Write(ref sent.Value, new OptionsSent(version, link)); }
+                options = options with { Bypass = bypass ? true : null };
+                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q, who))] };
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
             // Host to host, through the relay only: another machine of the account asking for a
@@ -1273,11 +1286,25 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     // (LaunchService.RequestBinding). Kept while the launcher remembers the launch, so only that device's exact resend is answered.
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Peer, string Binding)> bypassAdmitted = new();
 
+    // #1008: whether this caller's yes to Claude's Bypass Permissions warning would be taken now, by FolderTrustAnswers.BypassRefusal's
+    // own conditions short of the command itself, so a device offers the warning only where its yes would not refuse the launch.
+    bool BypassOffered(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers && launcher is { RemoteFolderTrust: true }
+        && launcher.TrustDevices.Contains(secure.PeerId) && answers.NotAPerson(secure.PeerId) is null;
+
     // A folder-trust question as this caller may answer it: the machine says whether it can be
     // answered at all, and this says whether by this device. Only a device a person approved at
     // the machine, through the relay; never this machine's pipe, which agents and the MCP server
     // reach. So a card never offers buttons that would only be refused.
-    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question)
+    // #7697 H2: the launch.options version each link was last sent, with the presence reading it was shaped by (null: none yet).
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<IProtocolChannel, System.Runtime.CompilerServices.StrongBox<OptionsSent?>> optionsSent = [];
+    sealed record OptionsSent(int Version, string Link);
+
+    // Why the relay says this link's device is not a person's now; read once per answer, so what is sent is what is remembered.
+    string? NotAPerson(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers ? answers.NotAPerson(secure.PeerId) : null;
+
+    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question) => ForPeer(channel, question, NotAPerson(channel));
+
+    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question, string? notAPerson)
     {
         if (!question.Answerable) { return question; }
         string? why = null;
@@ -1285,7 +1312,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         {
             why = "Answer at the machine, or from a phone, browser or Windows app through the relay.";
         }
-        else if (TrustAnswers.NotAPerson(secure.PeerId) is { } who)
+        else if (notAPerson is { } who)
         {
             why = $"Answer at the machine: {who}.";
         }

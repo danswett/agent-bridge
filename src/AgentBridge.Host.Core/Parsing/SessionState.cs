@@ -144,6 +144,9 @@ internal sealed class SessionState
 
     public SessionStatus Effective => Asking.Count > 0 ? SessionStatus.Waiting : Status;
     public DateTimeOffset? EffectiveSince;
+    // Whether EffectiveSince is the time of a status change this transcript records (#8458): metadata alone dates the default Idle but is not
+    // the runtime's own idle.
+    public bool StatusDated;
 
     public void Reset()
     {
@@ -154,7 +157,7 @@ internal sealed class SessionState
         MainText = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;
-        Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null; statusSeen = SessionStatus.Idle;
+        Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null; StatusDated = false; statusSeen = SessionStatus.Idle;
         Tools.Clear();
         Background.Clear();
         Pending.Clear();
@@ -175,6 +178,7 @@ internal sealed class SessionState
         if (!visible) { return; }
         if (at is { } t && (UpdatedAt is null || t > UpdatedAt)) { UpdatedAt = t; }
         if (Effective != before || EffectiveSince is null) { EffectiveSince = at ?? EffectiveSince; }
+        if (Effective != before) { StatusDated = at is not null; }
         if (Status != statusSeen || StatusSince is null) { StatusSince = at ?? StatusSince; statusSeen = Status; }
     }
 

@@ -119,7 +119,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
         Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null, string? configFolder = null,
-        Func<string?>? gitStamp = null, Action<string?>? folderCheck = null)
+        Func<string?>? gitStamp = null, Action<string?>? folderCheck = null, Func<string, bool>? agentExcludedSession = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -128,6 +128,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
             AgentExcludedWorkspace = agentExcludedWorkspace,
+            AgentExcludedSession = agentExcludedSession,
             AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
             AgentsOn = agentsOn,
             Time = time ?? clock,
@@ -1718,7 +1719,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
 
         public async Task TickAsync()
         {
-            Assert.True(await polls.WaitAsync(Patience), "the launch never armed its next poll");
+            Assert.True(await polls.WaitAsync(TimeSpan.FromSeconds(60)), "the launch never armed its next poll");
             time.Advance(TimeSpan.FromSeconds(5));
         }
     }
@@ -1876,6 +1877,44 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
         Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
         Assert.Single(starter.Specs);
+    }
+
+    // #8616, since main's #8176: a session another profile's host archived after this one listed it is moved back and started in its own
+    // folder, never on one that has gone.
+    [Fact]
+    public async Task A_resume_of_a_session_archived_since_it_was_listed_is_restored_and_started()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575760";
+        Resumable(Id, app, "Moved meanwhile");
+        var launcher = Launcher(Config());
+        Assert.Contains((await launcher.OptionsAsync()).Resumable, e => e.Id == Id);
+        var archive = Directory.CreateDirectory(Path.Combine(f.CopilotHome, "session-state-archive")).FullName;
+        Directory.Move(Path.Combine(f.CopilotHome, "session-state", Id), Path.Combine(archive, Id));
+
+        var started = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" }, "phone");
+
+        Assert.Equal((LaunchOutcome.Started, Id), (started.Outcome, started.Session));
+        Assert.Equal((app, Id), (starter.Specs[0].WorkingDirectory, starter.Specs[0].Arguments[1]));
+        Assert.True(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", Id)));
+        Assert.False(Directory.Exists(Path.Combine(archive, Id)));
+    }
+
+    // #8678 review (fail closed): a resume of a session retention is archiving, whose hold cannot be taken, is refused with why and nothing starts.
+    [Fact]
+    public async Task A_resume_whose_hold_cannot_be_taken_is_refused_and_nothing_starts()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575761";
+        Resumable(Id, app, "Being archived");
+        var launcher = Launcher(Config());
+        launcher.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(f.CopilotHome, Id))
+        {
+            var refused = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" }, "phone");
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.HoldRefused(Id)), (refused.Outcome, refused.Reason));
+        }
+        Assert.Empty(starter.Specs);
+        Assert.False(launcher.LaunchHolds(Id));
     }
 
     // #9067 (owner u74 C1): an agent's ungranted launch starts in an existing folder named by full path, outside every listed workspace;

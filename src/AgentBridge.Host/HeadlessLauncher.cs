@@ -16,7 +16,7 @@ namespace AgentBridge.Host;
 // L3c-2 of headless launch (inbox-contract §6, §7.6; Eng's L5 ruling): a settled launch starts one keeper with nothing inherited but the
 // session's environment. Only the process spawned for that request and nonce registers; it names its session (keeper.session), inbox-owned
 // before the launch answers Started. Only while agents.headless.copilot is on; the store is the signed-in account's (HostInbox.OrCreate).
-public sealed class HeadlessLauncher : IHeadlessLauncher
+public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
 {
     public const string Off = "agents.headless.copilot is off on this host";
     public const string NotHeld = "this host could not hold the launch's first prompt for its session, so no headless session was started; try again shortly";
@@ -957,7 +957,32 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // throwing TurnsBusyException naming it (#9039), and the updater tries again (Chief, Dec 15). A person's press (held, #8864; owner, Dec 18)
     // never refuses for a turn: past its bound a keeper still in a turn outside the installation is left running (it registers again with the
     // new host); one inside it (or unreadable), and one not connected (Q2), is suspended over its turn for the new host to resume.
+    // #8396: every connected keeper, with its turn and its process (its identity on the launch row, read before any is suspended), is kept
+    // for the next host to say what became of it (UpdateTurns); kept only once the stop goes ahead, so a refused one leaves no record.
     public async Task<KeeperSuspension?> SuspendForUpdateAsync(TurnHold? held = null, CancellationToken ct = default)
+    {
+        UpdateTurns.Write(root, null, [], log);
+        var serving = account();
+        List<UpdateTurn> kept = [];
+        try
+        {
+            var now = clock();
+            if (Existing() is { } current)
+            {
+                // A keeper a person's press holds between turns is kept with what its hold read of its row (a held row is not registered).
+                var heldNow = held?.Held ?? [];
+                kept = [.. heldNow.Select(h => new UpdateTurn(h.Request, h.Session, Channels.TurnOf(h.Session, now)?.Turn.Turn, h.Keeper)),
+                    .. Channels.Connected().Where(r => heldNow.All(h => h.Request != r)).Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: { } s }
+                        ? new UpdateTurn(r, s, Channels.TurnOf(s, now)?.Turn.Turn, k) : null).OfType<UpdateTurn>()];
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"the turns running across the update could not be read ({e.GetType().Name})"); }
+        var suspension = await SuspendKeepersForUpdateAsync(held, ct);
+        if (suspension is { Complete: true }) { UpdateTurns.Write(root, serving, kept, log); }
+        return suspension;
+    }
+
+    async Task<KeeperSuspension?> SuspendKeepersForUpdateAsync(TurnHold? held, CancellationToken ct)
     {
         if (!suspending.Wait(0)) { held?.Dispose(); log("not stopping for the update yet: a headless keeper is being refreshed"); return null; }
         List<KeeperHold> holds = [];
@@ -1089,6 +1114,62 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Whether a keeper runs from the installation, which an update replaces (Program: KeeperImage.Replaceable); looked at only for a
     // person's press over a turn. Null: every keeper is taken as inside it.
     public Func<KeeperProcess, bool>? InPackage { get; set; }
+    // How long the new host gives the keepers that were in a turn to register again before it says which did.
+    public TimeSpan CameBackWithin { get; init; } = TimeSpan.FromMinutes(2);
+    // After an update's restart: the sessions that had a turn running across it, or whose keeper is gone, and what became of each keeper.
+    public Action<IReadOnlyList<(UpdateTurn Turn, KeeperFate Fate, string What)>>? TurnsAcrossUpdate { get; set; }
+
+    // An update's stop given back: the host keeps running, so there is nothing for a next host to say.
+    public void UpdateAbandoned() => UpdateTurns.Write(root, null, [], log);
+
+    // The new host, once its pipe serves: what the last one kept of the keepers it stopped over is read once and said. A keeper still
+    // alive reconnects within its backoff (30 s at most); one that has not by CameBackWithin is said so, its turn's outcome unknown: its
+    // receipt stays as its keeper left it, never called processed and never sent again from here.
+    public async Task ReportUpdateTurnsAsync(CancellationToken ct)
+    {
+        // Review of #8396: the record is profile-wide, so it is said only to the account that kept it, the same one still after the wait.
+        var serving = account();
+        if (UpdateTurns.Take(root, serving, log) is not { Count: > 0 } turns) { return; }
+        var until = clock() + CameBackWithin;
+        // Review of #8396: the turn went on only in the very process that held it; a newly registered row is a resumed session, whose turn
+        // did not carry over. A row still suspended, or loading (registered at its resume nonce, its session not yet committed), is not yet
+        // resumed (Q2). Gone only once its keeper is proven exited: one not back may still run, since KeeperLink retries forever (Silent).
+        KeeperFate Fate(UpdateTurn t) => Existing() is not { } store ? Ended(t, null)
+            : store.Launch(t.Request) is { GivenUp: false, Ended: false } own ? Judge(t, t.Request, own)
+            // A session resumed from Launch moved to a new request (InboxStore.Adopt): it is judged there.
+            : store.LaunchOf(t.Session) is { } moved && moved != t.Request && store.Launch(moved) is { GivenUp: false, Ended: false } now ? Judge(t, moved, now) : Ended(t, null);
+        KeeperFate Judge(UpdateTurn t, Guid request, LaunchRow row) => row.ResumeFailed ? KeeperFate.Failed
+            : row.Suspended || row.Loading ? KeeperFate.Resuming : !Channels.Connected().Contains(request) ? Ended(t, row)
+            : row.Keeper == t.Keeper ? KeeperFate.Same : KeeperFate.Resumed;
+        // A row registered to another keeper is a replacement not connected at the moment, so not gone either.
+        KeeperFate Ended(UpdateTurn t, LaunchRow? row) => t.Keeper is not { } identity ? (row is null ? KeeperFate.Gone : KeeperFate.Silent)
+            : row is { Keeper: { } replacement } && replacement != identity ? KeeperFate.Silent
+            : Process(identity) is { } keeper && (exited is not null ? exited(keeper) : gone?.Invoke(keeper)) == true ? KeeperFate.Gone : KeeperFate.Silent;
+        // A keeper that comes back may hold a turn that never ends: only what it reports over the new connection is said, so that is waited for.
+        bool Unsaid(UpdateTurn t) => Fate(t) is KeeperFate.Gone or KeeperFate.Resuming or KeeperFate.Silent || (Fate(t) == KeeperFate.Same && t.Turn is not null && !Channels.Heard(t.Request));
+        while (turns.Any(Unsaid) && clock() < until) { await Task.Delay(KeeperCheck, ct); }
+        var said = turns.Select(t => (t, Fate(t))).Where(t => t.t.Turn is not null || t.Item2 is KeeperFate.Gone or KeeperFate.Failed or KeeperFate.Silent).Select(t => (t.t, t.Item2, t.Item2 switch
+        {
+            KeeperFate.Same => "its keeper is connected again; " + (!Channels.Heard(t.t.Request) ? "it has not yet reported whether the turn that was running is still open"
+                : Channels.TurnOf(t.t.Session, clock())?.Turn.Turn == t.t.Turn ? "the turn that was running is still open" : "the turn that was running has since ended"),
+            KeeperFate.Resumed => "the session was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown",
+            KeeperFate.Resuming => "its session has not been resumed yet; the turn that was running did not carry over, and its outcome is unknown",
+            KeeperFate.Failed => "its session could not be resumed" + (t.t.Turn is null ? "" : "; the turn's outcome is unknown"),
+            KeeperFate.Silent => $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s and may still be running"
+                + (t.t.Turn is null ? "" : "; its turn's outcome is unknown"),
+            _ => $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s and is gone; the session is not running"
+                + (t.t.Turn is null ? "" : ", the turn's outcome is unknown") + "; resume it from Launch",
+        })).ToList();
+        if (said.Count == 0) { return; }
+        if (account() != serving) { log(UpdateTurns.OtherAccount); return; }
+        foreach (var (t, _, what) in said)
+        {
+            log($"[keeper-update-turn] session {t.Session[..Math.Min(8, t.Session.Length)]} " + (t.Turn is null ? "had no turn running" : $"had turn {t.Turn} running")
+                + $" when the host restarted for the update: {what}");
+        }
+        try { TurnsAcrossUpdate?.Invoke(said); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"the turns running across the update could not be said: {e.GetType().Name}"); }
+    }
 
     // #9148: a keeper that said it can be asked is asked to end only between turns (KeeperChannels.EndIfBetweenAsync); any other is sent
     // keeper.end, both within EndSend. Sent: it is ending. Open: it answered that a turn is open; it is not ending. Neither (unreached, no
@@ -1362,6 +1443,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         internal bool OverTurns { get; } = overTurns;
         List<KeeperHold>? holds = holds;
         internal IReadOnlyList<KeeperHold> Take() => Interlocked.Exchange(ref holds, null) ?? [];
+        internal IReadOnlyList<KeeperHold> Held => Volatile.Read(ref holds) ?? [];
         public void Dispose() { if (Interlocked.Exchange(ref holds, null) is { } given && store is not null) { owner.GiveBack(store, given); } }
     }
     // Holds taken while waiting out turns, given back: a row something else changed meanwhile is left to the usual resume of suspended rows.
@@ -1572,4 +1654,67 @@ public static class KeeperImage
     public static bool Under(string image, string folder) =>
         Path.GetRelativePath(Path.GetFullPath(folder), Path.GetFullPath(image)) is var relative && relative != "." && !Path.IsPathRooted(relative)
             && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
+}
+
+// What became of a keeper across an update's restart: the same process connected again, another one resumed the session, or none
+// (Gone: its process proven exited, or nothing left of it; Silent: not back, and it may still run).
+public enum KeeperFate { Same, Resumed, Gone, Resuming, Failed, Silent }
+
+// A headless session's keeper when the host stopped for an update: its launch, session, the turn it had running (null: none), and the
+// keeper process itself, as its launch row named it (pid and start time), which a keeper resumed for the session never shares.
+public sealed record UpdateTurn(Guid Request, string Session, string? Turn, string? Keeper = null);
+
+// What a host stopping for an update keeps of its keepers, for the host that starts after it: one small file in the inbox folder, written
+// before the stop is accepted and read once (then deleted). Not kept, the next host says nothing; nothing else depends on it.
+public static class UpdateTurns
+{
+    public const string FileName = "update-turns.json";
+    public const int MaxBytes = 256 * 1024;
+    public const string OtherAccount = "the turns running across the update were for another account; not said";
+
+    // What is kept: the account the stopping host served, and its keepers. An older bare list is no record.
+    public sealed record Kept(string? Account, IReadOnlyList<UpdateTurn> Turns);
+
+    // Letters, digits, and - . _ : only, 64 at most; null when nothing is left.
+    public static string? Plain(string? text) =>
+        text is null ? null : new string([.. text.Where(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_' or ':').Take(64)]) is { Length: > 0 } plain ? plain : null;
+
+    public static void Write(string folder, string? account, IReadOnlyList<UpdateTurn> turns, Action<string> log)
+    {
+        try
+        {
+            var path = Path.Combine(folder, FileName);
+            if (turns.Count == 0) { File.Delete(path); return; }
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(path, JsonSerializer.Serialize(new Kept(account, turns)));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"the turns running across the update could not be kept ({e.GetType().Name}); the next host will not say them"); }
+    }
+
+    // Read and deleted: said once, by one host, and only for the account that kept it (none known on either side: not said).
+    public static IReadOnlyList<UpdateTurn>? Take(string folder, string? account, Action<string> log)
+    {
+        var path = Path.Combine(folder, FileName);
+        try
+        {
+            if (!File.Exists(path)) { return null; }
+            // It only ever makes a notice, so one too large to be this host's own writing is no record; and what it holds is said in a
+            // log and a notice, so only plain id characters of it are kept.
+            var size = new FileInfo(path).Length;
+            var text = size <= MaxBytes ? File.ReadAllText(path) : null;
+            File.Delete(path);
+            if (text is null) { log($"the turns running across the update were not read: the record is {size} bytes"); return null; }
+            if (JsonSerializer.Deserialize<Kept>(text) is not { Turns: { } turns } kept) { return null; }
+            if (account is not { Length: > 0 } || kept.Account != account) { log(OtherAccount); return null; }
+            return turns.Where(t => t is not null && t.Request != Guid.Empty).Take(256)
+                .Select(t => t with { Session = Plain(t.Session) ?? "", Turn = Plain(t.Turn) }).Where(t => t.Session.Length > 0).ToList();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        {
+            // Review of #8396: a record that failed to read is still deleted where it can be, so no later host tries it again.
+            try { File.Delete(path); } catch (Exception d) when (d is IOException or UnauthorizedAccessException) { }
+            log($"the turns running across the update could not be read ({e.GetType().Name})");
+            return null;
+        }
+    }
 }

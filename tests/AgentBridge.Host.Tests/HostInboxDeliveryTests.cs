@@ -378,6 +378,8 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await delivery.DeliverFirstPromptAsync(launch, "s1", default))!.Outcome);
         var origin = inbox.OrCreate()!.Load(launch)!.Origin;
         Assert.Equal((kind, sender), (origin.Kind, origin.Session));
+        // Urgent either way: the keeper sweeps urgent first, so an owner's (urgent) reply never runs before the launch's instructions.
+        Assert.Equal(AgentBridge.Inbox.Contract.MessageClass.Urgent, inbox.OrCreate()!.Load(launch)!.Fields.Class);
     }
 
     // headless ask_user Q3: a form answer is admitted only for a form the session's keeper reported, addressed to its epoch and turn under the
@@ -683,6 +685,25 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.NotNull(delivery.Hold(Guid.NewGuid(), "go", "phone", refs)); // claimed by the first
 
         now += HostInboxDelivery.HeldFor + TimeSpan.FromSeconds(1);
+        Assert.Null(delivery.Hold(Guid.NewGuid(), "go", "phone", refs));
+    }
+
+    // #10373 review: a launch refused after its attached first prompt was held (Release) gives its attachments' claim back at once, so
+    // they can be sent again now, not after HeldFor.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_released_attached_first_prompt_gives_its_attachments_back_at_once()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        using var delivery = Open(inbox);
+        delivery.Attachments = files;
+        AttachmentRef[] refs = [new() { Id = Upload(files, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7], "phone", "b.png") }];
+        var launch = Guid.NewGuid();
+        Assert.Null(delivery.Hold(launch, "go", "phone", refs));
+        Assert.NotNull(delivery.Hold(Guid.NewGuid(), "go", "phone", refs)); // claimed by the held launch
+
+        delivery.Release(launch);
+        Assert.False(delivery.IsHeld(launch));
         Assert.Null(delivery.Hold(Guid.NewGuid(), "go", "phone", refs));
     }
 
