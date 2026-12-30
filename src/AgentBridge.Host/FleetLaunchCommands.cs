@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Blueprint.Briefs;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Local;
@@ -30,7 +31,9 @@ public static class FleetLaunchCommands
         // #9088: a refusal's validated cause (Detail), beside its fixed reason code.
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Detail = null,
         // A bad-argument refusal's offending JSON field or flag, when one is known (launch P0, #7463).
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Field = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Field = null,
+        // shared-launch-brief.md T2: the role, provider and digest of the launch brief the prompt was composed with.
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchBriefDigest? Brief = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -58,6 +61,7 @@ public static class FleetLaunchCommands
     {
         time ??= TimeProvider.System;
         var view = new View();
+        LaunchBriefDigest? brief = null;
         var exit = 2;
         var stage = "arguments";
         var sent = false;
@@ -70,6 +74,7 @@ public static class FleetLaunchCommands
             var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput, root);
             wait = requestedWait;
             view = view with { Request = launch.Request, Grant = launch.Grant, Target = launch.Target ?? "local" };
+            brief = launch.Brief;
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
             else
             {
@@ -186,7 +191,7 @@ public static class FleetLaunchCommands
             if (channel is not null) { await channel.DisposeAsync(); }
         }
         if (exit != 0) { error.WriteLine($"fleet launch: stage={stage} reason={view.Reason}"); }
-        output.WriteLine(JsonSerializer.Serialize(view, ProtocolJson.Options));
+        output.WriteLine(JsonSerializer.Serialize(view with { Brief = brief }, ProtocolJson.Options));
         return exit;
     }
 
@@ -219,6 +224,8 @@ public static class FleetLaunchCommands
         string? file = null;
         string? promptFile = null;
         string? role = null;
+        string? briefRole = null;
+        string? provider = null;
         TimeSpan? wait = null;
         for (var i = 2; i < args.Count; i++)
         {
@@ -244,6 +251,8 @@ public static class FleetLaunchCommands
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
             else if (flag == "--role") { role = value; }
+            else if (flag == "--brief-role") { briefRole = value; }
+            else if (flag == "--provider") { provider = value; }
             else if (flag == "--json") { if (value.Length == 0 || value.Contains('\0')) { Invalid(flag); } file = value; }
             else if (flag == "--prompt-file")
             {
@@ -269,7 +278,7 @@ public static class FleetLaunchCommands
             if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}", "--" + missing); }
         }
         if (!Identity.IsValidProfile(profile)) { Invalid("--profile"); }
-        if (file is not null && (values.Count != 1 || promptFile is not null || role is not null)) { Invalid("--json"); }
+        if (file is not null && (values.Count != 1 || promptFile is not null || role is not null || briefRole is not null || provider is not null)) { Invalid("--json"); }
         if (promptFile is not null && values.ContainsKey("prompt")) { Invalid("--prompt"); }
         FleetRoleLaunch? roleLaunch = null;
         if (role is not null)
@@ -305,6 +314,11 @@ public static class FleetLaunchCommands
             if (tooLong is not null) { throw new ArgumentRefused(tooLong); }
             values["prompt"] = composed!;
         }
+        var (briefed, digest, briefProblem) = LaunchBriefFor(role, roleLaunch, briefRole, provider, values.ContainsKey("resume"),
+            values.GetValueOrDefault("prompt") as string, k => "--" + k);
+        if (briefProblem is not null) { throw new ArgumentRefused(briefProblem); }
+        // Composed once, before the request is bound, so its hash covers the brief.
+        if (digest is not null) { (values["prompt"], values["brief"]) = (briefed!, digest); }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }
         else
@@ -327,6 +341,25 @@ public static class FleetLaunchCommands
             || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                 && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid("target"); }
         return (launch, profile, wait);
+    }
+
+    // shared-launch-brief.md T2 (Eng R3 ruling), one rule for both doors and the review relaunch: the brief role is the stated one or the
+    // catalog class's briefRole, which must agree; the provider is always stated with it; exactly one brief, no fallback, and a resume (not a
+    // new assignment) takes none. flag spells an argument as the door does.
+    internal static (string? Prompt, LaunchBriefDigest? Brief, string? Problem) LaunchBriefFor(string? role, FleetRoleLaunch? launch,
+        string? briefRole, string? provider, bool resume, string? prompt, Func<string, string> flag)
+    {
+        if (briefRole is not null && launch?.BriefRole is { } classBrief && classBrief != briefRole)
+        { return (null, null, $"role {role} launches with brief role {classBrief}, not {briefRole}"); }
+        if (briefRole is not null && launch?.Brief is not null) { return (null, null, $"{flag("brief-role")} takes no catalog role brief; launch with one brief"); }
+        var launchBrief = briefRole ?? launch?.BriefRole;
+        if ((launchBrief is not null || provider is not null) && resume)
+        { return (null, null, $"{flag("resume")} reopens a session, not a new assignment; leave out the launch brief and {flag("provider")}"); }
+        if (launchBrief is not null && provider is null) { return (null, null, $"a launch brief needs {flag("provider")} github or ado"); }
+        if (launchBrief is null && provider is not null) { return (null, null, $"{flag("provider")} goes with {flag("brief-role")} or a catalog role that has a briefRole"); }
+        if (launchBrief is null) { return (prompt, null, null); }
+        var (brief, problem) = LaunchBrief.Compose(launchBrief, provider!, prompt ?? "");
+        return brief is null ? (null, null, problem) : (brief.Prompt, new LaunchBriefDigest(brief.Role, brief.Provider, brief.Digest), null);
     }
 
     // A --json launch takes the same defaults as flags (launch P0, #7463): no "version" is 1 and no "grant" is the all-zero (grantless) grant.

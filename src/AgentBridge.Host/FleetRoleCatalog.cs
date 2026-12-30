@@ -1,6 +1,7 @@
 using System.Collections.Frozen;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Blueprint.Briefs;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 
@@ -12,10 +13,10 @@ public sealed record FleetRoleModel(string Model, string? Effort = null, string?
 public sealed record FleetRoleHandover(int? TranscriptMB, int? Compactions, int? Tokens);
 
 public sealed record FleetRole(string Name, string Kind, string? Agent, IReadOnlyList<FleetRoleModel> Models,
-    FleetRoleHandover? Handover, string? Brief);
+    FleetRoleHandover? Handover, string? Brief, string? BriefRole = null);
 
 // Seat: the catalog role whose seat the launch takes (a lead role, LeadRoles), or null.
-public sealed record FleetRoleLaunch(string Model, string? Effort, string? Context, string Kind, string? Brief = null, string? Seat = null);
+public sealed record FleetRoleLaunch(string Model, string? Effort, string? Context, string Kind, string? Brief = null, string? BriefRole = null, string? Seat = null);
 
 // fleet.roles in config.json (#6862, docs/host-config.md "Role catalog"): what each role class launches with and the
 // brief it is given. Keys are role-class names, the same names launch `role` takes (LaunchProtocol.IsRole); seats,
@@ -27,7 +28,7 @@ public static class FleetRoleCatalog
     public const string Usage = "agent-bridge-host fleet roles [--json] [--profile <name>]";
     // Owner S54 (Dec 15): a launch of one of these catalog roles takes the role's seat automatically (RoleSeatLaunchHook).
     public static readonly FrozenSet<string> LeadRoles = new[] { "quality", "engineering", "sre", "product", "chief" }.ToFrozenSet(StringComparer.Ordinal);
-    static readonly string[] RoleFields = ["kind", "agent", "models", "handover", "brief"];
+    static readonly string[] RoleFields = ["kind", "agent", "models", "handover", "brief", "briefRole"];
     static readonly string[] ModelFields = ["model", "effort", "context"];
     static readonly string[] HandoverFields = ["transcriptMB", "compactions", "tokens"];
 
@@ -87,7 +88,7 @@ public static class FleetRoleCatalog
     static FleetRole Role(string name, JsonElement value)
     {
         if (!LaunchProtocol.IsRole(name) || name.Any(char.IsControl)) { throw new Bad("a role name uses letters, digits and hyphens, at most 64"); }
-        var fields = Named(value, RoleFields, $"{name} is not an object of kind, agent, models, handover and brief");
+        var fields = Named(value, RoleFields, $"{name} is not an object of kind, agent, models, handover, brief and briefRole");
         string? Text(string field) => fields.TryGetValue(field, out var f)
             ? f.ValueKind == JsonValueKind.String ? f.GetString() : throw new Bad($"{name}.{field} is not a string") : null;
         var kind = DisplayRoles.Known(Text("kind")) ?? throw new Bad($"{name}.kind is not lead, builder, reviewer or helper");
@@ -103,7 +104,12 @@ public static class FleetRoleCatalog
         if (brief is not null && (Encoding.UTF8.GetByteCount(brief) > LaunchProtocol.MaxPrompt
             || brief.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))))
         { throw new Bad($"{name}.brief is over {LaunchProtocol.MaxPrompt} bytes or holds control characters"); }
-        return new(name, kind, agent, options, fields.TryGetValue("handover", out var h) ? Handover(name, h) : null, brief);
+        // shared-launch-brief.md T2: the standing launch brief the class launches with, as data; never inferred from its name.
+        var briefRole = Text("briefRole");
+        if (briefRole is not null && !LaunchBrief.Roles.Contains(briefRole, StringComparer.Ordinal))
+        { throw new Bad($"{name}.briefRole is not {string.Join(", ", LaunchBrief.Roles)}"); }
+        if (briefRole is not null && brief is not null) { throw new Bad($"{name} has both brief and briefRole; a class gives one brief"); }
+        return new(name, kind, agent, options, fields.TryGetValue("handover", out var h) ? Handover(name, h) : null, brief, briefRole);
     }
 
     static FleetRoleModel Model(string role, JsonElement value)
@@ -156,7 +162,7 @@ public static class FleetRoleCatalog
             ?? (option is null ? $"model {string.Join(" or ", found.Models.Select(m => m.Model))}, not {model}" : null)
             ?? Differs("effort", effort, option!.Effort) ?? Differs("context", context, option.Context) ?? Differs("display role", kind, found.Kind);
         return conflict is not null ? (null, $"role {role} launches with {conflict}")
-            : (new(option!.Model, effort ?? option.Effort, context ?? option.Context, found.Kind, found.Brief,
+            : (new(option!.Model, effort ?? option.Effort, context ?? option.Context, found.Kind, found.Brief, found.BriefRole,
                 LeadRoles.Contains(found.Name) ? found.Name : null), null);
         static string? Differs(string field, string? given, string? set) =>
             given is not null && set is not null && given != set ? $"{field} {set}, not {given}" : null;
