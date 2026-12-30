@@ -1,6 +1,6 @@
 # One shared home for fleet launch brief text
 
-**Proposal only; Chief/owner choice required before implementation.**
+**Decided: Option A (owner, 2026-12-17 via Chief S54).** The composer is a library, `src\AgentBridge.Blueprint` (T1); the native executable that embeds it stays future work.
 Part of [launch-brief migration](https://github.com/danswett/agent-bridge/issues/5509)
 under [fleet retirement](https://github.com/danswett/agent-bridge/issues/5434).
 This note chooses no runtime policy, changes no caller and grants no launch,
@@ -63,6 +63,9 @@ then combines them with the separately authored bounded assignment packet.
 Choose role/provider from validated structured inputs, never by parsing names
 or task prose. Missing/unknown resources, unresolved placeholders, unavailable
 policy input or oversized output refuse visibly before submission.
+`fleet launch` takes the role as `--brief-role` or from the role catalog class's
+`briefRole` (data, never the class name); both given must match. `--provider`
+is always stated with it, never defaulted from the repository URL.
 
 Embed the tracked files at build time; do not duplicate them as C# string
 constants or read them from a mutable worktree, `FLEET_TOOLS`, OneDrive or CDN.
@@ -84,7 +87,7 @@ checks remain independently enforced by the existing native admission path.
 
 ## Required-text assertion and red-first proof
 
-Proposed tests: `tests\AgentBridge.Blueprint.Tests\LaunchBriefTests.cs`.
+Tests: `tests\AgentBridge.Blueprint.Tests\LaunchBriefTests.cs`.
 Before implementation, add fake-only composer/submitter tests with the migration
 sentence pinned independently of the production resource, for all five roles.
 Assert that the common block is emitted once, the final submitted prompt retains

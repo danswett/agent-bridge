@@ -448,6 +448,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
     bool fleet; Func<string, bool>? fleetProof; (bool? Idle, bool? Empty) laneBox = (true, true); InboxReaderAdverts adverts = null!;
     InboxReadOps inbox = null!; ProvenReaderGate readerProof = null!; string? refusal; readonly List<byte[]> written = [];
+    Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         Action<string>? onLog; void Log(string line) { logs.Add(line); onLog?.Invoke(line); }
 
     (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false,
@@ -457,7 +458,6 @@ public sealed partial class MailboxActivationTests : IDisposable
         gate = new DeliveryGate(time); adverts = new InboxReaderAdverts(source);
         inbox = new InboxReadOps(() => opened, adverts);
         readerProof = new(adverts);
-        Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
             new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,
             () => journal = new DeliveryJournal(new byte[32], l => { if (failing) { throw new IOException("disk"); } written.Add(l); }, _ => { }, replay, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { TargetRefusal = _ => refusal, OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
@@ -509,7 +509,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     public async Task The_lane_opens_the_host_mailbox_and_a_proven_reader_gets_mail_and_one_doorbell(string reader, string setting, string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
-        if (then == "narrow") { console.Rows = Box(cells: 100); console.Next = (97, null); }
+        if (then == "narrow") { console.Rows = Box(cells: 80); console.Next = (77, null); } // #10113: too narrow for the compact pointer too
         if (then == "notice-only") { source.Activity = new() { Turn = "before", UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)) }; }
         mode = setting; var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words); await Send("private words");
@@ -536,7 +536,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" or "notice-only" ? [] : [S], typed.Sent);
     }
 
-    [Theory, InlineData(100), InlineData(180)]
+    [Theory, InlineData(80), InlineData(100), InlineData(180)]
     public async Task Repeated_doorbell_passes_journal_nothing_unless_the_pointer_fits_one_console_row(int columns)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -545,7 +545,11 @@ public sealed partial class MailboxActivationTests : IDisposable
         await Send(lane, pump, "private words");
         for (var pass = 0; pass < 3; pass++) { time.Advance(TimeSpan.FromSeconds(2)); source.Change(); await pump.WhenIdleAsync(); }
         Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
-        if (columns == 180) { Assert.True(Assert.Single(journal.Rings(S)).Pending); Assert.Equal(2, console.Sent.Count); return; }
+        if (columns >= 100) // #10113: 100 columns are too few for the full pointer, so the compact one rings
+        {
+            Assert.True(Assert.Single(journal.Rings(S)).Pending); Assert.Equal(2, console.Sent.Count);
+            Assert.Equal(columns == 100 ? Doorbell.Compact(new(0, 1, 1, 1, S)) : Doorbell.Format(new(0, 1, 1, 1, S)), console.Sent[0].Text); return;
+        }
         Assert.Empty(journal.Rings(S)); Assert.Empty(console.Sent);
         Assert.Contains("private words", opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true)).Text);
         mode = MessageDeliverySettings.Off; await Send(lane, pump, "typed words"); Assert.Equal([S], typed.Sent);

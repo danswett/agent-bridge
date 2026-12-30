@@ -51,4 +51,28 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(composer.Typed);
     }
+
+    // Copilot review on #9951: a refusal can be an unreadable integrity check that later reads fine. With nothing pending, the pump
+    // re-arms only from WakeAt, so a refused target keeps a bounded recheck or its owed doorbell is never scheduled again.
+    [Fact]
+    public void A_refused_target_with_owed_mail_keeps_a_bounded_recheck()
+    {
+        var rig = Open();
+        refusal = "the host could not check whether the session runs as administrator";
+        Offer(rig);
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.True(rig.Lane.WakeAt(S) is { } at && at - time.GetUtcNow() <= TimeSpan.FromMinutes(1));
+    }
+
+    // Copilot review on #9951: a transient refusal right after a submitted ring must not tell the sender no doorbell was tried.
+    [Fact]
+    public async Task A_refusal_after_a_submitted_ring_keeps_the_receipt_off_no_doorbell()
+    {
+        var rig = Open(); var id = Guid.NewGuid();
+        Offer(rig, id: id);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains(rig.Journal.Rings(S), r => r.Pending);
+        refusal = "the host could not check whether the session runs as administrator";
+        Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
+    }
 }

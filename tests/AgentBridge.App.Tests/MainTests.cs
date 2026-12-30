@@ -36,7 +36,7 @@ public sealed class MainTests : IAsyncLifetime
         connection.Sessions.Synced += () => Interlocked.Increment(ref syncs);
         var deliveries = new Deliveries(connection, ui);
         var planner = new ToastPlanner(new Sink(shown), clock) { Capabilities = () => connection.Capabilities };
-        main = new MainViewModel(connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection, Time = clock }, new UsageViewModel(), toasts: planner) { Time = clock };
+        main = new MainViewModel(connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection, Time = clock }, new UsageViewModel(), toasts: planner, order: new SessionOrder(null, clock)) { Time = clock };
         connection.Start();
         return Task.CompletedTask;
     }
@@ -462,7 +462,7 @@ public sealed class MainTests : IAsyncLifetime
         try
         {
             var cards = new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection };
-            var other = TestUi.Read(() => new MainViewModel(connection, cards, new UsageViewModel(), order: new SessionOrder(file)));
+            var other = TestUi.Read(() => new MainViewModel(connection, cards, new UsageViewModel(), order: new SessionOrder(file)) { Time = clock });
             var told = 0;
             other.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(MainViewModel.SortIndex)) { told++; } };
             File.Delete(file);
@@ -476,7 +476,8 @@ public sealed class MainTests : IAsyncLifetime
             Assert.Equal((int)SessionSort.Yours, TestUi.Read(() => other.SortIndex));
             Assert.Equal(["asking", "old"], TestUi.Read<string[]>(() => [.. other.Sessions.Select(c => c.Id)]));
 
-            for (var i = 0; i < 5; i++) { ui.Post(other.Tick); }
+            // Through the next sweep, five seconds on (#7700).
+            for (var i = 0; i < 6; i++) { TestUi.Read(() => { clock.Advance(TimeSpan.FromSeconds(1)); other.Tick(); return 0; }); }
 
             TestUi.Read(() =>
             {
@@ -648,7 +649,8 @@ public sealed class MainTests : IAsyncLifetime
 
         TestUi.Read(() => { main.OnScreen = true; return 0; });
         Assert.Equal($"updated {Words.Ago(Make.T0, clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
-        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
+        // The next sweep, five seconds on (#7700).
+        Assert.Equal(TimeSpan.FromSeconds(5), TestUi.Read(() => main.NextDue));
     }
 
     // Idle off screen the timer is stopped; a catch-up that throws on the way back must still re-arm it.
@@ -670,7 +672,248 @@ public sealed class MainTests : IAsyncLifetime
 
         Assert.Throws<InvalidOperationException>(() => TestUi.Read(() => { main.OnScreen = true; return 0; }));
         Assert.Equal(1, TestUi.Read(() => told));
-        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
+        Assert.Equal(TimeSpan.FromSeconds(5), TestUi.Read(() => main.NextDue));
+    }
+
+    // Minimised for ten minutes while a session works (#7700, the #2316 gate): the app's due timer is never armed,
+    // so the UI thread is not woken by any of its jobs; shown again, it is current at once and sweeps on its schedule.
+    [Fact]
+    public async Task Minimised_ten_minutes_with_a_session_working_the_due_timer_is_never_armed()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        var armed = false;
+        var arms = 0;
+        var due = new DueTimerPolicy(clock, () => TestUi.Read(() => main.NextDue), () => armed, _ => { armed = true; arms++; }, () => armed = false);
+        TestUi.Read(() => { main.DueChanged += () => due.Arm(force: false); return 0; });
+        due.Arm(force: true);
+
+        var end = clock.GetUtcNow() + TimeSpan.FromMinutes(10);
+        for (var n = 1; clock.GetUtcNow() < end; n++)
+        {
+            var at = clock.GetUtcNow();
+            await host.SendAsync(Events.SessionUpsert, Make.Session("old", status: SessionStatus.Working, response: $"Step {n}.", updated: at));
+            await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Session.UpdatedAt == at, $"update {n}");
+            clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        Assert.Equal(0, arms);
+        TestUi.Read(() => { main.OnScreen = true; return 0; });
+        Assert.Equal($"updated {Words.Ago(end - TimeSpan.FromSeconds(30), clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
+        Assert.Equal(TimeSpan.FromSeconds(5), TestUi.Read(() => main.NextDue));
+    }
+
+    // A view's bindings off screen (#7700): stopped, kept stopped through an update, and brought up to date once
+    // as it is shown, unless it is not loaded, when it updates them itself as it loads.
+    [Fact]
+    public void A_views_bindings_stop_off_screen_and_catch_up_once_when_shown()
+    {
+        var log = new List<string>();
+        var live = true;
+        var bindings = new ShownBindings(() => log.Add("update"), () => log.Add("stop"), () => live);
+
+        bindings.Shown = false;
+        bindings.Update();
+        bindings.Shown = false;
+        bindings.Shown = true;
+        Assert.Equal(["stop", "update", "stop", "update"], log);
+
+        log.Clear();
+        live = false;
+        bindings.Shown = false;
+        bindings.Shown = true;
+        bindings.Update();
+        Assert.Equal(["update"], log);
+    }
+
+    // Idle on screen the app wakes for each job's due time, not every second (#7700): the 1 s tick woke it
+    // 60 times a minute; the sweep is every five seconds.
+    [Fact]
+    public async Task Idle_on_screen_the_app_wakes_for_the_sweep_not_every_second()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var wakes = 0;
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(1);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+            wakes++;
+        }
+        Assert.InRange(wakes, 11, 13);
+    }
+
+    // Idle on screen with nothing working the sweep wakes when a card's words next change, not every five seconds
+    // (#7700), and no text is staler than the five-second sweep left it; a session that starts working brings it back.
+    [Fact]
+    public async Task Idle_on_screen_with_nothing_working_the_sweep_wakes_only_when_words_change()
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("asking", response: "Done.", updated: Make.T0.AddMinutes(1)));
+        await Wait.UntilAsync(() => TestUi.Read(() => main.NeedsYou.Count) == 0, "the question answered");
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var wakes = 0;
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(10);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+            wakes++;
+            Assert.Equal($"updated {Words.Ago(Make.T0, clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
+        }
+        Assert.InRange(wakes, 1, 40);
+
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", status: SessionStatus.Working, updated: clock.GetUtcNow()));
+        await Wait.UntilAsync(() => TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").Session.Status) == SessionStatus.Working, "working");
+        TestUi.Read(() => { main.Tick(); return 0; });
+        Assert.True(TestUi.Read(() => main.NextDue) <= TimeSpan.FromSeconds(5));
+    }
+
+    // Whether text drawn now is what the clock read at most five seconds ago: the sweep's staleness and no more (#7700).
+    internal static bool Fresh(string drawn, Func<DateTimeOffset, string> words, DateTimeOffset now) =>
+        Enumerable.Range(0, 51).Any(k => words(now - TimeSpan.FromMilliseconds(100 * k)) == drawn);
+
+    async Task IdleAsync()
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("asking", response: "Done.", updated: Make.T0.AddMinutes(1)));
+        await Wait.UntilAsync(() => TestUi.Read(() => main.NeedsYou.Count) == 0, "the question answered");
+    }
+
+    // Choosing a delegate re-arms the timer (#7700): its detail is then fetched again, and its time counted, at the
+    // sweep, not at an idle wake a minute off.
+    [Fact]
+    public async Task Choosing_a_delegate_rearms_the_due_timer()
+    {
+        await IdleAsync();
+        var longAgo = Make.T0 - TimeSpan.FromDays(3);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", updated: Make.T0) with
+        {
+            Subagents = [new Subagent { Id = "d1", Kind = SubagentKind.Background, Status = SubagentStatus.Ended, Outcome = SubagentOutcome.Done, StartedAt = longAgo - TimeSpan.FromHours(1), EndedAt = longAgo }],
+        });
+        var card = main.Sessions.Single(c => c.Id == "old");
+        await Wait.UntilAsync(() => TestUi.Read(() => card.Delegates.Events.Count) == 1, "the delegate listed");
+        // Past every card's seconds: nothing on screen moves for a while.
+        clock.Advance(TimeSpan.FromMinutes(3));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        for (var i = 0; i < 5 && TestUi.Read(() => main.NextDue) is { } wait && wait <= TimeSpan.FromSeconds(5); i++)
+        {
+            clock.Advance(wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+        Assert.True(TestUi.Read(() => main.NextDue) > TimeSpan.FromSeconds(5));
+        var told = 0;
+        TestUi.Read(() => { main.DueChanged += () => told++; return 0; });
+
+        TestUi.Read(() => { card.Delegates.Select("d1"); return 0; });
+
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.True(TestUi.Read(() => main.NextDue) <= TimeSpan.FromSeconds(5));
+    }
+
+    // Needs you hides the ended rows, so their clocks arm nothing; cleared, they are shown again and the timer is armed for them at once
+    // (#10047 CCR), never left at a deadline set while they were hidden.
+    [Fact]
+    public async Task Clearing_the_needs_you_filter_rearms_the_due_timer_for_the_ended_rows()
+    {
+        await IdleAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("gone", updated: Make.T0));
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "gone"), "the session");
+        // Off the cards' minutes too.
+        clock.Advance(TimeSpan.FromSeconds(23));
+        var endedAt = clock.GetUtcNow();
+        await host.SendAsync(Events.SessionRemove, new SessionRemoved("gone"));
+        await Wait.UntilAsync(() => main.Sessions.All(c => c.Id != "gone"), "the removal");
+        TestUi.Read(() => { main.NeedsYouFilter = true; return 0; });
+        // Past every card's seconds and the ended row's first minutes: nothing shown moves for a while. Off the row's
+        // minute, so the deadlines armed from here fall between its turns.
+        clock.Advance(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(17));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        for (var i = 0; i < 5 && TestUi.Read(() => main.NextDue) is { } wait && wait <= TimeSpan.FromSeconds(5); i++)
+        {
+            clock.Advance(wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+        // Until the hidden row's "ended 4m ago" is due before the timer armed while it was hidden.
+        TimeSpan ShownChange() => Words.NextChange(endedAt, clock.GetUtcNow()) - clock.GetUtcNow();
+        for (var i = 0; i < 10 && TestUi.Read(() => main.NextDue) is { } wait && ShownChange() >= wait - TimeSpan.FromSeconds(2); i++)
+        {
+            clock.Advance(wait);
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+        var before = TestUi.Read(() => main.NextDue);
+        var shown = ShownChange();
+        Assert.True(before > TimeSpan.FromSeconds(5) && shown < before - TimeSpan.FromSeconds(1), $"armed {before}, ended row {shown}");
+        var told = 0;
+        TestUi.Read(() => { main.DueChanged += () => told++; return 0; });
+
+        TestUi.Read(() => { main.NeedsYouFilter = false; return 0; });
+
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.Equal(shown, TestUi.Read(() => main.NextDue));
+    }
+
+    // A delegate's "· 2s" since it reported back, or since it started while not yet reported, counts in seconds: the
+    // card's next time change is never later than either label next reads differently (#7700), though "finished
+    // just now" beside the first reads the same for ten.
+    [Fact]
+    public async Task A_delegates_time_since_it_reported_back_or_started_wakes_the_sweep_as_it_changes()
+    {
+        await IdleAsync();
+        var at = clock.GetUtcNow();
+        var ended = at - TimeSpan.FromSeconds(2);
+        var started = at - TimeSpan.FromSeconds(1);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", updated: Make.T0) with
+        {
+            Subagents =
+            [
+                new Subagent { Id = "d1", Kind = SubagentKind.Background, Status = SubagentStatus.Ended, Outcome = SubagentOutcome.Done, StartedAt = ended - TimeSpan.FromMinutes(1), EndedAt = ended },
+                new Subagent { Id = "d2", Kind = SubagentKind.Background, Status = SubagentStatus.Idle, StartedAt = started },
+            ],
+        });
+        var card = main.Sessions.Single(c => c.Id == "old");
+        await Wait.UntilAsync(() => TestUi.Read(() => card.Delegates.Events.Count) == 2, "the delegates listed");
+        string Labels(DateTimeOffset t) => $"{Words.Duration(ended, t)}|{Words.Duration(started, t)}";
+        for (var now = at; now < at + TimeSpan.FromMinutes(3); now += TimeSpan.FromMilliseconds(250))
+        {
+            var next = TestUi.Read(() => card.Delegates.NextChange(now));
+            Assert.NotNull(next);
+            var drawn = Labels(now);
+            for (var t = now; t < next; t += TimeSpan.FromMilliseconds(250)) { Assert.Equal(drawn, Labels(t)); }
+        }
+    }
+    // An age reads differently first at the time NextAgeChange gives (#7700).
+    [Fact]
+    public void An_age_changes_next_when_NextAgeChange_says()
+    {
+        var at = Make.T0;
+        foreach (var gone in new[] { 0, 30, 59, 60, 61, 3599, 3600, 86399, 86400, 3 * 86400 + 7 })
+        {
+            var now = at.AddSeconds(gone);
+            var next = Words.NextAgeChange(at, now);
+            Assert.True(next > now, $"{gone}s");
+            Assert.Equal(Words.Age(at, now), Words.Age(at, next - TimeSpan.FromTicks(1)));
+            Assert.NotEqual(Words.Age(at, now), Words.Age(at, next));
+        }
+    }
+    // A last-seen or card time is redrawn when its words next change, not on a guess (#7700).
+    [Fact]
+    public void A_times_words_change_next_when_NextChange_says()
+    {
+        var at = Make.T0;
+        foreach (var gone in new[] { 3, 9, 10, 45, 59, 60, 61, 3599, 3600, 47 * 3600 + 30, 48 * 3600, 5 * 86400 + 7 })
+        {
+            var now = at.AddSeconds(gone);
+            var next = Words.NextChange(at, now);
+            Assert.True(next > now, $"{gone}s");
+            Assert.Equal(Words.Ago(at, now), Words.Ago(at, next - TimeSpan.FromTicks(1)));
+            Assert.NotEqual(Words.Ago(at, now), Words.Ago(at, next));
+        }
     }
 
     [Fact]
