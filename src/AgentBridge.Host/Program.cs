@@ -685,7 +685,7 @@ async Task<int> ServeAsync(HostHandover handover)
     source.TranscriptWritten += writes.Written;
     // The boundaries of sessions restored by an earlier run, before the first pass publishes them
     // (#780): what an interrupted run left is never shown again as asked after a host restart.
-    RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
+    var heldProblem = RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
     await source.StartAsync(stop.Token);
     _ = compactionCap.RunAsync(source.Snapshot, stop.Token);
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
@@ -1246,7 +1246,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var callers = new CallerGuard(() => KnownAgents.Of(source, launcher, inspector), OperatingSystem.IsWindows() ? Path.Combine(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null,
         hostImage: OperatingSystem.IsWindows() ? Environment.ProcessPath : null,
         activeApp: OperatingSystem.IsWindows() ? () => SlotLayout.ActiveEntry(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null,
-        sessionOf: OperatingSystem.IsWindows() ? CallerGuard.SessionOf : null, scheduler: CallerGuard.SchedulerProcess);
+        sessionOf: OperatingSystem.IsWindows() ? CallerGuard.SessionOf : null, scheduler: CallerGuard.SchedulerProcess,
+        observerImage: OperatingSystem.IsWindows() && SwitchBaseline.InstallRoot(AppContext.BaseDirectory) is { } installation ? Path.Combine(installation, "agent-bridge-hostw.exe") : null);
     // On a machine migrated from agent-ha-bridge, the hooks hand their events to this host
     // (docs/host-hooks.md). Its notices are there for the Home Assistant connector to subscribe to.
     // Migrated agents run a copy of the hook beside this host; an app update brings a new one.
@@ -1465,6 +1466,9 @@ async Task<int> ServeAsync(HostHandover handover)
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
+        // This profile's next host is the switch's successor, the one host that reports its health (SwitchHealthReport).
+        SwitchBaseline = (transaction, generation) => SwitchBaseline.ForSwitch(identity.Folder, SwitchBaseline.InstallRoot(AppContext.BaseDirectory),
+            transaction, generation, Wire.DeviceId(identity.Key.Public), source),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
@@ -1502,8 +1506,12 @@ async Task<int> ServeAsync(HostHandover handover)
     hostRoster.Changed += liteRegistry.Refresh;
     var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteMode, () => identity.Account?.AccountId, samePcPin.AccountGate,
         recentFleetActivity, displayRoster: liteRegistry);
+    // Owner S54: a lead launch takes its role seat once its session registers; the claim never fails or delays the launch.
+    var seatHook = new AgentBridge.Host.Fleet.RoleSeatLaunchHook(launcher, async (role, kind, session, activation, retry, ct) =>
+    { var c = await roleSeats.ClaimAsync(role, kind, session, activation, retry, ct); return (c.Error, c.Epoch); }, Log,
+        end: roleSeats.EndAsync, processOf: id => AgentBridge.Host.Lite.LiteComposition.LiveProcess(source, id), processEnded: AgentBridge.Host.Lite.LiteComposition.ProcessEnded);
     var namedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log);
-    launcher.NamedLaunch = namedLaunch.RunAsync;
+    launcher.NamedLaunch = seatHook.Wrap(namedLaunch.RunAsync);
     launcher.FleetNamesOn = namedLaunch.Enabled;
     AgentPipeLaunch? grantPipe = null;
     FleetStopCommands? fleetStop = null;
@@ -1687,6 +1695,14 @@ async Task<int> ServeAsync(HostHandover handover)
     // One VM (#8602): timed, and started only while the host is not stopping.
     var tail = new HostStartupTail(stop.Token, Log);
     tail.Run("usage", () => usageMonitor?.Start());
+    // U4b: a switch's new host reports its health for the observer's gate once it serves (SwitchHealthReport).
+    tail.Run("switch health", () =>
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, identity.Folder, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
+            ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => Volatile.Read(ref pinRelay)?.Completion,
+            () => heldProblem is { } held ? $"the restored boundaries were not held: {held}" : restore.Unsettled, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+    });
     await using var reaper = tail.Make("reaper", () => AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
         credentials: agentCredentials, profile: profile));
     if (reaper is not null)
@@ -1862,8 +1878,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).
                 relaySupportsWait: relay.Capabilities.Contains(RosterWait.RelayCapability),
                 relaySupportsShards: false, // Dark until hosts read shard pages (roster cut 6, #6121); every other reader refuses them.
-                // Dark (R1b): readers before FleetLaunchOffers.SeatRoles drop an offer carrying seatRoles, and the seat launch hook (#7059)
-                // must be wired; flip to relay.Capabilities.Contains(FleetLaunchOffers.SeatRolesCapability) after an SRE-confirmed reader floor.
+                // Dark (R1b): readers before FleetLaunchOffers.SeatRoles drop an offer carrying seatRoles. The seat launch hook is wired
+                // (owner S54) for this host's own lead launches, which need no offer; flip to
+                // relay.Capabilities.Contains(FleetLaunchOffers.SeatRolesCapability) after an SRE-confirmed reader floor.
                 relaySupportsLaunchSeatRoles: false,
                 // Dark (roster cut 7, #6122): hosts before it refuse shard rows with agentKind/cliVersion/hostVersion (RelayFleetRoster.Shards
                 // checks members against the catalog); flip to relay.Capabilities.Contains(RosterExecutionIdentity.RelayCapability) after an

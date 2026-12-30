@@ -221,7 +221,9 @@ public static class McpTools
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: briefed, Brief: brief,
             DisplayRole: role?.Kind ?? (string?)options["display_role"], Headless: headless, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"],
             // #8971: false is --end-when-idle left out, so the launch binds as the CLI's.
-            EndWhenIdle: options["end_when_idle"] is JsonValue ev && ev.TryGetValue<bool>(out var ends) && ends ? true : null);
+            EndWhenIdle: options["end_when_idle"] is JsonValue ev && ev.TryGetValue<bool>(out var ends) && ends ? true : null,
+            // A lead takes its seat on this host only: a pinned machine may predate seatRole and would refuse the whole launch.
+            SeatRole: machine is null ? role?.Seat : null);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         FleetLaunchReceipt Read(JsonElement wire)

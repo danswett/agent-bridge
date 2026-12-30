@@ -243,10 +243,12 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    U4b's new host writes it once it serves (`SwitchHealthReport`): only a slot host with a baseline in
    its root, of the profile whose old host wrote that baseline (it marks its profile's next host the
    successor first, since each profile has its own host and the result file is the installation's),
-   after the relay accepts it and a complete discovery pass, or by its 20 s budget with what holds; its
+   while a connection the relay accepted is still up (a closed one does not count, though the host's relay view stays
+   Connected until it reconnects) and after a complete discovery pass begun once its headless sessions are set up
+   (it runs one), or by its 20 s budget with what holds; its
    pipe must answer a request within what is left of that budget, and anything unsettled (a session's
    process unknown, its transcript not read or any of it not applied: a record dropped or malformed, or skimmed or
-   skipped by a long one's bounded first read, failed closed until #10563 narrows it before U4c; restore not started, failed, or its record unreadable, which is not Restored) is
+   skipped by a long one's bounded first read, failed closed until #10563 narrows it before U4c, or gone or shorter than the baseline's recorded length; restore not started, failed, or its record unreadable, which is not Restored) is
    named unresolved. U4 queues nothing, so replay is trivially done (U5).
    `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
    baseline for another switch, or a live baseline session not listed once under its ids fails by name.
