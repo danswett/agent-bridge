@@ -31,6 +31,13 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     static readonly JsonSerializerOptions JournalJson = new() { AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true };
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Action<string> Log { get; init; } = _ => { };
+    // How a kept record is inspected (tests: one that fails). Only a record proven absent is absent; a failed inspection is not.
+    internal Func<string, FileAttributes> Inspect { get; init; } = File.GetAttributes;
+    bool Absent(string path)
+    {
+        try { Inspect(path); return false; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return true; }
+    }
 
     public UpdateReconciler.RecoveryActions Actions => new(StopFailedPair, StartPreviousPair, Account);
 
@@ -63,15 +70,18 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
             .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
             .Distinct().Where(p => !known.Contains(p)).ToList();
-        if (found.Count > 0 || !File.Exists(path))
+        try
         {
-            known = [.. known, .. found];
-            try { Write(path, new FailedPair(record.Generation, known, lost)); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            if (found.Count > 0 || Absent(path))
             {
-                Log($"switch recovery: {FailedPairFile} could not be written: {e.Message}");
-                return false;
+                known = [.. known, .. found];
+                Write(path, new FailedPair(record.Generation, known, lost));
             }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log($"switch recovery: {FailedPairFile} could not be written: {e.Message}");
+            return false;
         }
         var live = (alive ?? WriterIntent.Alive);
         // Every stop is an effect of its own: none is begun past the transaction's deadline, and the real one waits no longer
@@ -108,7 +118,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var aside = $"switch-failed-pair.damaged-g{generation}-";
         // A loss once set aside stays recorded, whatever the main record says.
         var lost = Directory.EnumerateFiles(root, aside + "*.json").Any();
-        if (!File.Exists(path)) { return new(generation, [], lost); }
+        if (Absent(path)) { return new(generation, [], lost); }
         try
         {
             // A link is never followed (it may name a file outside the root): damaged, and the link itself set aside.

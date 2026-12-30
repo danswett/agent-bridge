@@ -416,6 +416,21 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.False(File.Exists(marker));
     }
 
+    // #10579 (CCR 5090385807): a kept record whose inspection fails (no permission, an I/O error) is never taken for an absent one: the stop
+    // stays pending, nothing is written over it and nothing is ended.
+    [Fact]
+    public void A_kept_record_that_cannot_be_inspected_leaves_the_stop_pending()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var recovery = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid))
+        { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), Inspect = _ => throw new IOException("the device is not ready") }.Actions;
+
+        Assert.False(recovery.StopFailedPair(Record));
+        Assert.Empty(acts);
+        Assert.False(File.Exists(Path.Combine(root, ObserverRecovery.FailedPairFile)));
+    }
+
     // #7343 review (Ht9bl): a launcher still running after its stop could restart its host, so the hosts wait for it.
     [Fact]
     public void A_launcher_not_proven_gone_keeps_its_host_for_the_retry()
