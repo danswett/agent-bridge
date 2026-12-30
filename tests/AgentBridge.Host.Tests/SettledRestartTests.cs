@@ -300,6 +300,96 @@ public sealed class SettledRestartTests
         Assert.NotNull(after);
     }
 
+    // #8974 (3): an update's stop that does not go on gives its holds back before it gives up the stop, so no restart or other stop takes
+    // the host meanwhile: neither when the suspension refuses or throws, nor when the fence is not taken.
+    [Fact]
+    public async Task An_update_that_does_not_stop_gives_its_holds_back_before_the_stop()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { });
+        var seen = new List<string>();
+        Task<IDisposable> HoldTurns(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() =>
+            seen.Add(stops.TryCommitRestart(stops.RestartToken(), () => { }) ? "restarted during the give-back" : "given back")));
+
+        Assert.Null(await stops.PrepareUpdateStopAsync(HoldTurns, (_, _) => Task.FromResult<IDisposable?>(null)));
+        await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(HoldTurns, (_, _) => throw new IOException()));
+        using var cancel = new CancellationTokenSource();
+        Task<IDisposable?> fencing;
+        using (gate.TryEnterDelivery())
+        {
+            fencing = stops.PrepareUpdateStopAsync(HoldTurns, null, cancel.Token);
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fencing);
+        }
+        Assert.Equal(["given back", "given back", "given back"], seen);
+        using var after = await stops.PrepareStopAsync();
+        Assert.NotNull(after);
+    }
+
+    // #8979 review: a hold or suspension whose disposal throws still lets the fence and the stop go, so delivery reopens.
+    [Fact]
+    public async Task An_update_whose_hold_or_suspension_throws_on_disposal_still_gives_up_the_fence()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { });
+        Task<IDisposable> Throwing(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => throw new IOException()));
+        Task<IDisposable> Quiet(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => { }));
+        var resumed = 0;
+        Task<IDisposable?> Suspend(IDisposable? _, CancellationToken __) => Task.FromResult<IDisposable?>(new Released(() => resumed++));
+        async Task Reopened()
+        {
+            using (var open = gate.TryEnterDelivery()) { Assert.NotNull(open); }
+            using var next = await stops.PrepareStopAsync();
+            Assert.NotNull(next);
+        }
+
+        await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Throwing, null));
+        await Reopened();
+        await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Throwing, Suspend));
+        Assert.Equal(1, resumed);
+        await Reopened();
+        var stop = await stops.PrepareUpdateStopAsync(Quiet, (_, _) => Task.FromResult<IDisposable?>(new Released(() => throw new IOException())));
+        Assert.NotNull(stop);
+        Assert.Throws<IOException>(stop.Dispose);
+        await Reopened();
+    }
+
+    // #8979 review: when the fence is not taken and giving the holds back throws, the holds are given back and the stop let go once;
+    // a second let-go could clear a stop another caller took in between.
+    [Fact]
+    public async Task An_update_refused_the_fence_whose_give_back_throws_lets_go_once()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { }) { UpdateFence = TimeSpan.FromMilliseconds(50) };
+        var givenBack = 0;
+        Task<IDisposable> Throwing(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => { givenBack++; throw new IOException(); }));
+
+        using (gate.TryEnterDelivery())
+        {
+            await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Throwing, null));
+        }
+        Assert.Equal(1, givenBack);
+        using var after = await stops.PrepareStopAsync();
+        Assert.NotNull(after);
+    }
+
+    // #8979 review: a refusal whose log throws still gives the holds back and lets the stop go, so later stops are not blocked.
+    [Fact]
+    public async Task An_update_refused_the_fence_whose_log_throws_still_gives_back_and_lets_go()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, line => { if (line.Contains("not stopped")) { throw new IOException(); } }) { UpdateFence = TimeSpan.FromMilliseconds(50) };
+        var givenBack = 0;
+        Task<IDisposable> Holds(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => givenBack++));
+
+        using (gate.TryEnterDelivery())
+        {
+            await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Holds, null));
+        }
+        Assert.Equal(1, givenBack);
+        using var after = await stops.PrepareStopAsync();
+        Assert.NotNull(after);
+    }
     [Fact]
     public async Task Without_a_usage_monitor_a_restart_hands_over_then_stops_unless_already_stopping()
     {
