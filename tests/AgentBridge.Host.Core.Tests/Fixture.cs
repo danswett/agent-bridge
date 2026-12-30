@@ -32,7 +32,7 @@ internal sealed class Fixture : IDisposable
     // dated about T0 while the clock reads an hour later, so each working session would read as
     // stalled.
     public SessionSourceOptions Options(long tailBytes = 4 * 1024 * 1024, bool watch = false, long maxSkim = 512L * 1024 * 1024, bool remoteApproval = true,
-        Action<string>? log = null, Action<string>? afterRegistrationRead = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null, Func<string, HeldApproval?>? claudeApprovals = null) => new()
+        Action<string>? log = null, Action<string>? afterRegistrationRead = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null, Func<string, HeldApproval?>? claudeApprovals = null, Action<string>? beforeTrackerUpdate = null) => new()
     {
         CopilotHome = CopilotHome,
         ClaudeHome = ClaudeHome,
@@ -52,6 +52,7 @@ internal sealed class Fixture : IDisposable
         UsageProbeRoots = probeRoots ?? [],
         PhoneSignIn = phoneSignIn ?? [],
         PhoneSignInPinned = phoneSignInPinned ?? (() => false),
+        BeforeTrackerUpdate = beforeTrackerUpdate,
         ClaudeApprovals = claudeApprovals,
     };
 
@@ -319,6 +320,9 @@ internal sealed class FakeProcesses : IProcessInspector
         return Holders.TryGetValue(path, out var pids) ? pids : [];
     }
 
+    // On Windows the list stays Known with an unidentified runtime in it (its command line was not read this time).
+    public bool KnownWithUnidentified { get; set; }
+
     // An unidentified runtime makes the observation not Known, as the real one does off Windows.
     public AgentProcessObservation Observe(AgentKind agent)
     {
@@ -329,7 +333,7 @@ internal sealed class FakeProcesses : IProcessInspector
             unidentified = _unidentified.TryGetValue(agent, out var u) ? u.ToList() : [];
             launchers = [.. _launchers];
         }
-        return new(GetAgentProcesses(agent), !_unreadable.Contains(agent) && unidentified.Count == 0)
+        return new(GetAgentProcesses(agent), !_unreadable.Contains(agent) && (KnownWithUnidentified || unidentified.Count == 0))
         {
             Listed = !_unreadable.Contains(agent),
             Unidentified = unidentified,

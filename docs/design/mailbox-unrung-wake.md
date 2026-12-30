@@ -113,6 +113,11 @@ the sender's status says `not rung` while open.
 
 ## Slice 2: a compact pointer (wake-up)
 
+**Superseded by #10113.** The compact line that shipped keeps the short id and drops the range and `--through` instead
+(`[ab:inbox r=<tag> n=<n> run: agent-bridge-host inbox read --session-id <id>]`, at most 85 characters), so its read
+is an id-named read and needs none of the ancestry checks below ([doorbell design](doorbell-mailbox-delivery.md), "Narrow consoles").
+The id-less form below remains a later option for consoles narrower than that.
+
 The full pointer is long because it carries a runnable command with the session id. The reader
 does not need the id to be authorized: a read already proves the caller by its process ancestry
 against the bound target (doorbell design, section 3), and the id "grants nothing alone".

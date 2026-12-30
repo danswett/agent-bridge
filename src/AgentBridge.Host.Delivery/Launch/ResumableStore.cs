@@ -31,15 +31,28 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
         public IReadOnlyList<ResumeEntry>? Entries;
         public FileSystemWatcher[]? Watchers;
         public int Scans;
+        public int Losses;
     }
 
     readonly Lock gate = new();
     readonly Dictionary<string, Kept> kept = new(StringComparer.Ordinal) { ["claude"] = new(), ["codex"] = new(), ["copilot"] = new() };
     bool disposed;
 
+    // The IO failures the readers below have passed over on this thread; a read that passed any over is not kept (#10011).
+    [ThreadStatic] static int failures;
+
     internal Action<string>? Scanned { get; set; }
+    internal Action<string, FileSystemWatcher[]>? Watching { get; set; }
+    // #7697: each change a watcher reports or a Forget makes, with the session it is of when its path names one.
+    internal Action<string?>? Touched { get; set; }
 
     internal int Scans(string agent) => Volatile.Read(ref kept[agent].Scans);
+
+    // #10068.5: moves with each read that passed a failure over, so a caller can tell a list that may have left a session out
+    // (and that a later full read could not tell apart by its mark) from a whole one. A change alone needs no count: a read after
+    // it lists what the next mark lists.
+    long moves;
+    internal long Moves => Interlocked.Read(ref moves);
 
     // Every agent's candidates, each list newest first. Reading them opens hundreds of files, so
     // concurrent askers wait for the one read and share it, and nothing is read again until it changes.
@@ -67,11 +80,13 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             // Watched before the read, so a change made during it is seen and the read not kept.
             var watched = Watch(agent, k);
             Interlocked.Increment(ref k.Scans);
+            var failed = failures;
             IReadOnlyList<ResumeEntry> read = [.. agent switch { "claude" => Claude(), "codex" => Codex(), _ => Copilot() }];
             Scanned?.Invoke(agent);
             lock (gate)
             {
-                if (watched && !disposed && k.Version == version) { k.Entries = read; }
+                if (watched && !disposed && k.Version == version && failures == failed) { k.Entries = read; }
+                if (failures != failed) { Interlocked.Increment(ref moves); }
             }
             return read;
         }
@@ -79,10 +94,12 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
 
     bool Watch(string agent, Kept k)
     {
+        int losses;
         lock (gate)
         {
             if (disposed) { return false; }
             if (k.Watchers is not null) { return true; }
+            losses = k.Losses;
         }
         (string Folder, string Filter, bool Subdirectories)[] roots = agent switch
         {
@@ -103,38 +120,66 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 };
                 watchers.Add(w);
-                w.Changed += (_, _) => Changed(agent);
-                w.Created += (_, _) => Changed(agent);
-                w.Deleted += (_, _) => Changed(agent);
-                w.Renamed += (_, _) => Changed(agent);
+                w.Changed += (_, e) => Changed(agent, e.FullPath);
+                w.Created += (_, e) => Changed(agent, e.FullPath);
+                w.Deleted += (_, e) => Changed(agent, e.FullPath);
+                w.Renamed += (_, e) => Changed(agent, e.FullPath);
                 w.Error += (_, _) => Lost(agent);
                 w.EnableRaisingEvents = true;
             }
+            if (watchers.Count == roots.Length) { Watching?.Invoke(agent, [.. watchers]); }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or PlatformNotSupportedException) { }
         if (watchers.Count == roots.Length)
         {
             lock (gate)
             {
-                if (!disposed && k.Watchers is null) { k.Watchers = [.. watchers]; return true; }
+                // A watcher that errored while starting is not trusted.
+                if (!disposed && k.Watchers is null && k.Losses == losses) { k.Watchers = [.. watchers]; return true; }
             }
         }
         foreach (var w in watchers) { w.Dispose(); }
         lock (gate) { return !disposed && k.Watchers is not null; }
     }
 
-    internal void Changed(string agent)
+    internal void Changed(string agent, string? path = null)
     {
         var k = kept[agent];
-        lock (gate) { k.Version++; k.Entries = null; }
+        bool open;
+        lock (gate) { k.Version++; k.Entries = null; open = !disposed; }
+        if (open) { Touched?.Invoke(path is null ? null : SessionOf(agent, path)); }
     }
 
     internal void Lost(string agent)
     {
         var k = kept[agent];
         FileSystemWatcher[]? watchers;
-        lock (gate) { k.Version++; k.Entries = null; watchers = k.Watchers; k.Watchers = null; }
+        bool open;
+        lock (gate) { k.Version++; k.Losses++; k.Entries = null; watchers = k.Watchers; k.Watchers = null; open = !disposed; }
         foreach (var w in watchers ?? []) { w.Dispose(); }
+        if (open) { Touched?.Invoke(null); }
+    }
+
+    // The session a store path is of: session-state/<id>/..., projects/<folder>/<id>.jsonl (or <id>/...), rollout-...-<id>.jsonl.
+    // Null for anything else (codex's session_index.jsonl, a dated folder), which may be of any session.
+    string? SessionOf(string agent, string path)
+    {
+        var root = agent switch
+        {
+            "claude" => Path.Combine(claudeHome, "projects"),
+            "codex" => Path.Combine(codexHome, "sessions"),
+            _ => Path.Combine(copilotHome, "session-state"),
+        };
+        var relative = Path.GetRelativePath(root, path);
+        if (Path.IsPathRooted(relative) || relative.StartsWith("..", StringComparison.Ordinal)) { return null; }
+        var parts = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var name = agent switch
+        {
+            "copilot" => parts[0],
+            "claude" => parts.Length > 1 ? Path.GetFileNameWithoutExtension(parts[1]) : null,
+            _ => Path.GetFileNameWithoutExtension(parts[^1]) is { Length: > 36 } file && file.StartsWith("rollout-", StringComparison.Ordinal) ? file[^36..] : null,
+        };
+        return Guid.TryParseExact(name, "D", out _) ? name : null;
     }
 
     public void Forget()
@@ -346,7 +391,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
         foreach (var p in paths)
         {
             try { list.Add((p, written(p))); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; }
         }
         return list.OrderByDescending(x => x.At).Take(limited ? ScanLimit : int.MaxValue).Select(x => x.Path);
     }
@@ -354,7 +399,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
     static IEnumerable<string> SafeDirectories(string root)
     {
         try { return Directory.Exists(root) ? Directory.EnumerateDirectories(root).ToList() : []; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return []; }
     }
 
     static IEnumerable<string> SafeFiles(string root, string pattern, bool recurse)
@@ -365,7 +410,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
                 ? Directory.EnumerateFiles(root, pattern, new EnumerationOptions { RecurseSubdirectories = recurse, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }).ToList()
                 : [];
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return []; }
     }
 
     // The complete lines in the first and last 64 KiB of a file, without reading the middle:
@@ -394,7 +439,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             stream.Seek(-ends, SeekOrigin.End);
             stream.ReadExactly(tail);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return []; }
         read = true;
         return Lines(Encoding.UTF8.GetString(head), dropFirst: false, dropLast: true).Concat(Lines(Encoding.UTF8.GetString(tail), dropFirst: true, dropLast: false));
     }
@@ -429,7 +474,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             if (!File.Exists(path) || new FileInfo(path).Length > 256 * 1024) { return values; }
             text = File.ReadAllText(path);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return values; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return values; }
         var lines = text.Split('\n');
         for (var i = 0; i < lines.Length; i++)
         {

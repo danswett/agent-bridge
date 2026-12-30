@@ -113,7 +113,6 @@ public sealed partial class LaunchView : UserControl
             case "resume": viewModel.Resume = choice; break;
             case "agent": viewModel.Agent = choice; break;
             case "workspace": viewModel.Workspace = choice; break;
-            case "profile": viewModel.Profile = choice; break;
             case "model": viewModel.Model = choice; break;
             case "effort": viewModel.Effort = choice; break;
             case "context": viewModel.Context = choice; break;
@@ -131,7 +130,7 @@ public sealed partial class LaunchView : UserControl
     }
     void OnResend(object sender, RoutedEventArgs e) => viewModel?.Resend();
     void OnOpen(object sender, RoutedEventArgs e) => viewModel?.OpenSession();
-    void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync();
+    void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync(everywhere: true);
     // After the disclosure has opened and drawn its controls: Resume can take focus only once it is shown.
     void OnResumeLink(object sender, RoutedEventArgs e)
     {

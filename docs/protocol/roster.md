@@ -303,14 +303,14 @@ step 2). `since` is when that turn began, `held` how many messages wait (at leas
 (0 to `held`). It comes from the keeper's turn report and is absent when nothing is held or the report is more than five
 minutes old, which readers treat as none or unknown. The object has exactly those three members; anything else rejects the
 record. Counts only: no sender, text or id, and it grants nothing. It is never stamped in `fieldObservedAt`. `fleet list`
-adds a trailing `held: N behind a turn since HH:MM` column (local time, with `(U urgent)` when any are), and `--json`
+adds a trailing `held: N behind a turn since HH:MM` column (local time, with `(U urgent)` when any are, and `, may be looping` once the turn has been open 10 minutes), and `--json`
 carries it on the row. Host readers other than the dark shard reader ignore a member they lack.
 
 ### Replaced session
 
 Relays advertise `rosterReplacesV1`. Only on that connection does a host add optional session `replaces`: the canonical full
 session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
-published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
+published for the process that launch started; a seat launch without one names the seat's verified holder. It is never a name, never guessed and never inherited by a resume; anything
 other than a canonical session id rejects the record. A by-id send follows it (`fleet.find` `followSuccessor`, see
 [agent-operations](agent-operations.md)); nothing else acts on it yet. Each row carries one `replaces` id and a removed
 session leaves the published snapshot, so in X→Y→Z, once Y is removed a send to X answers `notFound` even while Z is live
@@ -535,11 +535,21 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   admits each group; a group the relay does not name still refuses the record
   ([roster-r2-transport.md](../design/roster-r2-transport.md)). No producer publishes R2 groups
   until reader negotiation and relay-side omission for old readers land (#8996).
+  A signed record that carries metadata (any session `metadata` or `machineMetadata`) signs `sig` over
+  its base, the record without that metadata or `msig`, and carries `msig` over the whole record minus
+  both signatures under the context `agent-bridge fleet registry metadata v1`, so a relay can serve the
+  base unchanged to a reader that did not take every group it carries. Ingress refuses signed metadata
+  without `msig`, and `msig` without `sig` or metadata (shard views carry none); unsigned metadata
+  carries neither. A reader lists the groups it takes whole in `hello.registry.metadata`, an array of
+  at most 16 unique strings drawn from the group names above; unknown names are ignored and anything
+  malformed counts as none. The relay does not project and no host advertises yet (#8996 N2, N3).
   `o` holds 1..7 `untrusted` observations, each used by at
   least one group; only `usage` takes a `partial` one. `displayRole` needs a person or
   launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
   lowercase v4 UUID when present); `name` needs a person, launcher or host-observed claim,
-  a known `{source}` of `person`/`launcher`/`import`, and the row's top-level `name`;
+  a known `{source}` of `person`/`launcher`/`import`, and the row's top-level `name`, or a person's
+  clear: a person claim with `{source:"person",cleared:true}` on a row with no top-level `name`
+  (`cleared` is only ever `true`);
   `lifecycle` needs a launcher claim and a known
   `{class,policyRef,protected,keepAlive,endWhenIdle}`; `launch` needs a launcher claim or
   host observation and lowercase UUIDs, with each session/activation pair whole and no launcher
