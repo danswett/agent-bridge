@@ -33,6 +33,31 @@ public sealed class KeeperCommandCodexTests
         public async ValueTask WriteLineAsync(string line, CancellationToken ct) => await fromClient.Writer.WriteAsync(line, ct);
         public async Task<string> Next() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         public void Reply(long id, string result) => toClient.Writer.TryWrite($$"""{"id":{{id}},"result":""" + result + "}");
+        public void Say(string line) => toClient.Writer.TryWrite(line);
+        public void End() => toClient.Writer.TryComplete();
+    }
+
+    // #8065 r5063903571: Codex's transport closing (EOF, or a frame it cannot read) with the runtime alive is told to the keeper,
+    // which then halts (KeeperServe.TransportClosed) instead of running on, refusing every send and holding its drain lock.
+    [Fact]
+    public async Task Codex_closing_after_negotiation_is_told_to_the_keeper()
+    {
+        foreach (var close in new Action<Lines>[] { l => l.End(), l => l.Say("{not json") })
+        {
+            var (lines, closed) = (new Lines(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            var adapter = KeeperCommand.CodexAdapter(new KeeperArguments(Request, Nonce, @"C:\work", AcpPermissions.AllowAll, null, Agent: KeeperArguments.Codex), lines, () => closed.TrySetResult());
+            var negotiate = adapter.NegotiateAsync(default);
+            await lines.Next();
+            lines.Reply(0, """{"userAgent":"codex"}""");
+            await lines.Next();
+            await lines.Next();
+            lines.Reply(1, """{"thread":{"id":"thr_1"}}""");
+            await negotiate.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(closed.Task.IsCompleted);
+
+            close(lines);
+            await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     // What the launch chose reaches Codex through the adapter the keeper builds: read off the wire it writes.

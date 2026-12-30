@@ -104,8 +104,10 @@ public static class KeeperCommand
                         // X4 (K2): the Codex runtime. Its model, mode and permissions are the thread's. Its open questions are not
                         // reported to the host yet: keeper.question and the host's answer route know Copilot's forms only, and
                         // Codex is wired into them once they have landed (Chief's ruling, Dec 16).
-                        var codex = CodexAdapter(launch, runtime);
-                        (adapter, sessionId) = (codex, () => codex.SessionId);
+                        // #8065 r5063903571: its transport closing halts the keeper too, as Copilot's does (#8600).
+                        var shut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        var codex = CodexAdapter(launch, runtime, () => shut.TrySetResult());
+                        (adapter, sessionId, closed) = (codex, () => codex.SessionId, shut);
                     }
                     else
                     {
@@ -230,9 +232,13 @@ public static class KeeperCommand
 
     // The Codex adapter for a launch: everything the launch chose reaches Codex here and nowhere else (its command line carries
     // nothing): the model, Plan mode, and the permissions as the thread's approval policy.
-    internal static CodexAppServerAdapter CodexAdapter(KeeperArguments launch, AgentBridge.Inbox.Adapters.Copilot.IAcpLines lines) =>
-        new(new CodexClient(lines), launch.WorkingDirectory, model: launch.Model, plan: launch.Plan, approvalPolicy: CodexPermissions.Policy(launch.Permissions))
+    internal static CodexAppServerAdapter CodexAdapter(KeeperArguments launch, AgentBridge.Inbox.Adapters.Copilot.IAcpLines lines, Action? closed = null)
+    {
+        var client = new CodexClient(lines);
+        if (closed is not null) { client.Closed += closed; }
+        return new(client, launch.WorkingDirectory, model: launch.Model, plan: launch.Plan, approvalPolicy: CodexPermissions.Policy(launch.Permissions))
         { NegotiateWithin = NegotiateWithin };
+    }
 
     // The runtime this launch runs, from what the host's ack named. A Codex launch on a host that named no codex starts nothing.
     internal const string NoCodex = "keeper:host-named-no-codex";
