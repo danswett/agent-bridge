@@ -72,13 +72,15 @@ public sealed partial class SessionDriver
                 }
             }
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
+            // A launch arms no expectation, but its words compete too: a prompt they also match is ambiguous.
+            bool Launched(DriverPrompt p) => !discarded && openingPrompt is { } launch && Matches(launch, InboxLaunchPrompt.Strip(p.Text), cut: false);
             foreach (var group in groups)
             {
                 var matches = fresh.Where(p => Matches(group.Key, p.Text, cut: false, Words(p))).ToArray();
                 if (matches.Length == 0) { continue; }
                 // Consume ambiguous matches too: they cannot claim a later owner's identical words.
                 foreach (var candidate in matches) { promptAttributions[candidate.Turn] = (false, null); }
-                if (matches is [var match] && group.Count() == 1
+                if (matches is [var match] && group.Count() == 1 && !Launched(match)
                     && groups.Count(g => Matches(g.Key, match.Text, cut: false, Words(match))) == 1 && (match.From is null or UserMessageFrom.Agent))
                 {
                     var label = group.First().Label;

@@ -699,6 +699,23 @@ public class DriverTests
         Assert.False(driver.PromptSender.IsAgent);
     }
 
+    // A launch arms no expectation, yet its words are evidence too: a prompt in both a pending send's words and a
+    // launch's is ambiguous, so the send's cached label must not claim it (r5094076295).
+    [Fact]
+    public void A_same_word_launch_keeps_a_pending_sends_label_off_its_prompt()
+    {
+        var drivers = new SessionDrivers();
+        var driver = drivers.For(Id);
+        driver.Observe(At(1, SessionStatus.Idle, "first"), Fixture.T0, drivers.Arm);
+        driver.ArmDriver("agent", Fixture.T0, Principal, words: "continue", label: "Sender A");
+        driver.ArmLaunch(Fixture.T0, "continue", resumed: true, "other-principal");
+        var observed = driver.ObservePrompts(At(2, SessionStatus.Working, "continue"), new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0), drivers.Arm, null, 2, "t2",
+            [new("t2", "continue", null)], discarded: false);
+        Assert.Empty(observed.Attributed);
+        Assert.NotEqual("Sender A", observed.Sender.Label);
+        Assert.Empty(driver.AttributePrompts([new("t3", "continue", null)], Fixture.T0));
+    }
+
     [Theory]
     [InlineData("\" \"")]
     [InlineData("""[{"type":"text","text":" "}]""")]
