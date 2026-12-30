@@ -2266,6 +2266,18 @@ test.describe('the cached choices', () => {
       expect(await unchanged(page)).toBe(same + 2);
     });
 
+    // Copilot r5094629316: only opening asks again; a machine picked while Launch shows draws its held choices, as #7710 does.
+    test('picking a machine while Launch shows draws its current choices without asking it again', async ({ page }) => {
+      await openDemo(page, '&notice=1');
+      await settled(page);
+      await openPanel(page);
+      await expect.poll(() => unchanged(page)).toBeGreaterThan(0);
+      const before = await asks(page);
+      await page.evaluate(() => { const d = window.agentBridgeDemo; d.launchPanel.setTarget(null); d.launchPanel.setTarget(d.target()); });
+      await expect(field(page, 'workspace')).toBeVisible();
+      expect(await asks(page)).toBe(before);
+    });
+
     test('a change announced while Launch shows is asked for at once', async ({ page }) => {
       await openDemo(page, '&notice=1');
       await settled(page);

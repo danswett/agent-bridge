@@ -10,7 +10,8 @@
 //
 // A machine whose host offers launch.options.notice (#7698) says when its answer changes, so its
 // answer is current (current()) until a notice names another version, its channel opens again,
-// or its events had a gap (stale()); only then is it asked when the page opens (#7707).
+// or its events had a gap (stale()); until then the page opening asks only whether it changed, naming its
+// version, which an unchanged answer keeps (#7707, #7697 H2).
 
 export class LaunchOptionsCache {
   #entries = new Map();

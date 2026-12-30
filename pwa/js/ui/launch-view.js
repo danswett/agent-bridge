@@ -396,6 +396,7 @@ export class LaunchPanel {
   get readOnly() { return this.#target?.readOnly ?? null; }
 
   setOpen(open) {
+    const opening = open && !this.#open;
     this.#open = open;
     this.els.body.hidden = !open;
     // Listed again only while it shows: opening it lists it anyway.
@@ -404,8 +405,11 @@ export class LaunchPanel {
     // begun at the machine since. The form is already on screen from the cache; this only
     // renews it, so nothing waits on it. Even when its host announces changes (#7707): PATH, git,
     // folders and profiles change with no notice, so it is asked whether the answer kept changed,
-    // which an unchanged answer says in a few bytes (#7697 H2).
-    if (open && this.#target && !this.#loading) { this.refresh({ join: true }); }
+    // which an unchanged answer says in a few bytes (#7697 H2). Only when it opens: a machine picked while it shows draws its
+    // current choices without asking (#7710, Copilot r5094629316); the other machines' sessions are asked again either way.
+    if (open && this.#target && !this.#loading) {
+      if (!opening && this.#current()) { this.#askRemotes(this.#target); } else { this.refresh({ join: true }); }
+    }
   }
 
   // The machine said what it can launch changed (launch.options.changed, #7707): asked again at
