@@ -54,6 +54,17 @@ public sealed class CiClusterIssueTests
     }
 
     [Fact]
+    public void Writes_stop_at_the_per_run_cap_and_the_run_counts_as_incomplete()
+    {
+        var f = new CiClusterFixture();
+        string[] tests = [.. Enumerable.Range(0, CiClusterIssue.MaxWrites).Select(i => $"T.{i}")];
+        f.Prs(f.Failed(1, tests), f.Failed(2, tests));
+        f.Run();
+        Assert.Equal(CiClusterIssue.MaxWrites, f.Writes.Count);
+        Assert.NotEqual(0, JsonDocument.Parse(f.Json).RootElement.GetProperty("incomplete").GetArrayLength());
+    }
+
+    [Fact]
     public void A_class_change_relabels_the_issue_keeping_other_labels_and_edits_the_comment()
     {
         var f = new CiClusterFixture();

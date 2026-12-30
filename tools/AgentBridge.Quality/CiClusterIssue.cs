@@ -17,6 +17,7 @@ namespace AgentBridge.Quality;
 static partial class CiClusterIssue
 {
     internal const string Prefix = "CI cluster: ", Bot = "github-actions[bot]";
+    internal const int MaxWrites = 50; // per run, under GitHub's content-creation limits
     internal const int CloseHours = 3, MaxRows = 50, MaxPages = 10, PageSize = 100, MaxBody = 60000, MaxCell = 300;
     static readonly string[] ClassLabels = ["pr-local", "needs-triage", "fixes-main"];
     const string IssueQuery = "select(.pull_request == null and .user.login == \"" + Bot + "\") | {number, title, body, labels: [.labels[].name]}";
@@ -65,6 +66,7 @@ static partial class CiClusterIssue
         }
         string? Write(string what, params string[] args)
         {
+            if (done.Count >= MaxWrites) { if (done.Count == MaxWrites) { done.Add($"stop: the {MaxWrites}-write cap for one run"); s.Incomplete.Add($"writes stopped at the {MaxWrites}-write cap"); } return null; }
             if (dry) { done.Add("would " + what); return ""; }
             try { var answer = gh(args); done.Add(what); return answer; }
             catch (Exception e) when (CiClusterPrs.IsReadFailure(e)) { s.Warnings.Add($"couldn't {what} ({e.Message})."); return null; }
