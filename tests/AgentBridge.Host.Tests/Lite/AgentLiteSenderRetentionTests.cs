@@ -275,12 +275,13 @@ public partial class AgentLiteSenderTests
         {
             using var rig = new Rig();
             var outbox = new LiteSenderOutbox(profile, maxItems: 1);
-            rig.Link.Reply = async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return null!; };
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Link.Reply = async (_, ct) => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); return null!; };
             var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, outbox),
                 _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromSeconds(60), TimeSpan.FromMilliseconds(20));
             var request = Guid.NewGuid();
             var send = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "flying", Request: request.ToString("D")), cut.Token);
-            while (!outbox.Holds(request)) { await Task.Delay(10); }
+            Assert.Same(entered.Task, await Task.WhenAny(entered.Task, send).WaitAsync(TimeSpan.FromSeconds(30)));
             File.SetLastWriteTimeUtc(Path.Combine(profile, "lite-outbox", request.ToString("N") + ".bin"), DateTime.UtcNow - TimeSpan.FromDays(30));
 
             var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "next", "normal", null, null, DateTimeOffset.UnixEpoch);
