@@ -153,7 +153,17 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             // Had past the deadline (its timeout is looked at only on a failed try): no stop effect is begun then.
             if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
             var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
-            if (!File.Exists(marker)) { File.WriteAllText(marker, LegacySwitch.MarkerText(record.Generation)); }
+            if (File.Exists(marker)) { return true; }
+            // An unlocked stop (a person's MarkStopped) may land at any time: publish by a move that never overwrites it.
+            var temp = Path.Combine(profileFolder, $"{HostLauncherContract.StopMarker}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                File.WriteAllText(temp, LegacySwitch.MarkerText(record.Generation));
+                BeforeFencePublish?.Invoke();
+                try { File.Move(temp, marker, overwrite: false); }
+                catch (IOException) when (File.Exists(marker)) { }
+            }
+            finally { File.Delete(temp); }
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -291,6 +301,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     internal Action? BetweenReadAndDelete { get; init; }
     // And one written while another was set aside to be put back.
     internal Action? BeforePutBack { get; init; }
+    // And one an app writes unlocked (HostManager.MarkStopped past its lock wait) just before the fence stands its own.
+    internal Action? BeforeFencePublish { get; init; }
 
     // Q18 P2 (U4c note): a person's Stop written between the read of this switch's marker and its delete (an app whose
     // wait for the lock ran out writes it unlocked) is never erased, nor refused (that writer swallows a failed write).

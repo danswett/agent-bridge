@@ -301,6 +301,24 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(starts);
     }
 
+    // r5091735054: a person's Stop written unlocked (MarkStopped past its lock wait) just before the fence stands its marker
+    // is not overwritten, so it is never taken for this switch's own and cleared: nothing is started.
+    [Fact]
+    public void A_stop_written_unlocked_while_the_fence_stands_its_marker_is_kept()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        Pair(300, 301, Next.Slot.RelativePath);
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid))
+        { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), BeforeFencePublish = () => File.WriteAllText(marker, "stopped by a person") }.Actions;
+
+        Assert.True(actions.StopFailedPair(Record));
+        Assert.False(actions.StartPreviousPair(Record));
+
+        Assert.Equal("stopped by a person", File.ReadAllText(marker));
+        Assert.Empty(starts);
+    }
+
     // Q18 P2 (U4c note): a person's Stop written between the look at this switch's marker and its delete (an app whose
     // wait for the lock ran out writes it unlocked, and swallows a write that fails) is neither erased nor refused; nor is
     // it put back over one written since it was set aside. The newest Stop stands, alone, and nothing is started.
