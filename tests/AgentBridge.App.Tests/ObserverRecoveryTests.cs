@@ -337,6 +337,27 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Equal([HostLauncherContract.StopMarker, HostLauncherContract.StopMarkerLock], Directory.GetFiles(profile).Select(Path.GetFileName).Order());
     }
 
+    // #10585 (CCR 5094654868): a Stop written after this switch's marker was compared, before the set-aside one replaces it, is the
+    // newer token and stands; the older one set aside is dropped.
+    [Fact]
+    public void A_stop_written_after_the_compare_is_not_replaced_by_the_one_set_aside()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        File.WriteAllText($"{marker}.0a.clearing", "stopped by a person");
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid))
+        {
+            Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T),
+            BeforeSwap = () => File.WriteAllText(marker, "stopped again, later"),
+        }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Equal("stopped again, later", File.ReadAllText(marker));
+        Assert.Empty(starts);
+        Assert.Equal([HostLauncherContract.StopMarker, HostLauncherContract.StopMarkerLock], Directory.GetFiles(profile).Select(Path.GetFileName).Order());
+    }
+
     // A launcher whose root alias cannot be told (its start unknown) may sit under an alias still running: nothing is
     // ended, so that launcher is never orphaned behind it, and the stop stays unproven.
     [Fact]
