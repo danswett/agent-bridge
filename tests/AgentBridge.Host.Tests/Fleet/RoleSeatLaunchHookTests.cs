@@ -225,7 +225,8 @@ public sealed class RoleSeatLaunchHookTests
                 File.WriteAllText(file, rows.ToJsonString());
             }
             var kept = File.ReadAllText(file);
-            if (mode == "unwritable") { File.SetAttributes(file, FileAttributes.ReadOnly); }
+            // A folder where the save's temp file goes fails the write on every OS (a read-only file still yields to a rename on Linux).
+            if (mode == "unwritable") { Directory.CreateDirectory(file + ".tmp"); }
 
             // The host restarts: a new hook over the same folder; the old one's watch is gone with its process.
             exited = mode == "exited";
