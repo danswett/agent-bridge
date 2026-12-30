@@ -524,6 +524,11 @@ holding a lock in another session's folder must not lend the caller that session
 The MCP server (`agent-bridge-host mcp`) with no `AGENT_BRIDGE_TOKEN` sends this hello when the host advertises it. A
 refusal leaves it unattributed as before. On `pending` it serves the unattributed tools, asks again on the same connection
 as told (at most 60 times), and once attributed sends `notifications/tools/list_changed` (it declares `tools.listChanged`).
+It always lists `read_attribution_status` (no arguments, no pipe call; listed even with no host, then alone). Attributed, it
+answers `{ "attributed": true }`; otherwise `{ "attributed": false, "reason": ... }` with one fixed code: `pending`,
+`host-unavailable` (no host connection), a refusal code above (`outside-session`, `ancestry-unreadable`, `ancestry-ambiguous`,
+`revoked`, `store-unavailable`, `audit-unavailable`), `refused` for any other refusal, `not-offered` when the host does not
+advertise the hello, or `unknown`. No message text, path or secret is passed on (#7429; Eng ruling in its issue comment 8080451703).
 
 ### Renewing: `agent.renew`
 
@@ -1210,7 +1215,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `restartRequired` | `config.json` differs from what the running host read, or agent setup has been attempted in this host run and may have changed registrations. A partial failure also conservatively requests restart; this is not evidence that setup completed |
 | `log` | Path of the host's log file |
 | `disk` | The profile's disk for fleet launches: `diskLow: ...` under 1 GiB free (the fleet grant and fleet launches are refused), `disk unknown` when free space cannot be read (launches still allowed), absent when fine (#2771). |
-| `senderCustody` | Cross-machine sends held in the sender outbox (#6809): `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine sends are refused` once full. Absent when empty, off Windows, and on older hosts |
+| `senderCustody` | Cross-machine sends held in the sender outbox (#6809): `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine sends are refused` once full, `; nearly full (N/max)` from 75%, and `; N archived (M abandoned)` once aged items are archived (#9847). Absent when empty, off Windows, and on older hosts |
 | `inboxStore` | An inbox store fault for input ownership (#7788): the signed-in account's store cannot open (its ownership is read read-only and inbox delivery is unavailable), or a store cannot be read at all (every console session refuses typing). Absent when every store reads, and on older hosts |
 | `updateTurnWait` | While an update's host stop waits for headless sessions to finish their turn (#10449): `{ busy, until }`, how many are still in one and when the wait ends. Pushed as it starts, as the count changes, and as it ends. The app's Updating screen says it ("Waiting up to h:mm for N sessions to finish a turn") instead of looking hung. Absent otherwise, and on older hosts |
 | `agentsConfig` | What is wrong with `config.json`'s `agents` section (#6840): `agents config has a problem: <each problem, naming its key>; run agent-bridge-host config show`, read afresh for each status. The app shows it on its host line. Absent when the section reads clean, and on older hosts |

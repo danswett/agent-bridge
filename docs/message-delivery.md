@@ -416,10 +416,19 @@ refused reoffer) may follow typed keys, so it keeps the item, as does a lost or
 ambiguous acknowledgement (`unconfirmed`, memory-only `pending`, a `queued` without
 `durable`, such as busy Claude's own queue or an older receiver, a reply for another
 request, a transport failure after the send left), so the text survives a restart.
-Custody never expires by age, including after 24 hours, a restart or an unrelated
+Custody is never deleted by age, including after 24 hours, a restart or an unrelated
 send (#6809). No current sender-custody item opts into disposable-notice expiry.
 Only the explicit release conditions above remove an item; unresolved work and
-unacknowledged outcomes remain held.
+unacknowledged outcomes remain held. Once the outbox reaches 75% (a one-time
+warning per crossing, and `nearly full` in host status), aged items move to
+`lite-outbox-archive` in the profile, never deleted (#9847): a kept item after 24
+hours, an idle one after 7 days. An idle item archived unsent is warn-logged and
+counted as abandoned in host status, and its sender session gets a system notice
+with the message id. An item with an attempt in flight is never archived; an
+abandoned item keeps a `.idle` marker beside it in the archive.
+`agent-bridge-host outbox status [--json] [--profile <name>]` reads this without
+creating a folder or starting a host: held items and bytes against the caps,
+unreadable, archived, abandoned and the oldest held age.
 If custody cannot be written (`custodyUnavailable`) or the outbox is full
 (`custodyFull`, 1024 retained files, 64 MiB of protected retained bytes, or a
 serialized item over 64 KiB), the send
