@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Transport.Tests;
 using Xunit;
@@ -37,5 +38,26 @@ public sealed class InboxInputOwnershipTests : IDisposable
         broken = true;
         Assert.True(ownership.InboxOwns("s1"));
         Assert.Equal(2, logged.Count);
+    }
+
+    // Q13 P1: Read tells unreadable apart from owned, per call, so callers never report "still running" for a store they could not read.
+    [Fact]
+    public void Read_separates_an_unreadable_store_from_an_owned_session()
+    {
+        var broken = true;
+        var ownership = new InboxInputOwnership(id => broken ? throw new IOException("locked") : id == "s1", logged.Add);
+        Assert.Equal(new OwnershipRead(false, "IOException"), ownership.Read("s1"));
+        Assert.True(ownership.InboxOwns("s1"));
+        broken = false;
+        Assert.Equal((new OwnershipRead(true, null), new OwnershipRead(false, null)), (ownership.Read("s1"), ownership.Read("s2")));
+    }
+
+    // #8484 review: HostInbox.Owns wraps a store failure, so the cause named is the inner one, not the wrapper.
+    [Fact]
+    public void Read_names_the_cause_a_wrapping_store_failure_carries()
+    {
+        var ownership = new InboxInputOwnership(_ => throw new InvalidOperationException("an inbox store cannot be read", new IOException("locked")), logged.Add);
+        Assert.Equal(new OwnershipRead(false, "IOException"), ownership.Read("s1"));
+        Assert.EndsWith(": IOException", Assert.Single(logged));
     }
 }

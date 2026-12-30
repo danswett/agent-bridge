@@ -17,9 +17,14 @@ sealed class CiClusterFixture
     internal static object Contexts(object[] checks, string? next = null) =>
         new { pageInfo = new { hasNextPage = next is not null, endCursor = next }, nodes = checks };
 
-    internal static object Pr(int number, object[] checks, bool draft = false, bool armed = true, string? contextsNext = null) => new
+    /// <summary>A pull request's latest auto-merge event: disarmed (or, with <paramref name="armed"/>, armed) by <paramref name="login"/>.</summary>
+    internal static object AutoMerge(string login, string actor = "Bot", bool armed = false) =>
+        new { __typename = armed ? "AutoMergeEnabledEvent" : "AutoMergeDisabledEvent", actor = new { __typename = actor, login } };
+
+    internal static object Pr(int number, object[] checks, bool draft = false, bool armed = true, string? contextsNext = null, object? lastAutoMerge = null) => new
     {
         number, isDraft = draft, autoMergeRequest = armed ? new { enabledAt = "2026-12-15T00:00:00Z" } : null, headRefOid = $"h{number}", headRefName = $"b{number}",
+        timelineItems = new { nodes = lastAutoMerge is null ? [] : new[] { lastAutoMerge } },
         commits = new { nodes = new[] { new { commit = new { oid = $"h{number}", statusCheckRollup = new { id = $"r{number}", contexts = Contexts(checks, contextsNext) } } } } },
     };
 
@@ -114,6 +119,8 @@ sealed class CiClusterFixture
     public string Json { get; private set; } = "";
     /// <summary>Point GITHUB_STEP_SUMMARY at a directory, so appending to it fails.</summary>
     public bool SummaryFails { get; set; }
+    /// <summary>Point GITHUB_STEP_SUMMARY at a path the file APIs refuse as malformed.</summary>
+    public bool SummaryInvalid { get; set; }
 
     /// <summary>Runs the ci-cluster command against these stand-ins; it must exit 0.</summary>
     public string Run(params string[] extra)
@@ -122,7 +129,7 @@ sealed class CiClusterFixture
         var dir = Directory.CreateTempSubdirectory("ci-cluster-");
         try
         {
-            var summary = SummaryFails ? dir.FullName : Path.Combine(dir.FullName, "summary.md");
+            var summary = SummaryInvalid ? "bad\0path" : SummaryFails ? dir.FullName : Path.Combine(dir.FullName, "summary.md");
             var json = Path.Combine(dir.FullName, "out.json");
             var output = new StringWriter();
             Assert.Equal(0, CiCluster.Run(["--repository", Repo, "--out", json, .. extra], output, Gh, Download,

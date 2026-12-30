@@ -67,32 +67,34 @@ public sealed class ClaudeAnswerTests
         Assert.Equal(Outcome.Answered, (await Send(question, """{"Café or \"tea\"?":"both\n\"quoted\" </x>"}""")).Outcome);
         Assert.Equal(Head + "\"" + Request + "\"" + ""","response":{"behavior":"allow","updatedInput":{"questions":[ {"question":"Caf\u00e9 or \"tea\"?","header":"H","options":[ ],"multiSelect":false} ],"metadata":{"source":"x","n":1.50},"answers":{"Caf\u00E9 or \u0022tea\u0022?":"both\n\u0022quoted\u0022 \u003C/x\u003E"}}}}}""", await claude.Next());
     }
+    // Each row leads with its own short name: rows whose names differ only by case cannot be told apart by a test filter, so cannot be retried (#9820).
     [Theory]
-    [InlineData("colour", "not json")]
-    [InlineData("colour", """["Blue"]""")]
-    [InlineData("colour", """{}""")]
-    [InlineData("colour", """{"Which color?":"Blue"}""")]
-    [InlineData("colour", """{"Which colour?":"Blue","Another?":"x"}""")]
-    [InlineData("colour", """{"Which colour?":"Blue","Which colour?":"Red"}""")]
-    [InlineData("colour", """{"Which colour?":7}""")]
-    [InlineData("colour", """{"Which colour?":"  "}""")]
-    [InlineData("colour", """{"Which colour?":["Blue"]}""")]
-    [InlineData("toppings", """{"Which toppings?":"Cheese"}""")]
-    [InlineData("toppings", """{"Which toppings?":[]}""")]
-    [InlineData("toppings", """{"Which toppings?":["Cheese","Pineapple"]}""")]
-    [InlineData("toppings", """{"Which toppings?":["Cheese","Cheese"]}""")]
-    [InlineData("toppings", """{"Which toppings?":["Cheese",7]}""")]
-    [InlineData("write", """{"decision":"allow"}""")]
-    [InlineData("write", """{"decision":"Yes"}""")]
-    [InlineData("write", """{"decision":"Allow for the session"}""")]
-    [InlineData("write", """{"decision":["Allow"]}""")]
-    [InlineData("write", """{"Write":"Allow"}""")]
-    [InlineData("write", """{"Write: note.txt":"Allow"}""")] // the question's text is not the key: only "decision" is
-    [InlineData("write", """{"Decision":"Allow"}""")]
-    [InlineData("colour", """{"decision":"Allow"}""")] // and a form is never answered as a permission
-    [InlineData("write", """{"decision":"Allow","mode":"acceptEdits"}""")]
-    public async Task An_answer_that_is_not_exactly_the_questions_answers_is_refused_writes_nothing_and_leaves_the_question_open(string kind, string payload)
+    [InlineData("not-json", "colour", "not json")]
+    [InlineData("a-list", "colour", """["Blue"]""")]
+    [InlineData("empty", "colour", """{}""")]
+    [InlineData("misspelt-question", "colour", """{"Which color?":"Blue"}""")]
+    [InlineData("extra-question", "colour", """{"Which colour?":"Blue","Another?":"x"}""")]
+    [InlineData("question-twice", "colour", """{"Which colour?":"Blue","Which colour?":"Red"}""")]
+    [InlineData("number", "colour", """{"Which colour?":7}""")]
+    [InlineData("blank", "colour", """{"Which colour?":"  "}""")]
+    [InlineData("list-for-single", "colour", """{"Which colour?":["Blue"]}""")]
+    [InlineData("text-for-multi", "toppings", """{"Which toppings?":"Cheese"}""")]
+    [InlineData("none-chosen", "toppings", """{"Which toppings?":[]}""")]
+    [InlineData("not-an-option", "toppings", """{"Which toppings?":["Cheese","Pineapple"]}""")]
+    [InlineData("option-twice", "toppings", """{"Which toppings?":["Cheese","Cheese"]}""")]
+    [InlineData("number-option", "toppings", """{"Which toppings?":["Cheese",7]}""")]
+    [InlineData("lowercase-allow", "write", """{"decision":"allow"}""")]
+    [InlineData("unknown-decision", "write", """{"decision":"Yes"}""")]
+    [InlineData("allow-for-session", "write", """{"decision":"Allow for the session"}""")]
+    [InlineData("list", "write", """{"decision":["Allow"]}""")]
+    [InlineData("question-header-as-key", "write", """{"Write":"Allow"}""")]
+    [InlineData("question-text-as-key", "write", """{"Write: note.txt":"Allow"}""")] // the question's text is not the key: only "decision" is
+    [InlineData("capital-decision-key", "write", """{"Decision":"Allow"}""")]
+    [InlineData("permission-for-a-form", "colour", """{"decision":"Allow"}""")] // and a form is never answered as a permission
+    [InlineData("extra-mode", "write", """{"decision":"Allow","mode":"acceptEdits"}""")]
+    public async Task An_answer_that_is_not_exactly_the_questions_answers_is_refused_writes_nothing_and_leaves_the_question_open(string why, string kind, string payload)
     {
+        _ = why;
         var (_, question) = await Asked(kind == "write" ? CanUseWrite : Ask(kind == "toppings" ? Toppings : Colour));
         Assert.Equal(NotTheAnswers, Brief(await Send(question, payload)));
         Assert.Equal((question, true), (Assert.Single(await Open()), await claude.Silent()));

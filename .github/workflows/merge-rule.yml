@@ -23,27 +23,30 @@ name: Merge rule
 #    The sweep marker the evaluator posts on main's head (merge-rule-sweep) is skipped the same way:
 #    it starts no run and takes no slot.
 #  - workflow_run: completed runs that feed the head's required verdict, including re-runs.
-#    Starts no longer enqueue another evaluation (#6326). A new run can retain an earlier
+#    Starts no longer enqueue another evaluation (#6326), but for main's CI below. A new run can retain an earlier
 #    verdict until completion or another admitted event/backstop; checks are still read in full.
 #    All 11 sources remain required by the evaluator or review relay; quality/README.md §4.9
-#    records the evidence per workflow, and MergeRuleTests pins the list and completed-only event.
+#    records the evidence per workflow, and MergeRuleTests pins the list and the completed/requested events.
 #    That includes the review relay in merge-rule-review.yml: pull_request_review runs
 #    the pull request's copy of a workflow, which mustn't post statuses. And CI's push run on main
-#    finishing, so every verdict follows main going red or green again (main_green); not its start,
-#    since main's verdict is its newest completed evidence (#4104: each start swept every pull request).
+#    finishing, so every verdict follows main going red or green again (main_green).
+#  - workflow_run requested: only CI's push run on main starting, i.e. a merge moved main. It sweeps
+#    so the rule records each new main's generation at once, not after CI's ~45 min or a cron GitHub
+#    may drop. Every other start (each pull request's CI) starts a run whose jobs are skipped (#4104).
+#    It replaces the push trigger (#9909): a push run of this workflow ended in startup_failure every time.
 #  - check_suite: a check from an app other than GitHub Actions finished (code
 #    scanning's CodeQL). Actions' own suites start no check_suite workflow, hence workflow_run.
 #  - schedule and workflow_dispatch: a backstop for anything the events missed. That includes
 #    Dependabot's: runs it triggers may get a read-only token, so their posts can fail (allowed
 #    below), and the next scheduled run posts instead.
 # An event about one pull request or head judges only that head (--pr or --sha); the schedule,
-# dispatch and main's own CI finishing sweep every open pull request into main. The run uses a
+# dispatch, and main's own CI starting or finishing sweep every open pull request into main. The run uses a
 # self-contained evaluator cached per main's exact commit and rules, from a sparse checkout of main's
 # quality/, and doesn't wait for a burst to settle. Setting the
 # repository variable FLEET_MERGERULE to `off` (read on every run) puts back the earlier path:
 # the 45 s wait, a build of main's evaluator, and every run judging every pull request, in one group.
-# The narrower triggers stay either way (#4104): CI's start on main and an unlisted status's success
-# start no evaluation, whatever the switch says.
+# The narrower triggers stay either way (#4104): a workflow start other than CI's push run on main,
+# and an unlisted status's success, start no evaluation, whatever the switch says.
 # Verdicts are the evaluator's, the same on both paths (quality/README.md §4.9, #1251).
 
 on:
@@ -55,7 +58,7 @@ on:
   status:
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [Apple clients, CI, CodeQL, Dependencies, HA contract drift, IaC scan, Merge rule review relay, Perf, Relay deploy, Weekly quality report, Workflow lint]
-    types: [completed]
+    types: [completed, requested]
   check_suite:
     types: [completed] # the only type Actions accepts here
   schedule:
@@ -74,13 +77,13 @@ permissions: {}
 # The writer's always() job guard protects a RUNNING writer, including recovery, from cancellation.
 # Only a running job is protected; queued superseded work can cancel before runner allocation.
 # The global lock still orders every post.
-# A sweep (cron, dispatch, main's CI finishing) never cancels: one runs and the newest waits, as before;
+# A sweep (cron, dispatch, main's CI starting or finishing) never cancels: one runs and the newest waits, as before;
 # the shared writer lock below never cancels either.
 concurrency:
   group: >-
     merge-rule-admit-v2-${{
-      ((github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
-      || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
+      ((github.event_name != 'workflow_run' || (github.event.action != 'requested' && (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository))
+      || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.action != 'in_progress'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main' && github.event.check_suite.app.slug != 'github-actions')
       && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql'))))
@@ -158,7 +161,8 @@ jobs:
       || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
       && 'merge-rule-scoped-v1' || 'merge-rule-sweep-v1' }}
     # Main's own runs and check suites (pushes, the weekly CodeQL, a dispatch on main) start no
-    # evaluation: no pull request's head is on main. But a push run of CI finishing (not starting) on main does:
+    # evaluation: no pull request's head is on main. But a push run of CI starting or finishing on main does
+    # (starting records the new main's generation, #9909); finishing matters because
     # main going red fails every pull request (but a fixes-main one), and going green again frees
     # them (quality/merge-rule.yml, main_green). Off main, listed workflow completions re-judge
     # the head, including Perf dispatched on a pull request's branch. Starts no longer enqueue
@@ -168,8 +172,8 @@ jobs:
     # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation
     if: >-
       always() && (github.event_name != 'schedule' || needs.backstop.outputs.proceed != 'false')
-      && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
-      || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
+      && (github.event_name != 'workflow_run' || (github.event.action != 'requested' && (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository))
+      || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.action != 'in_progress'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main' && github.event.check_suite.app.slug != 'github-actions')
       && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql')))
@@ -454,6 +458,30 @@ jobs:
           private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+      # The landing train (docs/design/landing-train.md, slice T5): one step of it a run, here, so it holds this job's group
+      # and only one run acts at a time. Off unless LANDING_TRAIN is shadow or on and AB_LANDING_TRAIN_LOGIN names the
+      # train's bot (the login ci.yml knows a candidate by). shadow is a dry run to this job's summary: it opens, closes,
+      # comments on and merges nothing. on opens a candidate, and lands a green one (landing-land). A step that
+      # fails is an error on the run and does not stop the merge step below, which is what lands pull requests when the
+      # train does not. After a landing main has no checkpoint yet, so that merge step merges nothing in the same run.
+      # With the train on, the merge step below merges nothing (MERGE_STEP_HOLD), whatever the train's step did.
+      - name: One step of the landing train
+        if: (vars.LANDING_TRAIN == 'shadow' || vars.LANDING_TRAIN == 'on') && vars.AB_LANDING_TRAIN_LOGIN != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MERGE_STEP_READ_TOKEN: ${{ github.token }}
+          CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
+          AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
+          MERGE_RULE_STACK_TOPS: ${{ vars.MERGE_RULE_STACK_TOPS }}
+          FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
+          FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
+          TRAIN_LOGIN: ${{ vars.AB_LANDING_TRAIN_LOGIN }}
+          TRAIN_MODE: ${{ vars.LANDING_TRAIN == 'on' && 'on' || 'shadow' }}
+          TRAIN_MAX: ${{ vars.LANDING_TRAIN_MAX || '8' }}
+        run: >-
+          "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" landing-train --repository "$GITHUB_REPOSITORY" --repo .
+          --login "$TRAIN_LOGIN" --mode "$TRAIN_MODE" --max "$TRAIN_MAX" --summary "$GITHUB_STEP_SUMMARY"
       # Its merged output (pr, head, main, generation, commit per merge) is what carrying the generation checkpoint to the
       # merge commit will read, in a step after this one with the merge-rule App's statuses token (not in this slice).
       - name: Merge what the rule passes
@@ -471,6 +499,10 @@ jobs:
           # main; FRESHNESS_REFRESH=on acts, otherwise it only logs; at most FRESHNESS_REFRESH_MAX (default 2) a run.
           FRESHNESS_REFRESH: ${{ vars.FRESHNESS_REFRESH }}
           FRESHNESS_REFRESH_MAX: ${{ vars.FRESHNESS_REFRESH_MAX }}
+          # With the landing train on, the train lands pull requests and this step merges none; it still disarms and refreshes.
+          # One ordinary merge would move main under an open candidate, or land a head the train's candidate run rejected.
+          # From the variables, not the train's step, so a train step that fails cannot let a merge through.
+          MERGE_STEP_HOLD: ${{ vars.LANDING_TRAIN == 'on' && vars.AB_LANDING_TRAIN_LOGIN != '' && 'the landing train is on and lands pull requests into main' || '' }}
         run: >-
           exec "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"
