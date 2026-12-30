@@ -16,7 +16,8 @@ namespace AgentBridge.Quality;
 /// (a hosted job that gates nothing can wait while X signs or publishes, and release dispatch needs the commit's run green), and no
 /// other run relied on X (a run relies only on its commit's first parent's run, so each run on a child of X's commit in the compare
 /// of X and N, whatever its id, is read; its plan-base record names X's commit as relied-parent, or a missing, unfinished or
-/// unreadable record counts as relying; a compare listing fewer commits than it counts fails the read). N plans only once X is gone,
+/// unreadable record counts as relying, as does a child commit, other than N's, with no run in the listing of the newest 100;
+/// a compare listing fewer commits than it counts fails the read). N plans only once X is gone,
 /// so it relies on nothing of X's. Right before cancelling it reads main's runs again and keeps X if any run is new or re-run, then
 /// reads X, X's jobs and N, and keeps X if it finished, was re-run, got its hosted runner or listed a release job since, or if N
 /// finished, started, was re-run or moved off its commit; a run with more jobs than one page lists counts as a failed read. Any
@@ -30,7 +31,6 @@ static class MainLaneYield
               job waits for a hosted runner, when a newer run of that lane, on a later
               commit, waits behind it and no other run relied on it. --dry-run only lists.
         """;
-    public const string Variable = "AB_CI_LANE_YIELD";
     internal static readonly TimeSpan HostedWait = TimeSpan.FromMinutes(10);
     // Job, annotation, compare and run reads at most, inside the job's timeout; past it nothing is cancelled.
     internal const int MaxReads = 60;
@@ -133,7 +133,9 @@ static class MainLaneYield
             var (stuck, _, _) = ReadJobs(heldJobs, now);
             if (stuck is null || Releasing(heldJobs)) continue;
             // Another run's plan may have relied on this one: cancelling it would cost that run its green. The waiting run plans after.
-            var relied = runs.Where(r => r.Id != held.Id && r.Id != waiting.Id && children.Contains(r.Sha)).Any(r =>
+            // The listing holds the newest 100 runs only: a child commit with no listed run may have one older than the page.
+            var relied = children.Any(sha => sha != waiting.Sha && !runs.Any(r => r.Sha == sha)) ||
+                runs.Where(r => r.Id != held.Id && r.Id != waiting.Id && children.Contains(r.Sha)).Any(r =>
             {
                 var (_, otherPlan, otherDone) = ReadJobs(read($"repos/{repository}/actions/runs/{r.Id}/jobs?filter=latest&per_page=100"), now);
                 if (otherPlan is not { } planId || !otherDone) return true;

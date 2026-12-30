@@ -232,6 +232,19 @@ public sealed class MainLaneYieldTests
         Assert.Single(Yield(runs, reads).Cancelled);
     }
 
+    // r5093095574: the listing is the newest 100 runs, so b's child x may have a run older than the page; unlisted, it counts as relying.
+    [Fact]
+    public void A_child_commit_with_no_listed_run_keeps_it()
+    {
+        var filler = Enumerable.Range(1, 97).Select(i => (400L + i, 200L + i * 10, 'z', "completed", 1L));
+        var full = Runs([(300, 105, 'c', "pending", 1), (250, 101, 'x', "completed", 1), (200, 104, 'b', "in_progress", 1), .. filler]);
+        Assert.Single(Yield(full, Stuck()).Cancelled);
+        var offPage = Runs([(300, 105, 'c', "pending", 1), (200, 104, 'b', "in_progress", 1), .. filler, (299, 990, 'z', "completed", 1)]);
+        var (code, _, cancelled) = Yield(offPage, Stuck());
+        Assert.Equal(0, code);
+        Assert.Empty(cancelled);
+    }
+
     [Fact]
     public void A_compare_listing_fewer_commits_than_it_counts_cancels_nothing()
     {
