@@ -614,7 +614,13 @@ public sealed partial class HaConnector
         long send = 0;
         if (first) { send = p.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true); }
         var box = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
-        if (box.Kind == "unknown" && box.Snapshot is null) { return; }
+        if (box.Kind == "unknown" && box.Snapshot is null)
+        {
+            // The press is read again on a later pass and arms again then: this arm, and its wordless mark, go now,
+            // or each retry's would push an earlier sender's mark out of the bounded queue.
+            if (first) { p.Drive.Restore(before, send); }
+            return;
+        }
         // The tap on Send is what commits the box, so the press usually arrives first: give its
         // words a moment, on the first read of a press only, before saying anything.
         for (var i = 0; first && i < options.ReplyCommitAttempts && Blank(box); i++)
