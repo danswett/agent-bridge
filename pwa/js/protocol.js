@@ -439,7 +439,12 @@ export function readReplyAttachmentBinding(raw) {
 export function readReplyResult(raw) {
   const result = readAnswerResult(raw);
   const bindings = Array.isArray(raw?.attachments) ? raw.attachments.map(readReplyAttachmentBinding) : null;
-  return { ...result, ...(bindings && bindings.every(Boolean) ? { attachments: bindings } : {}) };
+  // The mode it went as (sessions.reply.queue): queue, or steer for any other string, since an unknown
+  // mode reads as steer (docs/protocol/v1-sessions.md); absent stays absent, which also reads as steer (#6850).
+  const mode = typeof raw?.mode === 'string' ? { mode: raw.mode === 'queue' ? 'queue' : 'steer' } : {};
+  // stage "queued" on a delivered reply: the keys went into the CLI's own queue, so it is queued, not urgent (#6850).
+  const queued = result.outcome === 'delivered' && raw?.stage === 'queued' ? { stage: 'queued' } : {};
+  return { ...result, ...(bindings && bindings.every(Boolean) ? { attachments: bindings } : {}), ...mode, ...queued };
 }
 
 // An interim frame's progress for a session.reply or session.answer that asked for it

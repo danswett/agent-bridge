@@ -20,6 +20,9 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     internal string? PromptTurn { get; private set; }
     // A prompt may be in bytes that were never read or could not be parsed.
     internal event Action? PromptsLost;
+    // A parsed record could not be read since the last reset: lost to the session's state, as a dropped line is
+    // (TranscriptTail.Dropped).
+    internal bool Lost { get; private set; }
 
     public virtual void Reset()
     {
@@ -27,7 +30,16 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         PromptTurn = null;
         _record = null;
         _completePrefix = true;
+        Lost = false;
+        Malformed = false;
     }
+
+    // #8458 Hp5Kx, Hsma8: a line read in full that could not be applied may have been any event (a turn start, a tool, a sub-agent's
+    // start), and no later event says what it lost, so the status is not known to be the runtime's own until the transcript is read anew.
+    internal bool Malformed { get; private set; }
+
+    // A line that parsed but lacks what its event needs: the reading it would have given is lost (r5092250782).
+    protected void MarkMalformed() => Malformed = Lost = true;
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
 
@@ -102,7 +114,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
     // (HistoryReader.Examine), by that start alone. Its start cannot rule out a prompt.
-    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); Unreadable(head); }
+    void ILineSink.Dropped(ReadOnlySpan<byte> head) { Malformed = true; LoseProvenance(); Unreadable(head); }
 
     void ILineSink.Skipped()
     {
@@ -129,6 +141,8 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         using var doc = TryParse(line);
         if (doc is not { RootElement.ValueKind: JsonValueKind.Object } d)
         {
+            Lost = true;
+            Malformed = true;
             LoseProvenance();
             Unreadable(line.Span);
             return;
@@ -141,17 +155,21 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         _line = line;
         _lineAt = at;
         bool visible;
+        var applied = true;
         S.Undated = at is null;
         try { visible = Apply(d.RootElement, at); }
         catch (InvalidOperationException)
         {
             _mainText = null;
+            Lost = true;
             LoseProvenance();
             Unreadable(line.Span);
             visible = true;
+            applied = false;
         }
         finally { _line = default; _lineAt = null; S.Undated = false; }
         S.Observe(at, before, visible);
+        if (!applied) { Malformed = true; }
         if (_mainText is { } text)
         {
             var record = _record is { } r ? r with { CompletePrefix = r.CompletePrefix && _completePrefix } : null;

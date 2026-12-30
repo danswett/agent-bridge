@@ -22,11 +22,12 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal, suggestFleetName } from '../launch.js';
+import { ASK, ALLOW_ALL, BYPASS, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, asksBypass, checkLaunch, classifyRefusal, suggestFleetName } from '../launch.js';
+import { openSheet } from './sheet.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
-import { LINGER_READ_MS } from './receipt.js';
+import { LINGER_READ_MS, sayAlert } from './receipt.js';
 
 export const RESUMABLE_INCOMPLETE_NOTE = "Some sessions weren't checked in time. Reload choices to try again.";
 // Eng R5 (Dec 18): a host that could not read which sessions are running says so; any other reason reads as the deadline note.
@@ -256,6 +257,12 @@ export class LaunchPanel {
   // session with the first message still there, until the person picks again. A resume that started has left the list for that reason.
   #refusedResume = null;
   #resumeGone = false;
+  // Each failure said on the alert line, by its launch attempt or its press of Launch: shown again (another machine picked and back,
+  // a local error cleared), it is not said again. By machine, the key of its current launch said, kept until that launch is replaced;
+  // and the press whose complaint was said last.
+  #localSeq = 0;
+  #saidLocal = 0;
+  #saidLaunch = new Map();
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
@@ -295,7 +302,15 @@ export class LaunchPanel {
   #build() {
     const e = this.els = {};
     e.body = this.root.querySelector('.launch-body');
-    const field = (label, control, hint = null) => h('label', { class: 'launch-field' }, h('span', { class: 'launch-label' }, label), control, hint);
+    // A note at a control is its description, not part of its name (ui.md 6.15 rule 9): the label names the control alone.
+    const field = (label, control, hint = null) => {
+      control.id = `launch-field-${control.name}`;
+      if (hint) {
+        hint.id ||= `${control.id}-note`;
+        control.setAttribute('aria-describedby', hint.id);
+      }
+      return h('div', { class: 'launch-field' }, h('label', { class: 'launch-label', for: control.id }, label), control, hint);
+    };
     e.machine = h('select', { name: 'machine', class: 'text-input', onchange: () => this.pick(e.machine.value) });
     e.machineField = h('label', { class: 'launch-field launch-machine', hidden: true }, h('span', { class: 'launch-label' }, 'Machine'), e.machine);
     e.resume = h('select', { name: 'resume', onchange: () => this.#draw() });
@@ -319,7 +334,7 @@ export class LaunchPanel {
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by',
-      'aria-describedby': 'launch-fleet-name-error', oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
+      oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
     e.nameError = h('span', { class: 'note warn launch-name-error', id: 'launch-fleet-name-error', hidden: true });
     for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
     // A remembered choice no longer offered, said once at its control (ui.md 6.15 rule 4).
@@ -986,7 +1001,7 @@ export class LaunchPanel {
   #pending(entry) { return launchPending(entry); }
 
   async #press() {
-    const target = this.#target;
+    let target = this.#target;
     if (!target || !this.#options || target.held) { return; }
     if (this.#pending(this.service.get(target.hostId)) || this.#signing) { return; }
     const launch = this.settings();
@@ -1010,6 +1025,34 @@ export class LaunchPanel {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       if (this.#resumeGone) { this.#resumeASession(); }
       return;
+    }
+    // #1008: Claude's own warning, shown whole before the launch where the machine takes this device's yes; signed for this press's request.
+    let request = null;
+    if (asksBypass(this.#options, launch) && target.trust?.signBypass) {
+      const selection = this.#selection;
+      this.#signing = true;
+      this.#lock();
+      try {
+        if (!await confirmBypass(target.machineName)) {
+          this.#local({ text: "Not launched: Claude's Bypass Permissions warning was not accepted.", tone: 'bad' });
+          return;
+        }
+        request = globalThis.crypto.randomUUID();
+        launch.bypass = await target.trust.signBypass(request);
+      } catch (e) {
+        this.#local({ text: `Not launched: couldn't sign the yes for ${target.machineName}: ${sentence(e?.message ?? String(e))}`, tone: 'bad' });
+        return;
+      } finally {
+        this.#signing = false;
+        this.#lock();
+      }
+      // The same machine still picked: a presence update meanwhile replaces its target object, not the choice (#9086).
+      if (this.#selection !== selection) { return; }
+      if (!this.#target || this.#target.held || this.#target.inspectOnly) {
+        this.#local({ text: `Not launched: ${target.machineName} can't take a launch now.`, tone: 'bad' });
+        return;
+      }
+      target = this.#target;
     }
     if (launch.transfer) {
       // Signed once, for this press: a resend carries the same command, which the machine the
@@ -1037,7 +1080,7 @@ export class LaunchPanel {
     this.#localLine = null;
     this.#refusedResume = launch.resume ?? null;
     this.launched(target.hostId);
-    this.service.submit({ hostId: target.hostId, launch });
+    this.service.submit({ hostId: target.hostId, launch, request });
   }
 
 
@@ -1245,6 +1288,7 @@ export class LaunchPanel {
     this.refresh();
   }
   #local(shown) {
+    this.#localSeq++;
     this.#localLine = shown;
     this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
   }
@@ -1471,6 +1515,19 @@ export class LaunchPanel {
     this.#jumpVisibility = null;
   }
 
+  #sayLocal(text) {
+    if (this.#saidLocal === this.#localSeq) { return; }
+    this.#saidLocal = this.#localSeq;
+    sayAlert(text);
+  }
+
+  #sayLaunch(entry, text) {
+    const key = `${entry?.request} ${entry?.attempts} ${entry?.state} ${entry?.outcome}`;
+    if (this.#saidLaunch.get(entry?.hostId) === key) { return; }
+    this.#saidLaunch.set(entry?.hostId, key);
+    sayAlert(text);
+  }
+
   #show(entry) {
     const e = this.els;
     // Its session, as the Open button below goes by.
@@ -1497,7 +1554,13 @@ export class LaunchPanel {
     this.root.dataset.launch = this.#localLine ? 'invalid' : !entry ? 'none' : entry.state !== 'done' ? entry.state : entry.outcome;
     // Said once: drawn again unchanged (each listing redraws it), a polite live region would say
     // it again.
+    // A failure or refusal stops the person: said assertively, on the page's alert line, and so not
+    // here too (9.1 A6; 6.15 rule 9). A refusal drawn as a warning is still a refusal.
+    const refused = !this.#localLine && entry?.state === 'done' && entry.outcome === 'refused';
+    const alert = !!shown.text && (shown.tone === 'bad' || refused);
+    e.status.setAttribute('aria-live', alert ? 'off' : 'polite');
     if (e.status.textContent !== shown.text) { e.status.textContent = shown.text; }
+    if (alert) { if (this.#localLine) { this.#sayLocal(shown.text); } else { this.#sayLaunch(entry, shown.text); } }
     e.status.className = `answer-status launch-status${shown.tone ? ` ${shown.tone}` : ''}`;
     this.root.setAttribute('aria-busy', launchPending(entry) ? 'true' : 'false');
     e.resend.hidden = entry?.state !== 'failed';
@@ -1512,4 +1575,18 @@ export class LaunchPanel {
     const off = this.#pending(entry) || this.#signing || !!this.#target?.held;
     if (off) { this.els.launch.setAttribute('aria-disabled', 'true'); } else { this.els.launch.removeAttribute('aria-disabled'); }
   }
+}
+// #1008: Claude's Bypass Permissions warning, word for word, with its own two answers. Resolves true only on Yes, I accept.
+function confirmBypass(machineName) {
+  return new Promise((resolve) => {
+    let yes = false;
+    const no = h('button', { type: 'button', class: 'button secondary', onclick: () => sheet.close() }, 'No, exit');
+    const accept = h('button', { type: 'button', class: 'button primary', onclick: () => { yes = true; sheet.close(); } }, 'Yes, I accept');
+    const content = [
+      h('p', null, `Claude on ${machineName ?? 'the machine'} starts with Allow all, and shows this warning first. Your answer here is its answer there:`),
+      h('p', { class: 'trust-warning bypass-warning', id: 'bypass-warning' }, BYPASS.warning),
+    ];
+    const sheet = openSheet({ title: "Claude's Bypass Permissions warning", kind: 'alert', cancelLabel: null, content, footer: [no, accept], initialFocus: no, describedBy: 'bypass-warning',
+      onClose: () => resolve(yes) });
+  });
 }
