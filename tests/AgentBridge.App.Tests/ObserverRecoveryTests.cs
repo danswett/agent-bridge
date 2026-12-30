@@ -343,6 +343,56 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(starts);
         Assert.Equal([HostLauncherContract.StopMarker, HostLauncherContract.StopMarkerLock], Directory.GetFiles(profile).Select(Path.GetFileName).Order());
     }
+
+    // #10585 (CCR 5090754379): the marker is read sharing write and delete, so an app's unlocked Stop written meanwhile is not refused.
+    [Fact]
+    public void A_stop_written_while_the_marker_is_read_is_not_refused_and_stands()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var written = false;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid))
+        {
+            Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T),
+            WhileMarkerOpen = () => { try { File.WriteAllText(marker, "stopped by a person"); written = true; } catch (IOException) { } },
+        }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.True(written);
+        Assert.Equal("stopped by a person", File.ReadAllText(marker));
+        Assert.Empty(starts);
+    }
+
+    // #10585 (CCR 5090754421): a person's Stop left set aside (a crash mid-clear, or a put-back that failed) is still their Stop on the
+    // retry: put back, and nothing is started.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_stop_left_set_aside_still_stands_on_the_retry(bool crashed)
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        if (crashed) { File.WriteAllText($"{marker}.0a.clearing", "stopped by a person"); }
+        else
+        {
+            File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+            var failing = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+                (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid))
+            {
+                Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T),
+                BetweenReadAndDelete = () => File.WriteAllText(marker, "stopped by a person"),
+                BeforePutBack = () => throw new IOException("the put-back failed"),
+            }.Actions;
+            Assert.False(failing.StartPreviousPair(Record));
+            Assert.False(File.Exists(marker));
+        }
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Equal("stopped by a person", File.ReadAllText(marker));
+        Assert.Empty(starts);
+        Assert.Equal([HostLauncherContract.StopMarker, HostLauncherContract.StopMarkerLock], Directory.GetFiles(profile).Select(Path.GetFileName).Order());
+    }
+
     // A launcher whose root alias cannot be told (its start unknown) may sit under an alias still running: nothing is
     // ended, so that launcher is never orphaned behind it, and the stop stays unproven.
     [Fact]
@@ -420,6 +470,21 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.False(Actions.StartPreviousPair(Record));
         Assert.Single(starts);
         Assert.False(File.Exists(marker));
+    }
+
+    // #10579 (CCR 5090385807): a kept record whose inspection fails (no permission, an I/O error) is never taken for an absent one: the stop
+    // stays pending, nothing is written over it and nothing is ended.
+    [Fact]
+    public void A_kept_record_that_cannot_be_inspected_leaves_the_stop_pending()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var recovery = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid))
+        { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), Inspect = _ => throw new IOException("the device is not ready") }.Actions;
+
+        Assert.False(recovery.StopFailedPair(Record));
+        Assert.Empty(acts);
+        Assert.False(File.Exists(Path.Combine(root, ObserverRecovery.FailedPairFile)));
     }
 
     // #7343 review (Ht9bl): a launcher still running after its stop could restart its host, so the hosts wait for it.
