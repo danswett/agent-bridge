@@ -11,7 +11,7 @@ using Xunit;
 public sealed partial class DeliveryLaneSchedulerTests
 {
     // #6850 end to end: the person's app sends session.reply with a mode over the host's own pipe (LocalApi, as the host serves it),
-    // and the mode decides the lane: queue waits for the turn to end, steer or no mode reaches the working session now.
+    // and the mode decides the lane: queue goes into the working session's own queue (Ctrl+Q, #6805), steer or no mode steers now.
     [Theory]
     [InlineData("queue")]
     [InlineData("steer")]
@@ -27,7 +27,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         await using var source = fixture.Source();
         await source.RefreshAsync();
         var console = new BatchConsole(events, "", "") { Width = 300, Footer = " Working \u00B7 Interactive \u00B7 esc interrupt" };
-        console.AfterPaste = () => console.Footer = "redrawing";
+        console.AfterPaste = () => console.Footer = mode == "queue" ? " Working \u00B7 Interactive \u00B7 esc interrupt" : "redrawing";
         var gate = new DeliveryGate();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
             new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
@@ -66,16 +66,14 @@ public sealed partial class DeliveryLaneSchedulerTests
                 Assert.Contains(text, console.Text);
                 return;
             }
-            Assert.Equal(("", 0), (console.Text, console.Submits));
+            // #6805, owner Dec 11 (supersedes #6850's wait): normal goes into the working session's own queue now, Ctrl+Q once, never Enter.
+            Assert.Equal((text, 1, SubmitKey.Queue), (console.Text, console.Submits, console.LastSubmit));
             Fixture.Append(events, Copilot.TurnEnd(3));
             console.Footer = null; console.AfterPaste = null;
             await source.RefreshAsync();
             await lane.Screens.RefreshAsync(id);
             await scheduler.DeliverNextAsync(id);
-            fixture.Time.Advance(ReplyService.SettleTime);
-            await lane.Screens.RefreshAsync(id);
-            await scheduler.DeliverNextAsync(id);
-            Assert.Equal((text, 1), (console.Text, console.Submits));
+            Assert.Equal(1, console.Submits);
         }
         finally
         {
