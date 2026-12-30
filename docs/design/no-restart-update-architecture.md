@@ -157,6 +157,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    non-replay latch; composer equality never authorizes Enter or draft deletion.
    **Baseline.** Quiesce registry writes; persist an immutable transaction baseline: each live
    session/instance id and console pid/start time, bound to its durable queue, then release the lock.
+   U4b's old host writes it on a switch's `host.restart` (`SwitchBaseline`), before it leaves: every
+   session with its process, or nothing (discovery held, a process unknown) and the host stays.
    Baseline mutations revalidate transaction identity/phase/deadline under it. Later registrations/
    discoveries are durably queued, not refused, until health commit AND registry-writer handoff,
    one serialized boundary. The new host replays before health; replay completion alone never
@@ -238,6 +240,14 @@ Future long-lived workers drain and restart individually and receive a §6 row.
 
    The new host's **health result file** binds transaction generation/slot and its own pid/start.
    The root alias ignores any result that does not match all of these.
+   U4b's new host writes it once it serves (`SwitchHealthReport`): only a slot host with a baseline in
+   its root, of the profile whose old host wrote that baseline (it marks its profile's next host the
+   successor first, since each profile has its own host and the result file is the installation's),
+   after the relay accepts it and a complete discovery pass, or by its 20 s budget with what holds; its
+   pipe must answer a request within what is left of that budget, and anything unsettled (a session's
+   process unknown, its transcript not read or any of it not applied: a record dropped or malformed, or skimmed or
+   skipped by a long one's bounded first read, failed closed until #10563 narrows it before U4c; restore not started, failed, or its record unreadable, which is not Restored) is
+   named unresolved. U4 queues nothing, so replay is trivially done (U5).
    `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
    baseline for another switch, or a live baseline session not listed once under its ids fails by name.
    `SwitchCompletion` (U4c) composes steps 3-7 after publication: exit, then the health gate until the cutoff
@@ -445,7 +455,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.FeedbackInbox` | cloud worker | no | no | A separate worker outside the machine package (docs/feedback-inbox.md). |
 | `AgentBridge.FeedbackDispatch` | cloud function | no | no | An Azure Function outside the machine package that dispatches the feedback workflows (docs/feedback-inbox.md). |
 | `AgentBridge.ScriptRun` | library | no | no | Only tests reference it today. It gets a real row when a shipped exe loads it. |
-| `AgentBridge.Blueprint` | library | no | no | The fleet launch brief pack and composer (docs/design/shared-launch-brief.md, T1). Only tests reference it today. It gets a real row when a shipped exe loads it. |
+| `AgentBridge.Blueprint` | library | with AgentBridge.Host | with AgentBridge.Host | The fleet launch brief pack and composer (docs/design/shared-launch-brief.md). The host composes `fleet launch --brief-role` with it (T2). |
 | `AgentBridge.Inbox` | library | no | no | The Copilot ACP inbox adapter (#6432). Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Relay` | cloud service | no | no | An Azure Container Apps revision swap with staging, prod and smoke rollback (docs/relay-deploy.md). Hosts reconnect. |
 | `pwa` | web assets | no | no | Pages. The new service worker fills its cache whole, then the app offers Reload (pwa/sw.js). |

@@ -363,6 +363,14 @@ public sealed record LaunchOptions
     public bool? FleetNames { get; init; }
 }
 
+// #7697 H2: launch.options' result when asked with ifVersion and what the host would answer now is exactly what it answered with
+// that version in this run. The asker keeps the answer it holds.
+public sealed record LaunchOptionsUnchanged
+{
+    public bool Unchanged => true;
+    public required int Version { get; init; }
+}
+
 // launch.options.changed: what launch.options answers changed; Version is the answer's version now.
 public sealed record LaunchOptionsChanged
 {

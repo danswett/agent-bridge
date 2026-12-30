@@ -190,6 +190,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         !turns.IsEmpty && launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
+    // #8151 review: TurnOf's null, told apart. Known with its open turn (a fresh report); known between turns (the keeper on its current
+    // connection has reported, #8396's Heard, and has no turn open); unknown otherwise (no keeper connected, a stale report, or a keeper that
+    // has not reported since it connected), which is not an end.
+    public (bool Known, KeeperTurn? Turn) ReportOf(string session, DateTimeOffset now) =>
+        launchOf(session) is not { } request || !channels.ContainsKey(request) ? (false, null)
+        : turns.TryGetValue(request, out var report) ? (now - report.At < KeeperTurnReport.Stale ? (true, report.Turn) : (false, null))
+        : (Heard(request), null);
+
     // KeeperTurnWatch.Stuck: when the session's open turn began, from memory; null if none, unresolved or stale.
     public DateTimeOffset? OpenTurnSince(string session, DateTimeOffset now) =>
         open.TryGetValue(session, out var request) && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Turn.Since : null;

@@ -1,39 +1,29 @@
 using System.Text.RegularExpressions;
 using Xunit;
 
-// Quality on #4019: the Home Assistant connector reaches the answer, stop and launch services ONLY through the three composed,
-// audited delegates (HaRunning.AnswerDelegate, StopDelegate, LaunchDelegate), so a press is always an audited HA-path action the
-// windowed gate can count. A direct call anywhere under the HA files would be an unaudited path: this scan turns red on it.
+// Quality on #4019: since HA retirement H3 (#7686) the Home Assistant connector has no answer, stop or launch delegate,
+// so nothing under the HA files may reach those services. A direct call there would be an unaudited path: this scan turns red on it.
 public sealed class HaAuditedPathGuardTests
 {
     static readonly (string What, Regex Pattern)[] Forbidden =
     [
-        ("a plain AnswerAsync", new(@"\.AnswerAsync\(")),
-        ("a stop that is not StopAudit.StopAsync", new(@"(?<!StopAudit)\.StopAsync\(")),
-        ("a launch that is not GateLaunchAudit.LaunchAsync", new(@"(?<!GateLaunchAudit)\.LaunchAsync\(")),
+        // No audited wrapper is exempt any more (#7686 review): the connector has no answer, stop or launch path at all, so a
+        // member access matches with or without a call, which also catches a delegate binding such as stops.StopAsync.
+        ("an answer", new(@"\.Answer(?:Audited)?Async\b")),
+        ("a stop", new(@"\.Stop(?:Audited)?Async\b")),
+        ("a launch", new(@"\.LaunchAsync\b")),
         ("another launch entry", new(@"\b(?:LaunchGateAsync|LaunchFleetAsync|LaunchAuditedAsync)\b")),
         ("a SessionService start", new(@"\bSessionService\s*\.\s*Start|\bnew\s+SessionService\b")),
     ];
 
-    // Owner decision (b): a host with no audit log at all still performs the action; these three lines in HaRunning.cs, by their exact
-    // trimmed text, are the only plain calls the scan allows. Anything else, with or without a comment, is red.
-    static readonly string[] AllowedNoAuditLines =
-    [
-        ": (request, ct) => answers.AnswerAsync(request, ct, sender: \"home-assistant\");",
-        ": stops.StopAsync;",
-        "return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)",
-    ];
-
     static string Strip(string text) => Regex.Replace(Regex.Replace(text, @"/\*.*?\*/", "", RegexOptions.Singleline), @"//[^\r\n]*", "");
 
-    // The problems in one source file. The connector's own sender is named in exactly one place, HaAnswerAudit.cs.
+    // The problems in one source file. No HA file names a sender any more (#7686).
     internal static List<string> Check(string path, string text)
     {
-        if (path.EndsWith("HaRunning.cs", StringComparison.Ordinal))
-        { text = string.Join('\n', text.Split('\n').Where(l => !AllowedNoAuditLines.Contains(l.Trim()))); }
         var code = Strip(text);
         var problems = Forbidden.Where(f => f.Pattern.IsMatch(code)).Select(f => $"{path}: {f.What}").ToList();
-        if (!path.EndsWith("HaAnswerAudit.cs", StringComparison.Ordinal) && Regex.IsMatch(code, @"\bsender:")) { problems.Add($"{path}: a direct sender"); }
+        if (Regex.IsMatch(code, @"\bsender:")) { problems.Add($"{path}: a direct sender"); }
         return problems;
     }
 
@@ -49,7 +39,7 @@ public sealed class HaAuditedPathGuardTests
     static IEnumerable<string> HaFiles(string src) =>
         Directory.GetFiles(Path.Combine(src, "AgentBridge.HomeAssistant"), "*.cs", SearchOption.AllDirectories)
             .Where(f => !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar) && !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))
-            .Concat([Path.Combine(src, "AgentBridge.Host", "HaRunning.cs"), Path.Combine(src, "AgentBridge.Host", "HaAnswerAudit.cs")]);
+            .Append(Path.Combine(src, "AgentBridge.Host", "HaRunning.cs"));
 
     [Fact]
     public void The_HA_files_reach_the_answer_stop_and_launch_services_only_through_the_composed_audited_delegates()
@@ -66,6 +56,12 @@ public sealed class HaAuditedPathGuardTests
     [InlineData("return launcher.LaunchGateAsync(request, peer, prepare, ct);")]
     [InlineData("var s = new SessionService(source, machine);")]
     [InlineData("SessionService.StartSomething();")]
+    [InlineData("return StopAudit.StopAsync(stops, audit, request, ct);")]
+    [InlineData("return GateLaunchAudit.LaunchAsync(launcher, audit, request, ct);")]
+    [InlineData("return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)")]
+    [InlineData("return answers.AnswerAuditedAsync(request, audit, ct);")]
+    [InlineData("return stops.StopAuditedAsync(request, audit, ct);")]
+    [InlineData("Func<StopRequest, CancellationToken, Task<StopResult>> stop = stops.StopAsync;")]
     public void A_planted_direct_call_in_HaRunning_turns_the_guard_red(string planted)
     {
         var real = File.ReadAllText(Path.Combine(SourceRoot(), "AgentBridge.Host", "HaRunning.cs"));

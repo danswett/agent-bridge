@@ -28,8 +28,18 @@ internal sealed class ReviewClaimHostActions(HttpClient http, Func<AgentCredenti
         if (rolesProblem is not null || roles.FirstOrDefault(r => r.Name == "reader-" + claim.Family) is not { Agent: { } agent } role)
         { return Task.FromResult<string?>(null); }
         var model = role.Models[0];
-        var (composed, tooLong) = FleetRoleCatalog.WithBrief(new FleetRoleLaunch(model.Model, model.Effort, model.Context, role.Kind, role.Brief), prompt);
+        var classLaunch = new FleetRoleLaunch(model.Model, model.Effort, model.Context, role.Kind, role.Brief, role.BriefRole);
+        var (composed, tooLong) = FleetRoleCatalog.WithBrief(classLaunch, prompt);
         if (tooLong is not null) { return Task.FromResult<string?>(null); }
+        // r5091685042 (Eng R8): a reader class's briefRole is composed as launch does, its provider from the claim's repository form
+        // (owner/repo is GitHub, org/project/repo is ADO); an unrecognised form is refused and logged, never guessed.
+        if (role.BriefRole is not null)
+        {
+            string? briefProblem = $"no provider for repository {claim.Repository}";
+            if (claim.Repository.Split('/').Length switch { 2 => "github", 3 => "ado", _ => null } is { } provider)
+            { (composed, _, briefProblem) = FleetLaunchCommands.LaunchBriefFor(role.Name, classLaunch, null, provider, false, composed, k => k); }
+            if (briefProblem is not null) { Log?.Invoke($"review-claim relaunch not sent claim={claim.Key} reason={briefProblem}"); return Task.FromResult<string?>(null); }
+        }
         return Launch();
 
         async Task<string?> Launch()

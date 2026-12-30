@@ -165,7 +165,8 @@ suites:
     command: dotnet test tests/AgentBridge.Transport.Tests -c Release
     # relay.yml relay-tests runs this whole suite as the relay's own deploy gate (#10355).
     where: ci.yml product; relay.yml relay-tests
-    baseline: { tests: 122, skipped: 2, seconds: 13 }
+    # Re-measured 2026-12-29 (win-x64, local, Release) for the whole suite (#10561).
+    baseline: { tests: 1919, skipped: 3, seconds: 163 }
     status: exists
 
   - id: feedback-inbox
@@ -500,6 +501,21 @@ suites:
     project: tests/AgentBridge.Quality.Tests
     triggers: ['design/canvas/**/*.html', 'design/canvas/**/*.json', tests/AgentBridge.Quality.Tests/CanvasMachineNameGuardTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~CanvasMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
+  # #2924: neither a PWA spec nor a Home Assistant test selects quality-tool, and ha-callsite-guard leaves this class out. This
+  # focused suite runs only the spec machine-name guard on those changes (#9629's review).
+  - id: spec-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['pwa/test/**/*.spec.mjs', 'tests/AgentBridge.Home*.Tests/**/*.cs', tests/AgentBridge.Quality.Tests/SpecMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~SpecMachineNameGuardTests"
     where: ci.yml product
     status: exists
 
@@ -862,6 +878,21 @@ suites:
     triggers: [tools/AgentBridge.Quality/RerunKnownFlakesCommand.cs, tools/AgentBridge.Quality/KnownFlakes.cs, tests/AgentBridge.Quality.Tests/RerunKnownFlakesTests.cs, .github/workflows/rerun-known-flakes.yml]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RerunKnownFlakesTests"
     where: ci.yml product; rerun-known-flakes.yml rerun
+    status: exists
+
+  - id: ci-cluster
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The shared-failure detector (C1a): clustering, TRX parsing, main classification and the download
+    # caps, against stand-ins for gh and artifact downloads. Nothing reaches GitHub.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/CiCluster*.cs, tests/AgentBridge.Quality.Tests/CiCluster*.cs, tests/AgentBridge.Quality.Tests/CommandPins/ci-cluster.json, .github/workflows/ci-cluster.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~CiCluster"
+    where: ci.yml product; ci-cluster.yml cluster
     status: exists
 
   - id: main-red
