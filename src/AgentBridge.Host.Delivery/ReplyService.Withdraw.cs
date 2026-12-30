@@ -124,7 +124,7 @@ public sealed partial class ReplyService
     // began; Pressed survives a failed look after a clear; Lost, once the box showed anything else, means nothing is ever
     // pressed for it again; Probed, once the end-of-line look went (#8962 review), means the host's words are out and the box is
     // never cleared again, whichever take-back looks next.
-    internal sealed class Taking(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was)
+    internal sealed class Taking(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was, string? placeholder)
     {
         public AgentKind Agent { get; } = agent;
         public int Pid { get; } = pid;
@@ -134,6 +134,7 @@ public sealed partial class ReplyService
         public Func<bool> Unchanged { get; } = unchanged;
         public bool RequireIdle { get; } = requireIdle;
         public IReadOnlyList<ScreenRow> Was { get; } = was;
+        public string? Placeholder { get; } = placeholder;
         public bool Pressed;
         public bool Lost;
         public bool Probed;
@@ -181,7 +182,7 @@ public sealed partial class ReplyService
             else { emptySince = null; }
             if (box.Empty && (!t.Pressed || t.Lost)) { return EmptiedUnpressed; }
             if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
-            if (box.Empty && t.Agent == AgentKind.Codex) { return box.Rows[0].Text == t.Was.FirstOrDefault()?.Text ? null : "composer-unverified"; }
+            if (box.Empty && t.Agent == AgentKind.Codex) { return box.Rows[0].Text == t.Placeholder ? null : "composer-unverified"; }
             // #8962 review: trimmed rows hide a person's space past the cursor, so after the Ctrl+E look only a known cursor on the
             // box's first cell credits the clear (Find already reads any other known cursor as a box not empty).
             if (box.Empty && t.Probed) { return screen.Cursor == new ScreenCell(2, box.Rows[1].Row) ? null : "composer-unverified"; }
