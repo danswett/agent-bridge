@@ -3,10 +3,13 @@ using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using AgentBridge.Transport.Tests;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using Codec = AgentBridge.Roster.Codec;
 
@@ -324,6 +327,38 @@ public sealed class RelayMessageCompositionTests : IDisposable
         again.Raise(Frame(request));
         await Until(() => again.Types().Contains("message-ack"));
         Assert.Equal(request, Assert.Single(handoff.Offers).Request);
+    }
+
+    // #7468 (Q34): the relay envelope's verified digest goes from the composed delivery, through the real lane handoff's record, to the
+    // sender's direct lite probe after a lost relay ack, with nothing seeded by hand.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_relay_delivered_body_answers_the_senders_lite_probe_with_its_envelope_digest()
+    {
+        Directory.CreateDirectory(folder);
+        var clock = new FakeTimeProvider();
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true, new DeliveryGate(clock), null!,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((false, true)), clock), Path.Combine(folder, "lane"), _ => { }, clock,
+            recovery: _ => (() => true, () => false));
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Handoff = new LaneCompositionRelayHandoff(lane) });
+        var socket = new Socket(Self);
+        await composed!.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        socket.Raise(Frame(request));
+        await Until(() => socket.Types().Contains("message-ack"));
+
+        var senderHost = Wire.DeviceId(sender.Public);
+        var from = new LiteSender(Account, senderHost, Codec.Base64Url(System.Security.Cryptography.SHA256.HashData(sender.Public)), SenderSession,
+            Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "agent", "agent-bridge");
+        var probe = JsonSerializer.SerializeToElement(new
+        {
+            envelope = Codec.Base64Url(LiteProfile.SealReceipt(from, new LiteTarget(Self, TargetSession, Codec.Base64Url(new byte[12])), request.ToString("D"),
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(signer))),
+            text = "", signPoint = Codec.Base64Url(RelayMessageEvidenceTests.Point(signer)),
+        });
+        var receiver = new LiteReceiver(mode, new LiteDeliver([], null!, null!, null!, _ => { }) { Composition = lane });
+        var ack = await receiver.ReceiveAsync(new LiteChannel(senderHost, "host", sender.Public, Self, Account, true), probe, default);
+        Assert.Equal(("receipt", "queued", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("in"))), (ack.Status, ack.Code, ack.DataSha256));
     }
 
     // S9 (O3): the relay's uncertain and late reach the sender through the real connection and adapter, never read as safe to resend.
