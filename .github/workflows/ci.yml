@@ -1830,6 +1830,9 @@ jobs:
       - &app-stop-build-servers
         name: Stop this job's build servers
         if: always()
+        # Cleanup only: the C# compiler server sometimes won't stop on win-arm64 and exits 1 after every
+        # build and test step passed (#9885). Actions still shows the step failed, but the job's result is the build's and tests'.
+        continue-on-error: true
         run: dotnet build-server shutdown
 
   app-shards:
