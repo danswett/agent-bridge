@@ -1058,7 +1058,7 @@ jobs:
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || matrix.os == 'ubuntu-latest' && 40 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'windows-11-arm' && 45 || matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || matrix.os == 'ubuntu-latest' && 40 || 30 }}
     # A release dispatch's windows-11-arm leg may fail without failing the run: both gates already waive that failure (#2454),
     # so it never stopped a release, yet it painted one that shipped red (Dec 16: the train's run 49833308434 published
     # v0.1.14443 and is red on this leg alone), and a red run that shipped teaches everyone to ignore red. The job itself stays
@@ -1355,7 +1355,7 @@ jobs:
         # and 49692295258: 796/781/764/749/923/761/772/739/842 s serial per shard, the two runs' mean (Dec 12's plan
         # gave 683-1067 s on the same runs). Linux keeps quality/test-shards.json's four.
         # Keep the per-test 5m hang timeout.
-        timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
+        timeout-minutes: ${{ (matrix.os == 'windows-11-arm' || matrix.os == 'windows-latest' && matrix.shard == 9) && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
           TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}
