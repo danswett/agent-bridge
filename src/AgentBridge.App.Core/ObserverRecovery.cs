@@ -176,9 +176,10 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
         // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
         string? text;
+        if (!PutBackSetAside(marker, LegacySwitch.MarkerText(record.Generation))) { return false; }
         // Only a missing marker is absent; one held open by another process leaves the step pending.
         // Read, never asked first: File.Exists says false on an access error too.
-        try { text = File.ReadAllText(marker); }
+        try { text = ReadShared(marker, WhileMarkerOpen); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { text = null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -212,6 +213,18 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     internal Action? BetweenReadAndDelete { get; init; }
     // And one written while another was set aside to be put back.
     internal Action? BeforePutBack { get; init; }
+    // And one written while the marker is open to be read.
+    internal Action? WhileMarkerOpen { get; init; }
+
+    // #10585 (CCR 5090754379): read sharing write and delete, so an app whose wait for the lock ran out is never refused its unlocked Stop
+    // (that writer swallows a failed write, #10583) by this read.
+    static string ReadShared(string path, Action? open = null)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        open?.Invoke();
+        using var reader = new StreamReader(file);
+        return reader.ReadToEnd();
+    }
 
     // Q18 P2 (U4c note): a person's Stop written between the read of this switch's marker and its delete (an app whose
     // wait for the lock ran out writes it unlocked) is never erased, nor refused (that writer swallows a failed write).
@@ -242,6 +255,32 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             Log($"switch recovery: the stop marker set aside as {Path.GetFileName(aside)} could not be checked or put back: {e.Message}");
         }
         return false;
+    }
+
+    // #10585 (CCR 5090754421): a marker left set aside (a clear cut short, or a put-back that failed) is settled under the lock
+    // before the marker is read: this switch's own is deleted; a person's Stop is put back, over this switch's own marker but never
+    // over another Stop. False (the step stays pending) while one cannot be settled.
+    bool PutBackSetAside(string marker, string ours)
+    {
+        try
+        {
+            foreach (var aside in Directory.GetFiles(profileFolder, $"{HostLauncherContract.StopMarker}.*.clearing"))
+            {
+                if (ReadShared(aside) == ours) { File.Delete(aside); continue; }
+                try { File.Move(aside, marker, overwrite: false); }
+                catch (IOException) when (File.Exists(marker))
+                {
+                    if (ReadShared(marker) == ours) { File.Move(aside, marker, overwrite: true); } else { File.Delete(aside); }
+                }
+                Log("switch recovery: a stop set aside earlier is kept");
+            }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log($"switch recovery: a stop marker set aside earlier could not be settled: {e.Message}");
+            return false;
+        }
     }
 
     void Account(UpdateTransaction.Record record)
