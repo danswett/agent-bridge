@@ -21,6 +21,9 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     {
         public readonly List<string> Typed = [];
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
+        public bool? Fit;
+        public bool CanType(string session, string text) => Fit != false;
+        public bool? Fits(string session, string text) => Fit;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Typed.Add(text); return Keys; }
         public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
     }
@@ -63,6 +66,19 @@ public sealed class MailboxPersonCommandsTests : IDisposable
         Assert.All(new[] { Run("show", text: "m9"), Run("show", "peer", text: "m3"), Run("show", through: "m2", text: "m3") },
             r => Assert.Equal("no-such-message", r.Refused));
         Assert.Equal((before, states), (lines.Count, States())); Assert.All(logs, l => Assert.DoesNotContain("words", l));
+    }
+
+    // #6669 slice 1: mail never rung (console too narrow) says so in show, in the expiry log and in the sender's expired outcome.
+    [Fact]
+    public void Mail_never_rung_for_width_is_named_in_show_the_expiry_log_and_the_expired_outcome()
+    {
+        var notice = Offer("agent", "old words", priority: "fyi"); composer.Fit = false;
+        Assert.Equal("doorbell-width", ringer.Ring(new(S, 42, 1234), 1));
+        Assert.Contains("m1 class=agent sender=peer pri=fyi state=unread unrung=width", Run("show").Text);
+        time.Advance(TimeSpan.FromMinutes(31)); Assert.Equal(1, store.Expire(S));
+        Assert.Contains("state=expired unrung=width", Run("show").Text);
+        Assert.Contains($"mailbox expiry: session={S}, expired=1, unrung=1", logs);
+        Assert.Equal(("expired", true), journal.MailboxOutcome(notice.Request, S, notice.Sender) is { } o ? (o.Outcome, o.Unrung) : default);
     }
 
     [Fact]

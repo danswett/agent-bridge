@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using System.ComponentModel;
 using AgentBridge.App.Core;
 using AgentBridge.Protocol;
@@ -97,6 +98,20 @@ public sealed class QuestionView : StackPanel
             Children.Add(new TextBlock { Text = note, Style = Muted(), TextWrapping = TextWrapping.Wrap });
         }
         Children.Add(new MarkdownView { Approval = vm.Approval, Markdown = vm.Message });
+        // The call Approve once lets run, drawn as written (P9a): Approve names exactly this text.
+        if (vm.Input is { } input)
+        {
+            var label = new TextBlock { Text = "It runs:", Style = Muted(), TextWrapping = TextWrapping.Wrap };
+            AutomationId(label, "QuestionInputLabel");
+            Children.Add(label);
+            foreach (var note in vm.InputNotes)
+            {
+                Children.Add(new TextBlock { Text = note, Style = Muted(), TextWrapping = TextWrapping.Wrap });
+            }
+            var block = new MarkdownView { Approval = true, Markdown = input };
+            AutomationId(block, "QuestionInput");
+            Children.Add(block);
+        }
 
         if (!vm.Answerable)
         {
@@ -185,6 +200,14 @@ public sealed class QuestionView : StackPanel
         var problem = new TextBlock { Foreground = Ui.Brush("AbDangerText"), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         var inner = new StackPanel { Spacing = 4 };
         inner.Children.Add(command);
+        // The Input Approve names (inputShown), in the scrolled text read to the end (#8516 review).
+        foreach (var part in vm.EscapedSheetInput)
+        {
+            if (!part.Call) { inner.Children.Add(new TextBlock { Text = part.Text, Style = Muted(), TextWrapping = TextWrapping.Wrap }); continue; }
+            var call = new MarkdownView { Approval = true, Markdown = part.Text };
+            AutomationId(call, "EscapedInput");
+            inner.Children.Add(call);
+        }
         inner.Children.Add(confirm);
         inner.Children.Add(problem);
         var scroll = new ScrollViewer { Content = inner, MaxHeight = 360, IsTabStop = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
@@ -291,7 +314,11 @@ public sealed class QuestionView : StackPanel
         vm.EscapedConfirmRequested -= OnEscapedConfirm;
         foreach (var (s, h) in subscriptions) { s.PropertyChanged -= h; }
         subscriptions.Clear();
+        foreach (var u in unwatch) { u(); }
+        unwatch.Clear();
     }
+
+    readonly List<Action> unwatch = [];
 
     void Watch(INotifyPropertyChanged source, Action changed)
     {
@@ -330,7 +357,7 @@ public sealed class QuestionView : StackPanel
             // The ring, then the check, on Send, unless one of the options sent it; Send keeps its
             // look while it shows them (ui.md §6.5), and vm.Send does nothing unless CanAnswer.
             var mine = !(vm.Tap && vm.Fields is [var tapped, ..] && tapped.Options.Any(o => o.Value == vm.SentValue));
-            send.IsEnabled = vm.CanAnswer || (mine && (vm.InFlight || vm.SendCheck));
+            send.IsEnabled = !vm.Uploading && (vm.CanAnswer || (mine && (vm.InFlight || vm.SendCheck)));
             Ring(send, mine && vm.InFlight, mine && vm.SendCheck, vm.StatusMark == ReceiptMark.Still);
         }
         foreach (var r in refreshers) { r(); }
@@ -343,8 +370,86 @@ public sealed class QuestionView : StackPanel
         box.TextChanged += (_, _) => vm.FreeText = box.Text;
         AutomationId(box, "AnswerText");
         Children.Add(box);
+        Attach();
         send = SendButton();
     }
+
+    // Files with the answer (#695 S3, placement on #695): the paperclip on the free-text row, the
+    // chosen files as chips above Send, each with Remove. Send waits while they upload.
+    void Attach()
+    {
+        if (vm.Host is null) { return; }
+        var clip = new Button { Content = new ContentControl { Style = (Style)Application.Current.Resources["AbIconAttach"], Width = 16, Height = 16 }, MinHeight = 32, MinWidth = 44 };
+        AutomationProperties(clip, "Attach files", "AnswerAttach");
+        ToolTipService.SetToolTip(clip, "Attach files");
+        clip.Click += async (_, _) => await PickAsync();
+        Children.Add(clip);
+        var chips = new StackPanel { Spacing = 4 };
+        AutomationId(chips, "AnswerFiles");
+        Children.Add(chips);
+        void Chips()
+        {
+            chips.Children.Clear();
+            foreach (var f in vm.Attachments)
+            {
+                var row = new Grid { ColumnSpacing = 8 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var name = new TextBlock { Text = f.Name, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap };
+                ToolTipService.SetToolTip(name, f.Name);
+                var size = new TextBlock { Text = f.SizeText, Style = Muted(), VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(size, 1);
+                var remove = new Button { Content = "Remove", MinHeight = 32, Padding = new Thickness(8, 2, 8, 2), IsEnabled = !vm.InFlight };
+                Grid.SetColumn(remove, 2);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove, SessionView.RemoveName(f.Name));
+                remove.Click += (_, _) => vm.Remove(f);
+                row.Children.Add(name);
+                row.Children.Add(size);
+                row.Children.Add(remove);
+                chips.Children.Add(row);
+            }
+        }
+        NotifyCollectionChangedEventHandler h = (_, _) => Chips();
+        vm.Attachments.CollectionChanged += h;
+        unwatch.Add(() => vm.Attachments.CollectionChanged -= h);
+        var inFlight = vm.InFlight;
+        refreshers.Add(() =>
+        {
+            clip.Visibility = Ui.Show(vm.ShowAttach);
+            clip.IsEnabled = !vm.InFlight;
+            chips.Visibility = Ui.Show(vm.Attachments.Count > 0);
+            if (inFlight != vm.InFlight) { inFlight = vm.InFlight; Chips(); }
+        });
+        Chips();
+    }
+
+    async Task PickAsync()
+    {
+        using var ingesting = vm.Ingesting();
+        try
+        {
+            var picker = new Windows.Storage.Pickers.FileOpenPicker();
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, MainWindow.CurrentHandle);
+            picker.FileTypeFilter.Add("*");
+            foreach (var file in await picker.PickMultipleFilesAsync())
+            {
+                try
+                {
+                    var size = (long)(await file.GetBasicPropertiesAsync()).Size;
+                    // Only a picture can be made small enough; anything else over the limit is not read.
+                    if (size > (file.ContentType.StartsWith("image/", StringComparison.Ordinal) ? MostRead : AttachmentLimits.Bytes)) { vm.Refuse(file.Name, size); continue; }
+                    var buffer = await Windows.Storage.FileIO.ReadBufferAsync(file);
+                    await vm.AddAsync(file.Name, file.ContentType, System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(buffer));
+                }
+                catch (Exception e) when (Unreadable(e)) { vm.Unreadable(file.Name); }
+            }
+        }
+        catch (Exception e) when (Unreadable(e)) { vm.Unreadable("the chosen file"); }
+    }
+
+    const long MostRead = 32 * 1024 * 1024;
+    static bool Unreadable(Exception e) => e is IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException;
 
     // One click answers. Recommended first, allow and deny coloured on an approval.
     void Tap(FieldViewModel f)
@@ -455,6 +560,7 @@ public sealed class QuestionView : StackPanel
             FieldInvalid(frame, f);
             Children.Add(frame);
         }
+        if (vm.Fields is [{ Type: FieldType.Text }]) { Attach(); }
         send = SendButton();
     }
 

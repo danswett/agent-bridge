@@ -13,9 +13,21 @@ public static class WatchDigest
     // Never a title, which can come from what someone typed.
     public static string SessionLabel(string id) => id.Length <= 8 ? id : id[..8];
 
+    // Passive (#10326): every notice is Finished or Idle, and no host notice; nothing is urgent, so the push is quiet and asks nothing.
+    public static bool IsPassive(IReadOnlyList<WatchNotice> notices) => notices.Count > 0 && notices.All(n => n.Rule is WatchRule.Finished or WatchRule.Idle);
+
+    // R5 host notices (#6579) follow the session part in the same digest, in their own host-built words; they are not sessions.
     public static (string Title, string Body)? Compose(IReadOnlyList<WatchNotice> notices, Func<string, string> label)
     {
-        if (notices.Count == 0) { return null; }
+        var host = string.Join(" ", notices.Where(n => n.Rule == WatchRule.Host).Select(n => n.Text));
+        var sessions = notices.Where(n => n.Rule != WatchRule.Host).ToList();
+        if (sessions.Count == 0) { return host.Length == 0 ? null : ("This host needs you", host); }
+        var digest = ComposeSessions(sessions, label, IsPassive(notices));
+        return host.Length == 0 ? digest : (digest.Title, $"{digest.Body}. {host}");
+    }
+
+    static (string Title, string Body) ComposeSessions(IReadOnlyList<WatchNotice> notices, Func<string, string> label, bool passive)
+    {
         var counts = new List<string>();
         var prompts = notices.Count(n => n.Rule == WatchRule.Prompt);
         var idle = notices.Count(n => n.Rule == WatchRule.Idle);
@@ -25,7 +37,7 @@ public static class WatchDigest
         var finished = notices.Count(n => n.Rule == WatchRule.Finished);
         if (missing > 0) { counts.Add($"{missing} missing"); }
         // An offer: the host ends nothing, the person or the owner agent decides.
-        if (finished > 0) { counts.Add($"{finished} finished and idle (end them?)"); }
+        if (finished > 0) { counts.Add(passive ? $"{finished} finished and idle" : $"{finished} finished and idle (end them?)"); }
         // Sorted by name so the same set always reads the same (the one slot a newer digest replaces must not flap), then the first ten.
         var listed = notices.Select(n => (Notice: n, Name: Cut(label(n.Session)))).OrderBy(x => x.Name, StringComparer.Ordinal).Take(Listed).ToList();
         var names = string.Join(", ", listed.Select(x => x.Name));
@@ -33,7 +45,9 @@ public static class WatchDigest
         // Only the names the person can read: a count that includes names under "and N more" would point at nobody.
         var finals = listed.Count(x => x.Notice.Final);
         var last = finals == 0 ? "" : finals == notices.Count ? " (last reminder)" : $" (last reminder for {finals})";
-        var title = notices.Count == 1 ? "1 session needs you" : $"{notices.Count} sessions need you";
+        var title = passive
+            ? notices.Count == 1 ? "1 session finished/idle" : $"{notices.Count} sessions finished/idle"
+            : notices.Count == 1 ? "1 session needs you" : $"{notices.Count} sessions need you";
         return (title, $"{string.Join(", ", counts)}: {names}{more}{last}");
     }
 

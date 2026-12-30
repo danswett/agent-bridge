@@ -326,6 +326,37 @@ public sealed class RestoreTests : IDisposable
         Assert.Equal("run2", Written().Instance);
     }
 
+    // U4b: a switch's health gate asks whether restore settled (SwitchHealthReport); from an unreadable record it did not,
+    // and the boundaries held before the first pass say why.
+    [Fact]
+    public async Task Restore_is_settled_only_once_started_from_a_record_it_read()
+    {
+        await using (var r = Recorder())
+        {
+            Assert.Null(RestoreRecorder.HoldBoundaries(Record, marks));
+            Assert.Equal("restore has not started", r.Unsettled);
+            r.Start();
+            Assert.Null(r.Unsettled);
+        }
+        File.WriteAllText(Record, "{ not json");
+        Assert.NotNull(RestoreRecorder.HoldBoundaries(Record, marks));
+        await using var again = Recorder();
+        again.Start();
+        Assert.Equal("the restore record could not be read", again.Unsettled);
+    }
+
+    // A record an earlier run set aside still holds what nobody has read: a later run is not settled either (Q35 on #10559).
+    [Fact]
+    public async Task Restore_is_not_settled_while_a_record_set_aside_is_still_there()
+    {
+        File.WriteAllText(Record + ".unreadable", "{ not json");
+        await using var r = Recorder();
+        r.Start();
+        Assert.Equal("the restore record could not be read", r.Unsettled);
+        File.Delete(Record + ".unreadable");
+        Assert.Null(r.Unsettled);
+    }
+
     // Engineering on #837: a record holding a field longer than the host ever writes (a 70,000
     // character title) is set aside as malformed, as any unreadable record: read, it made
     // machine.restore larger than a message, and hello could not be sent.
@@ -1619,6 +1650,30 @@ public sealed class RestoreTests : IDisposable
         var a = Assert.Single(Written().Sessions);
         Assert.NotNull(a.Boundary);
         Assert.Equal(["q1"], a.Interrupted!);
+    }
+
+    // A row dropped and rediscovered (a stale refresh before a reopen) keeps its held boundary:
+    // the recorder owns it, so the interrupted question must not come back.
+    [Fact]
+    public async Task A_dropped_and_rediscovered_session_keeps_its_held_restore_boundary()
+    {
+        const string Id = "99999999-9999-4999-8999-999999999979";
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", new { message = "?" }, 3));
+        await using var source = f.Source();
+        source.Hold(Id, new SessionRestored { At = Fixture.T0.AddSeconds(20), Cause = RestoreCause.Reboot, QuestionLost = true });
+        await source.RefreshAsync();
+        Assert.NotEqual(SessionStatus.Waiting, source.Get(Id)!.Status);
+
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await source.RefreshAsync();
+
+        Assert.NotEqual(SessionStatus.Waiting, source.Get(Id)!.Status);
+        Assert.Single(source.Interrupted(Id)!);
     }
 
     // Engineering, cr2-837g: restored, then a new question a clock set back dated before the restore,

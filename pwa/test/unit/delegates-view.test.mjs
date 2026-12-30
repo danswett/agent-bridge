@@ -20,6 +20,7 @@ class Element {
   setAttribute(k, v) { this.attrs[k] = v; }
   removeAttribute(k) { delete this.attrs[k]; }
   replaceChildren(...children) { this.children = children; }
+  insertBefore(el, ref) { const i = this.children.indexOf(ref); this.children.splice(i < 0 ? this.children.length : i, 0, el); }
   getClientRects() { return this.onscreen && !this.hidden ? [{}] : []; }
   contains() { return false; }
 }
@@ -187,4 +188,24 @@ test('disposing removes visibility work and a hidden in-flight fetch cannot rest
   s.tick(600000);
   assert.equal(s.calls, 1);
   assert.equal(s.pending.size, 0);
+});
+
+test('a strip with nothing to show measures nothing as a streaming session updates (#2736)', () => {
+  let flips = 0;
+  const h = (tag, props, ...children) => new Element(tag, props, children);
+  const Strip = vm.runInNewContext(`${source}\nDelegateStrip`, {
+    ...attribution, clock, localTime, document: { activeElement: null }, h, icon: () => h('svg'),
+    glyph: () => h('span'), setGlyph() {}, enter() {}, leave() {},
+    flip: (_, fn) => { flips++; return fn(); },
+  });
+  const strip = new Strip({ shown: () => true });
+  const idle = { subagents: [] };
+  strip.update(idle);
+  for (let i = 0; i < 20; i++) { strip.update(idle); strip.refreshTimes(); }
+  assert.equal(strip.element.hidden, true);
+  assert.equal(flips, 0, 'a hidden strip has nothing drawn to ease from');
+  strip.update(session);
+  assert.equal(strip.element.hidden, false);
+  strip.update(session);
+  assert.equal(flips, 1, 'a strip on screen still eases its items');
 });

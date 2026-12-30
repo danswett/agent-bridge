@@ -112,6 +112,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         for (var i = 0; i < plan.Sends.Count; i++)
         {
             var send = plan.Sends[i];
+            Attaching?.Invoke(send);
             if (plan.Final?.Invoke() is { } why)
             {
                 return Task.FromResult(!wrote ? new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")
@@ -173,6 +174,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     void Submit(SubmitKey key)
     {
         Submits.Add(key);
+        // A real Ctrl+U (#8504, Codex) from the cursor at the box's end empties it and submits nothing.
+        if (key == SubmitKey.Clear) { Box = ""; return; }
         // An open picker takes Enter or Tab as "select": the highlighted item replaces what was typed from the '#', so the
         // box no longer holds the host's words and nothing is recorded. A swallowed Enter leaves the box as it was.
         if (picker && key is SubmitKey.Enter or SubmitKey.Tab)
@@ -202,6 +205,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     }
 
     public Action<Action>? LateRecord { get; set; }
+
+    // Runs as the worker attaches for each send, after Proceed and before its Final (#6814).
+    public Action<KeySend>? Attaching { get; set; }
 
     // Words the person types after the host's and before the Enter is taken: the agent records both as one prompt.
     public string? Then { get; set; }
