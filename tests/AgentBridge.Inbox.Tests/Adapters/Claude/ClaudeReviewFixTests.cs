@@ -10,7 +10,7 @@ using S = AgentBridge.Inbox.Contract.ReceiptState;
 // C6: what the independent reads of the Claude stack found (Dec 18), each pinned against the in-memory peer. Never a live runtime.
 public sealed class ClaudeReviewFixTests
 {
-    const string Free = """[{"question":"TEXT","options":[]}]""";
+    const string Interrupt = "\"subtype\":\"interrupt\"", Free = """[{"question":"TEXT","options":[]}]""";
     readonly FakeClaude claude = new();
     ClaudeStreamJsonAdapter adapter;
     public ClaudeReviewFixTests() => adapter = new(new ClaudeClient(claude), Session);
@@ -392,6 +392,134 @@ public sealed class ClaudeReviewFixTests
         claude.FailWith = null;
         var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
         Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+    }
+
+    [Fact]
+    public async Task A_cancel_that_stops_waiting_before_its_line_is_written_spends_nothing_and_the_turn_may_be_cancelled_again()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        Assert.Single((await Now()).OpenQuestions);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        _ = adapter.SendAsync(Mail("behind"), default); // this write holds the line
+        for (var i = 0; i < 1000 && !claude.Holding; i++) { await Task.Delay(5); }
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        stop.Cancel();
+        var refused = await cancel.WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, turn, "cancel:not-written", true), (refused.Outcome, refused.NativeId, refused.Reason, refused.ProvenNoEffect));
+        Assert.Single((await Now()).OpenQuestions); // the question was not closed: no interrupt went out
+        (claude.Hold, _) = (null, hold.TrySetResult());
+        Assert.DoesNotContain(Interrupt, await claude.Next());
+        var again = Cancel(turn);
+        Assert.Contains(Interrupt, await claude.Next()); // not the refused attempt's answer: a new interrupt, written once
+        Assert.False(again.IsCompleted);
+        Assert.Equal(1, claude.Written.Count(l => l.Contains(Interrupt)));
+    }
+
+    [Fact] // Review, Dec 21: a cancel whose interrupt write blocked could not be ended by its token, and hung.
+    public async Task A_cancel_whose_interrupt_write_blocks_ends_with_its_token_and_the_line_still_goes_out_whole_once()
+    {
+        var turn = await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within); // the interrupt's own write holds the line
+        stop.Cancel();
+        var result = await cancel.WaitAsync(Within);
+        Assert.Equal((Outcome.CancelUnknown, turn, S.CancelUnknown), (result.Outcome, result.NativeId, result.State));
+        Assert.Equal(result, await Cancel(turn).WaitAsync(Within)); // spent: its line is going out
+        var send = adapter.SendAsync(Mail("after"), default); // waits behind the held write, never interleaved with it
+        (claude.Hold, _) = (null, hold.TrySetResult());
+        Assert.Contains(Interrupt, await claude.Next());
+        Assert.Contains("after", await claude.Next()); // not taken down: the line went out whole
+        Assert.False(send.IsFaulted);
+        Assert.Equal(1, claude.Written.Count(l => l.Contains(Interrupt)));
+    }
+
+    [Theory] // #8377 review: an interrupt write left held (its turn ended, or its cancel stopped waiting) that then fails takes the adapter
+    // down with the same transition as any failed write: mail already written goes unknown and "unknown" is said, not left waiting.
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_held_interrupt_write_that_fails_later_leaves_written_mail_unknown_and_the_adapter_down(bool turnEndsFirst)
+    {
+        var turn = await InATurn(adapter, claude);
+        var written = adapter.SendAsync(Mail("written, not yet named"), default);
+        Assert.Contains("written, not yet named", await claude.Next());
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within);
+        if (turnEndsFirst) { claude.Result("success", [turn]); } else { stop.Cancel(); }
+        Assert.Equal(turnEndsFirst ? Outcome.AlreadyCompleted : Outcome.CancelUnknown, (await cancel.WaitAsync(Within)).Outcome);
+        claude.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        Assert.Equal(Outcome.Unknown, (await written.WaitAsync(Within)).Outcome);
+        Assert.Contains(await Events(), e => e.Kind == "unknown");
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+    }
+
+    [Fact] // #8377 review: the line was granted to a cancel whose caller stopped before it looked: nothing may be written or closed.
+    public async Task A_cancel_stopped_after_the_line_is_granted_but_before_it_looks_is_refused_with_no_effect()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        Assert.Single((await Now()).OpenQuestions);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        _ = adapter.SendAsync(Mail("behind"), default); // this write holds the line
+        for (var i = 0; i < 1000 && !claude.Holding; i++) { await Task.Delay(5); }
+        using var stop = new CancellationTokenSource();
+        var context = new LastFirst();
+        Task<AdapterResult> cancel;
+        var prior = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        try { cancel = Cancel(turn, stop.Token); } // waits for the line; what follows the grant is queued on the context
+        finally { SynchronizationContext.SetSynchronizationContext(prior); }
+        (claude.Hold, _) = (null, hold.TrySetResult());
+        for (var i = 0; i < 1000 && context.Count == 0; i++) { await Task.Delay(5); } // the line is granted to the cancel
+        stop.Cancel();
+        context.Run();
+        var refused = await cancel.WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, turn, "cancel:not-written", true), (refused.Outcome, refused.NativeId, refused.Reason, refused.ProvenNoEffect));
+        Assert.Single((await Now()).OpenQuestions); // not closed: no interrupt went out
+        Assert.Equal(0, claude.Written.Count(l => l.Contains(Interrupt)));
+    }
+
+    [Fact] // #8377 review: a cancel its caller stopped in the queue was nothing written, even if the adapter went down meanwhile.
+    public async Task A_cancel_stopped_in_the_queue_after_the_adapter_went_down_is_refused_with_no_effect_and_not_kept()
+    {
+        var client = new ClaudeClient(claude);
+        adapter = new(client, Session);
+        var turn = await InATurn(adapter, claude);
+        var (failed, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+        // After the adapter's own handler: the adapter is down (a failed write, so the turn has not ended) and the line is still held.
+        client.WriteFailed += () => { failed.TrySetResult(); release.Task.Wait(); };
+        try
+        {
+            var hold = new TaskCompletionSource();
+            claude.Hold = hold.Task;
+            using var gone = new CancellationTokenSource();
+            var other = client.RespondAsync("held", "{}", gone.Token); // a write whose caller stops waiting holds the line
+            await claude.Reached.Task.WaitAsync(Within);
+            gone.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => other);
+            using var stop = new CancellationTokenSource();
+            var cancel = Cancel(turn, stop.Token); // waits behind it
+            (claude.Hold, _) = (null, hold.TrySetException(new IOException("the pipe broke part-way")));
+            await failed.Task.WaitAsync(Within);
+            stop.Cancel();
+            var refused = await cancel.WaitAsync(Within);
+            Assert.Equal((Outcome.Refused, turn, "cancel:not-written", true), (refused.Outcome, refused.NativeId, refused.Reason, refused.ProvenNoEffect));
+            release.TrySetResult();
+            // Not kept: asked again, it is answered as a cancel asked once down.
+            Assert.Equal((Outcome.CancelUnknown, "claude:write-failed"), await Cancel(turn).WaitAsync(Within) is var again ? (again.Outcome, again.Reason) : default);
+        }
+        finally { release.TrySetResult(); }
     }
 
     [Fact] // #8377 review: requests not opened past the cap went uncounted, and were said again and never closed.
