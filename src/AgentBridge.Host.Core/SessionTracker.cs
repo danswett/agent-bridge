@@ -408,6 +408,8 @@ internal sealed class SessionTracker
         static int Busy(SessionStatus s) => s switch { SessionStatus.Waiting => 2, SessionStatus.Working => 1, _ => 0 };
         var busier = Busy(partial.Status) > 0 && Busy(partial.Status) >= Busy(before.Status);
         if (!busier) { (TurnStatus, TurnStatusSince, _lastTurnStatus, BesideForm) = turn; }
+        // Nor is it evidence the turn ended: a parse that stopped at an old form's turn end, short of the turn now running, keeps it Working.
+        else if (Busy(TurnStatus) < Busy(turn.TurnStatus)) { (TurnStatus, TurnStatusSince, _lastTurnStatus) = (turn.TurnStatus, turn.TurnStatusSince, turn._lastTurnStatus); }
         var last = busier
             ? before with { Status = partial.Status, StatusSince = partial.StatusSince, Question = partial.Question, WaitingOn = partial.WaitingOn }
             : before;
