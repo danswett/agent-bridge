@@ -906,8 +906,10 @@ public sealed partial class LaunchViewModel : Observable
     bool lastBypass;
 
     // #1008: whether this launch meets Claude's Bypass Permissions warning, and the machine takes this app's yes to it (launch.options'
-    // bypass), as the PWA's asksBypass. A yes the machine would not take refuses the whole launch, so it is asked for only then.
-    public bool AsksBypass => options?.Bypass == true && agent?.Value == "claude" && permissions?.Value == LaunchProtocol.AllowAll && !(ShowHeadless && headless);
+    // bypass), as the PWA's asksBypass: a new launch only, not a resumed or transferred one (v1-launch.md). A yes the machine would not
+    // take refuses the whole launch, so it is asked for only then.
+    public bool AsksBypass => options?.Bypass == true && agent?.Value == "claude" && permissions?.Value == LaunchProtocol.AllowAll && !(ShowHeadless && headless)
+        && Resumed is null && Brought is null;
     public static string BypassWarning => TrustProtocol.BypassWarning;
     bool bypassAsking;
 

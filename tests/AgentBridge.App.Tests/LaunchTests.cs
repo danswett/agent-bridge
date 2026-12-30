@@ -1813,6 +1813,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }, new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }],
             Workspaces = [new LaunchWorkspace { Label = "there", Path = "/there" }],
             Defaults = new LaunchDefaults { Agent = "claude", Workspace = "there", Permissions = LaunchProtocol.AllowAll },
+            Resumable = [new ResumableSession { Id = "old-c", Agent = AgentKind.Claude, Launcher = "claude", Title = "Carry on", Workspace = "there" }],
             Bypass = true,
         });
         var launch = LaunchPage.Open(main, ui);
@@ -1852,6 +1853,18 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         var request = sent.GetProperty("request").GetString()!;
         Assert.Equal(("remote-id", request), Assert.Single(link.Bypassed, b => b.Request != Guid.Empty.ToString()));
         Assert.Equal($"bypass:{request}", sent.GetProperty("bypass").GetProperty("body").GetString());
+    }
+
+    // v1-launch.md: the warning is asked before a new Claude launch only, as the PWA's asksBypass; a resumed session is not asked.
+    [Fact]
+    public async Task A_resumed_Claude_session_is_not_asked_the_bypass_warning()
+    {
+        var launch = await BypassForm();
+        ui.Post(() => launch.Resume = launch.Resumes.Single(c => c.Value == "old-c"));
+        await Wait.UntilAsync(() => launch.Settings().Resume == "old-c", "resume picked");
+        Assert.False(TestUi.Read(() => launch.AsksBypass));
+        ui.Post(() => launch.Resume = launch.Resumes.Single(c => c.Value == ""));
+        await Wait.UntilAsync(() => launch.AsksBypass, "a new launch is asked again");
     }
 
     [Fact]
