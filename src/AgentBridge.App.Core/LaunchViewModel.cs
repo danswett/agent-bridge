@@ -87,7 +87,7 @@ public sealed partial class LaunchViewModel : Observable
     // Whether the page is on screen: its choices are fetched only then.
     bool shown;
     // With what is still being checked and the notes shown (LaunchViewModel.Memory), so coming back changes neither.
-    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope,
+    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope,
         Dictionary<string, Choice> Seeded, Dictionary<string, string> Gone, bool ResumeGone);
     string prompt = "";
     string coordinatorRole = "";
@@ -277,13 +277,12 @@ public sealed partial class LaunchViewModel : Observable
     public IReadOnlyList<Choice> Resumes { get; private set; } = [];
     public IReadOnlyList<Choice> Agents { get; private set; } = [];
     public IReadOnlyList<Choice> Workspaces { get; private set; } = [];
-    public IReadOnlyList<Choice> Profiles { get; private set; } = [];
     public IReadOnlyList<Choice> Models { get; private set; } = [];
     public IReadOnlyList<Choice> Efforts { get; private set; } = [];
     public IReadOnlyList<Choice> Contexts { get; private set; } = [];
     public IReadOnlyList<Choice> PermissionChoices { get; } = [new(LaunchProtocol.Ask, "Ask permission"), new(LaunchProtocol.AllowAll, "Allow all")];
 
-    Choice? resume, agent, workspace, profile, model, effort, context, permissions;
+    Choice? resume, agent, workspace, model, effort, context, permissions;
     // Copilot review (#8484): the session a resume asked for, from the press (Reload choices may drop it before the refusal comes) or
     // as a refusal named it, and whether a list has lost it since. Resume is then left unpicked, not quietly New session with the
     // first message still there, until the person picks again. A resume that started has left the list for that reason, so it ends there.
@@ -305,7 +304,6 @@ public sealed partial class LaunchViewModel : Observable
         // The Headless tick hides for a new worktree, and May start agents follows it.
         set { Pick(ref workspace, value); RaiseShowHeadless(); if (!filling) { SuggestFleetName(); } }
     }
-    public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
     public Choice? Effort { get => effort; set => Pick(ref effort, value); }
     public Choice? Context { get => context; set => Pick(ref context, value); }
@@ -394,7 +392,6 @@ public sealed partial class LaunchViewModel : Observable
         ? $"Sessions on {(names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}")} are not listed: {(names.Count == 1 ? "it" : "they")} did not answer. Reload choices to try again."
         : "";
     public bool ShowWorkspace { get; private set; }
-    public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
     // Shown, and sent, whether or not Headless is ticked: a headless start applies its effort and context as a console one does (#8288, #8424).
     public bool ShowEffort => effortOffered;
@@ -520,9 +517,9 @@ public sealed partial class LaunchViewModel : Observable
     {
         // Saved even after a failed reload, when the picks are still in place though not shown.
         // A dropped transfer stays gone there, not New session on coming back (#9498).
-        if (machine is { } was && (resumeGone || new[] { resume, agent, workspace, profile, model, effort, context, permissions }.Any(c => c is not null)))
+        if (machine is { } was && (resumeGone || new[] { resume, agent, workspace, model, effort, context, permissions }.Any(c => c is not null)))
         {
-            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope,
+            picked[was.Key] = new Picks(resume, agent, workspace, model, effort, context, permissions, permissionsSet, scope,
                 new(seeded, StringComparer.Ordinal), new(gone, StringComparer.Ordinal), resumeGone);
         }
         machine = next;
@@ -553,12 +550,12 @@ public sealed partial class LaunchViewModel : Observable
             foreach (var (k, v) in p.Gone) { gone[k] = v; }
             fresh = false;
             resumeGone = p.ResumeGone;
-            (resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope) =
-                (p.Resume, p.Agent, p.Workspace, p.Profile, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
+            (resume, agent, workspace, model, effort, context, permissions, permissionsSet, scope) =
+                (p.Resume, p.Agent, p.Workspace, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
         }
         else
         {
-            resume = agent = workspace = profile = model = effort = context = permissions = null;
+            resume = agent = workspace = model = effort = context = permissions = null;
             permissionsSet = false;
             scope = "";
             seeded.Clear();
@@ -778,8 +775,8 @@ public sealed partial class LaunchViewModel : Observable
         {
             if (InspectOnly)
             {
-                Resumes = Agents = Workspaces = Profiles = Models = Efforts = Contexts = [];
-                ShowResume = ShowWorkspace = ShowProfile = ShowModel = false; effortOffered = contextOffered = false;
+                Resumes = Agents = Workspaces = Models = Efforts = Contexts = [];
+                ShowResume = ShowWorkspace = ShowModel = false; effortOffered = contextOffered = false;
                 Note = machine is { } m && ReadOnly(m) is { } why
                     ? $"Sessions can't be started on {Name} now: {Words.Sentence(Words.ReadOnlyReason(why))} {Words.ReadOnlyApprovals}"
                     : $"Sessions can't be started on {Name} now.";
@@ -787,8 +784,8 @@ public sealed partial class LaunchViewModel : Observable
             }
             else if (o is null)
             {
-                Resumes = Agents = Workspaces = Profiles = Models = Efforts = Contexts = [];
-                ShowResume = ShowWorkspace = ShowProfile = ShowModel = false; effortOffered = contextOffered = false;
+                Resumes = Agents = Workspaces = Models = Efforts = Contexts = [];
+                ShowResume = ShowWorkspace = ShowModel = false; effortOffered = contextOffered = false;
                 Note = machine is null ? "" : error is not null ? $"Couldn't get the choices from {Name}: {Sentence(error)}" : $"Getting the choices from {Name}…";
                 NoteWarns = error is not null;
             }
@@ -821,14 +818,11 @@ public sealed partial class LaunchViewModel : Observable
                 Workspaces = [.. o.Workspaces.Select(w => new Choice(w.Label, w.Isolate == true ? $"{w.Label} (new worktree)" : w.Label))];
                 workspace = Keep(Workspaces, workspace, o.Defaults.Workspace);
                 Checked(nameof(Workspace), workspace, resumed is null && o.Workspaces.Count > 0);
-                // Profile, model, effort and context were picked for an agent: another agent starts
+                // Model, effort and context were picked for an agent: another agent starts
                 // from what was remembered for it on this machine, else its own defaults.
                 var same = scope == (a?.Id ?? "");
                 scope = a?.Id ?? "";
-                var (m0, e0, c0, p0) = same ? (model, effort, context, profile) : SeedAgent(a?.Id);
-                Profiles = a?.Profiles is { } ps ? [new Choice(AgentDefault, "Default profile"), .. ps.Select(p => new Choice(p, p))] : [];
-                profile = Keep(Profiles, p0, a?.Defaults?.Profile ?? AgentDefault);
-                Checked(nameof(Profile), profile, a?.Profiles is not null);
+                var (m0, e0, c0) = same ? (model, effort, context) : SeedAgent(a?.Id);
                 (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, m0);
                 (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, e0);
                 (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, c0);
@@ -844,7 +838,6 @@ public sealed partial class LaunchViewModel : Observable
                 }
                 ShowResume = resumeGone || o.Resumable.Count > 0 || away.Count > 0;
                 ShowWorkspace = resumed is null && o.Workspaces.Count > 0;
-                ShowProfile = a?.Profiles is not null;
                 PromptPlaceholder = a?.NeedsPrompt == true && resumed is null && brought is null ? $"{a.Label} starts on a first message: what should it do?" : "What should the session do first? (optional)";
                 var noAgent = o.Agents.Count == 0;
                 var noWorkspace = resumed is null && o.Workspaces.Count == 0;
@@ -860,10 +853,10 @@ public sealed partial class LaunchViewModel : Observable
         }
         finally { filling = false; }
         SuggestFleetName();
-        foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
+        foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(AgentNote), nameof(WorkspaceNote), nameof(ProfileNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowSourcesIncomplete), nameof(SourcesIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNamesOffText), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowSourcesIncomplete), nameof(SourcesIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNamesOffText), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
@@ -894,7 +887,7 @@ public sealed partial class LaunchViewModel : Observable
             Permissions = permissions?.Value,
             Resume = resumed?.Id,
             Workspace = resumed is null ? workspace?.Value : null,
-            Profile = a?.Profiles is not null ? profile?.Value : null,
+            // A profile is not an account (#7720, ui.md 6.15 rule 6): none is sent, so the session gets the machine's default profile.
             Model = ShowModel ? model?.Value : null,
             Effort = ShowEffort ? effort?.Value : null,
             Context = ShowContext ? context?.Value : null,

@@ -731,7 +731,7 @@ async Task<int> ServeAsync(HostHandover handover)
     inboxDelivery.PersonWrote = headless.Wake;
     // FABLE step 9: a headless turn left open with mail held and nothing running is cancelled after 10 minutes (on unless stated false).
     var stuckTime = hostMeter.Time.For("StuckTurnCancelService");
-    _ = new StuckTurnCancelService(source.Snapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
+    _ = new StuckTurnCancelService(source.ReadSnapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
         () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.StuckTurnCancelOn: true }, inboxDelivery.Cancel,
         stuckTime, Log).RunAsync(new ChangeWake(source, stuckTime, StuckTurnCancelService.Poll, StuckTurnCancelService.Bound), stop.Token);
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
@@ -795,9 +795,13 @@ async Task<int> ServeAsync(HostHandover handover)
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
     {
-        _ = new HeldMailNotice(() => source.Snapshot().Select(s => (s.Id, Report: headless.Channels.TurnOf(s.Id, DateTimeOffset.UtcNow)))
-                .Where(x => x.Report is not null).Select(x => (x.Id, x.Report!.Value.Turn)), push.NotifyHeld, Log)
-            .RunAsync(() => DateTimeOffset.UtcNow, ct => Task.Delay(HeldMailNotice.Tick, ct), stop.Token);
+        // A session with no current report is passed as unknown, not dropped, so its turn keeps what the phone was told; one whose keeper said
+        // its turn ended is left out, so that turn is forgotten.
+        var heldNotice = new HeldMailNotice(() => HeldMailNotice.Reports(source.Snapshot().Select(s => s.Id), headless.Channels, DateTimeOffset.UtcNow),
+            push.NotifyHeld, Log);
+        push.StillHeld = heldNotice.Holds;
+        push.StillUrgent = heldNotice.HoldsUrgent;
+        _ = heldNotice.RunAsync(() => DateTimeOffset.UtcNow, ct => Task.Delay(HeldMailNotice.Tick, ct), stop.Token);
     }
     // What a reboot or a crash took (#780, docs/host-launch.md): the sessions live now, written down
     // as they change, and those an earlier run saw that died with it, restored idle through the
@@ -1005,8 +1009,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
-    await using var homeAssistant = HaRunning.Start(settings, identity.Folder, source, usageMonitor, haActive, IsDevBuild(), HostVersion(), Log, answers,
-        stops, launcher, hostUpdates, drivers, haAuth, () => load.Current, launchAudit: agentAudit);
+    await using var homeAssistant = HaRunning.Start(settings, identity.Folder, source, usageMonitor, haActive, IsDevBuild(), HostVersion(), Log,
+        hostUpdates, drivers, haAuth, () => load.Current);
     load.SetConsumerDemand(HostLoadSampling.Demand(settings, !localOnly, hostWatch));
     // What takes answering, replying, ending and launching away while it runs (design G5).
     // Asked afresh by what acts on it (updates, the readiness checks, the app's status).
@@ -1113,7 +1117,7 @@ async Task<int> ServeAsync(HostHandover handover)
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
     // #9062 B2c: launched records whose assignment binds to the started process's activation; the agent pipe's store once open.
-    var fleetLaunches = homeAssistant?.LaunchRequests;
+    AgentBridge.Host.Core.Launch.LaunchRequestStore? fleetLaunches = null;
     var fleetAssignments = new AgentBridge.Host.Fleet.FleetAssignments(identity.Folder, hostMeter.Time.For("FleetAssignments"), Log);
     var fleetActivations = new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log);
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
@@ -1409,7 +1413,7 @@ async Task<int> ServeAsync(HostHandover handover)
         PathWarning = () => PathHealth.Capture().Warning,
         SenderCustody = () => senderOutbox?.StatusLine(),
         InboxStore = () => hostInbox.Attention,
-        UpdateTurnWait = () => headless.TurnWaiting is { } w ? new UpdateTurnWait(w.Busy, w.Until) : null,
+        UpdateTurnWait = HostTurnWait.Reader(headless),
         Agents = agentReadiness,
         AgentSetup = agentSetup,
         AgentInstall = agentInstall,
@@ -1466,7 +1470,7 @@ async Task<int> ServeAsync(HostHandover handover)
     personRoster.Changed += control.Refresh;
     // An inbox store fault raised or cleared (#7788) changes the Settings host line.
     hostInbox.Changed += control.Refresh;
-    headless.TurnWaitingChanged += control.Refresh;
+    HostTurnWait.Push(headless, control);
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.
@@ -1497,6 +1501,7 @@ async Task<int> ServeAsync(HostHandover handover)
     FleetStopCommands? fleetStop = null;
     FleetResumeCommands? fleetResume = null;
     AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null;
+    ReviewClaimHostActions? reviewActions = null;
     if (agentCredentials is { } grantCredentials)
     {
         // Gated like AgentLiteSender: ILiteMode.On (the agentMessaging.remote setting and any lite kill) before and after signing, and the source host audits its own refusals.
@@ -1506,12 +1511,11 @@ async Task<int> ServeAsync(HostHandover handover)
         service.LaunchSlotResponder = slotResponder;
         remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteMode, hostSigner, audit: agentAudit)
             { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log, RosterRefused = rosterStats.RosterRefused };
-        var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
-            : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, hostMeter.Time.For("LaunchRequestStore"), Log);
+        var (grantRequests, grantRequestsProblem) = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, hostMeter.Time.For("LaunchRequestStore"), Log);
         fleetLaunches = grantRequests;
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
             fleetGrants: new FleetGrantLaunch(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, launcher) { Log = Log }) { Log = Log };
+                Wire.DeviceId(identity.Key.Public), grantCredentials, launcher) { Log = Log, Seats = roleSeats }) { Log = Log };
         // #5551 S3 row 3 (owner, Dec 12): a remote launch starts only after its source host signs, at the start slot, that the
         // original caller is still live and permitted (fleet.launch.revalidate); otherwise it is refused and nothing starts.
         grantPipe.RemoteSlotProof = new AgentBridge.Host.Lite.LaunchSlotChallenger(liteLink, liteMode, hostSigner) { Log = Log }.ProveAsync;
@@ -1526,14 +1530,16 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here. P2b: one
             // released claim is relaunched once as the reader-<family> class, as this host's review-sweeper caller; the ledger is the fence.
+            // P2c: a second death is one seat-fenced send to the escalateRole holder; the sender is set once it is built below.
             var reviewHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            reviewActions = new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
+                identity.Folder) { Seats = roleSeats, Roster = liteFleetRoster, Log = Log };
             _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
                 () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
                     ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
                 hostMeter.Time.For("ReviewClaimSweeper"), Log,
                 new ReviewRelaunchLedger(Path.Combine(identity.Folder, ReviewRelaunchLedger.FileName), hostMeter.Time.For("ReviewRelaunchLedger")),
-                new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
-                    identity.Folder)).RunAsync(stop.Token);
+                reviewActions).RunAsync(stop.Token);
         }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
@@ -1555,8 +1561,6 @@ async Task<int> ServeAsync(HostHandover handover)
         grantPipe.Log = Log;
         FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
         service.FleetRemoteLaunch!.Log = Log;
-        if (homeAssistant is not null && !ReferenceEquals(grantPipe.Requests, homeAssistant.LaunchRequests))
-        { throw new InvalidOperationException("HA and grant launches must share one request-store writer."); }
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
@@ -1605,6 +1609,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Peers = new AgentBridge.Host.Lite.OwnLitePeers(new OwnPeers(identity.Folder, () => liteMode.On, () => identity.Account?.AccountId)) });
     var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox,
         files: () => attachments, blobs: relayBlobs);
+    if (reviewActions is not null) { reviewActions.Sender = liteSender; }
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
     if (senderOutbox is not null)
     {
@@ -1705,6 +1710,14 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
+    // #8396: what became of the keepers the last host stopped over for an update, said once in the log and to the account's devices.
+    headless.TurnsAcrossUpdate = turns =>
+    {
+        string Named(UpdateTurn t) => fleetNames.Get(t.Session) ?? $"session {t.Session[..Math.Min(8, t.Session.Length)]}";
+        _ = push?.NotifyMachine("", machine.Name, "The host restarted for an update." + string.Concat(turns.Select(t => $" {Named(t.Turn)}: {t.What}.")),
+            silent: turns.All(t => t.Fate == KeeperFate.Same));
+    };
+    if (local is not null) { _ = Task.Run(async () => { try { await headless.ReportUpdateTurnsAsync(stop.Token); } catch (OperationCanceledException) { } }); }
     void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
         try { await headless.KeepersEndedAsync(ended, stop.Token); }
@@ -1716,7 +1729,7 @@ async Task<int> ServeAsync(HostHandover handover)
     suspendKeepers = async (held, ct) =>
     {
         if (await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct) is not { } suspension) { return null; }
-        var resume = new Released(() => ResumeAfter(suspension.Ended));
+        var resume = new Released(() => { headless.UpdateAbandoned(); ResumeAfter(suspension.Ended); });
         if (suspension.Complete) { return resume; }
         resume.Dispose();
         return null;
@@ -1993,6 +2006,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
         // Unreadable settings exclude: an agent's resume is held to the person's workspace exclusions (owner, Dec 15).
         AgentExcludedWorkspace = label => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.LaunchProblemsBlocking.Any() || s.Agents.ExcludedWorkspaces.Contains(label)),
+        AgentExcludedSession = id => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.Agents.Excludes(id)),
         AgentLaunchOn = () => HostSettings.CurrentLaunchAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
         AgentsOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.Enabled: true },
         InputOwnership = owners,
@@ -2013,8 +2027,6 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         HostProfile = profileName,
         // Named launch tokens (launch.tokens) are read from Windows' Credential Manager; off Windows a token source refuses.
         TokenStore = OperatingSystem.IsWindows() ? new AgentBridge.Host.Core.Usage.WindowsCredentialStore() : null,
-        HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,
-        HomeAssistantBaseUrl = settings.HomeAssistant.BaseUrl,
         // A session waiting to be restored keeps its worktree as a live one does (#780).
         WorktreeUsage = new RestoreWorktreeUsage(restore, new AgentWorktreeUsage(new SystemProcessInspector(), options.CopilotHome, options.ClaudeRegistrationRoots, options.CodexRegistrationRoots)),
         Transfers = transfers,

@@ -1054,6 +1054,8 @@ public static class ProtocolVectors
             .Reads("a-count-left-out-of-zero-reads-as-absent", """{"defaults":{"permissions":"ask"},"resumableIncomplete":{"omitted":0,"reason":"deadline"}}""");
         // B2/B3 (#7697, #7698): what launch.options answers changed, with its version now.
         f.Record<LaunchOptionsChanged>(Host).Valid("changed", new LaunchOptionsChanged { Version = 7 });
+        // #7697 H2: launch.options asked with the version a client holds, still current.
+        f.Record<LaunchOptionsUnchanged>(Host).Valid("unchanged", new LaunchOptionsUnchanged { Version = 7 });
         f.Record<ResumableIncomplete>(Host)
             .Valid("deadline", new ResumableIncomplete(2, "deadline"))
             .Refused("none-left-out", """{"omitted":0,"reason":"deadline"}""")

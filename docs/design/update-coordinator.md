@@ -121,7 +121,7 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   `current\`, calls the same two methods, so it has the same guard and refusals; `status` prints on or off, the
   install root and the active slot. Exit 0 done, 4 refused (nothing written), 2 usage, 1 failed, 3 off but a running host was not
   restarted onto current (hostw is not the app, so the host refuses its restart; the host moves at its next restart). In hostw because
-  the host does not carry App.Core; hostw joins its parent's console, and a pipe makes PowerShell wait for the exit code.
+  hostw joins its parent's console, and a pipe makes PowerShell wait for the exit code.
   While it runs it is a launcher to `PackageProcesses.StateHolder` (it writes installation state); the host's verb
   classifier (`NativeHostProcesses`) never sees it, as it reads only `agent-bridge-host` processes.
 

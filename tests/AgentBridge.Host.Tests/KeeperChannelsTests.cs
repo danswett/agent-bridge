@@ -60,6 +60,26 @@ public sealed class KeeperChannelsTests
         Assert.Empty(keeper.Sent);
     }
 
+    // #8396 review: what a keeper reported is forgotten with the connection it came over, and only with that one: an old connection's
+    // close never takes a reconnect's.
+    [Fact]
+    public void A_closed_connection_takes_only_its_own_report_heard_with_it()
+    {
+        var channels = Channels();
+        var before = new Chan();
+        channels.Registered(request, before);
+        channels.Report(before, Turn(request, null, null), DateTimeOffset.UtcNow);
+        before.Closing.SetResult();
+        Assert.Equal(0, channels.HeardCount);
+
+        var (old, fresh) = (new Chan(), new Chan());
+        channels.Registered(request, old);
+        channels.Registered(request, fresh);
+        channels.Report(fresh, Turn(request, null, null), DateTimeOffset.UtcNow);
+        old.Closing.SetResult();
+        Assert.True(channels.Heard(request));
+    }
+
     [Fact]
     public async Task A_reconnected_keeper_replaces_the_old_connection()
     {
