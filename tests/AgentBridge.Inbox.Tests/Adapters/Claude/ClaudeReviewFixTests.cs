@@ -277,6 +277,22 @@ public sealed class ClaudeReviewFixTests
         await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
     }
 
+    [Fact] // #8377 CCR: a line writer that threw before returning its task released the line with the client still open.
+    public async Task A_write_that_throws_before_returning_closes_the_client_and_says_so_once()
+    {
+        var client = new ClaudeClient(new ThrowsAtOnce());
+        var failed = 0;
+        client.WriteFailed += () => Interlocked.Increment(ref failed);
+        await Assert.ThrowsAsync<IOException>(() => client.RespondAsync("r1", "{}", default).WaitAsync(Within));
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
+        Assert.Equal(0, failed); // its own caller was waiting and is told; WriteFailed is for a write nobody waits on
+    }
+
+    sealed class ThrowsAtOnce : AgentBridge.Inbox.Adapters.Copilot.IAcpLines
+    {
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) { await Task.Delay(Timeout.Infinite, ct); return null; }
+        public ValueTask WriteLineAsync(string line, CancellationToken ct) => throw new IOException("the pipe broke before the write began");
+    }
     [Fact] // #8377 review: the caller's cancel won, and the write failed before the client looked at it: still a failed write.
     public async Task A_write_that_fails_after_its_caller_stopped_waiting_but_before_the_client_looked_still_closes_the_client()
     {
