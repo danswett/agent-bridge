@@ -46,6 +46,24 @@ public class WatchDigestTests
         Assert.Equal("1 waiting at a prompt, 1 missing, 2 finished and idle (end them?): n-a, n-b, n-c, n-d", d.Body);
     }
 
+    // #10326: a digest of only finished or idle sessions asks nothing, so its words say so; any prompt, missing or host notice makes it a question.
+    [Fact]
+    public void A_digest_of_only_finished_or_idle_sessions_is_passive_and_says_so()
+    {
+        WatchNotice[] passive = [N(WatchRule.Finished, "a"), N(WatchRule.Idle, "b"), N(WatchRule.Finished, "c")];
+        Assert.True(WatchDigest.IsPassive(passive));
+        var d = WatchDigest.Compose(passive, Label)!.Value;
+        Assert.Equal("3 sessions finished/idle", d.Title);
+        Assert.Equal("1 idle with work, 2 finished and idle: n-a, n-b, n-c", d.Body);
+        Assert.Equal("1 session finished/idle", WatchDigest.Compose([N(WatchRule.Finished, "a")], Label)!.Value.Title);
+
+        Assert.False(WatchDigest.IsPassive([]));
+        Assert.False(WatchDigest.IsPassive([.. passive, N(WatchRule.Prompt, "d")]));
+        Assert.False(WatchDigest.IsPassive([.. passive, N(WatchRule.Missing, "d")]));
+        Assert.False(WatchDigest.IsPassive([.. passive, N(WatchRule.Host, "") with { Text = "Host CPU high." }]));
+        Assert.Equal("3 sessions need you", WatchDigest.Compose([.. passive, N(WatchRule.Host, "") with { Text = "Host CPU high." }], Label)!.Value.Title);
+    }
+
     [Fact]
     public void A_final_notice_says_it_is_the_last_reminder_and_a_mixed_digest_says_for_how_many()
     {

@@ -4,6 +4,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // launch.trust end to end: a person answering a launched agent's folder-trust question from their
@@ -75,10 +76,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         "╰──────────────────────────╯",
     ];
 
-    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null)
+    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null, TimeProvider? time = null)
     {
         var launcher = trustLauncher = Launcher(config, trustConfirm: trustConfirm, follow: follow);
-        var answers = new FolderTrustAnswers(host.Key, launcher);
+        var answers = new FolderTrustAnswers(host.Key, launcher, time: time);
         answers.Attach(host.Relay);
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: launcher) { TrustAnswers = answers }.HandleAsync;
         return answers;
@@ -167,6 +168,26 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         });
     }
 
+    // #7697 H2: a trust question is worded for the device that asks, so an answer that carries one is sent whole.
+    [Fact]
+    public async Task An_ask_while_a_folder_trust_question_waits_gets_the_whole_answer()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        starter.Registers = false;
+        screens.Rows = CodexAsks(Path.GetDirectoryName(app)!);
+        ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        await LaunchTrustAsync(ch, new { agent = "codex", workspace = "App", prompt = "go" });
+        // Asked until two answers running carry one version, so the next read is the same as the one answered (not a moved one).
+        var version = 0;
+        await WaitAsync(async () => version == (version = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("version").GetInt32()));
+
+        var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = version });
+
+        Assert.Equal(version, again.GetProperty("version").GetInt32());
+        Assert.True(again.TryGetProperty("trust", out _));
+    }
+
     [Theory]
     [InlineData(TrustedPeerStore.Person, false, false)]
     [InlineData(TrustedPeerStore.Service, false, false)]
@@ -199,7 +220,7 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         };
 
         // Exercise the nested boundary directly; the outer role allowlist must not mask it.
-        var result = await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(request, ProtocolJson.Options));
+        var result = await AnswerTrustAsync(answers, client.Id, request);
 
         if (role == TrustedPeerStore.Person && !revoked && !otherSigner)
         {
@@ -218,6 +239,26 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             Assert.Empty(screens.Plans);
             Assert.Empty(screens.Typed);
         }
+    }
+
+    [Fact]
+    public async Task A_trust_answer_whose_session_never_appears_fails_and_names_what_the_host_logged_instead_of_hanging()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        starter.Registers = false;
+        screens.Rows = CodexAsks(Path.GetDirectoryName(app)!);
+        var answers = ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        var q = (await LaunchTrustAsync(ch, new { agent = "codex", workspace = "App", prompt = "go" })).GetProperty("trust");
+        // The question goes, but no session ever registers: with time frozen, the confirmation looks for it for ever.
+        screens.OnTyped = _ => screens.Rows = ["› go"];
+
+        var miss = await Assert.ThrowsAnyAsync<Xunit.Sdk.XunitException>(() =>
+            AnswerTrustAsync(answers, client.Id, Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key), TimeSpan.FromMilliseconds(500)));
+
+        Assert.Contains("did not return within 0.5 s", miss.Message);
+        // A line logged before the answer was given: the answer's own lines are logged from the thread pool, and may come after the bound.
+        Assert.Contains("is asking whether to trust the folder", miss.Message);
     }
 
     [Fact]
@@ -525,6 +566,269 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal("refused", (await AnswerAsync(ch, Answer(ch, id, "trust", client.Key))).Outcome);
         Assert.DoesNotContain(TrustProtocol.Capability, await CapabilitiesAsync(ch));
         Assert.Empty(screens.Typed);
+    }
+
+    // #1008: what a phone sends with a Claude launch once its person has said yes to the Bypass Permissions warning it showed.
+    static SignedCommand Bypass(SecureChannel ch, P256KeyPair signer, string request, string? action = null, string? shown = null, string? launch = null)
+    {
+        var now = DateTimeOffset.UtcNow;
+        return SignedCommands.Sign(signer, ch.PeerStatic!, new CommandBody
+        {
+            V = 1,
+            Action = action ?? TrustProtocol.Bypass,
+            Request = launch ?? request,
+            Principal = new CommandPrincipal { Kind = "user", Device = Wire.DeviceId(signer.Public) },
+            Target = new CommandTarget { Machine = ch.PeerId, Session = request, Shown = shown ?? TrustProtocol.BypassShown },
+            To = ch.PeerId,
+            IssuedAt = now.ToUnixTimeSeconds(),
+            ExpiresAt = now.AddMinutes(5).ToUnixTimeSeconds(),
+        });
+    }
+
+    static JsonElement ClaudeLaunch(string request, SignedCommand? bypass)
+    {
+        var data = JsonSerializer.SerializeToNode(new { agent = "claude", workspace = "App", prompt = "go", permissions = LaunchProtocol.AllowAll }, ProtocolJson.Options)!.AsObject();
+        data["request"] = request;
+        if (bypass is not null) { data["bypass"] = JsonSerializer.SerializeToNode(bypass, ProtocolJson.Options); }
+        return JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+    }
+
+    [Fact]
+    public async Task Claude_starts_without_its_Bypass_Permissions_warning_only_on_the_persons_own_yes_from_an_approved_device_for_that_launch()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var answers = ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        var id = Guid.NewGuid().ToString();
+        async Task<string?> Refusal(SignedCommand bypass)
+        {
+            var r = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, bypass));
+            return r.GetProperty("outcome").GetString() == "refused" ? r.GetProperty("reason").GetString() : null;
+        }
+
+        Assert.Equal("the command is for launch.trust:trust, not launch.bypass:accept", await Refusal(Bypass(ch, client.Key, id, action: TrustProtocol.Action(TrustProtocol.Trust))));
+        Assert.Equal("the command is for another launch", await Refusal(Bypass(ch, client.Key, id, launch: Guid.NewGuid().ToString())));
+        Assert.Equal("the command is not for the Bypass Permissions warning this machine shows", await Refusal(Bypass(ch, client.Key, id, shown: EscapedApproval.Shown("Allow all"))));
+        trustLauncher.TrustDevices = [];
+        Assert.Equal(LaunchService.NotApproved(Wire.DeviceId(client.Key.Public)), await Refusal(Bypass(ch, client.Key, id)));
+        trustLauncher.TrustDevices = [Wire.DeviceId(client.Key.Public)];
+        trustLauncher.RemoteFolderTrust = false;
+        Assert.StartsWith("Bypass Permissions is confirmed from a device only while launch.remoteFolderTrust is on", await Refusal(Bypass(ch, client.Key, id)));
+        trustLauncher.RemoteFolderTrust = true;
+        // Never through this machine's pipe, where agents and the MCP server are.
+        var piped = await new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }
+            .HandleAsync(new PipeChannel(), LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, client.Key, id)));
+        Assert.Equal((LaunchOutcome.Refused, "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"),
+            (Assert.IsType<LaunchResult>(piped).Outcome, ((LaunchResult)piped!).Reason));
+        Assert.Empty(starter.Specs);
+
+        await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, client.Key, id)));
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(["--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning], args.SkipWhile(a => a != "--dangerously-skip-permissions").Take(3));
+    }
+
+    // #9086 review: the yes lives 5 minutes, a client resends for longer. A resend of a launch that already started, its answer lost, gets
+    // that launch's outcome once the yes has expired; a new launch with an expired yes is still refused.
+    [Fact]
+    public async Task A_resend_after_the_Bypass_yes_expired_gets_the_launchs_own_outcome_and_a_new_launch_is_still_refused()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        ServeTrust(Trusting(), time: time);
+        var ch = await OpenAsync();
+        var id = Guid.NewGuid().ToString();
+        var launch = ClaudeLaunch(id, Bypass(ch, client.Key, id));
+        var first = await RequestAsync(ch, LaunchProtocol.Launch, launch);
+        Assert.NotEqual("refused", first.GetProperty("outcome").GetString());
+
+        time.Advance(TimeSpan.FromMinutes(6));
+        var again = await RequestAsync(ch, LaunchProtocol.Launch, launch);
+        Assert.Equal(first.GetProperty("outcome").GetString(), again.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+
+        // Only for its age, and only the request word for word: the same UUID asking for something else, or a yes refused for anything
+        // but its age, is refused as ever (Copilot on #9086).
+        var changed = JsonSerializer.SerializeToNode(launch, ProtocolJson.Options)!.AsObject();
+        changed["prompt"] = "something else";
+        var swapped = await RequestAsync(ch, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(changed, ProtocolJson.Options));
+        Assert.Equal(("refused", "the command has expired; press again"), (swapped.GetProperty("outcome").GetString(), swapped.GetProperty("reason").GetString()));
+        var stranger = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, P256KeyPair.Generate(), id)));
+        Assert.Equal("refused", stranger.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+
+        var other = Guid.NewGuid().ToString();
+        var late = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(other, Bypass(ch, client.Key, other)));
+        Assert.Equal(("refused", "the command has expired; press again"), (late.GetProperty("outcome").GetString(), late.GetProperty("reason").GetString()));
+        Assert.Single(starter.Specs);
+    }
+
+    // #9076 review: an otherwise valid yes carried into an agent's launch still leaves the warning for a person at the machine. A fleet
+    // launch is always an agent's (its principal is the agent principal); a restore cannot carry one, as its request is built from a ResumeAsk.
+    [Theory]
+    [InlineData("a-device", true)]
+    [InlineData("agent:worker", false)]
+    public async Task Only_a_persons_launch_skips_Claudes_Bypass_Permissions_warning(string principal, bool skipped)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var launcher = Launcher(Config());
+        launcher.RemoteFolderTrust = true;
+        launcher.TrustDevices = [principal];
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App", Prompt = "go", Permissions = LaunchProtocol.AllowAll, BypassBy = principal };
+
+        var result = skipped ? await launcher.LaunchAsync(request, principal) : await launcher.LaunchWorkerAuditedAsync(request, principal, _ => _ => { }, () => null);
+
+        Assert.True(starter.Specs.Count == 1, result.Reason);
+        var args = starter.Specs[0].Arguments;
+        Assert.Contains("--dangerously-skip-permissions", args);
+        Assert.Equal(skipped, args.Contains(Launchers.SkipBypassWarning));
+    }
+
+    // #9076 review: a pin revoked after the yes was taken, before the launch starts, keeps the warning for a person at the machine.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_person_pin_revoked_before_the_start_keeps_Claudes_Bypass_Permissions_warning(bool revoked, bool skipped)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "bypass-start"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        store.Put(client.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        using var pins = new RemoteAuthorization(true, store);
+        var device = Wire.DeviceId(client.Key.Public);
+        var launcher = Launcher(Config());
+        launcher.RemoteFolderTrust = true;
+        launcher.TrustDevices = [device];
+        launcher.BypassPerson = d => pins.HasRole(d, TrustedPeerStore.Person);
+        if (revoked) { store.Revoke(client.Key.Public); }
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App", Prompt = "go", Permissions = LaunchProtocol.AllowAll, BypassBy = device };
+
+        var result = await launcher.LaunchAsync(request, device);
+
+        Assert.True(starter.Specs.Count == 1, result.Reason);
+        var args = starter.Specs[0].Arguments;
+        Assert.Contains("--dangerously-skip-permissions", args);
+        Assert.Equal(skipped, args.Contains(Launchers.SkipBypassWarning));
+    }
+
+    // #9518 review: a pin revoked during the starter's own waits, after the launch's last look, starts nothing: the arguments
+    // already carry the yes, so the starter's final fence asks again and the launch is refused before the agent runs.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_person_pin_revoked_while_the_starter_waits_starts_no_Claude_with_its_warning_skipped(bool revoked)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "bypass-starter"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        store.Put(client.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        using var pins = new RemoteAuthorization(true, store);
+        var device = Wire.DeviceId(client.Key.Public);
+        var launcher = Launcher(Config());
+        launcher.RemoteFolderTrust = true;
+        launcher.TrustDevices = [device];
+        launcher.BypassPerson = d => pins.HasRole(d, TrustedPeerStore.Person);
+        starter.Connecting = _ => { if (revoked) { store.Revoke(client.Key.Public); } };
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App", Prompt = "go", Permissions = LaunchProtocol.AllowAll, BypassBy = device };
+
+        var result = await launcher.LaunchAsync(request, device);
+
+        if (revoked)
+        {
+            Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+            Assert.Contains("Bypass Permissions", result.Reason);
+            Assert.Empty(starter.Specs);
+        }
+        else { Assert.Contains(Launchers.SkipBypassWarning, Assert.Single(starter.Specs).Arguments); }
+    }
+
+    [Fact]
+    public async Task A_Claude_launch_with_no_yes_from_a_device_keeps_its_Bypass_Permissions_warning()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(Guid.NewGuid().ToString(), null));
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Contains("--dangerously-skip-permissions", args);
+        Assert.DoesNotContain("--settings", args);
+    }
+
+    // #1008: launch.options says bypass only to a caller whose yes would be taken, so no device offers a warning whose yes refuses the launch.
+    [Fact]
+    public async Task Launch_options_offer_the_Bypass_Permissions_warning_only_to_a_persons_approved_device_while_the_setting_is_on()
+    {
+        var answers = ServeTrust(Trusting());
+        await using var other = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "Other host", "host");
+        var ch = await OpenAsync();
+        async Task<bool> Offered(SecureChannel c) => (await RequestAsync(c, LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+
+        Assert.True(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = false;
+        Assert.False(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = true;
+        trustLauncher.TrustDevices = [];
+        Assert.False(await Offered(ch));
+        // Even approved, a machine of the account is not a person's device.
+        await other.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
+        trustLauncher.TrustDevices = [Wire.DeviceId(client.Key.Public), Wire.DeviceId(other.Key.Public)];
+        Assert.False(await Offered(await other.Hub.OpenAsync(host.Id)));
+        Assert.True(await Offered(ch));
+        var piped = await new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }
+            .HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { }));
+        Assert.Null(Assert.IsType<LaunchOptions>(piped).Bypass);
+        // The same digest the PWA's BYPASS.shown pins (pwa/test/unit/transfer.test.mjs), so a device never signs other words.
+        Assert.Equal("f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11", TrustProtocol.BypassShown);
+    }
+
+    // #7697 H2, Copilot r5090092446: what a link is offered (Bypass, which questions it may answer) follows the relay's presence, which
+    // no version tracks, so a link that opened before its device was listed is sent the whole answer once it is.
+    [Fact]
+    public async Task An_ask_naming_its_version_gets_the_whole_answer_once_its_device_is_listed_on_the_relay()
+    {
+        ServeTrust(Trusting());
+        var answers = new FolderTrustAnswers(host.Key, trustLauncher);
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }.HandleAsync;
+        var ch = await OpenAsync();
+        var first = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.False(first.TryGetProperty("bypass", out _));
+        answers.Attach(host.Relay);
+
+        var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = first.GetProperty("version").GetInt32() });
+
+        Assert.False(again.TryGetProperty("unchanged", out _));
+        Assert.True(again.GetProperty("bypass").GetBoolean());
+    }
+    // #1008, Phase 1: with key pins off (restrictions off, the default) a person's device is any device of the account the relay lists as a
+    // phone, browser or Windows app; no pin is needed for the offer. Pins on, the same unpinned device is not offered it.
+    [Fact]
+    public async Task With_pins_off_any_signed_in_persons_device_is_offered_Bypass_without_a_pin()
+    {
+        ServeTrust(Trusting());
+        var pins = new TrustedPeerStore(Path.Combine(f.Root, "bypass-pins"), host.Key.Public, () => host.Relay.AccountId);
+        pins.Reset();
+        async Task<bool> Offered(bool pinsOn)
+        {
+            using var trust = new RemoteAuthorization(pinsOn, pins);
+            var answers = new FolderTrustAnswers(host.Key, trustLauncher) { Trust = trust };
+            answers.Attach(host.Relay);
+            host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }.HandleAsync;
+            return (await RequestAsync(await OpenAsync(), LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+        }
+
+        Assert.True(await Offered(pinsOn: false));
+        Assert.False(await Offered(pinsOn: true));
     }
 
     // #995, Creative 6680283740: a worker that did not start is not a window that changed. The
