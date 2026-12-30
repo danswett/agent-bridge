@@ -84,7 +84,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
     // The account kill on this table's fence, for another store's writes to honour (review records): unreadable is killed.
     internal async Task<bool> KilledAsync(string account, CancellationToken ct)
     {
-        try { return (await table.GetAsync(Partition(account), FenceRow, ct)).Row?.GetBoolean("killed") ?? false; }
+        try { return Authority((await table.GetAsync(Partition(account), FenceRow, ct)).Row).Killed; }
         catch (Exception e) when (Outage(e, ct)) { return true; }
     }
 
@@ -94,9 +94,17 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
         try
         {
             var f = (await table.GetAsync(Partition(account), FenceRow, ct)).Row;
-            return f is null ? (false, 0) : (f.GetBoolean("killed") ?? false, f.GetInt64("authorityVersion") ?? 0);
+            return Authority(f);
         }
         catch (Exception e) when (Outage(e, ct)) { return null; }
+    }
+
+    // Only an absent F is not killed: an existing one whose kill flag or kill epochs cannot be read is unreadable (#7288 review).
+    static (bool Killed, long Version) Authority(TableEntity? f)
+    {
+        if (f is null) { return (false, 0); }
+        _ = KillEpochs(f);
+        return (f.TryGetValue("killed", out var k) && k is bool killed ? killed : throw Unreadable(), f.GetInt64("authorityVersion") ?? 0);
     }
 
     // Mirrors another fence's kill state and authority version onto F, taking only a newer version; ReadOnly (already as new) succeeds.
