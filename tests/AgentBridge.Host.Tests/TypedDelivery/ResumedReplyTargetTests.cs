@@ -53,7 +53,7 @@ public sealed class ResumedReplyTargetTests
         var transcript = fixture.CopilotSession(Resumed, 100, lockWrite: Fixture.T0.AddSeconds(5));
         Fixture.Append(transcript, Copilot.User("second", 4), Copilot.TurnStart(5), Copilot.TurnEnd(6));
         File.SetLastWriteTimeUtc(transcript, Fixture.T0.AddSeconds(10).UtcDateTime);
-        if (reused) { fixture.Processes.Run(AgentKind.Copilot, 100, $"copilot --session-id {Original}", started.AddTicks(1)); }
+        if (reused) { fixture.Processes.Run(AgentKind.Copilot, 100, $"copilot --session-id {Original}", started.AddSeconds(2)); }
         await source.RefreshAsync();
         Assert.Equal(Resumed, Assert.Single(source.Snapshot()).Id);
         Assert.False(oldFence());

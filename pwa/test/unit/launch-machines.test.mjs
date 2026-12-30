@@ -1,7 +1,7 @@
 // Launch's Machine picker (launch-machines.js, ui.md §6.15 rule 2): the order, and each reason.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CANT_LAUNCH, VIEW_ONLY, choiceLabel, launchWhy, machineChoices, rosterChoice } from '../../js/launch-machines.js';
+import { CANT_LAUNCH, CONNECTING, VIEW_ONLY, choiceLabel, launchWhy, linkWhy, machineChoices, rosterChoice } from '../../js/launch-machines.js';
 
 test('those that can launch come first, then the rest, each by name case-insensitively, then id', () => {
   const list = machineChoices([
@@ -22,6 +22,21 @@ test('a reason is only what this device holds: away first, then View only, then 
   assert.equal(launchWhy({ launches: true, viewOnly: true }), VIEW_ONLY);
   assert.equal(launchWhy({ launches: false, viewOnly: false }), CANT_LAUNCH);
   assert.equal(launchWhy({ launches: true, viewOnly: false }), null);
+});
+
+test('a machine shown is said from its link: connecting until its hello, as the app says, offline even in start-up grace (#7710)', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  // Not answered yet, start-up grace on: no capabilities, which is not "can't take launches".
+  assert.equal(linkWhy({ phase: 'opening', stale: { reason: 'reconnecting', since: null, grace: true }, launches: false, viewOnly: false }, now), CONNECTING);
+  // A gap with its launch kept from the last hello: still not pickable, and in the app's word.
+  assert.equal(linkWhy({ phase: 'waiting', stale: { reason: 'reconnecting', since: null }, launches: true, viewOnly: false }, now), CONNECTING);
+  assert.equal(linkWhy({ phase: 'failed', stale: { reason: 'reconnecting', since: null }, launches: true, viewOnly: true }, now), CONNECTING);
+  // Off presence: offline with its age, grace or not; never pickable for capabilities kept.
+  assert.equal(linkWhy({ phase: 'waiting', stale: { reason: 'offline', since: '2026-12-12T12:00:00Z', grace: true }, launches: true, viewOnly: false }, now), 'Offline · last seen 3d ago');
+  assert.equal(linkWhy({ phase: 'unsupported', stale: { reason: 'unsupported', since: null }, launches: false, viewOnly: false }, now), CANT_LAUNCH);
+  assert.equal(linkWhy({ phase: 'open', launches: true, viewOnly: false }, now), null);
+  assert.equal(linkWhy({ phase: 'open', launches: false, viewOnly: true }, now), VIEW_ONLY);
+  assert.equal(linkWhy({ phase: 'open', launches: false, viewOnly: false }, now), CANT_LAUNCH);
 });
 
 test('a machine only the roster keeps is offline, with its age when the roster has one', () => {

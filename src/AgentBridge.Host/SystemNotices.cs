@@ -15,7 +15,7 @@ internal sealed class SystemNotices(LaneComposition lane, ISessionSource source,
     internal static readonly DeliverySender Host = new("host");
     static readonly Regex SessionId = new(@"\A[A-Za-z0-9-]{1,64}\z", RegexOptions.CultureInvariant);
 
-    internal SystemNotice Notify(string session, string key, string text)
+    internal SystemNotice Notify(string session, string key, string text, SessionProcess? observed = null)
     {
         if (session is null || !SessionId.IsMatch(session) || string.IsNullOrEmpty(key) || Normalized(key) is null || text is null || Normalized(text) is not { } body)
         { return SystemNotice.Unavailable("invalidNotice"); }
@@ -23,6 +23,8 @@ internal sealed class SystemNotices(LaneComposition lane, ISessionSource source,
         { return source.Held is not null ? SystemNotice.Unavailable(LiteCodes.SessionResolutionIncomplete) : new(SystemNoticeOutcome.Ended); }
         // A process whose start cannot be read may still be running: never Ended on that.
         if (process is not { Id: > 0, StartedAt: not null }) { return SystemNotice.Unavailable("incarnationUnknown"); }
+        // A notice about one process is never filed for a later one of the same session.
+        if (observed is not null && process != observed) { return SystemNotice.Unavailable("incarnationChanged"); }
         if (account() is not { Length: > 0 } signedIn) { return SystemNotice.Unavailable("signedOut"); }
         var item = new DeliveryQueueItem(Guid.Empty, session, session, Host, body, signedIn, process, time.GetUtcNow());
         try { return lane.Notify(item, key); }

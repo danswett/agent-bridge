@@ -183,15 +183,16 @@ public class CriticalReleaseTests
     [InlineData("train", "abc", "", "commit is a full commit id")]
     [InlineData("train", "", "diverged", "doesn't follow")]
     [InlineData("train", "behind", "", "a train releases a commit on main")]
+    [InlineData("train", "workflows", "", "main's workflows changed after")] // #9490
     public void A_train_may_release_a_validated_commit_behind_main_s_head(string release, string commit, string afterRelease, string? says)
     {
         var head = new string('c', 40);
         var api = Green();
-        api[$"/compare/{Sha}...{head}"] = commit == "behind" ? "behind" : "ahead";
+        api[$"/compare/{Sha}...{head}"] = commit switch { "behind" => "behind", "workflows" => "ahead .github/workflows/ci.yml", _ => "ahead " };
         api.Remove("/compare/");
         api[$"/compare/{new string('b', 40)}...{Sha}"] = afterRelease == "" ? "ahead" : afterRelease;
         var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: api,
-            commit: commit is "" or "behind" ? Sha : commit, head: head);
+            commit: commit is "" or "behind" or "workflows" ? Sha : commit, head: head);
         Assert.True((says is null) == (code == 0), output);
         if (says is null) Assert.Contains($"compare/{Sha}...{head}", output, StringComparison.Ordinal);
         else Assert.Contains(says, output, StringComparison.Ordinal);

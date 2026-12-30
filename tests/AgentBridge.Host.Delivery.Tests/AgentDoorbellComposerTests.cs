@@ -60,11 +60,11 @@ public sealed class AgentDoorbellComposerTests
         }
     }
 
-    static (CopilotDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null, bool agents = true, Action<Func<SessionProcess>>? moved = null, Func<string?>? turn = null)
+    static (CopilotDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null, bool agents = true, Action<Func<SessionProcess>>? moved = null, Func<string?>? turn = null, double movedBy = 1)
     {
         var screen = new Screen(agent); var state = status;
         var process = new SessionProcess(7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero));
-        moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) });
+        moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(movedBy) });
         Session Now() => new() { Id = S, Agent = agent, Status = state, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity { Turn = turn?.Invoke() }, ProcessId = 7,
             Question = question is null ? null : new Question { Id = "q", Kind = QuestionKind.Approval, Message = question, AskedAt = DateTimeOffset.UnixEpoch } };
         return (new CopilotDoorbellComposer(_ => Now(), _ => process, screen, agents: agents), screen, s => state = s);
@@ -110,6 +110,22 @@ public sealed class AgentDoorbellComposerTests
         Assert.Empty(screen.Submitted);
         Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
         Assert.Empty(screen.Submitted);
+    }
+
+    // #6401 / #6694: a person's key lands right after a ring's paste, and then another agent's ring arrives. The first ring gets no Enter,
+    // the second types nothing into the box the person is now editing, and no recovery submits it: the box keeps both and nothing is sent.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_persons_key_after_the_paste_and_a_second_agents_ring_send_nothing_and_type_nothing_more(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        screen.AfterPaste = () => { screen.Input += "k"; screen.AfterPaste = null; };
+        Assert.NotEqual(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        const string Second = "[ab:inbox n=1 run: agent-bridge-host inbox read --session-id y]";
+        Assert.False(composer.CanType(S, Second));
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Second, () => true, () => true));
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Equal((Ring + "k", 0), (screen.Input, screen.Submitted.Count));
     }
 
     // A refused Enter keeps the pasted words owned, so the doorbell's own recovery may submit exactly them once, and nothing else.
@@ -307,7 +323,8 @@ public sealed class AgentDoorbellComposerTests
     public void A_doorbell_cut_short_in_the_paste_is_cleared_and_nothing_else_is(AgentKind agent)
     {
         Func<SessionProcess>? move = null;
-        var (composer, screen, set) = Open(agent, moved: m => move = m);
+        // #9654 review: past StartSlack, so the journaled ring is another incarnation's (a same-run fence keeps the exact +1 s).
+        var (composer, screen, set) = Open(agent, moved: m => move = m, movedBy: 2);
         screen.Cursor = true;
         var start = Ring[..20]; var mine = (7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).UtcTicks);
         Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // an empty box
@@ -315,7 +332,7 @@ public sealed class AgentDoorbellComposerTests
         screen.Input = Ring + " and more"; Assert.False(composer.ClearOwn(S, Ring, () => true, mine));
         screen.Input = start;
         Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); // the Enter recovery owns nothing here
-        Assert.False(composer.ClearOwn(S, Ring, () => true, (7, mine.Item2 + 1))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (7, mine.Item2 + TimeSpan.FromSeconds(2).Ticks))); // another incarnation's ring
         Assert.False(composer.ClearOwn(S, Ring, () => false, mine)); // the fence
         set(SessionStatus.Working); Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); set(SessionStatus.Idle);
         screen.Below = agent == AgentKind.Claude ? "  Enter to confirm \u00B7 Esc to cancel" : "  Press enter to confirm or esc to cancel";
@@ -326,6 +343,37 @@ public sealed class AgentDoorbellComposerTests
         screen.Input = start; move!();
         Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // the process restarted since the ring
         Assert.Equal(start, screen.Input);
+    }
+
+    // #8939: a ring's incarnation is journaled; a restarted host re-estimates the same process's start up to about a second off. Within
+    // SessionProcess.StartSlack it is still this incarnation's ring and is cleared; past it the ring is another process's and is refused.
+    [Theory]
+    [InlineData(AgentKind.Claude, 400, true)]
+    [InlineData(AgentKind.Codex, -400, true)]
+    [InlineData(AgentKind.Claude, 1500, false)]
+    public void A_ring_journaled_before_a_restart_that_re_estimates_the_start_is_cleared_only_within_the_slack(AgentKind agent, int offsetMs, bool same)
+    {
+        var (composer, screen, _) = Open(agent);
+        screen.Cursor = true;
+        var start = Ring[..20]; screen.Input = start;
+        var ring = (7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).AddMilliseconds(offsetMs).UtcTicks);
+        Assert.Equal(same, composer.ClearOwn(S, Ring, () => true, ring));
+        Assert.Equal(same ? "" : start, screen.Input);
+    }
+
+    // #9654 review: a damaged journal can hold a start outside DateTime's range; it is never this incarnation's ring, and never throws.
+    [Fact]
+    public void A_ring_journaled_with_an_out_of_range_start_is_refused_without_throwing()
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude);
+        screen.Cursor = true;
+        var start = Ring[..20]; screen.Input = start;
+        var at = new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).UtcTicks;
+        foreach (var ticks in new[] { at + long.MinValue, -1L, long.MaxValue })
+        {
+            Assert.False(composer.ClearOwn(S, Ring, () => true, (7, ticks)));
+            Assert.Equal(start, screen.Input);
+        }
     }
 
     // #8354 review: a space typed after the ring's start is not the ring's (the trim hides it; the cursor past it shows it), a cursor

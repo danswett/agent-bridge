@@ -20,6 +20,6 @@ internal sealed class LaneCompositionRelayHandoff(LaneComposition lane) : IRelay
         return lane.Offer(message.Request, message.Target, message.Sender, message.Body,
             () => message.Current() && current(),
             revoked: () => message.Revoked?.Invoke() == true || revoked(), durable: relay, verifiedPrincipal: message.VerifiedPrincipal,
-            admissionCurrent: () => message.Current() && admit());
+            admissionCurrent: () => message.Current() && admit(), trust: () => message.Current() && message.Revoked?.Invoke() != true);
     }
 }
