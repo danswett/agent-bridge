@@ -24,7 +24,7 @@ public sealed partial class DoorParityTests
         {
             ["machine"] = "--machine", ["session_id"] = "--session-id", ["role"] = "--role", ["text"] = "--text", ["priority"] = "--priority",
             ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach", ["request_id"] = "--request-id",
-            ["reply_to"] = "--reply-to", ["role_id"] = "--role-id",
+            ["reply_to"] = "--reply-to", ["role_id"] = "--role-id", ["role_class"] = "--role-class", ["subject"] = "--subject",
         }),
         ["read_send_receipt"] = new("send status", "SendStatusCommands.cs", new() { ["request"] = "--request" }),
         ["launch_agent_session"] = new("fleet", "FleetLaunchCommands.cs", new()
@@ -32,7 +32,7 @@ public sealed partial class DoorParityTests
             ["machine"] = "--target", ["resume"] = "--resume", ["replaces"] = "--replaces", ["name"] = "--name", ["prompt"] = "--prompt",
             ["request"] = "--request", ["agent"] = "--agent", ["workspace"] = "--workspace", ["profile"] = "--launch-profile", ["model"] = "--model",
             ["effort"] = "--effort", ["context"] = "--context", ["role"] = "--role", ["headless"] = "--headless", ["permissions"] = "--permissions",
-            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role",
+            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role", ["brief_role"] = "--brief-role", ["provider"] = "--provider",
         }),
         ["read_launch_result"] = new("launches status", "LaunchStatusCommands.cs", new() { ["machine"] = null, ["request"] = "--request" }),
         ["get_launch_options"] = new("fleet options", "FleetOptionsCommands.cs", new() { ["machine"] = "--target" }),

@@ -982,6 +982,31 @@ public sealed class FleetTests : IAsyncLifetime
         await Wait.UntilAsync(() => { lock (opened) { return opened.Contains("late"); } }, "the session to open");
     }
 
+    // An offline machine with no cards of its own says when it was last seen (#7700): its row's words move on with
+    // the clock, never staler than the sweep left them, though nothing else on screen is changing.
+    [Fact]
+    public async Task An_offline_machines_last_seen_is_never_staler_than_the_sweep()
+    {
+        await BothMachinesAsync();
+        await remoteHost.SendAsync(Events.SessionRemove, new SessionRemoved("there"));
+        await Wait.UntilAsync(() => Card("there") is null && TestUi.Read(() => main.NeedsYou.Count) == 0, "the other machine's card gone");
+        // Past every card's seconds, so only the row's own clock could wake the sweep.
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Leave();
+        await Wait.UntilAsync(() => Remote().Offline, "the other machine to be offline");
+        var since = Remote().OfflineSince!.Value;
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(3);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            var drawn = Rows().Single(r => r.Key == "remote-id").Facts;
+            Assert.True(MainTests.Fresh(drawn, now => $"Last seen {Words.Ago(since, now)}", clock.GetUtcNow()), $"{drawn} at {clock.GetUtcNow() - since}");
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+    }
+
     [Fact]
     public async Task Machines_still_come_and_go_while_this_machines_host_is_away()
     {
@@ -2111,8 +2136,20 @@ public sealed class FleetTests : IAsyncLifetime
             }
         }
 
+        // The machines whose link is still coming up: a channel to one fails as the relay's does before its host answers.
+        public HashSet<string> Failing { get; } = [];
+
+        // Ends every channel open to a machine, as the relay does when its link to it drops.
+        public void Drop(string hostId)
+        {
+            List<IClientChannel> gone;
+            lock (open) { gone = [.. open.Where(o => o.Host == hostId).Select(o => o.Channel)]; open.RemoveAll(o => o.Host == hostId); }
+            foreach (var ch in gone) { _ = ch.DisposeAsync().AsTask(); }
+        }
+
         public async Task<IClientChannel> OpenAsync(string hostId, CancellationToken ct)
         {
+            lock (Failing) { if (Failing.Contains(hostId)) { throw new IOException("the machine's link is still coming up"); } }
             if (State != FleetState.Connected || !Hosts.Any(h => h.Id == hostId) || !Endpoints.TryGetValue(hostId, out var e)) { throw new HostNotRunningException("the machine is offline"); }
             IClientChannel ch = await LocalClient.ConnectAsync(e, TimeSpan.FromSeconds(1), ct);
             if (Through is { } through) { ch = through(hostId, ch); }

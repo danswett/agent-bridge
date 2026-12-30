@@ -56,8 +56,9 @@ public static partial class LaunchProtocol
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
         if (launch.Headless == true && launch.Attachments is { Count: > 0 } && launch.Agent is { } kind && !HeadlessAttachments.Contains(kind, StringComparer.Ordinal))
         { return NoHeadlessAttachments(kind); }
-        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true))
-        { return "headless is only for an explicit new copilot session, without oneShot"; }
+        // A headless resume (ruling A) reopens an ended headless session; the host checks that it is one.
+        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Transfer is not null || launch.OneShot == true))
+        { return "headless is only for a copilot session, new or resumed, without transfer or oneShot"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
         {
             if (value is null) { continue; }
@@ -351,11 +352,23 @@ public sealed record LaunchOptions
     // #8558: with Headless, the permissions a headless launch needs ("allowAll": a headless session cannot answer permission prompts). A
     // client offers the Headless tick only while these are picked.
     public string? HeadlessPermissions { get; init; }
+    // #1008: true only for a caller whose yes to Claude's Bypass Permissions warning the host would take now (bypass on session.launch):
+    // through the relay, from a person's device approved at the machine, with launch.remoteFolderTrust on. A client offers the warning only
+    // then; a bypass from any other caller refuses the whole launch. Absent otherwise.
+    public bool? Bypass { get; init; }
     // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
     public int? Version { get; init; }
     // #9752: whether a launch may name a fleet name on this machine now (fleetNames.launchRule, read fresh; false when unreadable). Absent from
     // older hosts, which means on.
     public bool? FleetNames { get; init; }
+}
+
+// #7697 H2: launch.options' result when asked with ifVersion and what the host would answer now is exactly what it answered with
+// that version in this run. The asker keeps the answer it holds.
+public sealed record LaunchOptionsUnchanged
+{
+    public bool Unchanged => true;
+    public required int Version { get; init; }
 }
 
 // launch.options.changed: what launch.options answers changed; Version is the answer's version now.

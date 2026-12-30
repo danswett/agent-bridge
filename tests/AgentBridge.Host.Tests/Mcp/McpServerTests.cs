@@ -1,3 +1,4 @@
+using AgentBridge.Blueprint.Briefs;
 using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
@@ -308,22 +309,30 @@ public sealed class McpServerTests
         Directory.CreateDirectory(folder);
         try
         {
-            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "agent": "claude", "models": [ { "model": "gpt-6.1-sol", "effort": "high" } ] } } } }""");
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "agent": "claude", "models": [ { "model": "gpt-6.1-sol", "effort": "high" } ] }, "sre": { "kind": "lead", "models": [ { "model": "gpt-6.1-sol" } ] } } } }""");
             var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
             var connects = 0;
             var replies = await RunInAsync(() => { connects++; return With(conn)(); }, folder,
                 Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","effort":"low"}"""),
                 Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"tester"}"""),
-                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""));
+                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""),
+                Call(4, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"sre"}"""),
+                Call(5, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"sre","machine":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"""));
             Assert.Contains("role reviewer launches with effort high, not low", (string?)replies[0]["result"]!["content"]![0]!["text"]);
             Assert.Contains("not in the role catalog", (string?)replies[1]["result"]!["content"]![0]!["text"]);
-            Assert.Single(conn.Ops, op => op == "session.launch");
-            var sent = conn.Data[conn.Ops.IndexOf("session.launch")]!;
+            var launches = conn.Ops.Select((op, i) => (op, i)).Where(x => x.op == "session.launch").Select(x => conn.Data[x.i]).ToList();
+            Assert.Equal(3, launches.Count);
+            var sent = launches[0]!;
             Assert.Equal(("gpt-6.1-sol", "high", "long_context", "reviewer"),
                 ((string?)sent["model"], (string?)sent["effort"], (string?)sent["context"], (string?)sent["displayRole"]));
             Assert.Null(sent["role"]);
+            // Owner S54: only a lead class takes its role seat.
+            Assert.Null(sent["seatRole"]);
+            Assert.Equal(("sre", "lead"), ((string?)launches[1]!["seatRole"], (string?)launches[1]!["displayRole"]));
+            // On this host only: a pinned machine may predate seatRole.
+            Assert.Equal(("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null), ((string?)launches[2]!["target"], (string?)launches[2]!["seatRole"]));
             // A refused role never connects: opening the connection itself sends hello and registers the inbox reader.
-            Assert.Equal(1, connects);
+            Assert.Equal(3, connects);
         }
         finally { Directory.Delete(folder, true); }
     }
@@ -347,6 +356,32 @@ public sealed class McpServerTests
             Assert.Single(conn.Ops, op => op == "session.launch");
             Assert.Equal("Read it whole.\n\nPR 42", (string?)conn.Data[conn.Ops.IndexOf("session.launch")]!["prompt"]);
             Assert.Equal(1, connects);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // shared-launch-brief.md T2, as fleet launch: brief_role or the class's briefRole composes the brief with the stated provider;
+    // without a provider it is refused and never launched without its brief.
+    [Fact]
+    public async Task A_brief_role_launches_with_its_brief_and_provider_and_without_a_provider_reaches_nothing()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-role-brief-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "lane": { "kind": "builder", "models": [ { "model": "m" } ], "briefRole": "builder" } } } }""");
+            var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+            var replies = await RunInAsync(With(conn), folder,
+                Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"lane","prompt":"PR 42"}"""),
+                Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"lane","brief_role":"reviewer","provider":"github","prompt":"PR 42"}"""),
+                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"lane","provider":"ado","prompt":"PR 42"}"""));
+            Assert.Contains("a launch brief needs provider github or ado", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+            Assert.Contains("role lane launches with brief role builder, not reviewer", (string?)replies[1]["result"]!["content"]![0]!["text"]);
+            Assert.Single(conn.Ops, op => op == "session.launch");
+            var sent = conn.Data[conn.Ops.IndexOf("session.launch")]!;
+            var (brief, _) = LaunchBrief.Compose("builder", "ado", "PR 42");
+            Assert.Equal((brief!.Prompt, "builder", "ado", brief.Digest),
+                ((string?)sent["prompt"], (string?)sent["brief"]!["role"], (string?)sent["brief"]!["provider"], (string?)sent["brief"]!["digest"]));
         }
         finally { Directory.Delete(folder, true); }
     }
@@ -434,6 +469,10 @@ public sealed class McpServerTests
     [InlineData("send_to_agent_session", """{"role_id":"0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-1f60-8a7b-9c8d7e6f5a4b","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":5,"text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_class":"builder","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"subject":"pr:github:x/y:1","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_class":"builder","subject":"pr:github:x/y:1","role":"chief","text":"x"}""")]
+    [InlineData("send_to_agent_session", """{"role_class":"builder","subject":"pr:github:x/y:1","role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","role":"chief","text":"x"}""")]
     [InlineData("send_to_agent_session", """{"role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b","session_id":"agent_bridge_0123456789abcdef","text":"x"}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
@@ -571,11 +610,15 @@ public sealed class McpServerTests
         Assert.Equal(1, conn.Ops.Count(op => op == "agent.send"));
     }
 
-    // #6866: role_id is CLI send --role-id: every look asks fleet.find for that seat, and the put carries it.
-    [Fact]
-    public async Task A_send_by_role_id_finds_that_seats_holder_and_sends_with_the_seat()
+    // #6866: role_id is CLI send --role-id, and role_class with subject is send --role-class --subject: every look asks
+    // fleet.find for that selector, and the put carries the seat it answered.
+    [Theory]
+    [InlineData(""" "role_id":"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b" """)]
+    [InlineData(""" "role_class":"builder","subject":"pr:github:danswett/agent-bridge:6866" """)]
+    public async Task A_send_by_role_id_finds_that_seats_holder_and_sends_with_the_seat(string selector)
     {
         const string seat = "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", full = "01234567-89ab-cdef-0123-456789abcdef";
+        var byClass = selector.Contains("role_class");
         var conn = new Conn("agent:m/s")
         {
             Answer = op => op == "fleet.find"
@@ -583,14 +626,15 @@ public sealed class McpServerTests
                     session = new { node = "agent_bridge_0123456789abcdef", sessionId = full, machine = "0123456789abcdef0123456789abcdef", state = "idle", online = true, trust = "own-account" } })
                 : new JsonObject { ["outcome"] = "delivered", ["request"] = Guid.NewGuid().ToString("D") },
         };
-        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session", $$"""{"role_id":"{{seat}}","text":"hello"}"""));
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session", $$"""{{{selector}},"text":"hello"}"""));
         var finds = conn.Ops.Select((op, i) => (op, i)).Where(x => x.op == "fleet.find").Select(x => conn.Data[x.i]!).ToList();
         Assert.Equal(2, finds.Count);
-        Assert.All(finds, f => Assert.Equal(seat, (string?)f["roleId"]));
+        Assert.All(finds, f => Assert.Equal(byClass ? null : seat, (string?)f["roleId"]));
+        Assert.All(finds, f => Assert.Equal(byClass ? 6866 : null, (int?)f["subject"]?["number"]));
         var sent = conn.Data[conn.Ops.IndexOf("agent.send")]!;
         Assert.Equal((seat, 2, full), ((string?)sent["roleId"], (int?)sent["epoch"], (string?)sent["sessionId"]));
         var reply = replies.Single()["result"]!["structuredContent"]!;
-        Assert.Equal(("delivered", seat, 0), ((string?)reply["outcome"], (string?)reply["role_id"], (int?)reply["exit_code"]));
+        Assert.Equal(("delivered", byClass ? "builder" : seat, 0), ((string?)reply["outcome"], (string?)reply[byClass ? "role_class" : "role_id"], (int?)reply["exit_code"]));
     }
 
     [Theory]

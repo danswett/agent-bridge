@@ -42,6 +42,7 @@ import { EndSession } from './stop-view.js';
 import { SessionWindow } from './session-window.js';
 import { ClearInput, confirmClear } from './clear-input.js';
 import { ToHeadless, confirmHeadless } from './to-headless.js';
+import { MakeChief } from './make-chief.js';
 import { SessionInbox, confirmInbox } from './inbox-view.js';
 import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
@@ -506,6 +507,7 @@ export class SessionCard {
   #clear = null;
   #headless = null;
   #inbox = null;
+  #chief = null;
   #selected = false;
   #pinned = false;
   #tab = 'conversation';
@@ -830,8 +832,15 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
       return ctx.inbox(verb, this.#s.id);
     } });
+    // #10503 S2: Make Chief, the person's signed manage.agents.set { chiefSession } for this session's machine.
+    this.#chief = new MakeChief({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), make: () => {
+      const ctx = this.answering();
+      if (!this.#s || typeof ctx?.makeChief !== 'function') { throw new Error('Make Chief is no longer available'); }
+      // Sent only on the session list's route, before and after signing (sendChief, r5081109094, r5081519394).
+      return ctx.makeChief(this.#s.id);
+    } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#headless.element, this.#inbox.element, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#headless.element, this.#inbox.element, this.#chief.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -1730,6 +1739,7 @@ export class SessionCard {
     this.#clear?.destroy();
     this.#headless?.destroy();
     this.#inbox?.destroy();
+    this.#chief?.destroy();
     this.#stop = null;
     this.#menu.close(false);
     this.#dropLeaving();
@@ -2060,6 +2070,8 @@ export class SessionCard {
       held: staleNote(ctx?.stale, this.machineName, 'cleared') });
     this.#headless.update({ offered: s.agent === 'copilot' && ctx?.capabilities?.includes('sessions.to-headless') && typeof ctx.toHeadless === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'converted') });
+    this.#chief.update({ offered: ctx?.capabilities?.includes('manage.agents') && typeof ctx.makeChief === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'made Chief') });
     this.#inbox.update({ offered: ctx?.capabilities?.includes(INBOX.capability) && typeof ctx.inbox === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'read') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;

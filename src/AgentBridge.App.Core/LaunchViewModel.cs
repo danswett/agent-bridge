@@ -51,7 +51,7 @@ public sealed partial class LaunchViewModel : Observable
     // to 20 s each, and listing resumable sessions another 20 s.
     static readonly TimeSpan OptionsTimeout = TimeSpan.FromSeconds(90);
     // How long a machine has to answer for the sessions it hands on when what its link holds is not fresh: past it, it counts as
-    // one that did not answer, on the page's clock (MainViewModel.Time; Eng R7b, #7708).
+    // one that did not answer (SourcesIncompleteText), on the page's clock (MainViewModel.Time; Eng R7b, #7708).
     public static readonly TimeSpan SourcesDeadline = TimeSpan.FromSeconds(15);
 
     readonly MainViewModel main;
@@ -87,7 +87,7 @@ public sealed partial class LaunchViewModel : Observable
     // Whether the page is on screen: its choices are fetched only then.
     bool shown;
     // With what is still being checked and the notes shown (LaunchViewModel.Memory), so coming back changes neither.
-    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope,
+    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope,
         Dictionary<string, Choice> Seeded, Dictionary<string, string> Gone, bool ResumeGone);
     string prompt = "";
     string coordinatorRole = "";
@@ -103,9 +103,13 @@ public sealed partial class LaunchViewModel : Observable
     // they have been asked yet, since a session picked from one before is kept until they answer.
     IReadOnlyList<TransferSource> sources = [];
     bool sourcesKnown;
-    // The machines that did not answer when last asked: a session picked from one stays picked.
+    // The machines not heard from in the last answer, by host id (a session picked on one stays picked), named on
+    // the page. Turned over by each notice from another machine's catalog, which asks again.
+    IReadOnlyList<(string HostId, string Name)> sourcesMissing = [];
+    // Those whose link was still coming up when asked (TransferSources.Pending): not said, and a session picked on one stays picked.
+    IReadOnlyList<(string HostId, string Name)> sourcesPending = [];
+    // The machines that did not answer when last asked (missing, pending or away): a session picked from one stays picked.
     HashSet<string> unanswered = [];
-    // Each notice from another machine's catalog, which asks again.
     int sourceNotices;
     // Discovery's bookkeeping: each run is numbered and only the latest one's answer is taken (an
     // answer from before an account switch never is); what it asked with (SourcesKey); and whether
@@ -181,6 +185,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         sources = [];
         sourcesKnown = false;
+        sourcesMissing = sourcesPending = [];
         unanswered = [];
         sourcesRun++;
         sourcesBusy = false;
@@ -202,7 +207,7 @@ public sealed partial class LaunchViewModel : Observable
     // The same but the notices, which only ever ask for another read: an answer is taken across them, or frequent ones starve it.
     string SourcesDeps(Machine m) =>
         $"{main.Fleet?.Account}|{main.Fleet?.State}|{(m.IsLocal ? watchedLoopback : m)?.Host.State}|{TakesTransfers(m)}|{main.Fleet?.Presence}" +
-        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}:{o.Host.Can(TransferProtocol.ServeCapability)}"))}" +
+        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}:{o.Host.Can(TransferProtocol.ServeCapability)}"))}|{string.Join(',', RosterOnly().Select(o => o.HostId))}" +
         $"|{watchedLoopback?.Host.State}:{watchedLoopback?.Host.Can(TransferProtocol.ServeCapability)}";
 
     // Another machine's catalog changed (a session ended there), or its events gapped: what it hands on is read again.
@@ -212,11 +217,17 @@ public sealed partial class LaunchViewModel : Observable
     void OnLoopbackNotice() => ui.Post(() => { if (machine?.IsLocal != true) { sourceNotices++; Rediscover(); } });
 
     // The machines a session may be brought to m from (#7708): every other machine of the account, and this one, through its loopback
-    // (as a transfer to this one goes), when m is another. One offline, or this one unlisted by the relay, goes in away.
+    // (as a transfer to this one goes), when m is another. One offline, or this one unlisted by the relay, goes in away: named, never unsaid.
+    // The relay's offline roster's machines with no connection kept (offline since before the app started, or gone Fleet.OfflineKeep):
+    // they cannot answer either, so they are named too, never left out quietly (Copilot review, #8837).
+    IEnumerable<(string HostId, string Name)> RosterOnly() =>
+        main.OfflineMachines.Where(o => o.Id != main.LocalMachineId && main.AllMachines.All(m => m.Key != o.Id)).Select(o => (o.Id, o.Name));
+
     List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m, List<(string HostId, string Name)> away)
     {
         List<(string, Machine)> list = [];
         foreach (var o in main.AllMachines.Where(o => !o.IsLocal && o != m)) { if (o.Offline) { away.Add((o.Key, o.Name)); } else { list.Add((o.Key, o)); } }
+        away.AddRange(RosterOnly());
         if (!m.IsLocal && main.LocalMachineId is { } id) { if (f.Presence.Split(',').Contains(id) && f.Loopback() is { } lb) { list.Add((id, lb)); } else { away.Add((id, main.Local.Name)); } }
         return list;
     }
@@ -266,13 +277,12 @@ public sealed partial class LaunchViewModel : Observable
     public IReadOnlyList<Choice> Resumes { get; private set; } = [];
     public IReadOnlyList<Choice> Agents { get; private set; } = [];
     public IReadOnlyList<Choice> Workspaces { get; private set; } = [];
-    public IReadOnlyList<Choice> Profiles { get; private set; } = [];
     public IReadOnlyList<Choice> Models { get; private set; } = [];
     public IReadOnlyList<Choice> Efforts { get; private set; } = [];
     public IReadOnlyList<Choice> Contexts { get; private set; } = [];
     public IReadOnlyList<Choice> PermissionChoices { get; } = [new(LaunchProtocol.Ask, "Ask permission"), new(LaunchProtocol.AllowAll, "Allow all")];
 
-    Choice? resume, agent, workspace, profile, model, effort, context, permissions;
+    Choice? resume, agent, workspace, model, effort, context, permissions;
     // Copilot review (#8484): the session a resume asked for, from the press (Reload choices may drop it before the refusal comes) or
     // as a refusal named it, and whether a list has lost it since. Resume is then left unpicked, not quietly New session with the
     // first message still there, until the person picks again. A resume that started has left the list for that reason, so it ends there.
@@ -294,7 +304,6 @@ public sealed partial class LaunchViewModel : Observable
         // The Headless tick hides for a new worktree, and May start agents follows it.
         set { Pick(ref workspace, value); RaiseShowHeadless(); if (!filling) { SuggestFleetName(); } }
     }
-    public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
     public Choice? Effort { get => effort; set => Pick(ref effort, value); }
     public Choice? Context { get => context; set => Pick(ref context, value); }
@@ -375,10 +384,14 @@ public sealed partial class LaunchViewModel : Observable
             : ResumeIncompleteNotice;
     [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
     private static partial System.Text.RegularExpressions.Regex BareTypeName();
+    // The machines that did not answer: their sessions are not listed (#7708). One still being asked is not said.
+    public bool ShowSourcesIncomplete => ShowForm && sourcesMissing.Count > 0;
     // On the UI thread: no ask under way, and the last one was asked with everything as it is now (tests).
     internal bool SourcesSettled => !sourcesBusy && machine is { } m && sourcesAsked == SourcesKey(m);
+    public string SourcesIncompleteText => sourcesMissing.Select(s => s.Name).ToList() is { Count: > 0 } names
+        ? $"Sessions on {(names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}")} are not listed: {(names.Count == 1 ? "it" : "they")} did not answer. Reload choices to try again."
+        : "";
     public bool ShowWorkspace { get; private set; }
-    public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
     // Shown, and sent, whether or not Headless is ticked: a headless start applies its effort and context as a console one does (#8288, #8424).
     public bool ShowEffort => effortOffered;
@@ -404,6 +417,9 @@ public sealed partial class LaunchViewModel : Observable
         Raise(nameof(Problem));
     }
     public Tone StatusTone { get; private set; }
+    // Said assertively (ui.md 9.1 A6): a launch that failed, was refused or could not be sent stops the person and needs them to
+    // act, whatever its tone (a host error or a still-headless refusal is a warning); progress and success are said politely.
+    public bool StatusUrgent => StatusTone == Tone.Bad || State is "failed" or "refused";
     public bool CanLaunch => options is not null && !InspectOnly && !Pending;
     // Try again: a launch that could not be sent goes again with the same request; one the machine
     // reports failed (the agent did not start) goes as a new one, since the machine keeps the
@@ -504,9 +520,9 @@ public sealed partial class LaunchViewModel : Observable
     {
         // Saved even after a failed reload, when the picks are still in place though not shown.
         // A dropped transfer stays gone there, not New session on coming back (#9498).
-        if (machine is { } was && (resumeGone || new[] { resume, agent, workspace, profile, model, effort, context, permissions }.Any(c => c is not null)))
+        if (machine is { } was && (resumeGone || new[] { resume, agent, workspace, model, effort, context, permissions }.Any(c => c is not null)))
         {
-            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope,
+            picked[was.Key] = new Picks(resume, agent, workspace, model, effort, context, permissions, permissionsSet, scope,
                 new(seeded, StringComparer.Ordinal), new(gone, StringComparer.Ordinal), resumeGone);
         }
         machine = next;
@@ -517,6 +533,8 @@ public sealed partial class LaunchViewModel : Observable
         localTrust = null;
         sources = [];
         sourcesKnown = false;
+        // The last target's silent machines are not this one's (Copilot review, #9499).
+        sourcesMissing = sourcesPending = [];
         sourcesAsked = null;
         error = null;
         SetProblem("");
@@ -535,12 +553,12 @@ public sealed partial class LaunchViewModel : Observable
             foreach (var (k, v) in p.Gone) { gone[k] = v; }
             fresh = false;
             resumeGone = p.ResumeGone;
-            (resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope) =
-                (p.Resume, p.Agent, p.Workspace, p.Profile, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
+            (resume, agent, workspace, model, effort, context, permissions, permissionsSet, scope) =
+                (p.Resume, p.Agent, p.Workspace, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
         }
         else
         {
-            resume = agent = workspace = profile = model = effort = context = permissions = null;
+            resume = agent = workspace = model = effort = context = permissions = null;
             permissionsSet = false;
             scope = "";
             seeded.Clear();
@@ -678,7 +696,7 @@ public sealed partial class LaunchViewModel : Observable
                 sources = [.. so, .. sources.Where(s => so.All(x => x.HostId != s.HostId))];
                 if (options is not null) { Draw(); }
             });
-            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time, Partly, force); }
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time, Partly, force); got = got with { Missing = [.. away, .. got.Missing] }; }
         }
         ui.Post(() =>
         {
@@ -694,6 +712,8 @@ public sealed partial class LaunchViewModel : Observable
                 // A machine that did not answer this time keeps what it offered before, so a session picked from it stays picked (Copilot review, #9498).
                 HashSet<string> silent = [.. got.Missing.Concat(got.Pending).Concat(away).Select(s => s.Item1)];
                 sources = [.. got.Found, .. sources.Where(s => silent.Contains(s.HostId) && got.Found.All(x => x.HostId != s.HostId))];
+                sourcesMissing = got.Missing;
+                sourcesPending = got.Pending;
                 sourcesKnown = true;
                 unanswered = silent;
                 if (options is not null) { Draw(); }
@@ -758,8 +778,8 @@ public sealed partial class LaunchViewModel : Observable
         {
             if (InspectOnly)
             {
-                Resumes = Agents = Workspaces = Profiles = Models = Efforts = Contexts = [];
-                ShowResume = ShowWorkspace = ShowProfile = ShowModel = false; effortOffered = contextOffered = false;
+                Resumes = Agents = Workspaces = Models = Efforts = Contexts = [];
+                ShowResume = ShowWorkspace = ShowModel = false; effortOffered = contextOffered = false;
                 Note = machine is { } m && ReadOnly(m) is { } why
                     ? $"Sessions can't be started on {Name} now: {Words.Sentence(Words.ReadOnlyReason(why))} {Words.ReadOnlyApprovals}"
                     : $"Sessions can't be started on {Name} now.";
@@ -767,8 +787,8 @@ public sealed partial class LaunchViewModel : Observable
             }
             else if (o is null)
             {
-                Resumes = Agents = Workspaces = Profiles = Models = Efforts = Contexts = [];
-                ShowResume = ShowWorkspace = ShowProfile = ShowModel = false; effortOffered = contextOffered = false;
+                Resumes = Agents = Workspaces = Models = Efforts = Contexts = [];
+                ShowResume = ShowWorkspace = ShowModel = false; effortOffered = contextOffered = false;
                 Note = machine is null ? "" : error is not null ? $"Couldn't get the choices from {Name}: {Sentence(error)}" : $"Getting the choices from {Name}…";
                 NoteWarns = error is not null;
             }
@@ -801,14 +821,11 @@ public sealed partial class LaunchViewModel : Observable
                 Workspaces = [.. o.Workspaces.Select(w => new Choice(w.Label, w.Isolate == true ? $"{w.Label} (new worktree)" : w.Label))];
                 workspace = Keep(Workspaces, workspace, o.Defaults.Workspace);
                 Checked(nameof(Workspace), workspace, resumed is null && o.Workspaces.Count > 0);
-                // Profile, model, effort and context were picked for an agent: another agent starts
+                // Model, effort and context were picked for an agent: another agent starts
                 // from what was remembered for it on this machine, else its own defaults.
                 var same = scope == (a?.Id ?? "");
                 scope = a?.Id ?? "";
-                var (m0, e0, c0, p0) = same ? (model, effort, context, profile) : SeedAgent(a?.Id);
-                Profiles = a?.Profiles is { } ps ? [new Choice(AgentDefault, "Default profile"), .. ps.Select(p => new Choice(p, p))] : [];
-                profile = Keep(Profiles, p0, a?.Defaults?.Profile ?? AgentDefault);
-                Checked(nameof(Profile), profile, a?.Profiles is not null);
+                var (m0, e0, c0) = same ? (model, effort, context) : SeedAgent(a?.Id);
                 (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, m0);
                 (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, e0);
                 (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, c0);
@@ -824,7 +841,6 @@ public sealed partial class LaunchViewModel : Observable
                 }
                 ShowResume = resumeGone || o.Resumable.Count > 0 || away.Count > 0;
                 ShowWorkspace = resumed is null && o.Workspaces.Count > 0;
-                ShowProfile = a?.Profiles is not null;
                 PromptPlaceholder = a?.NeedsPrompt == true && resumed is null && brought is null ? $"{a.Label} starts on a first message: what should it do?" : "What should the session do first? (optional)";
                 var noAgent = o.Agents.Count == 0;
                 var noWorkspace = resumed is null && o.Workspaces.Count == 0;
@@ -840,10 +856,10 @@ public sealed partial class LaunchViewModel : Observable
         }
         finally { filling = false; }
         SuggestFleetName();
-        foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
+        foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(AgentNote), nameof(WorkspaceNote), nameof(ProfileNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNamesOffText), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowSourcesIncomplete), nameof(SourcesIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNamesOffText), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
@@ -874,7 +890,7 @@ public sealed partial class LaunchViewModel : Observable
             Permissions = permissions?.Value,
             Resume = resumed?.Id,
             Workspace = resumed is null ? workspace?.Value : null,
-            Profile = a?.Profiles is not null ? profile?.Value : null,
+            // A profile is not an account (#7720, ui.md 6.15 rule 6): none is sent, so the session gets the machine's default profile.
             Model = ShowModel ? model?.Value : null,
             Effort = ShowEffort ? effort?.Value : null,
             Context = ShowContext ? context?.Value : null,
