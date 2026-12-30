@@ -195,7 +195,12 @@ export class ScrollFollow {
       this.#tail.root.remove();
     }
     this.#tail = null;
-    if (toolKey !== undefined) { [...this.element.querySelectorAll('.history-tool-toggle')].find((b) => b.dataset.toolKey === toolKey)?.focus({ preventScroll: true }); }
+    if (toolKey !== undefined) {
+      // The latest turn may be drawn live, not as history: with no row to take it, focus stays in the conversation.
+      const next = [...this.element.querySelectorAll('.history-tool-toggle')].find((b) => b.dataset.toolKey === toolKey);
+      if (!next) { this.element.tabIndex = -1; }
+      (next ?? this.element).focus({ preventScroll: true });
+    }
     this.after();
   }
 

@@ -41,7 +41,7 @@ internal static class Text
 // The one line a client shows for a tool call: its `description` argument when it has
 // one (Copilot's shell tools and Claude's Bash and Task carry one written for people),
 // else a short form of the argument that says what it acts on. History never keeps command text:
-// it reads with `command: false`, so a call that has only a command has no summary there.
+// it reads with `command: false`, so a call that has only a command, or a raw argument, has no summary there.
 internal static class ToolSummary
 {
     static readonly string[] MainArguments =
@@ -70,7 +70,7 @@ internal static class ToolSummary
                 // A backstop: text that still can't be decoded is summarised as text.
                 catch (Exception e) when (e is JsonException or InvalidOperationException) { }
             }
-            return Cut(raw);
+            return command ? Cut(raw) : null;
         }
         if (args.ValueKind != JsonValueKind.Object) { return null; }
         if (CopilotFieldSchema.Shown(args, "description") is { } description && Cut(description) is { } d) { return d; }

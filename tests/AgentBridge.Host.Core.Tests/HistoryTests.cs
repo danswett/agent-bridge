@@ -765,10 +765,11 @@ public class HistoryTests
         await using var s = new Copilot_();
         await s.After(Copilot.User("Run", 1), Copilot.TurnStart(2),
             Copilot.ToolStart("bare", "powershell", new { command = "gh api secret" }, 3),
-            Copilot.ToolStart("told", "powershell", new { command = "gh api secret", description = "Read the PR" }, 4));
+            Copilot.ToolStart("told", "powershell", new { command = "gh api secret", description = "Read the PR" }, 4),
+            Copilot.ToolStart("raw", "apply_patch", "*** Begin Patch gh api secret", 5));
 
         var tools = (await s.Page()).Turns!.Single().Parts.Where(p => p.Tool is not null).Select(p => p.Tool!.Summary);
-        Assert.Equal([null, "Read the PR"], tools);
+        Assert.Equal([null, "Read the PR", null], tools);
     }
 
     [Fact]

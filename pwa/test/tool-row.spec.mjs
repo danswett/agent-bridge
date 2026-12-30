@@ -142,10 +142,11 @@ test('a focused tool row keeps keyboard focus when its turn is drawn again', asy
   expect(focus).toEqual({ replaced: true, isToggle: true, expanded: 'true', status: 'done' });
 });
 
-test('a tool row opened in turns held below the reader stays open and focused when the reader rejoins the latest', async ({ page }) => {
+for (const live of [false, true]) {
+  test(`a tool row opened in turns held below the reader stays open, and focus stays in the conversation, when the reader rejoins the latest${live ? ' drawn live' : ''}`, async ({ page }) => {
   await page.goto('/?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');
-  const after = await page.evaluate(async () => {
+  const after = await page.evaluate(async (live) => {
     const { HistoryView } = await import('/js/ui/history-view.js');
     const { ScrollFollow } = await import('/js/ui/scroll-follow.js');
     const at = '2026-12-28T22:00:00Z';
@@ -155,7 +156,7 @@ test('a tool row opened in turns held below the reader stays open and focused wh
     scroller.append(main.element);
     document.body.replaceChildren(scroller);
     let all = [turn(1)];
-    const follow = new ScrollFollow(scroller, { openTools: main.openTools, onFollow: () => main.render({ phase: 'ready', turns: all, complete: true }) });
+    const follow = new ScrollFollow(scroller, { openTools: main.openTools, onFollow: () => main.render({ phase: 'ready', turns: all, complete: true }, live ? 'turn-2' : null) });
     const show = (n) => { follow.display({ activity: { turn: `turn-${n}` } }); main.render(follow.snapshot({ phase: 'ready', turns: all, complete: true }, null)); };
     follow.following = false;
     show(1);
@@ -166,7 +167,8 @@ test('a tool row opened in turns held below the reader stays open and focused wh
     held.focus();
     follow.open();
     const now = document.activeElement;
-    return { inMain: main.element.contains(now), turn: now.closest('.history-turn')?.dataset.turn, expanded: now.getAttribute?.('aria-expanded') };
+    return { open: main.openTools.size, onScroller: now === scroller, turn: now.closest('.history-turn')?.dataset.turn, expanded: now.getAttribute?.('aria-expanded') };
+  }, live);
+  expect(after).toEqual(live ? { open: 1, onScroller: true, turn: undefined, expanded: null } : { open: 1, onScroller: false, turn: 'turn-2', expanded: 'true' });
   });
-  expect(after).toEqual({ inMain: true, turn: 'turn-2', expanded: 'true' });
-});
+}
