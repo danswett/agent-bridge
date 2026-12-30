@@ -15,6 +15,16 @@ internal sealed class SessionTracker
     readonly TimeProvider _time;
     readonly string? _hostId;
     (long? Bytes, string? Unavailable)? _transcriptSize;
+    // Q8's read of #8458 (P1-1): how far this tracker's last pass parsed the transcript, set only when that read succeeded and covered the
+    // whole file; null otherwise. A stat taken before a failed read is not a reading (KeeperTurnWatch.Current).
+    // Nor is one since the transcript was read anew (emptied or replaced: Q8 at dfb20a52) until its own events date the status (_undated).
+    // A new read epoch marks that reset even when the read then fails (Q17 at f04588e9), so a later unchanged pass stays undated.
+    internal long? TranscriptConsumed { get => _undated || _parser.Malformed ? null : field; private set; }
+    // The bytes just before TranscriptConsumed, so a same-size rewrite is not taken for that reading (KeeperTurnWatch.Current).
+    internal byte[]? TranscriptAnchor { get; private set; }
+    byte[]? _anchor;
+    bool _undated;
+    Guid _epoch;
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
@@ -44,6 +54,8 @@ internal sealed class SessionTracker
     // time it found, if any.
     DateTimeOffset? _hookFrom;
     (DateTimeOffset At, string? Tool)? _staleHook;
+    // The id of the prompt the host held (#1003 C1) when last looked at.
+    string? _heldId;
     // The restore boundary the session last built set the interrupted run's questions aside by.
     public DateTimeOffset? BuiltFrom => _builtFrom;
     IReadOnlyList<ClaudeSubagents.Record> _nested = [];
@@ -76,6 +88,12 @@ internal sealed class SessionTracker
     public DiscoveredSession Discovered { get; private set; }
     public bool TranscriptRead { get; private set; }
     public bool TranscriptComplete { get; private set; }
+    // Part of the transcript was not applied (TranscriptTail.Dropped, or a record the parser could not read).
+    public bool TranscriptDropped { get; private set; }
+    // How far the transcript was read, when it was.
+    public long? TranscriptLength { get; private set; }
+    // The transcript file does not exist yet (a Copilot session writes none before its first turn).
+    public bool TranscriptMissing { get; private set; }
     public DateTimeOffset? LastEventAt => _state.LastEventAt;
 
     // Tests: the transcript being followed.
@@ -155,6 +173,11 @@ internal sealed class SessionTracker
     {
         TranscriptRead = false;
         TranscriptComplete = false;
+        TranscriptDropped = false;
+        TranscriptMissing = false;
+        TranscriptLength = null;
+        TranscriptConsumed = null;
+        TranscriptAnchor = null;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
         // workspace, and for a working session the clock and its delegates' transcripts. Every pass
         // rebuilt and re-serialised every session, changed or not: about 35 MB/min of the host's
@@ -187,10 +210,30 @@ internal sealed class SessionTracker
             // the parser has moved though the read says it failed. A transcript that stays
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
+            var datedBefore = _state.StatusDated;
             var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
             _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
+            if (!TranscriptRead) { _anchor = null; }
             TranscriptComplete = _tail.Complete;
+            TranscriptDropped = _tail.Dropped || _parser.Lost;
+            TranscriptMissing = outcome is TailOutcome.Missing;
+            TranscriptLength = TranscriptRead ? _tail.Offset : null;
+            TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
+            TranscriptAnchor = !TranscriptRead || !TranscriptComplete ? null
+                : outcome == TailOutcome.Unchanged && _anchor is { } kept ? kept : _anchor = _tail.Anchor;
+            // An undated event that moved a dated status: its idle is no evidence until a dated one follows.
+            _undated |= _tail.Epoch != _epoch || datedBefore && !_state.StatusDated;
+            _epoch = _tail.Epoch;
+            // A replay that reset the parser and then failed: its default Idle is no evidence, and a running turn shown idle can be
+            // cancelled or ended (StuckTurnCancel, EndWhenIdle, fleet stop). The last build stands until a replay parses through,
+            // except that a busier status the partial parse or the hooks show (a running turn, a question) overrides it, and running
+            // background work it reached is shown. Kept as the last build, so a later replay failing before that evidence keeps it.
+            if (_tail.Replaying && _built is { } before)
+            {
+                FinishMainText();
+                return _built = Settle(Unfinished(before));
+            }
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
             // transcript; one can exist only once a delegate of the session's does.
@@ -205,6 +248,10 @@ internal sealed class SessionTracker
                 if (!nested.SequenceEqual(_nested)) { (_nested, changed) = (nested, true); }
             }
         }
+        // None named yet (Claude names it at the first message): nothing written, so nothing to restore, when
+        // the search proved none (SessionSource.SearchFailed). One gone since a switch's baseline is caught by the health report,
+        // against the length the baseline recorded (SwitchHealthReport).
+        else { TranscriptMissing = true; }
         FinishMainText();
         if (discovered.StateDirectory is { } dir)
         {
@@ -258,6 +305,13 @@ internal sealed class SessionTracker
                 if (_state.Known is { } known) { _staleHook = KnownHook(known, hook, tool); }
                 else if (hook < from) { _staleHook = (hook, tool); }
             }
+            changed = true;
+        }
+        // A prompt the host holds (#1003 C1) is listed, settled or let go with nothing written to the transcript.
+        var held = discovered.Agent == AgentKind.Claude ? _options.ClaudeApprovals?.Invoke(discovered.Id)?.Id : null;
+        if (held != _heldId)
+        {
+            _heldId = held;
             changed = true;
         }
         changed |= _builtFrom != _state.AskedFrom;
@@ -341,6 +395,26 @@ internal sealed class SessionTracker
         catch (JsonException) { return null; }
     }
 
+    // A failed replay's partial parse laid over the last build: Build reads the effective status, the question and the hooks, but its
+    // record of the status shown stays the last build's, as the partial parse is no evidence of an Idle.
+    Session Unfinished(Session before)
+    {
+        var kept = (_lastStatus, _lastSince, _undated, _stall, TurnStatus);
+        var partial = Build();
+        (_lastStatus, _lastSince, _undated, _stall, TurnStatus) = kept;
+        static int Busy(SessionStatus s) => s switch { SessionStatus.Waiting => 2, SessionStatus.Working => 1, _ => 0 };
+        var last = Busy(partial.Status) > 0 && Busy(partial.Status) >= Busy(before.Status)
+            ? before with { Status = partial.Status, StatusSince = partial.StatusSince, Question = partial.Question, WaitingOn = partial.WaitingOn }
+            : before;
+        return partial.Activity.Background is null && partial.BackgroundUnaged is null ? last : last with
+        {
+            Activity = last.Activity with { Background = partial.Activity.Background },
+            BackgroundUnaged = partial.BackgroundUnaged,
+            Subagents = partial.Subagents,
+            SubagentsMore = partial.SubagentsMore,
+        };
+    }
+
     Session Build()
     {
         var d = Discovered;
@@ -396,6 +470,16 @@ internal sealed class SessionTracker
         {
             question = hookQuestion;
             hintAt = question.AskedAt;
+        }
+
+        // A Claude permission prompt the host holds itself (#1003 C1): its own hook is waiting on the host for the answer, so it
+        // is the prompt on screen, answerable under the id made for it, in place of any form the transcript or the claude/ask hook
+        // lists (#9077 review, #9516), which its hook would otherwise time out behind; the form is listed again once it settles. The
+        // Notification hook's mirror below then lists nothing.
+        if (d.Agent == AgentKind.Claude && _options.ClaudeApprovals?.Invoke(d.Id) is { } held)
+        {
+            question = QuestionMapper.Approval(held.Id, held.Shown, held.At, approve: _options.EscapedApproval, marks: held.Marks);
+            hintAt = held.At;
         }
 
         if (d.Agent == AgentKind.Claude && reg?.HookStatusAt is { } hookAt && (_state.LastActivityAt is not { } last || hookAt > last))
@@ -460,6 +544,7 @@ internal sealed class SessionTracker
         }
         _lastStatus = effective;
         _lastSince = since;
+        if (_state.StatusDated && _state.EffectiveSince >= since) { _undated = false; }
 
         var ws = _workspace;
         var title = d.Agent switch

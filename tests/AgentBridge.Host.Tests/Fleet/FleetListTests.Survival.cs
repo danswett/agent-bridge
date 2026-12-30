@@ -42,6 +42,7 @@ public sealed partial class FleetListTests
         ["at"] = "internal ordering and health freshness",
         ["total"] = "only beside truncated, which the list reports as complete:false",
         ["sig"] = "signature; verified, never listed",
+        ["msig"] = "metadata signature (#8996); verified, never listed",
         ["page"] = "page-set assembly in RelayRegistryCache",
         ["pages"] = "page-set assembly in RelayRegistryCache",
         ["view"] = "R2 shard envelope; no FleetPublisher producer (roster-r2-transport.md)",

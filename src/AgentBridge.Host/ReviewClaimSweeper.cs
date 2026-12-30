@@ -73,15 +73,19 @@ internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchReques
     public async Task FollowAsync(Claim claim, CancellationToken ct)
     {
         if (ledger is null || actions is null) { return; }
+        if (actions.RelaunchOff) { log($"review-claim not relaunched claim={claim.Key} reason=off"); return; }
         var (read, entry) = ledger.Get(claim.Key);
         if (!read) { log($"review-claim not relaunched claim={claim.Key} reason=ledger-unreadable"); return; }
         if (entry is { EscalatedAt: not null }) { return; }
         if (entry is not null)
         {
-            var sent = ledger.Escalated(claim.Key) && await actions.EscalateAsync(claim,
+            // Send first and mark the ledger only once sent: an unsent escalation stays pending, so a later sweeper sends it.
+            var sent = await actions.EscalateAsync(claim,
                 $"Review claim {claim.Key} died twice and was not relaunched again. A reader is needed for {claim.Repository}#{claim.Pr} "
                 + $"at {claim.Head[..8]} ({claim.Family}).", ct);
-            log($"review-claim escalated claim={claim.Key} sent={sent} new=-");
+            log(!sent ? $"review-claim escalation pending claim={claim.Key}"
+                : ledger.Escalated(claim.Key) ? $"review-claim escalated claim={claim.Key} sent=True new=-"
+                : $"review-claim escalated claim={claim.Key} sent=True new=- ledger=unwritable");
             return;
         }
         var head = await actions.HeadAsync(claim, ct);

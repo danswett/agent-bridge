@@ -7,7 +7,7 @@ using AgentBridge.Host.Migration;
 namespace AgentBridge.Host.Fleet;
 
 // Host-local activation ids (roster-contract.md, "Closed state, error recovery"). An activation is
-// one process of one session: the same live process (pid and exact start) keeps its id across a
+// one process of one session: the same live process (pid and a start within SessionProcess.StartSlack) keeps its id across a
 // host restart; a new process, or one whose start is unknown, gets a new id that inherits nothing.
 // The publisher fills these under rosterDurableErrorV1, dark in production. At most MaxEntries records, the oldest minted dropped.
 public sealed class FleetActivations
@@ -54,7 +54,8 @@ public sealed class FleetActivations
         var start = Stamp(started);
         lock (gate)
         {
-            if (entries.TryGetValue(sessionId, out var known) && known.Pid == process.Id && known.StartedAt == start)
+            // #8927: a restarted Linux host re-estimates the same start up to SessionProcess.StartSlack off; the stored start stands.
+            if (entries.TryGetValue(sessionId, out var known) && Parses(known.StartedAt, out var stored) && process.Is(known.Pid, stored.UtcTicks))
             { return known.ActivationId; }
             var minted = new Entry(Mint(), process.Id, start, Stamp(time.GetUtcNow()), errorGeneration);
             var next = new Dictionary<string, Entry>(entries, StringComparer.Ordinal) { [sessionId] = minted };
@@ -82,11 +83,27 @@ public sealed class FleetActivations
         }
     }
 
+    // The start this saved activation was minted with, so a re-estimate inside StartSlack never moves it (#8927); null when not saved.
+    public DateTimeOffset? StartedAtOf(string sessionId, string activationId)
+    {
+        lock (gate)
+        {
+            return entries.TryGetValue(sessionId, out var e) && e.ActivationId == activationId && Parses(e.StartedAt, out var at) ? at : null;
+        }
+    }
+
     // The durable-error store generation this saved activation was minted under, or null when none is known: an uncertain or
     // replaced activation, or one minted before the store had a saved generation (#6398).
     public string? ErrorGenerationOf(string sessionId, string activationId)
     {
         lock (gate) { return entries.TryGetValue(sessionId, out var e) && e.ActivationId == activationId ? e.ErrorGeneration : null; }
+    }
+
+    // #9062 B2d: the saved activation of this session for this process (pid, and start within SessionProcess.StartSlack, #8927); never mints.
+    public string? Current(string sessionId, SessionProcess process)
+    {
+        if (process is not { Id: > 0, StartedAt: not null }) { return null; }
+        lock (gate) { return entries.TryGetValue(sessionId, out var e) && Parses(e.StartedAt, out var stored) && process.Is(e.Pid, stored.UtcTicks) ? e.ActivationId : null; }
     }
 
     // Drops the records of sessions the host no longer lists.

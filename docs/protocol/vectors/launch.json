@@ -1899,6 +1899,40 @@
       ],
       "refused": []
     },
+    "LaunchOptionsUnchanged": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "unchanged",
+          "json": {
+            "unchanged": true,
+            "version": 7
+          }
+        },
+        {
+          "name": "missing-version",
+          "json": {
+            "unchanged": true
+          },
+          "reads": {
+            "unchanged": true,
+            "version": 0
+          }
+        },
+        {
+          "name": "wrong-type-unchanged",
+          "json": {
+            "unchanged": "yes",
+            "version": 7
+          },
+          "reads": {
+            "unchanged": true,
+            "version": 7
+          }
+        }
+      ],
+      "refused": []
+    },
     "ResumableIncomplete": {
       "direction": "host",
       "valid": [

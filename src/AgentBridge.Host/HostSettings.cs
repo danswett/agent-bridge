@@ -189,6 +189,7 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool SessionWatchOwnerRules { get; init; }
     public bool FleetShare { get; init; } = true;
     public bool FleetRosterSnapshot { get; init; }
+    public string? FleetMachineRole { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
     // mcp.shim (#7455): true registers every agent's MCP server as the shim (McpShimStage); otherwise the host itself. Off unless exactly
@@ -209,6 +210,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool RestoreOnStart { get; init; } = true;
     // permissions.phoneSignIn: off unless set true.
     public bool PhoneSignIn { get; init; }
+    // permissions.claudeApproval (#1003 C1): a person's device answers a Claude permission prompt the host holds itself. Off unless set true.
+    public bool ClaudeApproval { get; init; }
     // replies.clearAndSend (#804): ReplyClear.Confirm or .Off. Off unless it is exactly confirm.
     public string ClearAndSend { get; init; } = AgentBridge.Protocol.ReplyClear.Off;
     // permissions.escapedApproval: EscapedApproval.Confirm or .Machine.
@@ -231,7 +234,7 @@ public sealed record HostSettings(bool RemoteApproval)
     // anyway would read a setting meant as off as on.
     static HostSettings Off => Default with
     {
-        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
+        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false, Unread = true }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
         AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
@@ -288,7 +291,9 @@ public sealed record HostSettings(bool RemoteApproval)
                     return (Off, $"{path} is version {v}, written by a newer {Product.Name} than this host (version {Version}); remote approval of permission prompts, launching, notifications and agent usage are off, and the host is read-only, until the host is updated");
                 }
             }
-            var (launch, launchProblems) = LaunchConfig.Read(root.TryGetProperty("launch", out var l) ? l : null);
+            var (launch, launchProblems) = root.EnumerateObject().Count(p => p.Name == "launch") > 1
+                ? (LaunchConfig.Default with { Enabled = false, Unread = true }, (IReadOnlyList<string>)["config.json names launch twice" + LaunchConfig.SectionOff])
+                : LaunchConfig.Read(root.TryGetProperty("launch", out var l) ? l : null);
             var (homeAssistant, homeAssistantProblems) = HaSettings.Read(root.TryGetProperty("homeAssistant", out var h) ? h : null);
             var (usage, usageProblems) = UsageSettings.Read(root.TryGetProperty("usage", out var u) ? u : null);
             var (devBox, devBoxProblems) = DevBoxSettings.Read(root.TryGetProperty("devBox", out var d) ? d : null);
@@ -436,6 +441,12 @@ public sealed record HostSettings(bool RemoteApproval)
                         _ => throw new JsonException("fleet.share is not true or false"),
                     } };
                 }
+                // fleet.machineRole (#4974): unset or null is unknown; any other value than the five roles is a config problem.
+                if (fleet.TryGetProperty("machineRole", out var machineRole) && machineRole.ValueKind != JsonValueKind.Null)
+                {
+                    var role = machineRole.ValueKind == JsonValueKind.String ? AgentBridge.Host.Fleet.FleetMachineMetadata.Role(machineRole.GetString()) : null;
+                    settings = settings with { FleetMachineRole = role ?? throw new JsonException("fleet.machineRole is not one of general, agents, coordinators, ci-only or control-plane") };
+                }
             }
             if (root.TryGetProperty("replies", out var replies) && replies.ValueKind == JsonValueKind.Object && replies.TryGetProperty("clearAndSend", out var clear))
             {
@@ -483,6 +494,18 @@ public sealed record HostSettings(bool RemoteApproval)
                         JsonValueKind.True => true,
                         JsonValueKind.False => false,
                         _ => throw new JsonException("permissions.phoneSignIn is not true or false"),
+                    },
+                };
+            }
+            if (permissions.TryGetProperty("claudeApproval", out var claude) && claude.ValueKind != JsonValueKind.Null)
+            {
+                settings = settings with
+                {
+                    ClaudeApproval = claude.ValueKind switch
+                    {
+                        JsonValueKind.True => true,
+                        JsonValueKind.False => false,
+                        _ => throw new JsonException("permissions.claudeApproval is not true or false"),
                     },
                 };
             }
