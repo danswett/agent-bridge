@@ -541,6 +541,8 @@ public sealed class ObserverRecoveryTests : IDisposable
     {
         Pair(110, 111, "current", alias: 2);
         table[2] = [new(2, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        // This profile's record names a launcher of its own that no longer runs: the other profile's pair is still not its.
+        Recorded(HostLauncherContract.LauncherRecord, 999, T.AddMinutes(1));
         var actions = Actions;
 
         Assert.False(actions.StartPreviousPair(Record));
@@ -549,6 +551,21 @@ public sealed class ObserverRecoveryTests : IDisposable
         Recorded(HostLauncherContract.LauncherRecord, 111, T.AddMinutes(1));
         Assert.True(actions.StartPreviousPair(Record));
         Assert.Single(starts);
+    }
+
+    // A root alias record that cannot be read (part-written) may name one still running: the stop stays unproven, and no
+    // second alias is started beside it.
+    [Fact]
+    public void A_root_alias_record_that_cannot_be_read_keeps_the_stop_unproven_and_starts_nothing()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        File.WriteAllText(Path.Combine(profile, HostLauncherContract.RootAliasRecord), "part-");
+        var actions = Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        table.Clear();
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
     }
 
     // #9651 IFXcA: the recorded old host outlived its launcher (started outside HostJob): nothing is cleared or started
