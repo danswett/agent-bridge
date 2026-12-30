@@ -494,9 +494,66 @@ public sealed class KeeperChannelsTests
         }
 
         channels.Report(keeper, With(null, $"\"{q:D}\""), now);
-        Assert.Equal(q, channels.OpenQuestionOf(Session, now));
+        Assert.Equal((q, now), channels.OpenQuestionReportOf(Session, now));
+
+        // N8 (#8288 row 8): a change in it is said, so the list is made again; the same again is not.
+        var changed = new List<Guid>();
+        channels.OpenQuestionChanged = changed.Add;
+        channels.Report(keeper, With(null, $"\"{q:D}\""), now);
+        Assert.Empty(changed);
+        channels.Report(keeper, With(null, "null"), now);
+        channels.Report(keeper, With(null, null), now);
+        channels.Report(keeper, With(null, null), now);
+        Assert.Equal([request, request], changed);
         keeper.Closing.SetResult();
         Assert.Null(channels.OpenQuestionOf(Session, now));
+    }
+
+    // #10017 CCR: a connection replacing another takes none of its open form report: until the new keeper reports, the form is unknown, and the
+    // change is said so the list is made again; the old connection's close, landing later, says nothing more.
+    [Fact]
+    public void A_reconnect_forgets_the_old_connections_open_form_report()
+    {
+        var channels = Channels();
+        var old = new Chan();
+        channels.Registered(request, old);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var none = KeeperTurnReport.Payload(request, null);
+        none["openQuestion"] = null;
+        channels.Report(old, JsonSerializer.SerializeToElement(none), now);
+        Assert.Equal(Guid.Empty, channels.OpenQuestionOf(Session, now));
+        var changed = new List<Guid>();
+        channels.OpenQuestionChanged = changed.Add;
+
+        channels.Registered(request, new Chan());
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+        Assert.Equal([request], changed);
+        old.Closing.SetResult();
+        Assert.Equal([request], changed);
+    }
+
+    // #10017 Q37 (r5055642219): a failing list rebuild (the store behind SessionOf) is the host's, never the keeper's: a report is still taken,
+    // and a replacing registration still forgets its connection's state on close.
+    [Fact]
+    public void A_failing_open_form_change_handler_neither_refuses_a_report_nor_skips_the_close()
+    {
+        var logged = new List<string>();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { Log = logged.Add };
+        var old = new Chan();
+        channels.Registered(request, old);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var none = KeeperTurnReport.Payload(request, null);
+        none["openQuestion"] = null;
+        channels.OpenQuestionChanged = _ => throw new IOException("store");
+
+        Assert.Equal("reported", Result(channels.Report(old, JsonSerializer.SerializeToElement(none), now)));
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        channels.Report(keeper, JsonSerializer.SerializeToElement(none), now);
+        keeper.Closing.SetResult();
+
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+        Assert.Contains(logged, l => l.Contains("store", StringComparison.Ordinal));
     }
 
     // #10009 CCR: a close landing between a report's registration check and its writes forgets the connection first, so the report is refused
@@ -572,6 +629,33 @@ public sealed class KeeperChannelsTests
         channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, restarted)), now);
         Assert.Equal(restarted, channels.UsageOf(Session, now));
         Assert.Null(channels.UsageOf(Session, now + KeeperTurnReport.Stale));
+    }
+
+    // #10017 CCR: whether a form is open is asked inside SessionSource.Commit, so like context use it never depends on the inbox (none cached:
+    // no lookup; a failed lookup: unknown). And a keeper reporting another form proves nothing of this one (it names only one of those open,
+    // the lowest): only its own id is open and only none is closed.
+    [Fact]
+    public void A_forms_openness_is_only_its_own_id_or_none_and_never_costs_a_lookup_that_can_fail()
+    {
+        var lookups = 0;
+        var fail = false;
+        var channels = new KeeperChannels(s => { lookups++; if (fail) { throw new IOException("inbox locked"); } return s == Session ? request : null; });
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        Guid form = Guid.Parse("5f0c8f1e-2b7a-4c3d-9e1f-0a1b2c3d4e5f"), other = Guid.Parse("0a0c8f1e-2b7a-4c3d-9e1f-0a1b2c3d4e5f");
+        void Open(Guid? q) => channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, openQuestion: q)), now);
+
+        Assert.Null(channels.FormOpenOf(Session, form, now));
+        Assert.Equal(0, lookups);
+        Open(form);
+        Assert.Equal((true, now), channels.FormOpenOf(Session, form, now));
+        Open(other);
+        Assert.Null(channels.FormOpenOf(Session, form, now));
+        Open(Guid.Empty);
+        Assert.Equal((false, now), channels.FormOpenOf(Session, form, now));
+        fail = true;
+        Assert.Null(channels.FormOpenOf(Session, form, now));
     }
 
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
