@@ -283,6 +283,21 @@ public sealed class RoleSeatClientTests
         if (mode == "committed-then-killed") { Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error); }
     }
 
+    [Fact] // #10630 (#9246): a refused automatic retry keeps the fence, so a late commit that a kill then cleared is never retaken.
+    public async Task A_refused_retry_keeps_the_fence_of_a_claim_that_may_still_commit()
+    {
+        var (_, relay, client) = Fake(); using var _c = client;
+        var roleId = RoleSeatId.For(Role);
+        relay.ClaimError = "unavailable";
+        Assert.Equal("unavailable", (await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.ClaimError = "not-allowed";
+        Assert.Equal("not-allowed", (await client.ClaimAsync(Role, "builder", Session, Activation, retry: true)).Error);
+        relay.ClaimError = null;
+        relay.Epochs[roleId] = 2; // the first claim committed late (epoch 1); a kill and an unkill then cleared the seat
+        Assert.Equal("stale", (await client.ClaimAsync(Role, "builder", Session, Activation, retry: true)).Error);
+        Assert.False(relay.Holders.ContainsKey(roleId));
+    }
+
     [Fact] // r5092387865: the relay's binding decides the end, so its stop proof goes though an older activation is held.
     public async Task An_end_after_a_lost_claim_reply_ends_the_relays_binding_though_an_older_activation_is_held()
     {

@@ -124,7 +124,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             if (retry && unconfirmed.TryGetValue(key, out var named) && named != epoch) { return new("stale", roleId, 0); }
             unconfirmed[key] = epoch;
             var claimed = await RequestAsync(id => new { t = "seat-claim", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
-            if (Error(claimed) is not (null or "unavailable" or "unknown" or "stale")) { unconfirmed.TryRemove(key, out _); }
+            // A definite refusal ends the fence only for a deliberate claim: a refused retry leaves the uncertain claim uncertain (#10630).
+            if (!retry && Error(claimed) is not (null or "unavailable" or "unknown" or "stale")) { unconfirmed.TryRemove(key, out _); }
             if (Error(claimed) is not { } failed)
             {
                 var now = claimed!.Value.GetProperty("seat").GetProperty("holderEpoch").GetInt32();
