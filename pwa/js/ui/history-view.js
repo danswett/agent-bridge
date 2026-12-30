@@ -565,7 +565,7 @@ export class HistoryView {
       batch.unshift(t);
       const places = questionPlaces(t, this.#inline);
       this.hosted ||= places.placements.includes(this.#inline.slot);
-      this.#drawn.set(t.id, { turn: t, sender: senderOf(t, this.machineName), node: turnView(t, this.#inline, this.machineName), ...places });
+      this.#drawn.set(t.id, { turn: t, sender: senderOf(t, this.machineName), node: turnView(t, this.#inline, this.machineName, null, this.#openTools), ...places });
     }
     if (batch.length) {
       const nodes = batch.flatMap((t) => [this.#drawn.get(t.id).node, this.gapNode(t.id)]).filter(Boolean);

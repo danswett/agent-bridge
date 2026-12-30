@@ -95,6 +95,26 @@ test('two sessions with the same call id keep their own open rows', async ({ pag
   expect(shown).toEqual(['true', 'false']);
 });
 
+test('a tool row opened in an older turn, drawn after the first few, stays open when that turn is drawn again', async ({ page }) => {
+  await page.goto('/?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const shown = await page.evaluate(async () => {
+    const { HistoryView, FIRST_DRAW } = await import('/js/ui/history-view.js');
+    const at = '2026-12-28T22:00:00Z';
+    const turn = (n) => ({ id: `turn-${n}`, at, prompt: null, parts: [{ id: `t${n}`, kind: 'tool', at, tool: { id: `t${n}`, name: 'execute', summary: `Run ${n}`, status: 'done', startedAt: at } }] });
+    const turns = Array.from({ length: FIRST_DRAW + 2 }, (_, i) => turn(i + 1));
+    const v = new HistoryView();
+    document.body.replaceChildren(v.element);
+    v.render({ phase: 'ready', turns, complete: true });
+    const toggle = () => v.element.querySelector('[data-turn="turn-1"] .history-tool-toggle');
+    while (!toggle()) { await new Promise((r) => requestAnimationFrame(r)); }
+    toggle().click();
+    v.render({ phase: 'ready', turns: [{ ...turns[0] }, ...turns.slice(1)], complete: true });
+    return toggle().getAttribute('aria-expanded');
+  });
+  expect(shown).toBe('true');
+});
+
 test('a focused tool row keeps keyboard focus when its turn is drawn again', async ({ page }) => {
   await page.goto('/?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');
