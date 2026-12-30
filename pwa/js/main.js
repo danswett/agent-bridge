@@ -36,7 +36,8 @@ import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
-import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow, signBypass } from './transfer.js';
+import { sendChief } from './ui/make-chief.js';
 import { pinnedIdsFor } from './push-filters.js';
 import { holdersFrom, SeatReader } from './role-seats.js';
 import { replyAccount } from './reply-state.js';
@@ -912,6 +913,12 @@ function begin(account) {
           if (!key) { return Promise.reject(new Error(`not connected to ${name()}`)); }
           return signTrust({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), question, choice });
         },
+        // #1008: the person's yes to Claude's Bypass Permissions warning, for the launch with this request.
+        signBypass: (request) => {
+          const key = hosts.route(targetId) ? hosts.link(targetId)?.channel?.hs?.remoteStatic : null;
+          if (!key) { return Promise.reject(new Error(`not connected to ${name()}`)); }
+          return signBypass({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), request });
+        },
         answer: (data) => {
           const client = hosts.route(targetId)?.client;
           return client ? client.answerTrust(data) : Promise.reject(new Error(`not connected to ${name()}`));
@@ -925,6 +932,11 @@ function begin(account) {
       if (!key) { return Promise.reject(new Error(`not connected to ${hosts.nameOf(targetId) ?? 'that machine'}`)); }
       return signEscapedApproval({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), session, question, shown, request, now });
     },
+    // #10503 S2: Make Chief, a person's press signed for that machine once its sheet is confirmed.
+    // Sent only on the session list's route, rechecked after signing (r5081519394), never on a channel of its own.
+    makeChief: (targetId) => (chiefSession) => sendChief({ op: AGENT_SWITCHES.op, route: () => hosts.route(targetId),
+      key: () => hosts.link(targetId)?.channel?.hs?.remoteStatic,
+      sign: (machinePublic) => signCommand({ key: identity.key, deviceId: identity.deviceId, machinePublic, action: AGENT_SWITCHES.op, args: { chiefSession }, lifetimeS: PRESS_LIFETIME_S }) }),
     status: (id) => fleet.status(id),
     facts: (id) => fleet.facts(id),
     forget: forgets,

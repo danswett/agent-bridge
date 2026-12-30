@@ -6,7 +6,7 @@ using Xunit;
 public sealed partial class AgentReplyFlowTests
 {
     // Typed-delivery contract (#8527): a stopped lane handoff takes back out only the words its sends provably wrote. A box
-    // holding exactly those is cleared (Ctrl+E Ctrl+U) and reported cleared; one character more is not the host's, so the box
+    // holding exactly those is cleared (Ctrl+U to the proved cursor, then Ctrl+E) and reported cleared; one character more is not the host's, so the box
     // is never pressed on, the handoff is parked as a foreign draft, and the next reply finds the box occupied.
     [Theory]
     [InlineData(false)]
@@ -17,23 +17,23 @@ public sealed partial class AgentReplyFlowTests
         var injects = 0;
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            if (Withdrawing(plan)) { console.Rows = ClaudeCleared(); return; }
             console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : foreign ? 106 : 105)]);
         };
-        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
         var service = Replier();
         var result = await HandOffAsync(service, ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         if (!foreign)
         {
-            Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+            AssertWithdrew();
             Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
             return;
         }
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         console.Result = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
@@ -57,12 +57,12 @@ public sealed partial class AgentReplyFlowTests
         var injects = 0;
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            if (Withdrawing(plan)) { console.Rows = ClaudeCleared(); return; }
             if (++injects == 1) { console.Rows = ClaudeIdle(frame[..100]); }
             else if (box is "foreign" or "foreign-restored") { console.Rows = ClaudeIdle(frame[..100] + "Z"); }
             else if (box == "whole-plan") { console.Rows = ClaudeIdle(frame); }
         };
-        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 0, SubmitWritten = false, EnterWritten = false };
 
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
@@ -70,15 +70,15 @@ public sealed partial class AgentReplyFlowTests
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         if (foreign)
         {
-            Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+            Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
             if (box is "whole-plan" or "foreign-restored") { console.Rows = ClaudeIdle(frame[..100]); }
             var resumed = await result.ResumeHandoff!();
             Assert.NotEqual(ReplyResult.ResumeCleared, resumed);
             if (box == "foreign-restored") { Assert.Equal("foreign-draft", resumed); }
-            Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+            Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
             return;
         }
-        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        AssertWithdrew();
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
@@ -354,7 +354,59 @@ public sealed partial class AgentReplyFlowTests
         console.AfterRead = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
-        Assert.Single(console.Plans);
+        // #8504: Codex's take-back presses the real Ctrl+U on the paste once it shows; nothing else is typed after it.
+        Assert.Contains(console.Plans.Skip(1), p => p.Plan.Sends is [{ Submit: SubmitKey.Clear }]);
+        Assert.All(console.Plans.Skip(1), p => Assert.True(p.Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]));
+    }
+
+    // #10593 (Q40): a final Enter stopped after the paste showed hands over the typed rows; only the row before any send is the placeholder.
+    [Fact]
+    public async Task A_stopped_Codex_handoff_never_credits_the_last_typed_row_as_its_empty_placeholder()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        const string frame = "journal envelope q1 harmless";
+        console.OnInject = plan => console.Rows = Withdrawing(plan)
+            ? [.. CodexIdle(frame)[..^1], CodexIdle()[^1]]
+            : CodexIdle(frame);
+        console.Result = plan => plan.Sends.Any(s => s.Submit == SubmitKey.Enter)
+            ? new InjectionResult(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged)
+            : null;
+
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Single(console.Plans, p => Clears(p.Plan));
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+    }
+
+    // #10593 review (Copilot): the placeholder credits a clear only as the box's one row, with the caret on its first cell.
+    [Theory]
+    [InlineData("draft-row")]
+    [InlineData("caret")]
+    public async Task A_stopped_Codex_handoff_credits_its_placeholder_only_alone_and_under_the_caret(string mode)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        const string frame = "journal envelope q1 harmless";
+        console.OnInject = plan =>
+        {
+            if (!Withdrawing(plan)) { console.Rows = CodexIdle(frame); return; }
+            console.Rows = mode == "draft-row" ? [.. CodexIdle()[..5], "  half a thought", .. CodexIdle()[5..]] : CodexIdle();
+            if (mode == "caret") { console.Cursor = new ScreenCell(5, 4); }
+        };
+        console.Result = plan => plan.Sends.Any(s => s.Submit == SubmitKey.Enter)
+            ? new InjectionResult(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged)
+            : null;
+
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
     }
 
     sealed class MemoryMarks : IFragmentMarks

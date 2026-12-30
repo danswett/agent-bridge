@@ -19,7 +19,7 @@ internal sealed record DeliveryDeferral(string Reason, DateTimeOffset Since);
 internal sealed partial class DeliveryLaneScheduler
 {
     readonly record struct Authority(DeliverySender Sender, Func<bool> Current, Func<bool> Revoked,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal);
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal, Func<bool>? Trust = null);
     // Sticky revocation shared by the lane and mailbox readers on other threads: once any probe sees revoked it stays
     // revoked, so a racing probe that saw none cannot clear it (a plain `x |= f()` reads x before f() and can).
     sealed class RevocationLatch(Func<bool>? probe)
@@ -59,11 +59,40 @@ internal sealed partial class DeliveryLaneScheduler
     internal bool Files(DeliveryQueueItem? durable, DeliverySender sender, DeliveryPriorityRequest? priority) =>
         durable is { Owner: null } && (sender.Owner || priority?.Priority != "urgent") && Mailbox?.Route(durable) == MessageRoute.Mailbox;
 
+    // r-l: an agent's urgent mail to an inbox-owned session is decided exactly as Offer decides an agent's priority (reason, the receiver's
+    // capability and its hourly quota), before the inbox append, and a retry gets the first decision again. Not accepted is refused; a
+    // demotion is normal mail. A retry's urgent grant must still be current (GrantLapsed): one revoked or expired since is a recorded demotion.
+    internal PriorityDecision DecideInboxPriority(Guid request, string target, DeliverySender sender, string body, DeliveryPriorityRequest priority, GrantAudience? receiver)
+    {
+        lock (sync)
+        {
+            LatchJournalUncertainty();
+            if (uncertain) { throw new InvalidOperationException($"Target {target}: delivery journal uncertain."); }
+            try
+            {
+                var now = time.GetUtcNow();
+                var decision = Decide();
+                if (decision.Accepted) { priorities.RecordInboxCustody(request, target, sender, now); }
+                return decision;
+
+                PriorityDecision Decide()
+                {
+                    if (priorities.PriorityDecided(request, target, sender, body, receiver) is not { } decided)
+                    { return priorities.DecidePriority(request, target, sender, body, priority, receiver, now, _ => true); }
+                    if (decided.Priority != "urgent" || priorities.PriorityCurrent(request, target, sender, receiver, now)) { return decided; }
+                    priorities.RecordDemotion(request, target, sender, "grant-lapsed", now);
+                    return new(true, "normal", "grant-lapsed");
+                }
+            }
+            finally { LatchJournalUncertainty(); }
+        }
+    }
+
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
         AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null,
-        Func<bool>? admissionCurrent = null)
+        Func<bool>? admissionCurrent = null, Func<bool>? trust = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -180,7 +209,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (chosen.Route == MessageRoute.Mailbox) { mailing?.Invoke(); }
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
-                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission);
+                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission, trusted: trust);
                     if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!, mailbox: true); } }
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
@@ -190,7 +219,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (!QueueStore.Save(durable)) { return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable"); }
                 recoverable.Add(request);
             }
-            fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
+            fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal, trust);
             Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic,
                 ownerNormal: sender.Owner && priority is { Priority: "normal" });
             if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
@@ -272,7 +301,7 @@ internal sealed partial class DeliveryLaneScheduler
             var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
             // Audit item 3: a typed-unconfirmed send says since when, beside the transport's own reason.
-            var latest = demoted.Length > 0 && record.State == "demoted" ? null :
+            var latest = demoted.Length > 0 && record.State == "demoted" || record.State == "promoted" ? null :
                 state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
                     ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
             if (journal.HandedToInbox(request)) { latest = "Handed to the session's inbox."; }
@@ -318,7 +347,7 @@ internal sealed partial class DeliveryLaneScheduler
     // A grant that lapsed (revoked, expired, journal doubt) fails closed: the item may only wait as normal.
     bool GrantLapsed(string session, Item item, DeliverySender sender)
     {
-        if (item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
+        if (item.PersonUrgent || item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
         try { return !priorities.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
         catch (InvalidOperationException) { return true; }
         finally { LatchJournalUncertainty(); }

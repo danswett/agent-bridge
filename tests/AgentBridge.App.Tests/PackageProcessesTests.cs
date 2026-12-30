@@ -273,6 +273,30 @@ public sealed class PackageProcessesTests
             keeper with { Pid = 22, CommandLine = "\"agent-bridge-host.exe\" serve --profile keeper" }]).Select(p => p.Pid));
     }
 
+    // Velopack's apply ends every process under the root (#10398), so the install waits for keepers in current\ and sibling slots alike.
+    [Fact]
+    public void A_keeper_running_from_current_or_a_sibling_slot_blocks_an_install_from_a_slot()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "abp-keepers-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(Path.Combine(root, "slots", "a"));
+        File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+        try
+        {
+            NativeHostProcesses.Observed Keeper(int pid, params string[] folder) =>
+                new(pid, Path.Combine([root, .. folder, "agent-bridge-host.exe"]), "\"agent-bridge-host.exe\" keeper --profile work", DateTimeOffset.UnixEpoch);
+            Assert.Equal([1, 2, 3], HostManager.KeepersUnderRoot(Path.Combine(root, "slots", "a"),
+                [Keeper(1, "slots", "a"), Keeper(2, "slots", "b"), Keeper(3, "current"), Keeper(4) with { Image = Path.Combine(root + "-other", "current", "agent-bridge-host.exe") }]));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void An_installation_root_that_cannot_be_read_refuses_the_install_rather_than_counting_no_keepers()
+    {
+        var busy = Assert.Throws<HostBusyException>(() => HostManager.KeepersUnderRoot(Root, [], _ => throw new UnauthorizedAccessException("denied")));
+        Assert.Contains("nothing was installed", busy.Message);
+    }
+
     [Fact]
     public void Only_cli_clients_that_end_on_their_own_are_waited_for()
     {
