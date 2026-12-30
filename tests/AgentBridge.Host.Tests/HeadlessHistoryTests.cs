@@ -112,11 +112,13 @@ public sealed class HeadlessHistoryTests
     }
 
     // Q35 (#10719): activity's prompt is the start of the keeper's only when the host cut it, not when it is whole and merely long.
-    [Fact]
-    public async Task A_whole_long_prompt_is_not_the_start_of_a_longer_kept_one()
+    [Theory]
+    [InlineData(-4)]
+    [InlineData(0)]
+    public async Task A_whole_long_prompt_is_not_the_start_of_a_longer_kept_one(int under)
     {
         using var fixture = new Fixture();
-        var whole = new string('a', Limits.UserMessage - 4);
+        var whole = new string('a', Limits.UserMessage + under);
         Listed(fixture, Headless, 101, whole);
         await using var source = fixture.Source();
         await source.RefreshAsync();
@@ -149,9 +151,39 @@ public sealed class HeadlessHistoryTests
         Assert.Equal(live, page.Turns![0].LiveId);
     }
 
-    static void Listed(Fixture fixture, string id, int pid, string said = "own")
+    // Q35 (#10719): the keeper names its turn's replies by place, so the page names them by the ids activity gives them, in order, the latest with
+    // activity's whole words: a reply the keeper has only begun is that reply, and two replies of the same words stay two.
+    [Fact]
+    public async Task The_live_turns_replies_are_named_by_place_as_activity_names_them()
     {
-        Fixture.Append(fixture.CopilotSession(id, pid), Copilot.User(said, 1), Copilot.TurnEnd(2));
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 101, "own", Copilot.Assistant("same", 2, tools: ["c1"]), Copilot.ToolStart("c1", "powershell", new { }, 3), Copilot.Assistant("same, and more", 4));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var activity = source.Get(Headless)!.Activity;
+        HistoryPart Reply(string id, string text) => new() { Id = id, Kind = HistoryPartKind.Response, At = DateTimeOffset.UnixEpoch, Text = text };
+        var tool = new HistoryPart { Id = "c1", Kind = HistoryPartKind.Tool, At = DateTimeOffset.UnixEpoch, Tool = new ToolCall { Id = "c1", Name = "powershell", Status = ToolStatus.Done, StartedAt = DateTimeOffset.UnixEpoch } };
+        var kept = new HistoryResult();
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        async Task<IReadOnlyList<HistoryPart>> Read() => ((HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op,
+            JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!).Turns![0].Parts;
+        HistoryTurn Turn(params HistoryPart[] parts) => new() { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = "own" }, Parts = parts };
+
+        kept = new() { Turns = [Turn(Reply("r1", "same"), tool, Reply("r3", "same"))] };
+        var parts = await Read();
+        Assert.Equal(activity.ResponseId, parts[2].Id);
+        Assert.Equal("same, and more", parts[2].Text);
+        Assert.NotEqual("r1", parts[0].Id);
+        Assert.NotEqual(parts[0].Id, parts[2].Id);
+        kept = new() { Turns = [Turn(Reply("r1", "same"))] };
+        Assert.Equal(parts[0].Id, (await Read()).Single().Id);
+        kept = new() { Turns = [Turn(Reply("r1", "same"), tool, Reply("r3", "same"), Reply("r4", "?"))] };
+        Assert.Equal(["r1", "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
+    }
+
+    static void Listed(Fixture fixture, string id, int pid, string said = "own", params string[] replies)
+    {
+        Fixture.Append(fixture.CopilotSession(id, pid), [Copilot.User(said, 1), .. replies, Copilot.TurnEnd(9)]);
         fixture.Processes.Run(AgentKind.Copilot, pid);
     }
 

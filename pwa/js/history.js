@@ -118,10 +118,6 @@ export function readTurn(raw) {
     ? { ...t, id: raw.liveId, wireId: t.id, parts } : { ...t, parts };
 }
 
-// Whether a turn its keeper names (#10386) has stored the reply activity gives these words under an id of its own: the keeper names the
-// reply apart from activity as it does the turn, so the stored reply is that one, not another.
-export const keptAs = (turn, text) => !!turn.wireId && turn.parts.some((p) => p.kind === 'response' && p.at && p.text?.trim() === text.trim());
-
 // Where the history a host serves begins: { at } the session's first record, { limited } the host
 // serves no more though the session has it. Null when it is not a record.
 export function readStart(raw) {
@@ -141,12 +137,14 @@ function collisionId(turn, used) {
 // A repeated page is an update; different dated turns sharing a wire id are not.
 export function alignHistoryTurns(held, page, retain = false, latest = null) {
   // A turn held under its keeper's id before activity named it (#10386) is the one a page now says is activity's: the provisional
-  // turn activity added for it goes, its live words kept on the held turn, which the page's turn then finds by wire id and time.
+  // turn activity added for it goes, its live words and replies kept on the held turn, which the page's turn then finds by wire id and time.
   for (const t of page) {
     const kept = t.wireId ? held.findIndex((h) => !h.provisional && h.id === t.wireId && h.at === t.at) : -1;
     const live = kept >= 0 ? held.findIndex((h) => h.provisional && h.id === t.id) : -1;
     if (live >= 0) {
-      held = held.map((h, i) => (i === kept && held[live].live ? { ...h, live: held[live].live } : h)).filter((_, i) => i !== live);
+      const { live: words, parts } = held[live];
+      held = held.map((h, i) => (i === kept ? { ...h, ...(words ? { live: words } : {}), parts: [...h.parts, ...parts.filter((p) => !h.parts.some((q) => q.id === p.id))] } : h))
+        .filter((_, i) => i !== live);
     }
   }
   const out = held.slice();

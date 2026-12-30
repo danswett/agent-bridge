@@ -8,9 +8,10 @@ import { open, view } from './nav.mjs';
 const ID = 'signin-1';
 const AT = new Date(Date.now() - 120000).toISOString();
 
-const kept = (n, prompt, reply, liveId) => ({ id: `kept-${n}`, at: AT, kind: 'user', prompt: { text: prompt, from: 'agent' },
-  parts: [{ id: `kept-${n}.r`, kind: 'response', at: AT, text: reply }], partsMore: 0, truncated: false, unreadable: false,
-  ...(liveId ? { liveId } : {}) });
+// The host names a keeper turn's replies as activity does when that turn is activity's (Q35, #10719): `replyIds` mirrors that.
+const kept = (n, prompt, reply, liveId, replyIds = []) => ({ id: `kept-${n}`, at: AT, kind: 'user', prompt: { text: prompt, from: 'agent' },
+  parts: [reply].flat().map((text, i) => ({ id: replyIds[i] ?? `kept-${n}.r${i || ''}`, kind: 'response', at: AT, text })), partsMore: 0,
+  truncated: false, unreadable: false, ...(liveId ? { liveId } : {}) });
 
 const serve = (page, turns) => page.evaluate(({ ID, turns }) => { window.agentBridgeDemo.host.historyTurns.set(ID, turns); }, { ID, turns });
 
@@ -49,9 +50,9 @@ const refresh = async (page) => {
   await page.waitForTimeout(1000);
 };
 
-test('a reply activity names by an id of its own is the keeper reply of the same words, drawn once', async ({ page }) => {
+test('a reply the host names as activity does is the keeper reply, drawn once', async ({ page }) => {
   const live = { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B' };
-  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')], live);
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2', ['ev-2'])], live);
   await expect(view(page, ID)).toContainText('Reply B');
   await refresh(page);
   await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B');
@@ -64,9 +65,32 @@ test('a turn held by its keeper id before activity named it is drawn once when a
   await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B')], { turnCount: 1, turn: null, responseTurn: null, userMessage: null, response: null });
   await expect(view(page, ID)).toContainText('Reply B');
   await say(page, { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B' });
-  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')]);
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2', ['ev-2'])]);
   await refresh(page);
   await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B');
+});
+
+const drawn = async (page, text) => (await view(page, ID).locator('.stream-scroll').innerText()).split(text).length - 1;
+
+// Q35 (#10719): replies are told apart by id, not words.
+test('a reply of the same words as the one the keeper has is a second reply', async ({ page }) => {
+  const live = { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Done' };
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Done', 'live-2', ['ev-1'])], live);
+  await refresh(page);
+  await expect.poll(() => drawn(page, 'Done')).toBe(2);
+});
+
+test('a held keeper turn keeps the replies activity gave its turn before a page named it', async ({ page }) => {
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', [])], { turnCount: 1, turn: null, responseTurn: null, userMessage: null, response: null });
+  await expect(view(page, ID)).toContainText('Prompt B');
+  const live = { status: 'running', turnCount: 1, turn: 'live-2', responseTurn: 'live-2', userMessage: 'Prompt B' };
+  await say(page, { ...live, responseId: 'ev-2', response: 'Reply B1' });
+  await expect(view(page, ID)).toContainText('Reply B1');
+  await say(page, { ...live, responseId: 'ev-3', response: 'Reply B2' });
+  await expect(view(page, ID)).toContainText('Reply B2');
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', [], 'live-2')]);
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B1', 'Reply B2');
 });
 
 test('once the next turn starts, a page naming it as its keeper does still draws it once', async ({ page }) => {

@@ -249,7 +249,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                     var reasoning = Text.NonBlank(Json.Str(data, "reasoningText"));
                     var content = MainText(data);
                     if (reasoning is not null) { S.OwnReasoning = Limits.KeepEnd(reasoning, Limits.Reasoning).Text; }
-                    if (content is not null) { (S.OwnResponse, S.OwnResponseCut) = Limits.KeepEnd(content, Limits.Response); S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); }
+                    if (content is not null) { (S.OwnResponse, S.OwnResponseCut) = Limits.KeepEnd(content, Limits.Response); S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); S.Replied(); }
                     if (reasoning is not null || content is not null) { S.OwnAt = Json.Time(e, "timestamp"); }
                     break;
                 }
@@ -562,7 +562,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                         var content = MainText(data);
                         S.MainSaid(content, Text.NonBlank(Json.Str(data, "reasoningText")), at);
                         if (content is not null && !TurnErrorNotice(data)) { PublishMainText(content); }
-                        if (content is not null) { S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); }
+                        if (content is not null) { S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); S.Replied(); }
                     }
                     // The CLI's notice of the error that ended the turn is written after it, and
                     // starts nothing: read as a reply, it set the session working again for good.

@@ -33,7 +33,7 @@
 //   partial   a held turn is unreadable or cut short, or the history ends where the host's reading
 //             gave out.
 import { mainVoice } from './attribution.js';
-import { HISTORY, alignHistoryTurns, keptAs } from './history.js';
+import { HISTORY, alignHistoryTurns } from './history.js';
 
 // Pages one walk back may ask for after a stale cursor, before reporting a recoverable failure:
 // a page holds at least one turn, and a host serves 500.
@@ -70,10 +70,10 @@ function skipped(counted, session) {
 }
 const adopt = (page, held) => ({
   ...page, ...(held.live ? { live: held.live } : {}),
-  // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words; so does, on a turn its keeper
-  // names (#10386), a reply activity gave its own id, which the keeper's reply of the same words is.
+  // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words. On a turn its keeper names
+  // (#10386), a whole page holds every stored reply, named as activity names them once activity's (Q35, #10719): those held go.
   parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? page.parts
-    : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !((p.live || page.wireId && !p.at) && page.parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), page.parts),
+    : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(page.wireId && p.at) && !(p.live && page.parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), page.parts),
   ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
 });
 
@@ -607,7 +607,7 @@ export class HistoryStore {
       if (!same(parts, held)) { turns[target] = { ...turns[target], parts: keepReplies(parts) }; changed = true; }
     }
     const finished = blocked || target >= 0 && (!mutable || !revised) && turns[target].parts.find((p) => p.id === a.responseId && p.at && !p.truncated);
-    if (target >= 0 && a.responseId && voice.response && !finished && !keptAs(turns[target], voice.response)) {
+    if (target >= 0 && a.responseId && voice.response && !finished) {
       const parts = mergeParts(turns[target].parts, [{
         id: a.responseId, kind: 'response', text: voice.response, truncated: voice.responseTruncated,
       }]);

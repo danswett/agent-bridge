@@ -30,6 +30,14 @@ internal sealed class SessionState
     // drawing the latest turn must not put that reply under the new prompt.
     public string? ResponseTurn;
     public string? ResponseId;
+    // The main agent's replies in TurnId, in order, by ResponseId (null where a reply has none): a keeper names a turn's replies by
+    // place, and the host names its page's by these (#10719). Replaced, never changed, so activity built twice is equal.
+    public IReadOnlyList<string?>? ReplyIds;
+    public void Replied()
+    {
+        if (ResponseTurn is null || ResponseTurn != TurnId || ReplyIds?.Count >= 256 || ResponseId is not null && ReplyIds?.Contains(ResponseId) == true) { return; }
+        ReplyIds = [.. ReplyIds ?? [], ResponseId];
+    }
     // activity.responseRef (#4245): which reply the latest one is, kept when ResponseId is lost.
     public string? ResponseRef;
     public Transcripts.MainTextPublication? MainText;
@@ -153,7 +161,7 @@ internal sealed class SessionState
         FirstUserMessage = null;
         CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; TurnStartedAt = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
-        Notice = null; ResponseId = null; ResponseRef = null;
+        Notice = null; ResponseId = null; ResponseRef = null; ReplyIds = null;
         MainText = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;

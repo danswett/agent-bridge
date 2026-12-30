@@ -605,8 +605,19 @@ public sealed class SessionService
         if (activity is not { Turn: { } live, UserMessage: { } said } || turns[^1].Prompt is not { } prompt || turns.Any(t => t.Id == live)) { return turns; }
         var (kept, now) = (Plain(prompt.Text), Plain(said));
         var same = kept == now || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
-            || (System.Text.Encoding.UTF8.GetByteCount(prompt.Text) > Limits.UserMessage && Plain(Limits.KeepStart(prompt.Text, Limits.UserMessage)!) == now);
-        return kept.Length > 0 && same ? [.. turns.Take(turns.Count - 1), turns[^1] with { LiveId = live }] : turns;
+            || (activity.UserMessageCut && Plain(Limits.KeepStart(prompt.Text, Limits.UserMessage)!) == now);
+        if (!(kept.Length > 0 && same)) { return turns; }
+        var named = turns[^1] with { LiveId = live };
+        // Its replies, numbered by place, are activity's in order (Q35, #10719): each named as activity names it, so a client holds each
+        // reply once, and the latest with activity's whole words, which the keeper may have only begun. Not when the keeper dropped any.
+        if (activity.ReplyIds is { } ids && activity.ResponseTurn == live && named.PartsMore is null or 0
+            && named.Parts.Count(p => p.Kind == HistoryPartKind.Response) <= ids.Count)
+        {
+            var (n, (whole, cut)) = (0, activity.Source?.Response is null ? (activity.Response, activity.ResponseTruncated) : (activity.Own?.Response, activity.Own?.ResponseTruncated));
+            named = HistoryBudget.Fit(named with { Parts = [.. named.Parts.Select(p => p.Kind != HistoryPartKind.Response || ids[n++] is not { } id ? p
+                : id == activity.ResponseId && whole is not null && cut != true ? p with { Id = id, Text = whole, Truncated = null } : p with { Id = id })] });
+        }
+        return [.. turns.Take(turns.Count - 1), named];
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
