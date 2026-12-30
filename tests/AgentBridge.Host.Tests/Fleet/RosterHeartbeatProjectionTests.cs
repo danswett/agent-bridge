@@ -110,6 +110,10 @@ public sealed class RosterHeartbeatProjectionTests
         }
         var oldSeen = clock.GetUtcNow();
         Assert.Equal([1L, 2L, 3L], published.Select(r => r.GetProperty("seq").GetInt64()));
+        // The reader caches the old process's entry (epoch, seq 3), so the final read covers replacing it, not a first read.
+        var before = Assert.Single(reader.Read(cache.Snapshot!.Frames, enforceFreshness: true));
+        Assert.True(before.Online);
+        Assert.Equal(oldSeen, before.LastSeen);
         if (oldHostDisconnectsFirst)
         {
             clock.Advance(TimeSpan.FromSeconds(5));
