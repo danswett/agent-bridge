@@ -229,6 +229,23 @@ public partial class AgentLiteSenderTests
         Assert.Null(LiteAttachments.Refusal(Path.Combine(files.Folder, "console.txt")));
     }
 
+    // #8705 review: a full path too long for Windows, with a short name, is refused as a send's other bad paths are, not thrown.
+    [Fact]
+    public async Task A_path_too_long_to_resolve_is_refused_before_it_is_opened()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var r = new Rig();
+        using var files = new Files();
+        ReceivingSelf(r, new FileDeliver(new LiteDelivery(true, null)));
+        var path = Path.Combine(files.Folder, string.Join('\\', Enumerable.Repeat(new string('d', 200), 170)), "a.txt");
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [path] }, default);
+
+        Assert.Equal(LiteKind.Refused, result.Kind);
+        Assert.Contains("cannot be read as a path", result.Code);
+        Assert.Equal(0, files.Store.Count);
+    }
+
     // #8435: a drive letter mapped to a share, or a link on a local disk to a share, is refused before anything is opened.
     [Fact]
     public void A_mapped_drive_or_a_link_to_a_share_is_refused_and_a_local_link_is_not()

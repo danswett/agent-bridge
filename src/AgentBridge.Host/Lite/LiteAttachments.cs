@@ -116,7 +116,10 @@ public static partial class LiteAttachments
         // A stream (NUL:foo, CON::$DATA) opens the device as its extension does (COM1.txt): ':' ends the stem as '.' does.
         var stem = Path.GetFileName(path).Split('.', ':')[0].TrimEnd(' ');
         if (DeviceName().IsMatch(stem)) { return $"{Path.GetFileName(path)} names a Windows device, not a file"; }
-        return Remote(Path.GetFullPath(path), networkDrive ?? NetworkDrive, attributes ?? File.GetAttributes, 0);
+        string full;
+        try { full = Path.GetFullPath(path); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return "an attachment's path cannot be read as a path on this machine"; }
+        return Remote(full, networkDrive ?? NetworkDrive, attributes ?? File.GetAttributes, 0);
     }
 
     [GeneratedRegex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9¹²³])$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
