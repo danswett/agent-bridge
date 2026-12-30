@@ -248,6 +248,8 @@ public sealed record DevBoxStatus(bool KeepAwake, int IntervalMinutes, DevBoxPas
 
 public sealed record DevBoxPass(DateTimeOffset At, string Outcome, string Detail, bool Alarming = false);
 
+public sealed record UpdateTurnWait(int Busy, DateTimeOffset Until);
+
 public sealed record HostStatus
 {
     public required string Version { get; init; }
@@ -286,6 +288,9 @@ public sealed record HostStatus
     public string? SenderCustody { get; init; }
     // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
     public string? InboxStore { get; init; }
+    // While an update's stop waits for headless sessions to finish their turn (#10449): how many are still in one, and until when
+    // it waits. Without it the Updating screen looked hung for the whole wait. Absent otherwise, and on older hosts.
+    public UpdateTurnWait? UpdateTurnWait { get; init; }
     // What is wrong with config.json's agents section, naming each key (#6840); absent when it reads clean, and on older hosts.
     public string? AgentsConfig { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.

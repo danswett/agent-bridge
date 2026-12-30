@@ -7,6 +7,8 @@ using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Local;
 using AgentBridge.Transport;
 using Backlog = (int Count, int Urgent, System.Guid? Oldest, System.DateTimeOffset? Since);
@@ -67,6 +69,8 @@ public static class KeeperCommand
         KeeperHostDetails? host = null;
         AcpRuntime? runtime = null;
         Task? linking = null;
+        // #8616: held for as long as this keeper runs its session, so no host's resumable retention archives it from under the runtime.
+        var keep = new KeeperSessionHold(SessionSourceOptions.ForCurrentUser().CopilotHome);
         FileStream? claimed = null;
         KeeperSchedules? schedules = null;
         try
@@ -80,6 +84,7 @@ public static class KeeperCommand
                 },
                 async (info, ct) =>
                 {
+                    if (await HoldResumeAsync(keep, launch.Resume, error.WriteLine, ct) is { } unheld) { return unheld; }
                     // #9043: a resume claims its session's drain lock before it loads the session, so it never loads alongside a keeper an
                     // update left alive (that one holds the lock until it exits). Still held past the bound, the resume fails closed.
                     if (launch.Resume is { } resuming)
@@ -144,15 +149,17 @@ public static class KeeperCommand
                         _ = KeeperWatch.RunAsync(() => Behind(watched.Running, Backlog), () => DateTimeOffset.UtcNow, error.WriteLine,
                             KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
                         // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1), with the oldest op
-                        // waiting and since when (#8600).
+                        // waiting and since when (#8600), and the session's context use once the runtime says both its parts (N10b, #9758).
                         _ = KeeperTurnReport.RunAsync(() => Behind(watched.TurnReport, Backlog),
                             () => watched.Usage is { Used: { } used, Size: { } size } u ? new KeeperUsage(used, size, u.LastCall, u.Total) : null,
                             // N2b (#8288 row 2): and the session's slash commands, once the runtime lists them.
                             () => KeeperTurnReport.Commands(watched.Commands),
                             // N9 (#8288 row 9): and the background work the session still runs.
                             () => watched.BackgroundWork,
+                            // N6b (#8288 row 6): and the form it has open, none said as Guid.Empty.
+                            () => watched.OpenForm ?? Guid.Empty,
                             () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                            async (t, u, l, b, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l, b), ct: c), "reported"),
+                            async (t, u, l, b, q, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l, b, q), ct: c), "reported"),
                             () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     }
                     // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released. #9337: only once
@@ -163,7 +170,7 @@ public static class KeeperCommand
                     }
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, sessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
-                        (session, c) => link.NameAsync(async (over, c2) =>
+                        async (session, c) => await HoldNamedAsync(keep, session, error.WriteLine, c) ?? await link.NameAsync(async (over, c2) =>
                         {
                             var ack = await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2);
                             if (Refusal(ack, "committed") is { } refused) { return refused; }
@@ -215,6 +222,7 @@ public static class KeeperCommand
             catch (Exception e) { error.WriteLine($"keeper: recording schedules failed: {e.GetType().Name}"); }
             // The link's last connection goes with it.
             linked.Cancel();
+            keep.Dispose();
             try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
@@ -232,6 +240,22 @@ public static class KeeperCommand
         launch.Agent != KeeperArguments.Codex ? AcpRuntime.Copilot(host.Copilot, launch.WorkingDirectory, launch.Model)
         : host.Codex is { } codex ? AcpRuntime.Codex(codex, launch.WorkingDirectory)
         : throw new InvalidOperationException(NoCodex);
+
+    // #8678 review (fail closed): a resume whose session cannot be held is not loaded (§7.6: exit 9 and its line), never run unheld.
+    internal static async Task<int?> HoldResumeAsync(KeeperSessionHold keep, string? resume, Action<string> error, CancellationToken ct)
+    {
+        if (resume is null || await keep.TakeAsync(resume, ct) is not { } why) { return null; }
+        error($"{KeeperServe.ResumeFailedCode} keeper: session {resume} was not loaded: {Plain(why)}");
+        return KeeperServe.ResumeFailed;
+    }
+
+    // #9593 review: a new session the keeper cannot hold is refused its naming (fail closed), and why is said in the host log.
+    internal static async Task<string?> HoldNamedAsync(KeeperSessionHold keep, string session, Action<string> error, CancellationToken ct)
+    {
+        if (await keep.TakeAsync(session, ct) is not { } why) { return null; }
+        error($"keeper: session {session} was not held: {Plain(why)}");
+        return why;
+    }
 
     // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
     internal static string Plain(string reason)

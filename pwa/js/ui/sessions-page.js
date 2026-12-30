@@ -21,8 +21,7 @@ import { replyAccount } from '../reply-state.js';
 import { StopService } from '../stop-service.js';
 import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
-import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
-import { awayWords } from '../details-rows.js';
+import { VIEW_ONLY, linkWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER, transferSourcesOf } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
@@ -199,8 +198,8 @@ export class SessionsPage {
   // diagnose: a DiagnoseControl for each machine's Diagnose (#802), or null.
   // shell: the pages and app bar (./shell.js), or null: where a session shown goes, and where
   // machines online and a waiting folder-trust question are said.
-  constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
-    Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
+  constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, makeChief = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
+    Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, makeChief, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
     this.#loads = new LoadFeed({ onChange: () => this.drawMachines() });
     const current = (hostId) => hosts.route(hostId);
     const timing = retryMs ? { retryMs } : {};
@@ -592,6 +591,8 @@ export class SessionsPage {
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),
       // Signs an escaped approval's confirmation for this machine (#803), or null.
       confirm: this.confirm(hostId),
+      // #10503 S2: signs and sends Make Chief for a session of this machine, or null.
+      makeChief: this.makeChief(hostId),
     };
   }
 
@@ -1161,8 +1162,8 @@ export class SessionsPage {
 
   // Why the picker cannot launch on it now, from what this device holds of it, or null.
   #launchWhy(l) {
-    const away = l.phase === 'open' ? null : awayWords(this.hosts.staleOf(l.id));
-    return launchWhy({ away, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
+    const stale = l.phase === 'open' ? null : this.hosts.staleOf(l.id);
+    return linkWhy({ phase: l.phase, stale, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
   }
 
   // The account's other machines that hand sessions on to targetId (#7708, transfer.js transferSourcesOf): a linked one from this

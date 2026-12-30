@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AgentBridge.Roster;
 
@@ -42,6 +43,39 @@ public static class RosterRoleMetadata
     };
 
     static int Text(string s) => 2 + Encoding.UTF8.GetByteCount(s) + s.Sum(c => c is '"' or '\\' or '\b' or '\f' or '\n' or '\r' or '\t' ? 1 : c < ' ' ? 5 : 0);
+
+    // The launch (#4972 R4a) and assignment (R4b) groups, from the host's committed records; null with neither. A launch record is
+    // re-read for each publish, which revalidates it, so the observation carries the publish time; a bound record never changes,
+    // so its revision is fixed. Assignment names who wrote it and its store revision; no provider is observed yet, so it is unknown.
+    // R3b-2 (#4971): the name group from the host's name store, known at the store revision and claimed by whoever set it; a person's
+    // clear describes a row with no name.
+    public static JsonElement? Session((Guid Request, string LauncherKind)? launch, (string Source, long Revision)? assignment, string observedAt,
+        (string Source, long Revision, bool Cleared)? name = null)
+    {
+        if (launch is null && assignment is null && name is null) { return null; }
+        var o = new JsonArray();
+        var envelope = new JsonObject { ["o"] = o };
+        if (launch is { } l)
+        {
+            o.Add(new JsonArray(1, observedAt, "host-observed", "untrusted", "known"));
+            envelope["launch"] = new JsonArray(o.Count - 1, new JsonObject { ["requestId"] = l.Request.ToString("D"), ["launcherKind"] = l.LauncherKind });
+        }
+        if (assignment is { } a)
+        {
+            o.Add(new JsonArray(a.Revision, observedAt, a.Source, "untrusted", "unknown"));
+            envelope["assignment"] = new JsonArray(o.Count - 1, null);
+        }
+        if (name is { } n)
+        {
+            o.Add(new JsonArray(n.Revision, observedAt, n.Source + "-claim", "untrusted", "known"));
+            var payload = new JsonObject { ["source"] = n.Source };
+            if (n.Cleared) { payload["cleared"] = true; }
+            envelope["name"] = new JsonArray(o.Count - 1, payload);
+        }
+        if (o.Count == 0) { return null; }
+        using var doc = JsonDocument.Parse(envelope.ToJsonString());
+        return Read(doc.RootElement, named: name is { Cleared: false });
+    }
 
     // The shared envelope: `o` plus closed groups, each [index, value] using an observation from that group's sources.
     // `charged` is the key, its colon and the comma before it; `admitted` filters the groups this caller accepts.

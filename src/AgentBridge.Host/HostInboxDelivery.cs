@@ -25,7 +25,8 @@ namespace AgentBridge.Host;
 internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, Func<string?> readOnly, Func<string, CancellationToken, Task<bool>> wake,
     Func<DateTimeOffset> clock, Action<string> log) : IDisposable
 {
-    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed (a refused launch) is let go after HeldFor.
+    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed is let go at once when its
+    // launch is refused (Release), or after HeldFor otherwise.
     // One whose keeper committed its session is kept until the store decides, retried in the background while busy for up to RetryFor.
     internal const int MaxHeld = 128;
     internal static readonly TimeSpan HeldFor = TimeSpan.FromHours(1);
@@ -56,10 +57,19 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
     // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
     internal Func<string, TimeSpan?>? TurnAge { get; set; }
+    // #10374 (A): told of each person's message the store took, so a session an update holds is given back to read it; agent mail waits.
+    internal Action<string>? PersonWrote { get; set; }
 
     public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
     {
         var result = await AppendAsync(account(), request, peer, ct, first: false);
+        // Only a sender marked the owner's (Eng R8): agent mail can come without a Sender (LiteDeliver's typed path when the session turns
+        // inbox-owned under it, ReplyService routing it to the inbox), and must not wake. Unmarked person paths wait for MaxHeld.
+        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued)
+        {
+            try { PersonWrote?.Invoke(request.Id); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"inbox: a held session could not be woken for a person's message ({e.GetType().Name})"); }
+        }
         // Only mail still queued waits for the turn: an admitted one (an injected steer), one being cancelled, or one the dispatcher holds
         // for good (revision-limit, no-effect retries spent: it does not run when the turn ends) is not held behind it.
         return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
@@ -348,6 +358,21 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // #8257 review: whether a first prompt is held for the launch now, by the rule Hold prunes by (an unexpired or committed hold), so the
+    // launcher knows a refused attempt took the hold itself and lets it go.
+    public bool IsHeld(Guid launch) => held.TryGetValue(launch, out var first) && (first.Committed is not null || clock() - first.At <= HeldFor);
+
+    // #8257 review: a launch refused after its prompt was held lets the hold go now, rather than counting against the account's room for
+    // HeldFor, and gives its attachments' claim back (#10373 review). A hold its keeper already committed is kept: that prompt is still owed
+    // to the session.
+    public void Release(Guid launch)
+    {
+        if (held.TryGetValue(launch, out var first) && first.Committed is null && held.TryRemove(new(launch, first)))
+        {
+            first.Files?.Store.Release(first.Files.Claim);
+        }
+    }
+
     // After keeper.session commits the session, on each ack (a retry's too). Null when nothing is held for the launch. Busy is retried a few
     // times here, then in the background with backoff (and on the next ack or the session's next reply); any other outcome means the store
     // decided, and the prompt is let go.
@@ -411,7 +436,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     {
         if (!held.TryGetValue(launch, out var first)) { return null; }
         // An agent's launch keeps its authenticated agent origin on the first prompt (the #7218 verdict's follow-up), as its later mail does.
-        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Attachments = first.Files?.Refs,
+        // Urgent whoever launched it: owner mail is urgent (steering contract §4b), and the keeper sweeps urgent before normal, so a normal
+        // first prompt could follow a reply sent after it. No turn runs yet, so nothing is steered.
+        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Urgent = true, Attachments = first.Files?.Refs,
             Sender = first.Peer.StartsWith(AgentPeer, StringComparison.Ordinal) ? new DeliverySender(first.Peer[AgentPeer.Length..]) : null };
         var result = await AppendAsync(first.Account, request, first.Peer, ct, first: true, first.Files?.Files);
         if (result.Outcome == AnswerOutcome.Busy) { return result; }

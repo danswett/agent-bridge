@@ -137,7 +137,7 @@ H<n> is audit row n. This file is now the list of record; the audit stays as his
 | H75 | `src/AgentBridge.App.Core/HostManager.cs` | Nobody signed in, or asleep | Task is logon-triggered with no wake; no host, no app | On sign-in or wake | UA | #8401, #8409 | | |
 | H76 | `build/publish-prerelease.ps1` | "Include pre-releases" off | Every release is a pre-release, so nothing is offered: "Up to date" | No / no / turn it on | FE, silent | #8409 | | |
 | H77 | `docs/app-windows.md` | x64 package on an Arm PC | Stays on the x64 channel | No / no / reinstall | FE, degraded | #8412 | | |
-| H78 | `src/AgentBridge.Host/HostUpdates.cs` | Home Assistant Install on a slotted machine, or with any keeper running | Always refused: "this installation updates through the app's slots; install from the app" | No / no / use the app | UA; the button is a dead end | #8411 | | |
+| H78 | `src/AgentBridge.Host/HostUpdates.cs` | Home Assistant Install on a slotted machine, or with another profile's host or any keeper running anywhere under the installation root (`current` or any slot, since Velopack's apply ends them all; a root that can't be confirmed refuses too, #10505) | Always refused: "this installation updates through the app's slots; install from the app" | No / no / use the app | UA; the button is a dead end | #8411 | | |
 | H79 | `src/AgentBridge.Host/UpdateService.cs`, `src/AgentBridge.Host/ManageService.cs` | Remote Install accepted but the app never takes it; remote manage off; read-only; restart cap (2 per 6 h) | Lapses silently after 10 min, or refused | Press again, or change config locally | D to UA | #8401 | | |
 
 ## Feed and halt policy

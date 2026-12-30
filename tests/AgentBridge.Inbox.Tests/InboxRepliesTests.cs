@@ -39,13 +39,11 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal([id], store!.Outbox(0).Select(o => o.Op).Distinct());
         var sent = store.Load(id)!;
         Assert.Equal(request.Text, Encoding.UTF8.GetString(sent.Fields.Payload.Span));
-        Assert.Equal((Verb.Append, Schedule.NextTurn, MessageClass.Normal), (sent.Fields.Verb, sent.Fields.Schedule, sent.Fields.Class));
-        var urgent = Request() with { Urgent = true }; // the lane scheduler's urgent mail, which a steering adapter takes into a running turn
-        await replies.ReplyAsync(urgent, "phone", default);
-        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
+        // Owner mail is urgent whatever its class (steering contract §4b), so a steering adapter takes it into a running turn.
+        Assert.Equal((Verb.Append, Schedule.NextTurn, MessageClass.Urgent), (sent.Fields.Verb, sent.Fields.Schedule, sent.Fields.Class));
         Assert.Equal(new Destination("ls", AddressMode.SuccessorAllowed, null), sent.Fields.Destination);
         Assert.Equal(new Origin(OriginKind.Person, "phone", null), sent.Origin);
-        Assert.Equal(["ls", "ls", "ls"], woken);
+        Assert.Equal(["ls", "ls"], woken);
     }
 
     // headless ask_user Q3: a person's form answer is a targeted Answer to the keeper's epoch, fenced on the reported turn and question at
@@ -159,6 +157,14 @@ public sealed class InboxRepliesTests : IDisposable
 
         Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(mail, null, default)).Outcome);
         Assert.Equal(new Origin(OriginKind.Agent, "local", "agent-b"), store!.Load(Guid.Parse(mail.Request))!.Origin);
+        // An agent's mail is normal unless the host granted its urgent as the typed lane would (steering contract §2).
+        Assert.Equal(MessageClass.Normal, store.Load(Guid.Parse(mail.Request))!.Fields.Class);
+        var urgent = Request("now") with { Sender = new DeliverySender("agent-b"), Urgent = true };
+        await replies.ReplyAsync(urgent, null, default);
+        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
+        // A retry the host decided again (a grant lapsed, a restart) is still a retry: the first receipt, the first class.
+        Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(urgent with { Urgent = false }, null, default)).Outcome);
+        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
     }
 
     // The keeper delivers it; a retry then reports what the keeper's drain recorded. Only runtime ingestion is delivered (inbox-contract §1):
@@ -167,6 +173,15 @@ public sealed class InboxRepliesTests : IDisposable
     [InlineData("admitted", AnswerOutcome.Queued, "inbox:provider-admitted")]
     [InlineData("ingested", AnswerOutcome.Delivered, null)]
     [InlineData("uncertain", AnswerOutcome.Unconfirmed, InboxHost.Dispatching)]
+    // #10374: a turn or runtime that ended without proof the mail was processed is final and its body gone: never queued (the sender would
+    // wait for good) nor delivered, but stale with the honest reason, so the sender knows to send again.
+    [InlineData("admitted:turn-settled", AnswerOutcome.Stale, Receipt.TurnSettled)]
+    [InlineData("admitted:runtime-gone", AnswerOutcome.Stale, Receipt.RuntimeGone)]
+    [InlineData("ingested:turn-settled", AnswerOutcome.Stale, Receipt.TurnSettled)]
+    [InlineData("ingested:runtime-gone", AnswerOutcome.Stale, Receipt.RuntimeGone)]
+    // #10374 (Eng R8): a steer is delivered once its turn ran on to its own end; one whose turn did not is stale, so it is sent again.
+    [InlineData("admitted:steer-settled", AnswerOutcome.Delivered, null)]
+    [InlineData("admitted:steer-unconfirmed", AnswerOutcome.Stale, Receipt.SteerUnconfirmed)]
     public async Task A_retry_reports_the_receipt_the_keeper_recorded(string recorded, AnswerOutcome outcome, string? reason)
     {
         var replies = Replies();
@@ -174,10 +189,12 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(request, null, default)).Outcome);
         var id = Guid.Parse(request.Request);
         var (receipt, revision, _) = store!.Outcome(id)!.Value;
-        Assert.Null(store.Transition(id, revision, recorded switch
+        Assert.Null(store.Transition(id, revision, recorded.Split(':') switch
         {
-            "admitted" => receipt.Move(ReceiptState.ProviderAdmitted, "turn-1"),
-            "ingested" => receipt.Move(ReceiptState.RuntimeIngested, "turn-1"),
+            ["admitted"] => receipt.Move(ReceiptState.ProviderAdmitted, "turn-1"),
+            ["ingested"] => receipt.Move(ReceiptState.RuntimeIngested, "turn-1"),
+            ["admitted", var ended] => receipt.Move(ReceiptState.ProviderAdmitted, ended),
+            ["ingested", var ended] => receipt.Move(ReceiptState.RuntimeIngested, ended),
             _ => receipt.Uncertain(InboxHost.Dispatching),
         }));
         now = now.AddSeconds(5);
