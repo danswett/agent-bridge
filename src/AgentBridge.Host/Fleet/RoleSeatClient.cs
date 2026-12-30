@@ -194,7 +194,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             if (state is not ("active" or "quiescing") || binding.GetProperty("holderSessionId").GetString() != sessionId)
             { if (!other) { Forget(roleId, sessionId); } return "stale"; }
             var activationId = binding.GetProperty("activationId").GetString();
-            if (other || activation is not null && activationId != activation) { return "stale"; }
+            if (activation is not null && activationId != activation) { return "stale"; }
             var epoch = state == "active" ? seat.GetProperty("holderEpoch").GetInt32() : binding.GetProperty("epoch").GetInt32();
             var error = Error(await RequestAsync(id => new { t = "seat-end", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct));
             if (error is null or "stale" or "closed") { Forget(roleId, sessionId); }
