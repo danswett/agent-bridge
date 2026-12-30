@@ -1645,6 +1645,42 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.True(File.Exists(Path.Combine(root, "launches", named.Key.ToString("N") + ".json")));
     }
 
+    // #8976 (CCR 5094658372): a row an update's suspension awaits (its keeper asked to end, still running) is protected once the hold is
+    // let go: a stale candidate starts no second keeper beside it, and a give-up from outside a resume does not fail it.
+    [Fact]
+    public async Task An_awaited_row_is_neither_resumed_nor_given_up_while_its_keeper_runs()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var named = await Named(headless);
+        Assert.True((await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))))!.Complete);
+        var spawns = spawned.Count;
+
+        Assert.NotNull(await headless.ResumeAsync(Start(named.Key), named.Session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+        headless.GiveUpResume(named.Key, named.Session, "the account check refused it");
+        Assert.Equal(spawns, spawned.Count);
+        Assert.Equal((true, false), (Store()!.Launch(named.Key)!.Suspended, Store()!.Launch(named.Key)!.ResumeFailed));
+        Assert.True(File.Exists(Path.Combine(root, "launches", named.Key.ToString("N") + ".json")));
+    }
+
+    // #8976 (CCR 5094658392): a gate's keeper that cannot be read (not alive, not proven exited) still holds its row; once proven exited,
+    // the row is recovery's.
+    [Fact]
+    public async Task A_gate_whose_keeper_cannot_be_read_still_holds_its_row()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (running, ended) = (true, (bool?)null);
+        var headless = Open(alive: _ => Volatile.Read(ref running), exited: _ => ended);
+        var named = await Named(headless);
+        headless.BeforeUnsuspend = _ => throw new IOException("disk full");
+        (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))).Dispose();
+        Volatile.Write(ref running, false);
+        Assert.Empty(headless.Suspended());
+        ended = true;
+        Assert.Equal([named.Key], headless.Suspended().Select(s => s.Key));
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless, KeeperProcess? keeper = null)
     {
         var (key, _, launching) = await Begin(headless, keeper);

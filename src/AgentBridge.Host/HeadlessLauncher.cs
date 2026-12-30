@@ -1514,13 +1514,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             return taken;
         }
     }
-    // Whether a launch is held here: by a live hold, or gated on a keeper still running. A gate whose keeper exited is let go.
+    // Whether a launch is held here: by a live hold, or gated on a keeper not proven exited, or awaited by an update's suspension (CCR
+    // 5094658372). A gate whose keeper is proven exited is let go; one that cannot be read is not (CCR 5094658392).
     bool Holds(Guid key)
     {
         lock (holdGate)
         {
-            if (!holding.TryGetValue(key, out var hold)) { return false; }
-            if (hold.Keeper is null || (alive is { } a && Process(hold.Keeper) is { } p && a(p))) { return true; }
+            if (!holding.TryGetValue(key, out var hold)) { return Awaited(key); }
+            if (hold.Keeper is null || Process(hold.Keeper) is { } p && (exited is { } e ? e(p) != true : alive is { } a && a(p))) { return true; }
             holding.TryRemove(new(key, hold));
             return false;
         }
