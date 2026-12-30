@@ -249,6 +249,16 @@ public sealed class RoleSeatClientTests
         if (mode == "committed-then-killed") { Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error); }
     }
 
+    [Fact] // r5092387865: the relay's binding decides the end, so its stop proof goes though an older activation is held.
+    public async Task An_end_after_a_lost_claim_reply_ends_the_relays_binding_though_an_older_activation_is_held()
+    {
+        var (_, relay, client) = Fake(); using var _c = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.ClaimUnanswered = true;
+        Assert.Equal("unavailable", (await client.ClaimAsync(Role, "builder", Session, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")).Error);
+        Assert.Equal((null, true), (await client.EndAsync(Role, Session, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"), relay.Sent.Contains("seat-end")));
+    }
+
     static (FakeTimeProvider Time, FakeRelay Relay, RoleSeatClient Client) Fake()
     {
         var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
