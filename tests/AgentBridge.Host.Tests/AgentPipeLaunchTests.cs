@@ -41,7 +41,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     Pipe Open(string session = "parent", string scope = AgentProtocol.ScopeReadReplyLaunch, int depth = 0,
         string launch = "person-launch", AgentCredentials? credentials = null, (LaunchRequestStore?, string?)? store = null,
         P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, ISessionSource? source = null, TimeProvider? auditTime = null,
-        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null, CallerKind caller = CallerKind.Agent)
+        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null, CallerKind caller = CallerKind.Agent,
+        AgentBridge.Host.Fleet.IRoleSeatClient? seats = null)
     {
         credentials ??= new AgentCredentials(folder, "machine");
         if (source is not null) { launcher.ProcessOf = source.ProcessOf; }
@@ -57,7 +58,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
             : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect)
-            { Log = line => { lock (grantLog) { grantLog.Add(line); } } });
+            { Log = line => { lock (grantLog) { grantLog.Add(line); } }, Seats = seats });
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(caller, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
             grantLaunch: grantOnly ? agentLaunch : null, remoteLaunch: remoteLaunch), channel, credentials, agentLaunch);
@@ -371,6 +372,53 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(("lane-native", "builder"), (seen?.SeatRole, seen?.SeatClass));
         Assert.False(JsonSerializer.SerializeToElement(seen, ProtocolJson.Options).TryGetProperty("seatRole", out _));
         Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
+    }
+
+    sealed class Seats(AgentBridge.Host.Fleet.SeatHolder? holder) : AgentBridge.Host.Fleet.IRoleSeatClient
+    {
+        public int Reads;
+        public Task<AgentBridge.Host.Fleet.SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<AgentBridge.Host.Fleet.SeatHolder> ReadAsync(string roleName, CancellationToken ct = default)
+        { Reads++; return holder is null ? throw new IOException("relay gone") : Task.FromResult(holder); }
+        public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<AgentBridge.Host.Fleet.SeatList> ReadAllAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    // Owner S54: a seat launch with no replaces of its own replaces the seat's verified holder, read before the new session claims the
+    // seat; an explicit replaces wins, and no verified holder, an unreadable seat or the launcher itself records nothing.
+    const string Holder = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    const string Explicit = "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    [Theory]
+    [InlineData("verified", null, "parent", Holder)]
+    [InlineData("verified", Explicit, "parent", Explicit)]
+    [InlineData("none", null, "parent", null)]
+    [InlineData("pending", null, "parent", null)]
+    [InlineData("error", null, "parent", null)]
+    [InlineData("short", null, "parent", null)]
+    [InlineData("unreadable", null, "parent", null)]
+    [InlineData("verified", null, Holder, null)]
+    [InlineData("unseated", null, "parent", null)]
+    public async Task A_seat_launch_records_the_seats_verified_holder_as_replaced(string seat, string? replaces, string launcherSession, string? expected)
+    {
+        using var key = P256KeyPair.Generate();
+        var seats = new Seats(seat switch
+        {
+            "none" => new(null, "r", null, 1),
+            "pending" => new(null, "r", Holder, 0),
+            "error" => new("unavailable", "r", Holder, 1),
+            "short" => new(null, "r", Holder[..8] + Holder[9..13] + Holder[14..18], 1),
+            "unreadable" => null,
+            _ => new(null, "r", Holder, 3),
+        });
+        var pipe = Open(session: launcherSession, grantKey: key, grantOnly: true, seats: seats);
+        LaunchRequest? seen = null;
+        launcher.BeforeTerminal = (r, _, _) => seen = r;
+        var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with
+        { DisplayRole = "builder", SeatRole = seat == "unseated" ? null : "lane-native", Replaces = replaces };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.NotNull(seen);
+        Assert.Equal(expected, seen.Replaces);
+        Assert.Equal(seat == "unseated" || replaces is not null ? 0 : 1, seats.Reads);
     }
 
     // #10503 S2 (owner ruling A): a Chief holding the seat (as a person seated it) and the body of its fleet launch into role.
@@ -936,15 +984,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("grant")]
     [InlineData("displayRole")]
     [InlineData("endWhenIdle")]
-    [InlineData("headless")]
     [InlineData("id")]
     public void A_resume_is_a_stored_session_alone_with_no_grant_workspace_role_or_new_session_setting(string with)
     {
         var resumed = with == "id" ? "not a session id!" : Guid.NewGuid().ToString("D");
         var input = new FleetLaunchInput(1, Guid.NewGuid(), with == "grant" ? Guid.NewGuid() : Guid.Empty, "resume", with == "workspace" ? "App" : "",
-            with == "headless" ? "copilot" : "claude", Permissions: "ask", DisplayRole: with == "displayRole" ? "reviewer" : null,
-            EndWhenIdle: with == "endWhenIdle" ? true : null, Headless: with == "headless" ? true : null, Resume: resumed);
+            "claude", Permissions: "ask", DisplayRole: with == "displayRole" ? "reviewer" : null,
+            EndWhenIdle: with == "endWhenIdle" ? true : null, Resume: resumed);
         Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(input, ProtocolJson.Options)));
+    }
+
+    // Ruling A: a resume may be headless; the host then checks that the session is an ended headless one (HeadlessLauncher).
+    [Fact]
+    public void A_headless_resume_is_taken()
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        var parsed = FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "resume", "", "copilot",
+            Permissions: "ask", Headless: true, Resume: resumed), ProtocolJson.Options));
+        Assert.Equal((true, resumed), (parsed.Headless, parsed.Resume));
     }
 
     // Phase 1 friction (Chief m111): with no grant, a workspace this machine has not approved is refused "workspace", the code the
@@ -1083,6 +1140,105 @@ public sealed class AgentPipeLaunchTests : IDisposable
             Assert.Equal((LaunchOutcome.Started, first.Result.Session, true, FleetGrantLaunch.AuditPending),
                 (replayed.Result.Outcome, replayed.Result.Session, replayed.Registered, replayed.Reason));
             Assert.Equal(1, launcher.Launches);
+        }
+        finally { Directory.Delete(empty, true); }
+    }
+
+    // #8257 review: a repeat after a restart that finds only the audit's intent row (its request record lost) is reconciled with the headless
+    // launch its request already holds, not answered Unconfirmed: started, no second launch or intent, and the lost terminal row written.
+    [Fact]
+    public async Task A_repeat_replayed_from_the_audit_without_a_terminal_row_is_reconciled_with_its_headless_launch()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        var first = await GrantedLaunch(pipe, body);
+        launcher.Reconciled = first.Result;
+        var empty = Directory.CreateTempSubdirectory("ab-pipe-launch-store-").FullName;
+        try
+        {
+            var again = Open(session: caller, depth: 1, grantKey: key, source: source, credentials: pipe.Credentials,
+                store: LaunchRequestStore.Open(empty, TimeProvider.System));
+            var replayed = await GrantedLaunch(again, body);
+            Assert.Equal((LaunchOutcome.Started, first.Result.Session), (replayed.Result.Outcome, replayed.Result.Session));
+            Assert.Equal(1, launcher.Launches);
+            var (rows, _) = GateAuditProjection.Load(folder);
+            Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "intent");
+            Assert.Equal(first.Result.Session, Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "terminal").Target);
+            Assert.True(launcher.ReconciledWorker);
+        }
+        finally { Directory.Delete(empty, true); }
+    }
+
+    // #10373 review: recovery after a restart (recoverOnly) only reads an audited start back, so a launch left with only its intent row is
+    // never reconciled there: reconciling can spawn a suspended headless resume's keeper without the pipe's live checks. The same request
+    // through the live path is reconciled.
+    [Fact]
+    public async Task Recovery_never_reconciles_a_launch_left_without_its_terminal_row()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        LaunchRequest? audited = null;
+        var evidence = launcher.BeforeTerminal!;
+        launcher.BeforeTerminal = (launch, peer, session) => { audited = launch; evidence(launch, peer, session); };
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        var first = await GrantedLaunch(pipe, body);
+        launcher.Reconciled = first.Result;
+        var principal = pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!);
+        var launch = audited!;
+        var service = new SessionService(source, new("machine", "Test", "windows", "0.1.0"), launcher: launcher);
+
+        var recovered = await service.RecoverAgentLaunchAsync(launch, principal, new AgentAuditLog(folder) { DeviceKey = key }, GateLaunchAudit.Ungranted);
+        Assert.NotEqual(LaunchOutcome.Started, recovered.Outcome);
+        Assert.Null(launcher.ReconciledWorker);
+        Assert.Equal(1, launcher.Launches);
+
+        var live = await GateLaunchAudit.LaunchAsync(launcher, launch, principal, new AgentAuditLog(folder) { DeviceKey = key },
+            new("local", "agent", principal, null, GateLaunchAudit.Ungranted));
+        Assert.Equal(LaunchOutcome.Started, live.Outcome);
+        Assert.True(launcher.ReconciledWorker);
+    }
+
+    // #8257 review: a remembered unstarted answer (Unconfirmed while the keeper loads) is read again from the launch row on a retry, and the
+    // terminal row names the process only when this request's own record bound it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_remembered_unconfirmed_headless_resume_is_reconciled_and_its_process_named_only_when_bound(bool bound)
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        var first = await GrantedLaunch(pipe, body);
+        launcher.Remembered = new(LaunchOutcome.Unconfirmed, "the keeper is still loading");
+        launcher.Reconciled = first.Result;
+        launcher.Bound = bound;
+        var empty = Directory.CreateTempSubdirectory("ab-pipe-launch-store-").FullName;
+        try
+        {
+            var again = Open(session: caller, depth: 1, grantKey: key, source: source, credentials: pipe.Credentials,
+                store: LaunchRequestStore.Open(empty, TimeProvider.System));
+            var replayed = await GrantedLaunch(again, body);
+            Assert.Equal((LaunchOutcome.Started, first.Result.Session), (replayed.Result.Outcome, replayed.Result.Session));
+            Assert.Equal(1, launcher.Launches);
+            var (rows, _) = GateAuditProjection.Load(folder);
+            var terminal = Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "terminal");
+            Assert.Equal(bound, terminal.Gate!.LaunchProcess is not null);
         }
         finally { Directory.Delete(empty, true); }
     }
@@ -3323,6 +3479,16 @@ public sealed class AgentPipeLaunchTests : IDisposable
             throw new NotSupportedException("only the audited path launches");
         public LaunchResult? Remembered;
         public Task<LaunchResult>? ReplayAuditedAsync(LaunchRequest request, string peer) => Remembered is { } r ? Task.FromResult(r) : null;
+        public LaunchResult? Reconciled;
+        public bool? ReconciledWorker;
+        public bool Bound;
+        public Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer, bool worker = false, Func<string?>? dispatch = null)
+        {
+            if (Reconciled is not { } r) { return null; }
+            ReconciledWorker = worker;
+            return Task.FromResult(r);
+        }
+        public bool BoundTo(Guid request, string session, SessionProcess? process) => Bound;
 
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             CancellationToken cancellationToken = default)

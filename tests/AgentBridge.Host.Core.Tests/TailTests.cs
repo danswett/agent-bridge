@@ -266,6 +266,10 @@ public class TailTests
         Assert.True(parser.Lost);
         parser.Reset();
         Assert.False(parser.Lost);
+
+        // r5092250782: valid JSON that lacks what its event needs (a tool start with no toolCallId) is lost as well.
+        parser.Parse(System.Text.Encoding.UTF8.GetBytes(Copilot.Event("tool.execution_start", new { toolName = "powershell" }, 2)));
+        Assert.True(parser.Lost);
     }
 
     [Fact]
