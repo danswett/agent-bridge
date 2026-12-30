@@ -1,3 +1,4 @@
+using AgentBridge.Blueprint.Briefs;
 using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
@@ -347,6 +348,32 @@ public sealed class McpServerTests
             Assert.Single(conn.Ops, op => op == "session.launch");
             Assert.Equal("Read it whole.\n\nPR 42", (string?)conn.Data[conn.Ops.IndexOf("session.launch")]!["prompt"]);
             Assert.Equal(1, connects);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // shared-launch-brief.md T2, as fleet launch: brief_role or the class's briefRole composes the brief with the stated provider;
+    // without a provider it is refused and never launched without its brief.
+    [Fact]
+    public async Task A_brief_role_launches_with_its_brief_and_provider_and_without_a_provider_reaches_nothing()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-role-brief-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "lane": { "kind": "builder", "models": [ { "model": "m" } ], "briefRole": "builder" } } } }""");
+            var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+            var replies = await RunInAsync(With(conn), folder,
+                Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"lane","prompt":"PR 42"}"""),
+                Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"lane","brief_role":"reviewer","provider":"github","prompt":"PR 42"}"""),
+                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"lane","provider":"ado","prompt":"PR 42"}"""));
+            Assert.Contains("a launch brief needs provider github or ado", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+            Assert.Contains("role lane launches with brief role builder, not reviewer", (string?)replies[1]["result"]!["content"]![0]!["text"]);
+            Assert.Single(conn.Ops, op => op == "session.launch");
+            var sent = conn.Data[conn.Ops.IndexOf("session.launch")]!;
+            var (brief, _) = LaunchBrief.Compose("builder", "ado", "PR 42");
+            Assert.Equal((brief!.Prompt, "builder", "ado", brief.Digest),
+                ((string?)sent["prompt"], (string?)sent["brief"]!["role"], (string?)sent["brief"]!["provider"], (string?)sent["brief"]!["digest"]));
         }
         finally { Directory.Delete(folder, true); }
     }

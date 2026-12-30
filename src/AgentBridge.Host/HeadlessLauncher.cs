@@ -16,7 +16,7 @@ namespace AgentBridge.Host;
 // L3c-2 of headless launch (inbox-contract §6, §7.6; Eng's L5 ruling): a settled launch starts one keeper with nothing inherited but the
 // session's environment. Only the process spawned for that request and nonce registers; it names its session (keeper.session), inbox-owned
 // before the launch answers Started. Only while agents.headless.copilot is on; the store is the signed-in account's (HostInbox.OrCreate).
-public sealed class HeadlessLauncher : IHeadlessLauncher
+public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
 {
     public const string Off = "agents.headless.copilot is off on this host";
     public const string NotHeld = "this host could not hold the launch's first prompt for its session, so no headless session was started; try again shortly";

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
@@ -166,6 +166,26 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             var now = await RequestAsync(ch, LaunchProtocol.Options, new { });
             return !now.TryGetProperty("busy", out _) && !now.TryGetProperty("trust", out _);
         });
+    }
+
+    // #7697 H2: a trust question is worded for the device that asks, so an answer that carries one is sent whole.
+    [Fact]
+    public async Task An_ask_while_a_folder_trust_question_waits_gets_the_whole_answer()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.cmd";
+        starter.Registers = false;
+        screens.Rows = CodexAsks(Path.GetDirectoryName(app)!);
+        ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        await LaunchTrustAsync(ch, new { agent = "codex", workspace = "App", prompt = "go" });
+        // Asked until two answers running carry one version, so the next read is the same as the one answered (not a moved one).
+        var version = 0;
+        await WaitAsync(async () => version == (version = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("version").GetInt32()));
+
+        var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = version });
+
+        Assert.Equal(version, again.GetProperty("version").GetInt32());
+        Assert.True(again.TryGetProperty("trust", out _));
     }
 
     [Theory]
@@ -772,6 +792,24 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal("f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11", TrustProtocol.BypassShown);
     }
 
+    // #7697 H2, Copilot r5090092446: what a link is offered (Bypass, which questions it may answer) follows the relay's presence, which
+    // no version tracks, so a link that opened before its device was listed is sent the whole answer once it is.
+    [Fact]
+    public async Task An_ask_naming_its_version_gets_the_whole_answer_once_its_device_is_listed_on_the_relay()
+    {
+        ServeTrust(Trusting());
+        var answers = new FolderTrustAnswers(host.Key, trustLauncher);
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }.HandleAsync;
+        var ch = await OpenAsync();
+        var first = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.False(first.TryGetProperty("bypass", out _));
+        answers.Attach(host.Relay);
+
+        var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = first.GetProperty("version").GetInt32() });
+
+        Assert.False(again.TryGetProperty("unchanged", out _));
+        Assert.True(again.GetProperty("bypass").GetBoolean());
+    }
     // #1008, Phase 1: with key pins off (restrictions off, the default) a person's device is any device of the account the relay lists as a
     // phone, browser or Windows app; no pin is needed for the offer. Pins on, the same unpinned device is not offered it.
     [Fact]
