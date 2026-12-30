@@ -653,10 +653,13 @@ public sealed class TrustTests : IAsyncLifetime
         await Wait.UntilAsync(() => page.State == "busy" && page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "Trust offered");
     }
 
-    // B2 (#7697): the loopback's answer is held as the pipe's is, so opening the page again asks neither while the host says nothing changed.
+    // B2 (#7697): the loopback's answer is held as the pipe's is, so opening the page again reads the loopback nothing while the host says
+    // nothing changed. #7697 H2: the pipe alone is asked, naming its version, whether its answer changed.
     [Fact]
     public async Task This_machines_questions_through_the_relay_are_drawn_from_the_loopbacks_kept_answer_when_the_page_opens_again()
     {
+        // A host announcing its changes versions its answers (v1-launch.md); with a question in it, the answer is always whole.
+        localHost.On(LaunchProtocol.Options, _ => Options("here", localTrust) with { Version = 1 });
         localHost.Capabilities.Add(LaunchProtocol.Notice);
         await localHost.SendAsync(Events.HelloChanged, new { });
         await Wait.UntilAsync(() => local.Can(LaunchProtocol.Notice), "the pipe's notices");
@@ -672,7 +675,9 @@ public sealed class TrustTests : IAsyncLifetime
         await reopened.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         await Wait.UntilAsync(() => page.CanReload && page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "still answerable, reloaded");
-        Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
+        var sent = localHost.Sent(LaunchProtocol.Options);
+        Assert.Equal(asked + 1, sent.Count);
+        Assert.Equal(1, sent[^1].GetProperty("ifVersion").GetInt32());
     }
 
     [Fact]

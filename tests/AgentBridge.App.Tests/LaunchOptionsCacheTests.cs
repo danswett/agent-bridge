@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -15,6 +16,7 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
     HostConnection connection = null!;
     LaunchViewModel launch = null!;
     int asked;
+    int unchanged;
     int version = 1;
     string workspace = "bridge";
 
@@ -30,7 +32,17 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
     {
         host.Capabilities.Add(LaunchProtocol.Capability);
         if (announces) { host.Capabilities.Add(LaunchProtocol.Notice); }
-        host.On(LaunchProtocol.Options, _ => { Interlocked.Increment(ref asked); return Options(); });
+        host.On(LaunchProtocol.Options, d =>
+        {
+            Interlocked.Increment(ref asked);
+            // As a host answers (#7697 H2): an ask naming the version it answered, nothing changed since, is answered unchanged.
+            if (d.ValueKind == JsonValueKind.Object && d.TryGetProperty("ifVersion", out var held) && held.GetInt32() == version)
+            {
+                Interlocked.Increment(ref unchanged);
+                return new LaunchOptionsUnchanged { Version = version };
+            }
+            return Options();
+        });
         host.Start();
         connection = host.Connect(ui);
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "connected");
@@ -55,34 +67,37 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_host_that_announces_its_changes_is_asked_once_then_only_when_a_notice_names_another_version()
+    public async Task A_host_that_announces_its_changes_is_asked_in_full_only_when_a_notice_names_another_version_and_on_opening_only_whether_it_changed()
     {
         await StartAsync(announces: true);
-        Assert.Equal(1, asked);
-        // Opened again with nothing changed: drawn at once from what it answered, nothing asked.
+        Assert.Equal((1, 0), (asked, unchanged));
+        // Opened again with nothing changed: drawn at once from what it answered, and asked only whether that changed (#7697 H2: PATH,
+        // git, folders and profiles change with no notice).
         await Reopen();
-        Assert.Equal(1, asked);
+        await Wait.UntilAsync(() => (asked, unchanged) == (2, 1), "asked whether it changed");
         Assert.True(launch.ShowForm);
 
         // The same version again changes nothing; another, while the page is shown, is asked for at once and drawn.
         await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 1 });
         await Task.Delay(200);
-        Assert.Equal(1, asked);
+        Assert.Equal(2, asked);
         (version, workspace) = (2, "relay");
         await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 2 });
         await Wait.UntilAsync(() => launch.Workspaces.Any(w => w.Value == "relay"), "the changed choices, without reopening");
-        Assert.Equal(2, asked);
+        Assert.Equal((3, 1), (asked, unchanged));
 
-        // A change while the page is not shown is asked for when it opens, once.
+        // A change while the page is not shown is asked for when it opens, once, in full.
         ui.Post(launch.Closed);
         version = 3;
         await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 3 });
         await Task.Delay(200);
-        Assert.Equal(2, asked);
-        ui.Post(launch.Opened);
-        await Wait.UntilAsync(() => asked == 3, "asked once on opening");
-        await Reopen();
         Assert.Equal(3, asked);
+        ui.Post(launch.Opened);
+        // Until the page has taken that answer, opening again would ride its read or ask in full (#10650 CI).
+        await Wait.UntilAsync(() => asked == 4 && launch.CanReload, "asked once on opening, and drawn");
+        Assert.Equal(1, unchanged);
+        await Reopen();
+        await Wait.UntilAsync(() => (asked, unchanged) == (5, 2), "asked whether it changed");
     }
 
     [Fact]
@@ -156,5 +171,32 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
         version = 3;
         cache.Offer(Options(), cache.Generation);
         Assert.True(cache.Fresh(announces: true));
+    }
+
+    [Fact]
+    public async Task An_ask_names_the_version_held_from_this_link_only_and_an_unchanged_answer_keeps_what_is_held()
+    {
+        var cache = new LaunchOptionsCache();
+        JsonElement sent = default;
+        object answer = Options();
+        Task<JsonElement> Call(object? data)
+        {
+            sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            return Task.FromResult(JsonSerializer.SerializeToElement(answer, ProtocolJson.Options));
+        }
+        var first = await cache.ReadAsync(Call);
+        Assert.Equal(JsonValueKind.Null, sent.ValueKind);
+        answer = new LaunchOptionsUnchanged { Version = 1 };
+        Assert.Same(first, await cache.ReadAsync(Call));
+        Assert.Equal(1, sent.GetProperty("ifVersion").GetInt32());
+        Assert.True(cache.Fresh(announces: true));
+        // Unchanged for a version it was not asked about answers nothing.
+        answer = new LaunchOptionsUnchanged { Version = 2 };
+        await Assert.ThrowsAsync<JsonException>(() => cache.ReadAsync(Call));
+        // A new link: its host has stamped nothing on it (and may have restarted), so asked in full.
+        cache.Lost();
+        answer = Options();
+        await cache.ReadAsync(Call);
+        Assert.Equal(JsonValueKind.Null, sent.ValueKind);
     }
 }

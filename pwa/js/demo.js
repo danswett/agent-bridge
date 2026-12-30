@@ -192,8 +192,12 @@ export class DemoHost {
   launchLog = [];
   #launchScript = [];
   launchOptions = demoLaunchOptions();
-  // What launch.options answers is at this version, from a host that announces changes (noticing).
+  // What launch.options answers is at this version, from a host that announces changes (noticing); every change to it is a new one,
+  // or an ask naming the old one would be answered unchanged (#7697 H2).
   launchOptionsVersion = 1;
+  // How many launch.options asks were answered unchanged, and the version last sent on each channel (#7697 H2).
+  unchangedAnswers = 0;
+  #optionsSent = new WeakMap();
   // The other machine's sessions, as it offers them for a transfer.
   remote = { hostId: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', machineName: 'Studio PC', resumable: demoRemoteResumable() };
   // How long Studio PC takes to say what it offers, for a test of a slow machine.
@@ -371,7 +375,14 @@ export class DemoHost {
       case LAUNCH.options:
         // A read-only host still says what waits on it (a folder-trust question), as a real one does.
         if (!this.capabilities.includes(LAUNCH.capability) && !this.machine.readOnly) { break; }
-        return reply({ ...clone(this.launchOptions), ...(this.capabilities.includes(LAUNCH.notice) ? { version: this.launchOptionsVersion } : {}) });
+        if (!this.capabilities.includes(LAUNCH.notice)) { return reply(clone(this.launchOptions)); }
+        // As a host answers an ask naming the version it last sent on this channel, nothing changed since (#7697 H2).
+        if (Number.isSafeInteger(data?.ifVersion) && data.ifVersion === this.launchOptionsVersion && this.#optionsSent.get(t) === data.ifVersion) {
+          this.unchangedAnswers++;
+          return reply({ unchanged: true, version: data.ifVersion });
+        }
+        this.#optionsSent.set(t, this.launchOptionsVersion);
+        return reply({ ...clone(this.launchOptions), version: this.launchOptionsVersion });
       case LAUNCH.launch:
         if (!this.capabilities.includes(LAUNCH.capability)) { break; }
         return this.#launch(data, reply);
@@ -526,6 +537,7 @@ export class DemoHost {
   askTrust(question) {
     const q = { agent: 'codex', kind: 'codex', label: 'Codex', askedAt: now(), answerable: true, ...question };
     this.launchOptions = { ...this.launchOptions, trust: [q, ...(this.launchOptions.trust ?? []).filter((x) => x.id !== q.id)] };
+    this.launchOptionsVersion++;
     return q;
   }
 
@@ -563,6 +575,7 @@ export class DemoHost {
       return { outcome: scripted.outcome, reason: scripted.reason ?? reasons[scripted.outcome] ?? 'from a newer host' };
     }
     this.launchOptions = { ...this.launchOptions, trust: this.launchOptions.trust.filter((x) => x.id !== q.id) };
+    this.launchOptionsVersion++;
     if (data.choice !== TRUST.trust) { return { outcome: 'declined', reason: `${q.label} was not trusted with ${q.workspace ?? q.folder}, and closed; nothing was launched` }; }
     const id = crypto.randomUUID();
     const at = now();
@@ -673,7 +686,7 @@ export class DemoHost {
       processId: 4000 + this.launches.size,
       activity: { ...(said ? { userMessage: said } : {}), turnCount: said ? 1 : 0 },
     });
-    if (resume) { this.launchOptions = { ...o, resumable: o.resumable.filter((r) => r.id !== resume.id) }; }
+    if (resume) { this.launchOptions = { ...o, resumable: o.resumable.filter((r) => r.id !== resume.id) }; this.launchOptionsVersion++; }
     const permissions = data.permissions ?? o.defaults.permissions;
     return { outcome: 'started', ...(scripted?.session === null ? {} : { session: id }), launched: { agent: agent.id, ...(resume ? { resume: resume.id } : { workspace: workspace.label }), cwd, worktree: !!workspace?.isolate, permissions } };
   }
