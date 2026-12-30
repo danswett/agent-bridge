@@ -14,6 +14,9 @@ public sealed class LastingBanner
 
     public bool Shown => shownAt is not null;
 
+    // When Update next can change Shown with nothing else changed: the grace's end, or the minimum's.
+    public DateTimeOffset? Due => shownAt is null ? wantedSince + Grace : wantedSince is null ? shownAt + Min : null;
+
     // Whether the banner is shown now, given whether its state holds at `now`.
     public bool Update(bool wanted, DateTimeOffset now)
     {

@@ -30,6 +30,7 @@ public static class HookRunner
     public static int Run(IReadOnlyList<string> args, Stream stdin, Stream stdout, HookEnvironment env)
     {
         string? reply = null;
+        (string Agent, string Hook)? running = null;
         var replied = false;
         void Reply()
         {
@@ -56,6 +57,8 @@ public static class HookRunner
             var forced = rest.Remove("--fallback");
             if (rest.Count < 2) { return 0; }
             var (agent, hook) = (rest[0], rest[1]);
+            // Known before anything below can throw, so a failure note this run could not leave is still logged against it.
+            running = (agent, hook);
             if (agent == "claude" && hook == ClaudePermissionHook)
             {
                 reply = forced ? "" : ClaudePermission(stdin, env);
@@ -159,7 +162,14 @@ public static class HookRunner
             {
                 if (RuntimeRoot(env.ExecutableDirectory).Root is { } root)
                 {
-                    SpoolContract.RecordFailure(root, env.Version, failure.GetType().FullName, env.Now(), env.ProcessId);
+                    var kept = SpoolContract.RecordFailure(root, env.Version, failure.GetType().FullName, env.Now(), env.ProcessId, out var expired);
+                    if (running is { } run)
+                    {
+                        // A note past its age that this run removed never reaches the host, so its drop is counted here.
+                        for (var i = 0; i < expired; i++) { SpoolContract.Record(root, run.Agent, run.Hook, "failed", "expired failure note dropped", env.Now(), env.ElapsedMs()); }
+                        // A note that could not be left (every slot waiting, or the write failed twice) is counted in the log.
+                        if (!kept) { SpoolContract.Record(root, run.Agent, run.Hook, "failed", "failure note dropped", env.Now(), env.ElapsedMs()); }
+                    }
                 }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { }
@@ -223,8 +233,9 @@ public static class HookRunner
         return (null, $"{PointerFile} is not valid");
     }
 
-    // The pointer's content, for the host to write when a machine migrates.
-    public static byte[] Pointer(string runtimeRoot)
+    // The pointer's content, for the host to write when a machine migrates. pipe and host, when given, let Claude's permission hook prove the
+    // pipe's server is that host before it asks (#1003 C2).
+    public static byte[] Pointer(string runtimeRoot, string? pipe = null, string? host = null)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
@@ -232,6 +243,11 @@ public static class HookRunner
             writer.WriteStartObject();
             writer.WriteNumber("version", 1);
             writer.WriteString("runtimeRoot", runtimeRoot);
+            if (pipe is not null && host is not null)
+            {
+                writer.WriteString("pipe", pipe);
+                writer.WriteString("host", host);
+            }
             writer.WriteEndObject();
         }
         return buffer.WrittenSpan.ToArray();

@@ -523,6 +523,26 @@ public class BackgroundTests
     }
 
     [Fact]
+    public async Task The_last_aged_out_shell_completing_clears_the_unaged_count_in_the_snapshot_the_stuck_turn_timer_reads()
+    {
+        await using var s = new Session_();
+        await s.After(Copilot.ToolResult("c1", "<command started in background with shellId: ci>", 8));
+        s.F.Time.Advance(Limits.BackgroundShellStale + TimeSpan.FromMinutes(1));
+        await s.Source.RefreshAsync();
+        var before = Assert.Single(s.Source.Snapshot());
+        Assert.Equal(new Background { Shells = 1 }, before.BackgroundUnaged);
+
+        // Nothing shown moves when an already-hidden shell ends; the host-only count must still (#8174 review).
+        Fixture.Append(s.Events, Copilot.ShellCompleted("ci", (int)(Limits.BackgroundShellStale + TimeSpan.FromMinutes(1)).TotalSeconds + 1));
+        await s.Source.RefreshAsync();
+        Assert.Null(s.Source.GetUnbudgeted(Id)!.BackgroundUnaged);
+        var after = Assert.Single(s.Source.Snapshot());
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(before, ProtocolJson.Options), System.Text.Json.JsonSerializer.Serialize(after, ProtocolJson.Options));
+        Assert.Null(after.BackgroundUnaged);
+        Assert.Null(s.Source.Get(Id)!.BackgroundUnaged);
+    }
+
+    [Fact]
     public async Task A_clock_step_alone_never_makes_a_running_shell_stale_it_fails_toward_counted()
     {
         using var f = new Fixture();

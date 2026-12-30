@@ -30,7 +30,19 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.RestoreOnStart);
         Assert.False(settings.RemoteApproval);
         Assert.True(settings.ReadOnly);
+        Assert.True(settings.Launch.Unread);
         Assert.Equal((HostSettings.Default, (string?)null), HostSettings.Load(Path.Combine(folder, "missing")));
+    }
+
+    // JsonElement reads a duplicate key last-wins, so an empty second launch section dropped the account.
+    [Fact]
+    public void A_second_root_launch_section_turns_launching_off()
+    {
+        var (settings, _) = With("""{"launch":{"enabled":true,"account":"x"},"launch":{"enabled":true}}""");
+
+        Assert.False(settings.Launch.Enabled);
+        Assert.True(settings.Launch.Unread);
+        Assert.Contains(settings.LaunchProblems, p => p.Contains("launch twice"));
     }
 
     [Fact]
@@ -156,13 +168,28 @@ public sealed class HostSettingsTests : IDisposable
     [Theory]
     [InlineData("""{"sessionWatch":{"enabled":"false"}}""", "sessionWatch.enabled is not true or false")]
     [InlineData("""{"sessionWatch":false}""", "sessionWatch is not an object")]
+    [InlineData("""{"sessionWatch":{"ownerRules":1}}""", "sessionWatch.ownerRules is not true or false")]
     public void Session_watch_enabled_that_is_not_a_boolean_fails_the_load(string text, string expected)
     {
         var (settings, problem) = With(text);
         Assert.Contains(expected, problem);
         Assert.False(settings.SessionWatch);
+        Assert.False(settings.SessionWatchOwnerRules);
         Assert.False(settings.Push);
         Assert.True(settings.ReadOnly);
+    }
+
+    // #6584: R2/R3 stay off until the owner turns them on.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("""{"sessionWatch":{"enabled":true}}""", false)]
+    [InlineData("""{"sessionWatch":{"ownerRules":false}}""", false)]
+    [InlineData("""{"sessionWatch":{"ownerRules":true}}""", true)]
+    public void Session_watch_owner_rules_default_off(string? text, bool on)
+    {
+        var (settings, problem) = With(text);
+        Assert.Null(problem);
+        Assert.Equal(on, settings.SessionWatchOwnerRules);
     }
 
     [Theory]
@@ -208,20 +235,16 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(on, With(text).Settings.PhoneSignIn);
     }
 
-    // #1003 C1: holding Claude's permission prompts for a person is off unless set exactly true, never on a read-only host, and Windows only.
     [Theory]
     [InlineData("{}", false)]
     [InlineData("{\"permissions\":{\"claudeApproval\":false}}", false)]
     [InlineData("{\"permissions\":{\"claudeApproval\":true}}", true)]
     [InlineData("{\"permissions\":{\"claudeApproval\":\"true\"}}", false)]
-    [InlineData("{\"permissions\":{\"claudeApproval\":true},\"delivery\":{\"readOnly\":true}}", false)]
     [InlineData("{", false)]
-    public void Holding_Claude_approvals_for_a_person_is_off_unless_the_machine_sets_it_true(string text, bool on)
+    public void Answering_Claudes_prompts_the_host_holds_is_off_unless_the_machine_sets_it_true(string text, bool on)
     {
         Assert.False(HostSettings.Default.ClaudeApproval);
-        var settings = With(text).Settings;
-        Assert.Equal(on, ClaudeApprovalQuestions.ForHost(settings, windows: true) is not null);
-        Assert.Null(ClaudeApprovalQuestions.ForHost(settings, windows: false));
+        Assert.Equal(on, With(text).Settings.ClaudeApproval);
     }
 
     [Fact]
@@ -487,6 +510,57 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
+    // #8629: a retention value already invalid in the file (serve ignores it) is warned about, never a reason to refuse an unrelated
+    // change; a change that sets that key, or makes another retention value invalid, is still refused, and a valid value fixes it.
+    [Fact]
+    public void An_invalid_retention_value_already_in_the_file_blocks_only_changes_to_retention()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.remoteFolderTrust", "true"));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.True(With(File.ReadAllText(path)).Settings.Launch.RemoteFolderTrust);
+
+        var before = File.ReadAllBytes(path);
+        Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "20"));
+        Assert.Contains("Not written: launch.resumableKeep", Said);
+        Assert.Equal(1, Run("config", "set", "launch.resumableMinAgeDays", "0"));
+        Assert.Contains("Not written: launch.resumableMinAgeDays", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+
+        Assert.Equal(0, Run("config", "set", "launch.resumableKeep", "60"));
+        Assert.DoesNotContain("Warning", Said);
+    }
+
+    // #8632 review: a change repairing an unrelated invalid value (which leaves the file's parse with no retention warnings at all)
+    // still finds the retention value already there, warns about it and writes.
+    [Theory]
+    [InlineData("""{"push":{"enabled":"no"},"launch":{"resumableKeep":10}}""", "push.enabled", "false")]
+    [InlineData("""{"push":{"enabled":false},"launch":{"resumableKeep":10,"permissions":"bogus"}}""", "launch.permissions", "ask")]
+    public void A_repair_elsewhere_keeps_an_invalid_retention_value_already_in_the_file_as_a_warning(string file, string key, string value)
+    {
+        With(file);
+        Assert.Equal(0, Run("config", "set", key, value));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.DoesNotContain("Not written", Said);
+    }
+
+    // #8632 review: an app workspace approval cannot show a warning, so it keeps refusing over an invalid retention value and says why.
+    [Fact]
+    public void An_app_workspace_approval_still_refuses_over_an_invalid_retention_value_and_names_it()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+        var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
+
+        var added = WorkspaceApproval.Add(folder, work, "work", false, _ => false);
+        Assert.Equal(WorkspaceApproval.Unwritable, added.Code);
+        Assert.Contains("launch.resumableKeep", added.Detail);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {
@@ -498,7 +572,6 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.RemoteApproval);
         Assert.False(settings.HomeAssistant.Enabled);
         Assert.Contains(settings.HomeAssistantProblems, p => p.Contains("baseUrl", StringComparison.Ordinal));
-
     }
 
     // Retired (#7685): no Home Assistant setting can be set or unset, and refusing one leaves the file as it was.
@@ -660,93 +733,5 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(0, Run("config", "set", "usage.copilotAccounts", "[\"alt-login\",\"\",\"third\"]"));
         Assert.Equal([(2, "alt-login"), (4, "third")], HostSettings.Load(folder).Settings.Usage.CopilotAccounts.Select(a => (a.Slot, a.Login)));
         Assert.Empty(HostSettings.Load(folder).Settings.UsageProblems);
-    }
-
-    [Fact]
-    public void The_home_assistant_token_is_read_without_an_argument_kept_protected_and_never_shown()
-    {
-        const string token = SecretPromptTests.Token;
-        const string config = """{"homeAssistant":{"baseUrl":"http://ha.test:8123"}}""";
-        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), config);
-        var output = new StringWriter();
-        var error = new StringWriter();
-        Assert.Equal(0, HaCommands.Run(["ha", "token", "set"], folder, () => token, output, error, devBuild: true, agentHaBridge: () => null, confirm: () => "yes"));
-        Assert.DoesNotContain(token, output.ToString(), StringComparison.Ordinal);
-        Assert.Equal(config, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
-        Assert.Equal(token, AgentBridge.HomeAssistant.HaTokenStore.Load(folder));
-
-        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "homeAssistant": { "enabled": true, "baseUrl": "http://ha.test:8123" } }""");
-        output = new StringWriter();
-        Assert.Equal(0, HaCommands.Run(["ha", "status"], folder, () => null, output, error, devBuild: true, agentHaBridge: () => null));
-        var status = output.ToString();
-        Assert.Contains("development build", status, StringComparison.Ordinal);
-        Assert.Contains("token: stored, protected", status, StringComparison.Ordinal);
-        Assert.DoesNotContain(token, status, StringComparison.Ordinal);
-
-        Assert.Equal(1, HaCommands.Run(["ha", "token", "set"], folder, () => "  ", output, error, devBuild: true, agentHaBridge: () => null));
-        Assert.Equal(token, AgentBridge.HomeAssistant.HaTokenStore.Load(folder));
-        Assert.Equal(0, HaCommands.Run(["ha", "token", "clear"], folder, () => null, output, error, devBuild: true, agentHaBridge: () => null));
-        Assert.Null(AgentBridge.HomeAssistant.HaTokenStore.Load(folder));
-    }
-
-    // ha status reads what the host has recorded of Home Assistant's refusals, and never asks Home
-    // Assistant; ha token set is a change, so the token gets one attempt of its own (#227).
-    [Fact]
-    public async Task Ha_status_says_Home_Assistant_rejected_the_token_and_ha_token_set_earns_it_one_fresh_attempt()
-    {
-        const string token = SecretPromptTests.Token;
-        var profile = Directory.CreateDirectory(Path.Combine(folder, "default")).FullName;
-        File.WriteAllText(Path.Combine(profile, HostSettings.FileName), """{ "homeAssistant": { "baseUrl": "http://ha.test:8123" } }""");
-        AgentBridge.HomeAssistant.HaTokenStore.Save(profile, token);
-        var guard = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(profile));
-        var client = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()), auth: guard);
-        await Assert.ThrowsAsync<AgentBridge.HomeAssistant.HomeAssistantAuthException>(() => client.PublishAsync("t", "p", false));
-        Assert.NotNull(client.Refused);
-
-        string Status()
-        {
-            var output = new StringWriter();
-            Assert.Equal(0, HaCommands.Run(["ha", "status"], profile, () => null, output, new StringWriter(), devBuild: false, agentHaBridge: null));
-            return output.ToString();
-        }
-        Assert.Contains("refused: Home Assistant rejected the token: run `agent-bridge-host ha token set`", Status(), StringComparison.Ordinal);
-        Assert.DoesNotContain(token, Status(), StringComparison.Ordinal);
-
-        Assert.Equal(0, HaCommands.Run(["ha", "token", "set"], profile, () => token, new StringWriter(), new StringWriter(), devBuild: false, agentHaBridge: null, confirm: () => "yes"));
-        Assert.DoesNotContain("refused:", Status(), StringComparison.Ordinal);
-        var restarted = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()),
-            auth: new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(profile)));
-        Assert.Null(restarted.Refused);
-    }
-
-    // ha token set exits at once, so a reset it could not record would be lost with it: it says
-    // so and fails, and the token stays held, rather than reporting a recovery that did not happen.
-    [Fact]
-    public async Task Ha_token_set_fails_and_says_so_when_it_cannot_record_that_the_token_was_given_again()
-    {
-        const string token = SecretPromptTests.Token;
-        var profile = Directory.CreateDirectory(Path.Combine(folder, "default")).FullName;
-        File.WriteAllText(Path.Combine(profile, HostSettings.FileName), """{ "homeAssistant": { "baseUrl": "http://ha.test:8123" } }""");
-        var record = AgentBridge.HomeAssistant.HaAuthGuard.FileFor(profile);
-        var client = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()),
-            auth: new AgentBridge.HomeAssistant.HaAuthGuard(record));
-        await Assert.ThrowsAsync<AgentBridge.HomeAssistant.HomeAssistantAuthException>(() => client.PublishAsync("t", "p", false));
-        Directory.CreateDirectory(record + ".tmp");
-
-        var error = new StringWriter();
-        Assert.Equal(1, HaCommands.Run(["ha", "token", "set"], profile, () => token, new StringWriter(), error, devBuild: false, agentHaBridge: null, confirm: () => "yes"));
-        Assert.Contains("could not record", error.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain(token, error.ToString(), StringComparison.Ordinal);
-
-        Directory.Delete(record + ".tmp");
-        var restarted = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()),
-            auth: new AgentBridge.HomeAssistant.HaAuthGuard(record));
-        Assert.NotNull(restarted.Refused);
-    }
-
-    sealed class Refusing : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized));
     }
 }

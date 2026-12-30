@@ -44,8 +44,12 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
             });
             var notice = new TaskCompletionSource<RestoreNotice>(TaskCreationOptions.RunContinuationsAsynchronously);
             restore.NoticeReady += value => notice.TrySetResult(value);
-            restore.Restore(launcher);
+            var resumer = new ForwardingResumer(launcher);
+            restore.Restore(resumer);
             restore.Start();
+            // Only the restore's own part is timed; the launch is awaited as the other routes await it (#9714).
+            await resumer.Asked.Task.WaitAsync(Patience);
+            Assert.Equal(LaunchOutcome.Started, (await resumer.Result.Task).Outcome);
             Assert.Equal(1, (await notice.Task.WaitAsync(Patience)).Restored);
         }
         else
@@ -168,5 +172,24 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
         Assert.Equal(attempts, screens.Sizes.Count);
         Assert.All(screens.Sizes, s => Assert.Equal((process.ProcessId, process.StartedAt, 100), s));
         Assert.Empty(screens.Typed);
+    }
+
+    // The launcher, seen from the restore (#9714): when the restore asks for the resume, and what the launch came to.
+    sealed class ForwardingResumer(ISessionResumer inner) : ISessionResumer
+    {
+        public readonly TaskCompletionSource Asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<LaunchResult> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<LaunchResult> ResumeAsync(ResumeAsk ask, CancellationToken cancellationToken = default)
+        {
+            Asked.TrySetResult();
+            try
+            {
+                var result = await inner.ResumeAsync(ask, cancellationToken);
+                Result.TrySetResult(result);
+                return result;
+            }
+            catch (Exception e) { Result.TrySetException(e); throw; }
+        }
     }
 }

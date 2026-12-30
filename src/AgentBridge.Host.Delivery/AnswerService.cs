@@ -22,10 +22,6 @@ public interface ISessionAnswerer
     // denied from other devices here (permissions.remoteApproval on).
     bool ApprovesPermissions => false;
 
-    // Why nothing may be answered for another device now, or null. AnswerAsync refuses with it first;
-    // a prompt the host settles without typing (a held Claude approval) is refused with it too.
-    string? Blocked() => null;
-
     // watch: hears the delivery's stages as it goes (DeliveryWatch), for a caller that reports them.
     // confirmed: the confirmation an answer carried, as the host's relay path checks it (#803); only
     // there is one made, so Approve on an approval the host escaped anything in goes from nowhere else.
@@ -37,6 +33,12 @@ public interface ISessionAnswerer
     // Its terminal callback stays with the flow for retries and late confirmation.
     Task<AnswerResult> AnswerAuditedAsync(AnswerRequest request, Func<Guid, Session, Question, Action<AnswerOutcome>?> prepare, CancellationToken cancellationToken = default, DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null) =>
         Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "this answerer cannot record a durable audit intent"));
+
+    // A Claude permission prompt the host holds (#1003 C1), settled under this answerer's request memory: settle runs once per
+    // canonical request UUID, and a resend, one after the prompt is no longer listed, or one after a restart is given the outcome
+    // its request had, a refusal included, as any session.answer is. Nothing is typed.
+    Task<AnswerResult> HeldAsync(AnswerRequest request, string? sender, Func<Guid, AnswerResult> settle, DeliveryWatch? watch = null) =>
+        Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "this answerer cannot remember a held answer's outcome"));
 }
 
 // A person's confirmation of an approval the host escaped anything in (#803), as the host that took
@@ -215,11 +217,11 @@ public sealed class AnswerService : ISessionAnswerer
 
     public bool Available => options.PlatformSupported && probe.Recent() is null;
 
-    public string? Blocked() => options.PlatformSupported ? probe.Active() : Unsupported;
-
-    const string Unsupported = "answering is not supported on this platform yet; answer at the machine";
-
     public bool ApprovesPermissions => Available && options.CopilotRemoteApproval;
+
+    internal const string InboxApprovalOff = "inbox:approval-off: remote approval is off (permissions.remoteApproval); answer at the machine";
+
+    internal const string InboxApprovalUnaddressable = "inbox:approval-unaddressable: the host did not read which tool call this approval is for; answer at the machine";
 
     // Test-only: run once a call has registered as its prompt's first answer, and before it is
     // admitted to the request cache, to hold it there while another identical call arrives (#1100).
@@ -232,6 +234,56 @@ public sealed class AnswerService : ISessionAnswerer
     {
         ArgumentNullException.ThrowIfNull(prepare);
         return AnswerOnceAsync(request, cancellationToken, watch, confirmed, sender, prepare);
+    }
+
+    public Task<AnswerResult> HeldAsync(AnswerRequest request, string? sender, Func<Guid, AnswerResult> settle, DeliveryWatch? watch = null)
+    {
+        ArgumentNullException.ThrowIfNull(settle);
+        if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
+        var prompt = (request.Id, request.Question);
+        var by = new AttemptLedger.Owner(sender, request.Id, request.Question);
+        Task<AnswerResult> AsAnother() => HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, sender, settle, watch);
+        // As AnswerOnceAsync (#9517 review): finding the prompt's first answer and registering this one as it are one step, so the same
+        // answer resent under a new UUID while the first still waits for its audit write joins that first one rather than being refused.
+        // The ledger's receipt or claim from before a restart stays its owner's alone (SameAnswerBefore). The verdict runs off the gate.
+        lock (firstGate)
+        {
+            var first = SameAnswerBefore(prompt, key, ledger.Keyed(AnswerDigest.Of(request)), sender, out var foreign);
+            if (foreign) { return AsAnother(); }
+            if (first is not null && !requests.Knows(first.Request)) { return ReadAgain(first, true); }
+            var flow = first?.Request ?? key;
+            var outcome = requests.Once(flow, watch, () => new DeliveryTimeline(options.Time, "answer", flow, log),
+                _ => Task.FromResult(first is null ? Held() : AsRetried(first.Last ?? Unconfirmed(DeliveryReasons.AnswerNotConfirmed), true)),
+                result =>
+                {
+                    log($"held answer {flow.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}");
+                    Settled(prompt, flow, result);
+                },
+                owner: by, foreign: AsAnother);
+            // Refused to start: nothing ran, so nothing is the first.
+            if (first is null && !requests.Knows(key) && firstAnswers.TryGetValue(prompt, out var mine) && mine.Request == key && !mine.Restored) { firstAnswers.Remove(prompt); }
+            return outcome;
+        }
+
+        // Claimed before the broker is given the verdict, as a typed answer is before its first key: one released is then never
+        // reported refused for want of a write (the claim keeps it unconfirmed), and one the broker did not take leaves the prompt open.
+        // The session's delivery slot is held throughout, as a typed answer's is, so no verdict reaches the broker during its sessions.stop.
+        AnswerResult Held()
+        {
+            if (!gate.TryClaim(request.Id, key)) { return Busy(); }
+            try { return Admitted(); }
+            finally { gate.Release(request.Id, key); }
+        }
+
+        AnswerResult Admitted()
+        {
+            var at = source?.GetForDelivery(request.Id)?.Question is { } asked && asked.Id == request.Question ? asked.AskedAt : (DateTimeOffset?)null;
+            var attempt = AttemptLedger.Key("claude", request.Id, request.Question);
+            if (ledger.Claim(attempt, key, new AttemptLedger.Admission(by, AnswerDigest.Of(request), Asked: at)) is { } problem) { return Refused(problem); }
+            var result = settle(key);
+            if (result.Outcome != AnswerOutcome.Delivered) { ledger.Release(attempt); }
+            return result;
+        }
     }
 
     Task<AnswerResult> AnswerOnceAsync(AnswerRequest request, CancellationToken cancellationToken, DeliveryWatch? watch, IEscapedConfirmation? confirmed, string? sender, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare)
@@ -286,9 +338,9 @@ public sealed class AnswerService : ISessionAnswerer
         }
     }
 
-    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has); a Copilot form only, since a
-    // headless session's permission requests are not routed yet, though an approval meets InboxApprovalRefusal first, so the route that opens
-    // them inherits it. Queued and unconfirmed leave an audit prepared for them open, as typing does.
+    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has): a Copilot form, or a Copilot
+    // approval, which meets InboxApprovalRefusal first, then the gate a typed one meets (Blocked) and permissions.remoteApproval (N7c1, #9730).
+    // Queued and unconfirmed leave an audit prepared for them open, as typing does.
     async Task<AnswerResult> InboxAsync(AnswerRequest request, Guid key, string? sender, IEscapedConfirmation? confirmed, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare,
         Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>> inbox, CancellationToken cancellationToken)
     {
@@ -298,16 +350,28 @@ public sealed class AnswerService : ISessionAnswerer
 
         async Task<AnswerResult> InboxCoreAsync()
         {
-            if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
+            // N7c1 part 2 (#9730): an approval is addressed to its keeper by the tool call the host read for it (Question.ToolCall), so a resend
+            // of one admitted while it is still asked finds its first outcome. A client never names it (JsonIgnore).
+            var asked = source.GetForDelivery(request.Id)?.Question;
+            var addressed = asked is { Kind: QuestionKind.Approval, ToolCall: { Length: > 0 } call } && asked.Id == request.Question ? request with { ToolCall = call } : request with { ToolCall = null };
+            if (options.InboxAnswered?.Invoke(addressed, sender) is { } known) { return known; }
             if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
-            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (Whole(session, listed, request) is not { } question) { return Refused(WholeChanged); }
             if (question.Kind == QuestionKind.Approval && InboxApprovalRefusal(question, request, sender, confirmed) is { } unapproved) { return Refused(unapproved); }
-            if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
+            if (session.Agent != AgentKind.Copilot || question.Kind is not (QuestionKind.Form or QuestionKind.Approval)) { return Refused("inbox:answer-unsupported: only a form or a Copilot approval is answered for a headless session"); }
+            // N7c1 (#9730): an approval sent to a keeper is held to the gate a typed one is, and only while permissions.remoteApproval is on.
+            if (question.Kind == QuestionKind.Approval && !options.PlatformSupported) { return Refused("answering is not supported on this platform yet; answer at the machine"); }
+            if (question.Kind == QuestionKind.Approval && probe.Active() is { } active) { return Refused(active); }
+            if (question.Kind == QuestionKind.Approval && !options.CopilotRemoteApproval) { return Refused(InboxApprovalOff); }
+            // One whose tool call the host did not read cannot be addressed to the keeper's question: never sent, so never approved.
+            if (question.Kind == QuestionKind.Approval && question.ToolCall is not { Length: > 0 }) { return Refused(InboxApprovalUnaddressable); }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
+            if (InputRefusal(question, request) is { } unshown) { return Refused(unshown); }
             Action<AnswerOutcome>? terminal = null;
             if (prepare is not null && (terminal = prepare(key, session, question)) is null) { return Refused("auditUnwritable: the approval audit could not be written; nothing was sent"); }
             AnswerResult result;
-            try { result = await inbox(request, sender, cancellationToken); }
+            try { result = await inbox(request with { ToolCall = question.Kind == QuestionKind.Approval ? question.ToolCall : null }, sender, cancellationToken); }
             catch (Exception) when (terminal is not null) { terminal(AnswerOutcome.Refused); throw; }
             if (result.Outcome == AnswerOutcome.Delivered) { terminal?.Invoke(AnswerOutcome.Delivered); }
             else if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale or AnswerOutcome.Busy) { terminal?.Invoke(AnswerOutcome.Refused); }
@@ -634,25 +698,26 @@ public sealed class AnswerService : ISessionAnswerer
     {
         try
         {
-            if (Blocked() is { } blocked) { return Refused(blocked); }
+            if (!options.PlatformSupported) { return Refused("answering is not supported on this platform yet; answer at the machine"); }
+            if (probe.Active() is { } active) { return Refused(active); }
             var session = source.GetForDelivery(request.Id);
             trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
-            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (Whole(session, listed, request) is not { } question) { return Refused(WholeChanged); }
             var permission = session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Approval;
             if (permission && !options.CopilotRemoteApproval)
             {
                 return Refused("approving Copilot permission prompts from another device is turned off on this machine (permissions.remoteApproval); answer at the machine");
             }
             if (question.AnswerAtMachine == true) { return Refused(Undrivable(session, question) ?? AtMachine(session.Agent, question)); }
-            // A Claude permission prompt is answered only through the host's broker (#1003), by a person's device; nothing here ever types into one.
-            if (session.Agent == AgentKind.Claude && question.Kind == QuestionKind.Approval) { return Refused(AnswerRequiresPerson); }
             if (session.Agent is not (AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex))
             {
                 return Refused($"answering is not supported for {session.Agent.ToString().ToLowerInvariant()} yet; answer at the machine");
             }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
             if (EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            if (InputRefusal(question, request) is { } unshown) { return Refused(unshown); }
 
             if (!gate.TryClaim(session.Id, key)) { return Busy(); }
             try
@@ -678,6 +743,20 @@ public sealed class AnswerService : ISessionAnswerer
             return Failed(AnswerOutcome.Refused, $"answer {key.ToString()[..8]} to {Short(request.Id)} failed before typing", e);
         }
     }
+
+    // A question the listing's budget cut (SessionBudget.Fit) is answered as the whole one the person
+    // fetched (session.question, #1010) when the answer names that whole question's digest; whether
+    // it is answered at the machine stays as listed. One the machine itself cut stays truncated.
+    // A digest is checked against the whole question as asked now whether or not the listing is
+    // still cut, so one that names another question is refused (null), never ignored.
+    Question? Whole(Session session, Question listed, AnswerRequest request)
+    {
+        if (request.Whole is not { } digest) { return listed; }
+        if (source.GetUnbudgeted(session.Id)?.Question is not { Truncated: not true } whole || whole.Id != listed.Id || QuestionProtocol.Digest(whole) != digest) { return null; }
+        return listed.Truncated == true ? whole with { AnswerAtMachine = listed.AnswerAtMachine } : listed;
+    }
+
+    public const string WholeChanged = "the question no longer reads as the whole one fetched; fetch it again";
 
     // Why a Copilot form held to be answered at the machine is held there, from its own schema:
     // the field, and what about it the keys cannot drive (CopilotFieldSchema), as typing it would
@@ -710,7 +789,7 @@ public sealed class AnswerService : ISessionAnswerer
     {
         if (question.Kind != QuestionKind.Approval || Decision(request.Fields) != true) { return null; }
         if (question.Escaped is not { } escaped) { return request.Confirm is null && confirmed is null ? null : Changed; }
-        if (question.Truncated == true) { return TruncatedApproval; }
+        if (question.Truncated == true) { return InputCut; }
         if (escaped.Approve == EscapedApproval.TooMany)
         {
             return "this approval holds too many hidden characters to show on another device, so it can only be approved at the machine; deny it from here, or answer at the machine";
@@ -730,6 +809,20 @@ public sealed class AnswerService : ISessionAnswerer
 
     internal const string Changed = "the approval reads differently now from what was confirmed; read it again";
 
+    internal const string InputCut = "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine";
+
+    // P6a: why Approve on an approval that carries Input cannot go, or null. Deny, and an approval without Input (none was produced, or
+    // a restart lost it), need nothing. Asked where EscapedRefusal is, so a question whose Input changed meanwhile stops it at the slot.
+    internal static string? InputRefusal(Question question, AnswerRequest request)
+    {
+        if (question.Kind != QuestionKind.Approval || Decision(request.Fields) != true) { return null; }
+        // A budget cut (SessionBudget.Older) clears Input and marks the question Truncated: that is not an approval without Input.
+        if (question.Truncated == true) { return InputCut; }
+        if (question.Input is not { } input) { return null; }
+        if (request.InputShown is not { } shown) { return QuestionInputs.NotShown; }
+        return string.Equals(shown, QuestionInputs.Shown(input), StringComparison.Ordinal) ? null : QuestionInputs.Changed;
+    }
+
     // A permission prompt answered through a keeper's inbox (a headless session) runs the call with nobody at a console to stop it, so these
     // hold before anything is admitted, whatever agent asks. A caller the host cannot name is no person: InboxReplies would record it as one
     // named "local" (condition C2). Allow goes only for a call the person was shown whole, as for a typed approval, and only an explicit
@@ -745,7 +838,7 @@ public sealed class AnswerService : ISessionAnswerer
         return EscapedRefusal(question, request, confirmed);
     }
 
-    const string TruncatedApproval = "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine";
+    const string TruncatedApproval = InputCut;
     internal const string AnswerRequiresPerson = "answer-requires-person: a permission prompt is answered only from a person's device";
     internal const string HomeAssistantRefused = "answer-requires-person: Home Assistant does not answer a headless session's permission prompt";
 
@@ -1608,10 +1701,13 @@ public sealed class AnswerService : ISessionAnswerer
             : result;
 
     // The session's screen, or null when it cannot be read.
-    async Task<IReadOnlyList<string>?> ReadRowsAsync(int pid)
+    async Task<IReadOnlyList<string>?> ReadRowsAsync(int pid) => (await ReadShownAsync(pid))?.Rows;
+
+    // The same read whole, with what came with the rows (the console's code page); null when it threw.
+    async Task<ConsoleScreen?> ReadShownAsync(int pid)
     {
         CopilotAnswerTrace.Current.Value?.Read();
-        try { return (await injector.ReadScreenAsync(pid)).Rows; }
+        try { return await injector.ReadScreenAsync(pid); }
         catch (Exception e)
         {
             log($"could not read the screen of pid {pid}: {e.GetType().Name}: {e.Message}");
@@ -1781,10 +1877,12 @@ public sealed class AnswerService : ISessionAnswerer
         try
         {
             if (probe.Active() is { } active) { return Refused(active); }
-            if (source.Get(session.Id)?.Question is not { } listed || listed.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
+            if (source.Get(session.Id) is not { Question: { } listed } now || listed.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
             // The confirmation again, as things are now: a device approved no longer, or a policy
-            // changed, stops it here, before any key.
-            if (EscapedRefusal(listed, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            // changed, stops it here, before any key. Of the whole question when it was answered as one.
+            if (Whole(now, listed, request) is not { } asked) { return Refused(WholeChanged); }
+            if (EscapedRefusal(asked, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            if (InputRefusal(asked, request) is { } unshown) { return Refused(unshown); }
             var state = CopilotPermissionTranscript.Before(transcript, requestId);
             if (!state.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (state.Request is not { } pending) { return Stale("Copilot is no longer asking for that permission"); }
@@ -1814,6 +1912,10 @@ public sealed class AnswerService : ISessionAnswerer
             }
             (choice, problem) = CopilotPermissionScreen.Locate(rows, approve, pending.Probes, Crowd(pending, after));
             if (choice is null) { return Refused($"{problem}; answer at the machine"); }
+            // The Input too, as it stands once the screen was read: the same question can carry a different one by now.
+            if (source.Get(session.Id) is not { Question: { } relisted } again || relisted.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
+            if (Whole(again, relisted, request) is not { } reasked) { return Refused(WholeChanged); }
+            if (InputRefusal(reasked, request) is { } changed) { return Refused(changed); }
             // The screen showing this request is what lets a key go; the order asked is only
             // how the card chose it. One asked after another still waiting is never typed into,
             // whatever the screen shows, since nothing says how Copilot orders them.
@@ -1905,7 +2007,7 @@ public sealed class AnswerService : ISessionAnswerer
         {
             if (probe.Active() is { } active) { return Refused(active); }
             if (source.Get(session.Id)?.Question?.Id != question.Id) { return Stale("the session is no longer asking that question"); }
-            var call = ClaudeTranscript.Find(transcript, question.Id);
+            var call = ClaudeTranscript.Find(transcript, question.Id, out var found);
             if (!call.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (call.Input is not { } input) { return Stale("the session's transcript no longer shows that question"); }
             if (call.Answer is not null || call.Interrupted) { return Stale("the question has already been answered"); }
@@ -1916,21 +2018,42 @@ public sealed class AnswerService : ISessionAnswerer
             if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
             ClaudePlan? planned;
             string? problem;
-            if (ClaudeOther.Asked(form, request))
+            IReadOnlyList<string>? formRows = null;
+            ConsoleCodePage? formPage = null;
+            DateTimeOffset started = default;
+            JsonlMark? mark = null;
+            if (ClaudeOther.Asked(form, request) && form.Fields.Count > 1)
+            {
+                // A form of several questions with words of the person's own (#42 part b): only its first step can be
+                // planned before anything is typed, and nothing is typed unless that step holds to the screen read now.
+                (planned, problem) = ClaudeOther.Form(form, request);
+                if (planned is not null)
+                {
+                    if (await ReadShownAsync(pid) is not { Rows: { } rows } shown) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                    if (ClaudeOther.Step(form, request, 0, rows, shown.CodePage).Problem is { } unseen) { return Refused(unseen); }
+                    // The fence between its steps holds the process the session is bound to, by the start discovery recorded,
+                    // and only while that is what runs at its pid (#9125 review, P1a; DELTA): not just a Claude process of its pid.
+                    if (source.ProcessOf(session.Id) is not { StartedAt: { } began } bound || bound.Id != pid || !Running(pid, began))
+                    { return Refused("the session's process could not be told from another given its id, so a form cannot be typed a step at a time; answer at the machine"); }
+                    // And the transcript the call was found in, read on only while it is that file (#9125 review, P1b; JsonlMark).
+                    (formRows, formPage, started, mark) = (rows, shown.CodePage, began, found);
+                }
+            }
+            else if (ClaudeOther.Asked(form, request))
             {
                 // Words of the person's own (#7947) go only into the prompt as it is read on screen now, in this typing turn:
                 // each of their sends is held to those rows, so nothing is typed into a prompt that cannot be recognised.
-                if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                if (await ReadShownAsync(pid) is not { Rows: { } rows } shown) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
                 var (screen, unseen) = ClaudeOther.Read(rows, form.Fields[0]);
                 if (screen is null) { return Refused(unseen!); }
-                (planned, problem) = ClaudeOther.Plan(form, request, screen);
+                (planned, problem) = ClaudeOther.Plan(form, request, screen with { CodePage = shown.CodePage });
             }
             else { (planned, problem) = ClaudePlanner.Plan(form, request); }
             if (planned is null) { return Refused(problem!); }
             (plan, from) = (planned, call.ScannedTo);
 
             if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
-            typed = await TypeAsync(pid, plan.Keys, timeline);
+            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(session.Id, pid, form, request, formRows, formPage, (transcript, question.Id, from, started, mark!), timeline);
         }
         finally { gate.DoneTyping(); }
 
@@ -1947,6 +2070,70 @@ public sealed class AnswerService : ISessionAnswerer
             Recheckable(request, () => Task.FromResult(LateClaude(transcript, question.Id, from, plan, timeline)));
         }
         return result;
+    }
+
+    // A form's steps, each planned from the screen once the step before it has changed it and it reads the same twice
+    // running. Anything that does not hold after the first step stops the typing there, as part of the answer typed.
+    async Task<InjectionResult> ClaudeFormAsync(string sessionId, int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows, ConsoleCodePage? codePage,
+        (string Transcript, string ToolUseId, long From, DateTimeOffset Started, JsonlMark Mark) call, DeliveryTimeline timeline)
+    {
+        InjectionResult typed = new(InjectionStatus.NothingTyped, "");
+        for (var step = 0; step <= form.Fields.Count; step++)
+        {
+            if (step > 0)
+            {
+                var (shown, _, why) = await FieldShownAsync(pid, rows, _ => 0);
+                if (shown is null) { return Unfinished(why!); }
+                rows = shown;
+            }
+            var (keys, problem) = ClaudeOther.Step(form, request, step, rows, codePage);
+            if (keys is null) { return step == 0 ? new(InjectionStatus.NothingTyped, problem!) : Unfinished(problem!); }
+            // The admission checks held for the first step only: a later step, the review's Enter included, is typed only while
+            // the same call is still asked and unanswered, by the same process, with agent-ha-bridge not running (#9125 review, P1).
+            if (step > 0 && Fence() is { } gone) { return Unfinished(gone); }
+            // And so is every send of every step, as the worker types it: the call can end while a step's own keys go.
+            var proceed = keys.Proceed;
+            var final = keys.Final;
+            keys = keys with { Proceed = () => proceed?.Invoke() ?? Fence(), Final = () => final?.Invoke() ?? Fence() };
+            log($"form step {step + 1} of {form.Fields.Count + 1}: {keys.Describe()}");
+            // Only the review's Enter, the form's own submit, is every key gone (#9125 review): an earlier step is not typed yet.
+            typed = AfterPart(await TypeAsync(pid, keys, timeline, final: step == form.Fields.Count), step > 0);
+            if (typed.Status == InjectionStatus.Interrupted) { return Unfinished(typed.Detail); }
+            if (typed.Status != InjectionStatus.Typed) { return typed; }
+        }
+        return typed;
+
+        static InjectionResult Unfinished(string why) => new(InjectionStatus.Interrupted, $"{why}; the rest of the answer was not typed; finish it at the machine");
+
+        // A check that cannot be made stops the typing like one that fails: once keys have gone, a throw must not skip the
+        // settling of what was typed and leave it audited as refused (#9125 review, P2).
+        string? Fence()
+        {
+            try { return StillAsked(sessionId, pid, call); }
+            catch (Exception e)
+            {
+                log($"could not check the question of {Short(sessionId)} while its form was typed: {e.GetType().Name}: {e.Message}");
+                return "the question could not be checked while the form was being typed";
+            }
+        }
+    }
+
+    bool Running(int pid, DateTimeOffset started) =>
+        processes.GetAgentProcesses(AgentKind.Claude).Any(p => p.Id == pid && p.StartedAt is { } at && SessionProcess.SameStart(at.UtcTicks, started.UtcTicks));
+
+    string? StillAsked(string sessionId, int pid, (string Transcript, string ToolUseId, long From, DateTimeOffset Started, JsonlMark Mark) call)
+    {
+        if (probe.Active() is { } active) { return active; }
+        var state = ClaudeTranscript.Since(call.Transcript, call.ToolUseId, call.From, call.Mark);
+        if (!state.Readable) { return "the session's transcript could not be read, or was replaced or cut short"; }
+        if (state.Answer is not null || state.Interrupted) { return "the question was answered or interrupted while the form was being typed"; }
+        if (source.Get(sessionId) is not { } now || now.Question?.Id != call.ToolUseId) { return "the session is no longer asking that question"; }
+        if (now.ProcessId != pid || source.ProcessOf(sessionId) is not { } bound || !bound.Is(pid, call.Started.UtcTicks) || !Running(pid, call.Started)
+            || guard.Refuse(pid) is not null)
+        {
+            return "the session's process changed while the form was being typed";
+        }
+        return null;
     }
 
     // A Claude answer reported unconfirmed, read again, as LateCopilot.
@@ -2038,7 +2225,9 @@ public sealed class AnswerService : ISessionAnswerer
         {
             if (probe.Active() is { } active) { return Refused(active); }
             if (options.CodexApprovalsUnsettled?.Invoke(registration) is { } unsettled) { return Refused(unsettled); }
-            if (source.Get(session.Id)?.Question?.Id != question.Id) { return Stale("the session is no longer asking for that approval"); }
+            // The question as listed now: its id is checked against the marker below, but the id leaves Input out, so
+            // Input is judged on this one, never on the question taken before the wait.
+            if (source.Get(session.Id)?.Question is not { } current || current.Id != question.Id) { return Stale("the session is no longer asking for that approval"); }
             var marker = ApprovalMarkerRead.Read(registration, session.Id);
             switch (marker.State)
             {
@@ -2051,6 +2240,7 @@ public sealed class AnswerService : ISessionAnswerer
             // exactly its id, so it is what the person confirmed (#958). What may have changed
             // meanwhile is the confirmation's own standing: a device taken off the list, or its lifetime.
             if (EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            if (InputRefusal(current, request) is { } unshown) { return Refused(unshown); }
             if (marker.Attempted) { return Refused("agent-ha-bridge has already typed an answer into this approval, and it is never typed again"); }
 
             if (Claim(attempt, request, by, null, AttemptLedger.Asked(question), timeline) is { } claimed) { return Refused(claimed); }
@@ -2169,8 +2359,6 @@ public sealed class UnsupportedPlatformAnswerer : ISessionAnswerer
 {
     public bool Available => false;
 
-    public string? Blocked() => "answering is not supported on this platform yet; answer at the machine";
-
     public Task<AnswerResult> AnswerAsync(AnswerRequest request, CancellationToken cancellationToken = default, DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null) =>
-        Task.FromResult(new AnswerResult(AnswerOutcome.Refused, Blocked()));
+        Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "answering is not supported on this platform yet; answer at the machine"));
 }

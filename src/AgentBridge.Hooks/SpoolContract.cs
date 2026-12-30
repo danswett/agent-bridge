@@ -282,26 +282,50 @@ public static class SpoolContract
     public static string Utf8(ReadOnlySpan<byte> bytes) => Encoding.UTF8.GetString(bytes);
 
     // #742: the hook's own failures, for the host to journal and the app to offer. A note is { v, version?, type }: the
-    // hook's release and the exception's type name, never its message, a path or the event. At most MaxFailures wait.
+    // hook's release and the exception's type name, never its message, a path or the event. At most MaxFailures wait,
+    // each for at most MaxFailureAge (by the note's write time): an older one is dropped, never journaled.
     public const string FailureFolder = "agent-bridge-hook-failures";
     public const int MaxFailures = 3;
     public const int MaxFailureBytes = 1024;
+    public static readonly TimeSpan MaxFailureAge = TimeSpan.FromDays(7);
 
     public static string FailureDirectory(string runtimeRoot) => Path.Combine(runtimeRoot, FailureFolder);
 
     // The only names a note has: a hook claims a free slot by a move that never replaces, so hooks failing at once
-    // still leave at most MaxFailures, and the host touches nothing else in the folder.
+    // still leave at most MaxFailures, and the host touches nothing else in the folder but its claims of them.
     public static string FailureSlot(string directory, int slot) => Path.Combine(directory, $"failure-{slot}.json");
 
-    // Best effort and never throws: a hook never fails the agent for want of a note.
-    public static void RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid)
+    // The host's name for a slot's note while it hands it to the journal, so a note taken twice is journaled once.
+    public static string FailureClaim(string directory, int slot) => Path.Combine(directory, $"failure-{slot}.claimed");
+
+    // A slot is taken while it holds a note or the host's claim of one: a claim frees the note's name, but until it is
+    // journaled it still counts, so a hook refilling the slot never leaves more than MaxFailures waiting.
+    static bool FailureTaken(string directory, int slot) => File.Exists(FailureSlot(directory, slot)) || File.Exists(FailureClaim(directory, slot));
+
+    public static bool FailureExpired(DateTime writtenUtc, DateTimeOffset now) => now.UtcDateTime - writtenUtc > MaxFailureAge;
+
+    // Best effort and never throws: a hook never fails the agent for want of a note. False when no note was left.
+    public static bool RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid) =>
+        RecordFailure(runtimeRoot, version, exceptionType, now, pid, out _);
+
+    // expired: how many notes past their age this call removed, for the hook to log (the host never sees them).
+    public static bool RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid, out int expired)
     {
+        expired = 0;
         try
         {
             var directory = FailureDirectory(runtimeRoot);
             if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(directory); }
             else { Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
-            if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return; }
+            // A linked folder is one the host never reads (ConsumeHookFailures), and pruning through it would delete in its target.
+            if ((File.GetAttributes(directory) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { return false; }
+            for (var slot = 0; slot < MaxFailures; slot++)
+            {
+                // Per slot: one expired note held open or locked must not stop a free slot taking this failure.
+                try { if (Prune(directory, slot, now, pid)) { expired++; } }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+            if (Enumerable.Range(0, MaxFailures).All(slot => FailureTaken(directory, slot))) { return false; }
             var buffer = new ArrayBufferWriter<byte>(256);
             using (var writer = new Utf8JsonWriter(buffer))
             {
@@ -314,12 +338,17 @@ public static class SpoolContract
             Span<byte> suffix = stackalloc byte[4];
             RandomNumberGenerator.Fill(suffix);
             var temp = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
-            WritePrivate(temp, buffer.WrittenSpan);
             try
             {
+                // Once more on a failed write: a transient sharing or disk error should not lose the only record of the crash.
+                // WritePrivate removes its own partial file, and the finally below removes anything either attempt left.
+                try { WritePrivate(temp, buffer.WrittenSpan); }
+                catch (IOException) { WritePrivate(temp, buffer.WrittenSpan); }
+                File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
                 for (var slot = 0; slot < MaxFailures; slot++)
                 {
-                    try { File.Move(temp, FailureSlot(directory, slot), overwrite: false); return; }
+                    if (File.Exists(FailureClaim(directory, slot))) { continue; }
+                    try { File.Move(temp, FailureSlot(directory, slot), overwrite: false); return true; }
                     // Taken, or taken and already removed by the intake: try the next slot while the note is still ours to move.
                     catch (IOException) when (File.Exists(temp)) { }
                 }
@@ -327,7 +356,51 @@ public static class SpoolContract
             finally { File.Delete(temp); }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        return false;
     }
+
+    // An expired note is moved out of its slot under a name only this call uses, and judged again there: between the look
+    // and the move the host may have taken it and another hook put a fresh note in the slot, which a delete by the slot's
+    // name would have lost. A fresh one taken by mistake goes back to a free slot, or to a free claim name for the host to
+    // journal. A prune name left behind is a .json.tmp, which the host removes once it is an hour old.
+    static bool Prune(string directory, int slot, DateTimeOffset now, int pid)
+    {
+        var path = FailureSlot(directory, slot);
+        if (new FileInfo(path) is not { Exists: true } old || !FailureExpired(old.LastWriteTimeUtc, now)) { return false; }
+        BeforePrune?.Invoke(path);
+        Span<byte> suffix = stackalloc byte[4];
+        RandomNumberGenerator.Fill(suffix);
+        var pruning = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
+        File.Move(path, pruning, overwrite: false);
+        AfterPruneMove?.Invoke(path);
+        if (FailureExpired(File.GetLastWriteTimeUtc(pruning), now))
+        {
+            try { File.Delete(pruning); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            return true;
+        }
+        for (var free = 0; free < MaxFailures; free++)
+        {
+            if (File.Exists(FailureClaim(directory, free))) { continue; }
+            try { File.Move(pruning, FailureSlot(directory, free), overwrite: false); return false; }
+            catch (IOException) when (File.Exists(pruning)) { }
+        }
+        // Every slot taken since: hand the note to the host under a free claim name, which its next pass journals as one it
+        // had taken. Only with every claim name taken too does it fit nowhere, as if it had come last.
+        for (var free = 0; free < MaxFailures; free++)
+        {
+            try { File.Move(pruning, FailureClaim(directory, free), overwrite: false); return false; }
+            catch (IOException) when (File.Exists(pruning)) { }
+        }
+        File.Delete(pruning);
+        return false;
+    }
+
+    // A test's way into the moment between finding a note expired and moving it.
+    internal static Action<string>? BeforePrune;
+
+    // ...and into the moment after the move, before a fresh note taken by mistake goes back.
+    internal static Action<string>? AfterPruneMove;
 
     // A note as RecordFailure writes it, or null: anything else (another field, a repeated one, a wrong kind) is refused.
     // The host still checks both values against the journal's closed sets before keeping them.

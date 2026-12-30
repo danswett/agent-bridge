@@ -10,6 +10,14 @@ public sealed partial class SettingsView
 {
     bool choosingWorkspace;
 
+    // Launch's Approve a folder: Project folders shown, and its Add folder started where it can be. Deferred past layout:
+    // on the first visit the pane has only just become visible, and a scroll before layout can leave it off-screen.
+    internal void AddFolder() => DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+    {
+        AddWorkspaceButton.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.2 });
+        if (AddWorkspaceButton.IsEnabled) { AddWorkspaceButton.Focus(FocusState.Programmatic); OnAddWorkspace(AddWorkspaceButton, new RoutedEventArgs()); }
+    });
+
     async void OnAddWorkspace(object sender, RoutedEventArgs e)
     {
         if (choosingWorkspace || viewModel is not { CanApproveWorkspace: true } v) { return; }

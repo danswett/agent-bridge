@@ -205,7 +205,7 @@ static partial class SelfTest
             check(heading is not null && AutomationProperties.GetHeadingLevel(heading) == AutomationHeadingLevel.Level1 && AutomationProperties.GetName(heading) == "Updating to version 0.1.999"
                 && AutomationProperties.GetLiveSetting(heading) == AutomationLiveSetting.Polite
                 && ring is { IsActive: true, IsIndeterminate: true } && AutomationProperties.GetName(ring) == "Updating to version 0.1.999"
-                && body is not null && Text(body) == AppUpdateViewModel.UpdatingBody
+                && body is not null && Text(body) == updating.UpdatingBody
                 && pane is not null && Find<Button>(pane).Count == 0,
                 $"draws the Updating screen as one state, its title a polite heading, its ring named, with no buttons{where}");
 

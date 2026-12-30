@@ -55,6 +55,36 @@ public sealed partial class InboxStore
         return (string?)null;
     });
 
+    // N1c (§11.3): a re-armed schedule now lives in the runtime incarnation that re-made it. Its created time stays; its due time is anchored
+    // where the runtime re-made it (at, with the interval as re-made: rounded, or a one-off's time left), so a crash and reload never sees it
+    // overdue against its old deadline (#8305). False when the row is gone.
+    public bool Rearmed(Guid id, Guid epoch, long runtimeId, DateTimeOffset at, long? intervalMs) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec("UPDATE keeper_schedules SET epoch = $1, runtime_id = $2, last_fired_at = $3, interval_ms = $4 WHERE id = $0",
+            id, epoch, runtimeId, at.UtcTicks, intervalMs) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
+    // N1c: an overdue recurring schedule is stamped before its one catch-up prompt is sent, so a crash between the two costs a fire, never doubles one.
+    public bool ScheduleStamped(Guid id, DateTimeOffset at) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec("UPDATE keeper_schedules SET last_fired_at = $1 WHERE id = $0", id, at.UtcTicks) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
+    // N1c: an overdue one-off is deleted before its one catch-up prompt is sent, for the same reason.
+    public bool DeleteSchedule(Guid id) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec("DELETE FROM keeper_schedules WHERE id = $0", id) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
     // A session's schedules, oldest first.
     public IReadOnlyList<KeeperSchedule> Schedules(string session) => Rows(
         "SELECT id, epoch, runtime_id, prompt, interval_ms, recurring, created_at, last_fired_at FROM keeper_schedules WHERE session = $0 ORDER BY created_at, runtime_id",

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Inbox.Adapters.Claude;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Keeper;
 using Xunit;
 using static ClaudeClientTests;
 using static ClaudeQuestionTests;
@@ -67,32 +68,34 @@ public sealed class ClaudeAnswerTests
         Assert.Equal(Outcome.Answered, (await Send(question, """{"Café or \"tea\"?":"both\n\"quoted\" </x>"}""")).Outcome);
         Assert.Equal(Head + "\"" + Request + "\"" + ""","response":{"behavior":"allow","updatedInput":{"questions":[ {"question":"Caf\u00e9 or \"tea\"?","header":"H","options":[ ],"multiSelect":false} ],"metadata":{"source":"x","n":1.50},"answers":{"Caf\u00E9 or \u0022tea\u0022?":"both\n\u0022quoted\u0022 \u003C/x\u003E"}}}}}""", await claude.Next());
     }
+    // Each row leads with its own short name: rows whose names differ only by case cannot be told apart by a test filter, so cannot be retried (#9820).
     [Theory]
-    [InlineData("colour", "not json")]
-    [InlineData("colour", """["Blue"]""")]
-    [InlineData("colour", """{}""")]
-    [InlineData("colour", """{"Which color?":"Blue"}""")]
-    [InlineData("colour", """{"Which colour?":"Blue","Another?":"x"}""")]
-    [InlineData("colour", """{"Which colour?":"Blue","Which colour?":"Red"}""")]
-    [InlineData("colour", """{"Which colour?":7}""")]
-    [InlineData("colour", """{"Which colour?":"  "}""")]
-    [InlineData("colour", """{"Which colour?":["Blue"]}""")]
-    [InlineData("toppings", """{"Which toppings?":"Cheese"}""")]
-    [InlineData("toppings", """{"Which toppings?":[]}""")]
-    [InlineData("toppings", """{"Which toppings?":["Cheese","Pineapple"]}""")]
-    [InlineData("toppings", """{"Which toppings?":["Cheese","Cheese"]}""")]
-    [InlineData("toppings", """{"Which toppings?":["Cheese",7]}""")]
-    [InlineData("write", """{"decision":"allow"}""")]
-    [InlineData("write", """{"decision":"Yes"}""")]
-    [InlineData("write", """{"decision":"Allow for the session"}""")]
-    [InlineData("write", """{"decision":["Allow"]}""")]
-    [InlineData("write", """{"Write":"Allow"}""")]
-    [InlineData("write", """{"Write: note.txt":"Allow"}""")] // the question's text is not the key: only "decision" is
-    [InlineData("write", """{"Decision":"Allow"}""")]
-    [InlineData("colour", """{"decision":"Allow"}""")] // and a form is never answered as a permission
-    [InlineData("write", """{"decision":"Allow","mode":"acceptEdits"}""")]
-    public async Task An_answer_that_is_not_exactly_the_questions_answers_is_refused_writes_nothing_and_leaves_the_question_open(string kind, string payload)
+    [InlineData("not-json", "colour", "not json")]
+    [InlineData("a-list", "colour", """["Blue"]""")]
+    [InlineData("empty", "colour", """{}""")]
+    [InlineData("misspelt-question", "colour", """{"Which color?":"Blue"}""")]
+    [InlineData("extra-question", "colour", """{"Which colour?":"Blue","Another?":"x"}""")]
+    [InlineData("question-twice", "colour", """{"Which colour?":"Blue","Which colour?":"Red"}""")]
+    [InlineData("number", "colour", """{"Which colour?":7}""")]
+    [InlineData("blank", "colour", """{"Which colour?":"  "}""")]
+    [InlineData("list-for-single", "colour", """{"Which colour?":["Blue"]}""")]
+    [InlineData("text-for-multi", "toppings", """{"Which toppings?":"Cheese"}""")]
+    [InlineData("none-chosen", "toppings", """{"Which toppings?":[]}""")]
+    [InlineData("not-an-option", "toppings", """{"Which toppings?":["Cheese","Pineapple"]}""")]
+    [InlineData("option-twice", "toppings", """{"Which toppings?":["Cheese","Cheese"]}""")]
+    [InlineData("number-option", "toppings", """{"Which toppings?":["Cheese",7]}""")]
+    [InlineData("lowercase-allow", "write", """{"decision":"allow"}""")]
+    [InlineData("unknown-decision", "write", """{"decision":"Yes"}""")]
+    [InlineData("allow-for-session", "write", """{"decision":"Allow for the session"}""")]
+    [InlineData("list", "write", """{"decision":["Allow"]}""")]
+    [InlineData("question-header-as-key", "write", """{"Write":"Allow"}""")]
+    [InlineData("question-text-as-key", "write", """{"Write: note.txt":"Allow"}""")] // the question's text is not the key: only "decision" is
+    [InlineData("capital-decision-key", "write", """{"Decision":"Allow"}""")]
+    [InlineData("permission-for-a-form", "colour", """{"decision":"Allow"}""")] // and a form is never answered as a permission
+    [InlineData("extra-mode", "write", """{"decision":"Allow","mode":"acceptEdits"}""")]
+    public async Task An_answer_that_is_not_exactly_the_questions_answers_is_refused_writes_nothing_and_leaves_the_question_open(string why, string kind, string payload)
     {
+        _ = why;
         var (_, question) = await Asked(kind == "write" ? CanUseWrite : Ask(kind == "toppings" ? Toppings : Colour));
         Assert.Equal(NotTheAnswers, Brief(await Send(question, payload)));
         Assert.Equal((question, true), (Assert.Single(await Open()), await claude.Silent()));
@@ -169,5 +172,25 @@ public sealed class ClaudeAnswerTests
         Assert.Equal((Outcome.Refused, true, "claude:write-failed", (S?)null), Brief(await adapter.SendAsync(Answer(Guid.NewGuid(), "{}"), default).WaitAsync(Within)));
         Assert.Equal<string>(["question-unknown"], await Kinds(1));
         Assert.True(await claude.Silent() && claude.Written.Count == 2);
+    }
+
+    // #9963 review (Q35 R2): an answer write that fails takes the adapter down and clears Unshown, saying only question-unknown (no unknown,
+    // no turn's end). The keeper re-reads on it, so claude-request-unshown clears rather than staying raised at a count of 0.
+    [Fact]
+    public async Task An_answer_whose_write_fails_clears_the_unshown_attention_its_adapter_going_down_zeroed()
+    {
+        var (_, question) = await Asked(Ask(Colour));
+        var (raised, stop) = (new List<string?>(), new CancellationTokenSource());
+        TaskCompletionSource[] said = [new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)];
+        var keeper = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, stop.Token), (code, _) => { lock (raised) { raised.Add(code); if (raised.Count <= 2) { said[raised.Count - 1].SetResult(); } } return Task.CompletedTask; },
+            stop.Token, async ct => (await adapter.NegotiateAsync(ct)).Snapshot.Unshown);
+        claude.Say(Ask("""[{"question":"Which colour?","options":"Red"}]""", request: "malformed"));
+        await said[0].Task.WaitAsync(Within);
+        claude.FailWrites = true;
+        Assert.Equal(Outcome.Unknown, (await Send(question, """{"Which colour?":"Blue"}""")).Outcome);
+        await said[1].Task.WaitAsync(Within);
+        stop.Cancel();
+        await keeper.WaitAsync(Within);
+        Assert.Equal(["claude-request-unshown", null], raised);
     }
 }

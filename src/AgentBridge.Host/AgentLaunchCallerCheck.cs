@@ -17,11 +17,9 @@ public sealed class AgentLaunchCallerCheck(AgentAuditLog audit, TimeProvider? au
             ? "the caller needs read+reply+launch scope to start a session"
             : caller.Depth != 0
                 ? "an agent-started session cannot start another session"
-                : caller.LaunchId == AgentCredentials.AdoptedLaunch
-                    ? "an adopted session cannot start another session"
-                    : string.IsNullOrEmpty(workspace) || !approvedWorkspaces.Contains(workspace, StringComparer.Ordinal)
-                        ? "the launch must use an approved workspace on this machine"
-                        : null;
+                : string.IsNullOrEmpty(workspace) || !approvedWorkspaces.Contains(workspace, StringComparer.Ordinal)
+                    ? "the launch must use an approved workspace on this machine"
+                    : null;
         if (reason is null) { return new(true, null); }
         try
         {
