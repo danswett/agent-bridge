@@ -7,6 +7,7 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -508,10 +509,9 @@ public sealed partial class AgentLiteDeliveryTests
 
     // #7468: a relay-routed send is held under its relay principal (agent:host/session); the sender's later lite probe for the same
     // request, from that same host and session, finds it rather than reading not-found after the receiver accepted it.
-    [Fact]
+    [WindowsFact("The durable lane journal requires Windows.")]
     public void A_relay_routed_send_is_found_by_its_senders_lite_probe()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-relay-record-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -535,10 +535,9 @@ public sealed partial class AgentLiteDeliveryTests
 
     // #7468 (thread): after a lost relay ack, the sender's direct probe must carry the digest the relay envelope verified with,
     // or the sender's digest check reads a mismatch for a body the receiver holds.
-    [Fact]
+    [WindowsFact("The durable lane journal requires Windows.")]
     public void A_relay_held_body_is_probed_with_its_relay_digest()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-relay-digest-" + Guid.NewGuid().ToString("N"));
         try
         {
