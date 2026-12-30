@@ -75,4 +75,18 @@ public sealed partial class MailboxDeliveryTests
         refusal = "the host could not check whether the session runs as administrator";
         Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
     }
+
+    // #9951 r5094148286: a ring the agent sighted (settled) announced the mail it covers, though that mail stays queued until read; a
+    // transient refusal afterwards must not tell the sender no doorbell was tried.
+    [Fact]
+    public async Task A_refusal_after_a_settled_ring_keeps_the_receipt_off_no_doorbell()
+    {
+        var rig = Open(); var id = Guid.NewGuid();
+        Offer(rig, id: id);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.DoesNotContain(rig.Journal.Rings(S), r => r.Pending);
+        refusal = "the host could not check whether the session runs as administrator";
+        Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
+    }
 }
