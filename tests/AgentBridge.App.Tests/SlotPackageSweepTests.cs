@@ -144,28 +144,38 @@ public sealed partial class SlotPreparationTests
     }
 
     [Theory]
-    [InlineData("migration"), InlineData("install"), InlineData("update")]
-    public void Nothing_is_moved_and_no_download_is_allowed_while_a_migration_or_an_update_is_under_way(string busy)
+    [InlineData("migration"), InlineData("install")]
+    public void Nothing_is_moved_and_no_download_is_allowed_while_a_migration_or_an_install_is_under_way(string busy)
     {
         Activated("first");
         AsAnOlderReleaseLeftIt();
         var before = Named();
-        using (var held = busy == "update" ? null : new FileStream(Path.Combine(Root, busy == "install" ? Path.Combine("packages", ".velopack_lock") : ".migration.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        using (var held = new FileStream(Path.Combine(Root, busy == "install" ? Path.Combine("packages", ".velopack_lock") : ".migration.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
-            if (held is null) { File.WriteAllText(Path.Combine(Root, "update-txn.json"), "{"); }
             var logs = new List<string>();
             var why = SlotMigration.Relocate(Root, logs.Add);
-            // A recorded update says what it is and that only a reinstall clears it; a held lock says to wait.
-            Assert.Equal(held is null, why == SlotMigration.Unfinished);
+            Assert.NotNull(why);
             Assert.Equal($"slot packages: not moved out of the downloader's reach yet ({why})", Assert.Single(logs));
         }
         Assert.Equal(before, Named());
-        File.Delete(Path.Combine(Root, "update-txn.json"));
         Assert.Null(SlotMigration.Relocate(Root));
         // Nothing left that a sweep could take: a package already gone, or a pointer that can't be read, holds up no download.
         Sweep();
         File.WriteAllText(PointerFile, "{");
         Assert.Null(SlotMigration.Relocate(Root));
+    }
+
+    // #8406: nothing writes update-txn.json, so a leftover one, readable or not, must not keep the packages in the
+    // downloader's reach (Platform runs Relocate before every download).
+    [Theory]
+    [InlineData(true), InlineData(false)]
+    public void A_leftover_update_record_does_not_stop_the_packages_moving(bool readable)
+    {
+        Activated("first");
+        AsAnOlderReleaseLeftIt();
+        LeftoverUpdateRecord.Write(Root, readable);
+        Assert.Null(SlotMigration.Relocate(Root));
+        Assert.DoesNotContain(".nupkg", Named(), StringComparison.Ordinal);
     }
 
     // #8385: a scanner or a backup holding the old file is not "gone already": nothing is downloaded until it is moved.

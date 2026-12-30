@@ -283,7 +283,7 @@ public sealed partial class SlotPreparationTests
             File.WriteAllText(PointerFile, state == "damaged-pointer" ? "{}"
                 : JsonSerializer.Serialize(new { Current = PruneTarget(slots[3]), Previous = PruneTarget(slots[2]), Generation = 2 }));
         }
-        if (state == "transaction") { File.WriteAllText(Path.Combine(Root, "update-txn.json"), "{}"); }
+        if (state is "leftover" or "leftover-unreadable") { LeftoverUpdateRecord.Write(Root, state == "leftover"); }
         Directory.CreateDirectory(Path.Combine(Root, "slots", "notes"));
         Directory.CreateDirectory(Path.Combine(Root, "slots", ".preparing-x"));
         File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "slots", ".retired-old")).FullName, "f"), "");
@@ -319,7 +319,7 @@ public sealed partial class SlotPreparationTests
     // #8570 review (Copilot, Q12): a retired slot's cached package goes with it; a package any kept slot (pointer, ledger,
     // an MCP registration) or a held one still needs stays, and so does anything not named as a cached slot package.
     [Theory]
-    [InlineData(null), InlineData("mcp"), InlineData("transaction")]
+    [InlineData(null), InlineData("mcp"), InlineData("leftover")]
     public void Pruning_reclaims_the_cached_packages_of_slots_that_are_gone(string? state)
     {
         var packages = Directory.CreateDirectory(Path.Combine(Root, "packages")).FullName;
@@ -329,19 +329,30 @@ public sealed partial class SlotPreparationTests
         File.WriteAllText(Path.Combine(packages, $"slot-SHA256-{new string('e', 64)}.nupkg"), "");
         string[] left;
         using (new FileStream(Package('f'), FileMode.Open, FileAccess.Read, FileShare.Read)) { left = Pruned(state); }
-        var retired = OperatingSystem.IsWindows() && state is null;
+        var retired = OperatingSystem.IsWindows() && state is null or "leftover";
         Assert.Equal(!retired, left.Any(name => name.StartsWith("0.2.0-", StringComparison.Ordinal)));
         Assert.Equal(!retired, File.Exists(Package('b')));
-        Assert.Equal(state == "transaction", File.Exists(Package('e')));
+        Assert.False(File.Exists(Package('e')));
         Assert.True(new[] { 'a', 'c', 'd' }.All(hash => File.Exists(Package(hash))));
         // Only Windows refuses to delete a file another handle holds.
-        Assert.Equal(OperatingSystem.IsWindows() || state == "transaction", File.Exists(Package('f')));
+        Assert.Equal(OperatingSystem.IsWindows(), File.Exists(Package('f')));
         Assert.True(File.Exists(Path.Combine(packages, "other" + SlotMigration.Kept)));
         Assert.True(File.Exists(Path.Combine(packages, $"slot-SHA256-{new string('e', 64)}.nupkg")));
     }
 
+    // #8406: nothing writes update-txn.json, so one left on disk must not hold pruning. Before, a readable one skipped
+    // every prune ("an update is recorded") and an unreadable one threw, which skipped it as well: slots piled up for good.
     [Theory]
-    [InlineData("off"), InlineData("transaction"), InlineData("install-lock"), InlineData("migration-lock")]
+    [InlineData("leftover"), InlineData("leftover-unreadable")]
+    public void A_leftover_update_record_does_not_stop_pruning(string state)
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // elsewhere no slot is proven unused, so none is deleted either way
+        var slots = Pruned(state).Where(name => name.StartsWith("0.", StringComparison.Ordinal)).Select(name => name[..5]).ToArray();
+        Assert.Equal(["0.1.0", "0.3.0", "0.4.0"], slots);
+    }
+
+    [Theory]
+    [InlineData("off"), InlineData("install-lock"), InlineData("migration-lock")]
     [InlineData("no-pointer"), InlineData("damaged-pointer"), InlineData("damaged-ledger"), InlineData("running")]
     [InlineData("no-ledger"), InlineData("no-pins")]
     public void Pruning_deletes_nothing_when_it_cannot_prove_a_slot_unneeded(string state)

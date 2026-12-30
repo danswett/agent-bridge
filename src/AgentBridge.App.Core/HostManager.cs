@@ -364,7 +364,7 @@ public sealed partial class HostManager
     }
 
     // #7820 (S3): slot activation turned off cleanly, only by a person (SlotActivation's guard), and refused while an
-    // update transaction is recorded. The setting goes off first, so no slot install begins. Then the pointer is removed
+    // install holds the lock. The setting goes off first, so no slot install begins. Then the pointer is removed
     // as the recovery's legacy rollback removes it (its generation kept as the high-water mark), so the root aliases that
     // the logon tasks and the Run entry already go through resolve legacy current again, which a legacy install replaces.
     // The bootstrap ledger and the aliases stay for a later activation: a native install is no longer refused for the
@@ -401,8 +401,8 @@ public sealed partial class HostManager
         return (restarted, notRestarted, ownStayed);
     }
 
-    // The person-facing switch turning slot installs on (C6): the same person-only guard, install lock and update-record
-    // refusals as turning them off. It restarts nothing: the next update installs into a new slot beside the running hosts
+    // The person-facing switch turning slot installs on (C6): the same person-only guard and install lock refusal as
+    // turning them off. It restarts nothing: the next update installs into a new slot beside the running hosts
     // and headless sessions, which keep running and move at their next start. Already on, it is set again.
     public Task ActivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
     {
@@ -413,7 +413,8 @@ public sealed partial class HostManager
     }
 
     // Resolves the install root (beside current or slots\<version>) and, holding its install lock (as SlotMigration.Activate
-    // and the native installs hold it, so no slot is published meanwhile) with no update recorded, sets the activation.
+    // and the native installs hold it, so no slot is published meanwhile), sets the activation. update-txn.json is not
+    // read (#8406): nothing writes it, so a leftover one refused the switch with nothing able to clear it.
     void SwitchSlots(bool on, Func<string?>? guard, Action<string> after)
     {
         var verb = on ? "on" : "off";
@@ -428,10 +429,6 @@ public sealed partial class HostManager
         catch (IOException e) { throw new HostRefusedException($"an install is under way; turn slots {verb} once it is done ({e.Message})"); }
         using (held)
         {
-            // A record that cannot be read is an update in an unknown state: refused as one under way.
-            try { if (new UpdateTransaction(root).Read() is not null) { throw new HostRefusedException($"an update is under way; turn slots {verb} once it is done"); } }
-            catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException)
-            { throw new HostRefusedException($"the update record cannot be read, so an update may be under way ({e.Message})"); }
             if (SlotActivation.Set(root, on, guard) is { } refused) { throw new HostRefusedException($"slots are turned {verb} only by a person ({refused})"); }
             after(root);
         }

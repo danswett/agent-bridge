@@ -97,7 +97,6 @@ public sealed class SlotMigration
     // name meanwhile), .migration.lock, then the pointer's writer lock (SlotPointer.Relocate), which is held only for
     // the replace: copies and digests come before it. Null when nothing a sweep could take is left, or the pointer
     // can't be read at all; otherwise why nothing may be downloaded now, said to the person and logged.
-    internal const string Unfinished = "an earlier update is recorded as unfinished (update-txn.json in the installation folder), or its record can't be read. Nothing in this release finishes or clears that record, so nothing is downloaded until the app is reinstalled from its Setup";
     public static string? Relocate(string root, Action<string>? log = null, Action<string>? checkpoint = null)
     {
         root = Path.GetFullPath(root);
@@ -144,8 +143,6 @@ public sealed class SlotMigration
             checkpoint?.Invoke("looked");
             using var install = Gate(Path.Combine(root, "packages", ".velopack_lock"));
             using var writer = Gate(Path.Combine(root, ".migration.lock"));
-            try { if (new UpdateTransaction(root).Read() is not null) { return Refused(Unfinished); } }
-            catch (Exception e) when (e is InvalidDataException or JsonException) { return Refused(Unfinished); }
             var locked = Named();
             if (locked is null || !Exposed(locked)) { return Rebind(locked); }
             var moved = locked.Distinct().ToDictionary(t => t, Moved);
@@ -251,7 +248,7 @@ public sealed class SlotMigration
     // #7990: the one supported re-bootstrap, only for a person's press. The root aliases and the ledger come from the
     // active slot through the checks a normal update's preparation makes (Pin: the digest-checked cached package and every
     // payload file; Image: the closed bundle and its markers), never weaker. Refused, naming the one action, while an
-    // install holds the lock, an update transaction is recorded or unreadable, a launcher holds the startup lock or a host
+    // install holds the lock, a launcher holds the startup lock or a host
     // that holds state (or its launcher) runs from this installation (stateHolder), or the pointer, the ledger or an alias
     // cannot be proven: each alias must be the ledger's verified image or already the new one, whatever lies beside it. A running alias is never overwritten: each is renamed aside once
     // its verified replacement is staged and put back if the replacement does not verify. The ledger is rewritten last, so
@@ -276,9 +273,6 @@ public sealed class SlotMigration
                 var migration = Path.Combine(root, ".migration.lock");
                 SlotPreparation.NoLinks(migration);
                 using var writer = new FileStream(migration, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                try { if (new UpdateTransaction(root).Read() is not null) { return Refused("an update is under way", "Try again once it is done"); } }
-                catch (Exception e) when (e is InvalidDataException or JsonException)
-                { return Refused("the update record can't be read, so an update may be under way", "Try again once it is done"); }
                 var startupLock = Path.Combine(root, StartupLock); SlotPreparation.NoLinks(startupLock); FileStream starts;
                 try { starts = new FileStream(startupLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
                 catch (IOException) { return Refused("a bridge host runs or is starting from this installation", "Stop the host in Settings, then try again"); }
