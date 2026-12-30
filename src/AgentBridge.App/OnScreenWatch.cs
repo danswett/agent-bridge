@@ -12,7 +12,8 @@ internal sealed unsafe partial class OnScreenWatch : IDisposable
     const uint SystemForeground = 0x0003, SystemMoveSizeEnd = 0x000B, SystemMinimizeStart = 0x0016, SystemMinimizeEnd = 0x0017;
     const uint ObjectDestroy = 0x8001, ObjectHide = 0x8003, ObjectReorder = 0x8004, ObjectLocationChange = 0x800B, ObjectCloaked = 0x8017, ObjectUncloaked = 0x8018;
     const int ObjIdWindow = 0, GwHwndPrev = 3, GwlExStyle = -20, DwmwaExtendedFrameBounds = 9, DwmwaCloaked = 14;
-    const long WsExTransparent = 0x20, WsExLayered = 0x80000;
+    // A no-redirection window may draw nothing over much of its bounds, so it is not surely solid.
+    const long WsExTransparent = 0x20, WsExLayered = 0x80000, WsExNoRedirectionBitmap = 0x200000;
     // A desktop holds a few hundred windows; past this many above it, the window is taken as seen.
     const int MostAbove = 1024;
 
@@ -57,8 +58,8 @@ internal sealed unsafe partial class OnScreenWatch : IDisposable
         {
             moves = SetWinEventHook(ObjectLocationChange, ObjectLocationChange, 0, &OnEvent, 0, 0, 0);
             reorders = SetWinEventHook(ObjectReorder, ObjectReorder, 0, &OnEvent, 0, 0, 0);
-            // Nothing would say it was uncovered: it counts as seen.
-            if (moves == 0 || reorders == 0) { Covered = false; Unwatch(); }
+            // Nothing would say it was uncovered, nor that it was uncovered before these went in: it counts as seen.
+            if (moves == 0 || reorders == 0 || !IsCovered()) { Covered = false; Unwatch(); }
         }
         else if (!covered) { Unwatch(); }
     }
@@ -111,7 +112,7 @@ internal sealed unsafe partial class OnScreenWatch : IDisposable
             // Only what is surely drawn and solid covers: uncloaked, unshaped, with frame bounds from DWM.
             if (!IsWindowVisible(h) || IsIconic(h) || DwmGetWindowAttributeInt(h, DwmwaCloaked, out var c, sizeof(int)) != 0 || c != 0) { continue; }
             if (GetWindowRgnBox(h, out _) != 0) { continue; }
-            if ((GetWindowLongPtrW(h, GwlExStyle) & (WsExLayered | WsExTransparent)) != 0) { continue; }
+            if ((GetWindowLongPtrW(h, GwlExStyle) & (WsExLayered | WsExTransparent | WsExNoRedirectionBitmap)) != 0) { continue; }
             if (GetWindowThreadProcessId(h, out var owner) == 0 || owner == pid) { continue; }
             if (Bounds(h, out var r)) { above.Add(r); }
         }
