@@ -6,7 +6,7 @@ using Xunit;
 public sealed partial class DeliveryLaneSchedulerTests
 {
     // #6850 review: an owner's normal reply offered again under a fresh id, after a handoff that typed nothing or a cut-off paste
-    // taken back out, stays normal; it must not turn urgent and steer the running turn the owner chose to wait for.
+    // taken back out, stays normal; it must not turn urgent and steer the running turn (#6805: it goes in with Ctrl+Q instead).
     [Theory]
     [InlineData("nothing-typed")]
     [InlineData("taken-back")]
@@ -26,7 +26,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         var fresh = Guid.Parse(f.Sent[^1].Id);
         Assert.NotEqual(first, fresh);
-        Assert.Equal(("normal", true), (f.Sent[^1].Priority, f.LastRequireIdle));
+        // #6805: an owner's key is chosen after the paste (Enter idle, Ctrl+Q busy); normal never carries the urgent steer.
+        Assert.Equal(("normal", false), (f.Sent[^1].Priority, f.LastUrgent));
         Assert.Equal("normal", f.Scheduler.Query(fresh, "target", owner).Priority);
     }
 }
