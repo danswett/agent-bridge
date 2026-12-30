@@ -1726,14 +1726,15 @@ async Task<int> ServeAsync(HostHandover handover)
             (session, now) => headless.Channels.TurnOf(session, now) is { } open ? (headless.KeeperOf(session) ?? "", open.Turn.Turn, open.Turn.Since) : null,
             async (session, turn, ct) =>
             {
-                string? cause = null;
+                string? cause = null, failed = null;
+                // #10414 review: resumed under the session's delivery claim the suspension took.
                 if (await headless.SuspendStuckAsync(session, turn.Turn, ct,
                     since => source.TurnReading(session) is { } r && KeeperTurnWatch.Stuck(r.Session, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After)
                         && KeeperTurnWatch.Current(r.Consumed, r.Transcript, r.Anchor),
-                    why => cause = why, turn.Keeper, turn.Since) is { } suspended)
+                    why => cause = why, turn.Keeper, turn.Since,
+                    async suspended => failed = await launcher.ResumeStuckAsync(suspended, retry: false, ct, ServeReadOnly)) is not null)
                 {
                     // Its keeper already ended: a refusal here is never retried as an end (RetryPrefix stripped).
-                    var failed = await launcher.ResumeStuckAsync(suspended, retry: false, ct, ServeReadOnly);
                     return failed?.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal) == true ? failed[HeadlessStart.RetryPrefix.Length..] : failed;
                 }
                 return cause is not null ? HeadlessStart.RetryPrefix + cause

@@ -1594,6 +1594,75 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
     }
 
+    // #10414 review: not seen alive is not proof its keeper exited (one that cannot be opened reads as not alive); only exited proves it.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_stuck_turn_waits_for_its_keeper_proven_exited_not_only_unseen()
+    {
+        var proven = 0;
+        var headless = Open(alive: _ => false, exited: _ => Volatile.Read(ref proven) == 1 ? true : null);
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        var suspending = headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => channel.Sent.Contains("keeper.end"), TimeSpan.FromSeconds(10)));
+        await Task.Delay(200);
+        Assert.False(suspending.IsCompleted);
+        Assert.Empty(headless.Suspended());
+
+        Volatile.Write(ref proven, 1);
+        Assert.NotNull(await suspending.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    // #10414 review: the session's delivery claim is held from the suspension through the resume, so a person's end meanwhile is busy rather
+    // than undone by the resume; a session already claimed is left as it is and tried again, and one a person's end already asked is left alone.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_stuck_turn_holds_its_sessions_delivery_claim_until_it_is_resumed()
+    {
+        var gate = new DeliveryGate();
+        var headless = Open(alive: _ => false, gate: gate);
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        var person = Guid.NewGuid();
+        Assert.True(gate.TryClaim(session, person));
+        var failed = new List<string>();
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        Assert.False(Store()!.Launch(key)!.Suspended);
+        Assert.Empty(channel.Sent);
+        Assert.Single(failed);
+        gate.Release(session, person);
+
+        // A person's end (its claim released) asked the keeper to end: it is exiting, never suspended here; told, so tried again.
+        Assert.True(await headless.Channels.EndAsync(key, CancellationToken.None));
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        Assert.Equal(2, failed.Count);
+        Assert.False(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(["keeper.end"], channel.Sent);
+
+        var reconnected = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, reconnected);
+        headless.Channels.Report(reconnected, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+        bool? busy = null;
+        var suspended = await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None,
+            resume: s => { busy = !gate.TryClaim(session, Guid.NewGuid()); return Task.CompletedTask; });
+        Assert.Equal(key, suspended!.Key);
+        Assert.True(busy);
+        Assert.True(gate.TryClaim(session, person));
+        gate.Release(session, person);
+    }
+
     // Eng R5, Fable: once its keeper is gone, what the turn ingested is closed by the host (outcome unknown), so it no longer holds an update.
     [Theory]
     [InlineData(true)]

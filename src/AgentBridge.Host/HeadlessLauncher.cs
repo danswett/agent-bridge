@@ -1234,7 +1234,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // closed by the host. Null, nothing changed, unless it still reports that turn and idle (a fresh reading) agrees; not reached, it is
     // registered again and failed told why.
     public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null,
-        Action<string>? failed = null, string? turnKeeper = null, DateTimeOffset? turnSince = null)
+        Action<string>? failed = null, string? turnKeeper = null, DateTimeOffset? turnSince = null, Func<HeadlessSuspended, Task>? resume = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
             || Channels.TurnOf(session, clock())?.Turn is not { } open || open.Turn != turn
@@ -1248,6 +1248,24 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         {
             log($"launch {tag}: its stuck turn {turn} was left alone: its spawn settings were not kept");
             failed?.Invoke("its spawn settings were not kept");
+            return null;
+        }
+        // #10414 review: the session's delivery claim is held from the suspension through the resume (as a refresh's, Ha3Ek), so a person's end
+        // meanwhile is busy rather than satisfied by this keeper's exit and then undone by the resume; a session claimed now is tried again.
+        var claim = Guid.NewGuid();
+        if (Gate is { } claims && !claims.TryClaim(session, claim))
+        {
+            failed?.Invoke("its session is busy (a delivery or an end holds it)");
+            return null;
+        }
+        var claimed = Gate is not null;
+        try
+        {
+        // A keeper already asked to end (by a person's end, claimed and released first, or an earlier try whose send may have reached it) is
+        // exiting or unreached: never suspended or resumed here; tried again once it reconnects, and left once it closes.
+        if (!Channels.Live(request))
+        {
+            failed?.Invoke("its keeper was already asked to end");
             return null;
         }
         if (!current.Suspend(request, keeper, out var suspended)) { return null; }
@@ -1269,11 +1287,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 return null;
             }
             // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect.
+            // #10414 review: not seen alive is not proof (one that cannot be opened reads so); exited, when wired, else gone, proves it.
             if (Process(keeper) is { } process && alive is not null)
             {
                 var waited = System.Diagnostics.Stopwatch.StartNew();
                 var told = false;
-                while (alive(process))
+                while (!(exited is not null ? exited(process) == true : gone is not null ? gone(process) : !alive(process)))
                 {
                     if (!told && waited.Elapsed >= StuckExit) { told = true; log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does"); }
                     await Task.Delay(KeeperCheck, ct);
@@ -1284,11 +1303,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             {
                 log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (outcome unknown)");
             }
-            if (ReadSpawn(request, session) is { } kept) { return kept; }
+            if (ReadSpawn(request, session) is { } kept)
+            {
+                if (resume is not null) { await resume(kept); }
+                return kept;
+            }
             GiveUpResume(request, session, "its spawn settings were not kept");
             return null;
         }
         finally { recovering.TryRemove(request, out _); }
+        }
+        finally { if (claimed) { Gate!.Release(session, claim); } }
     }
 
     // #8439 part 2: taken by an update's suspension and by a refresh, so one keeper at most is refreshed at a time and never beside an update.
