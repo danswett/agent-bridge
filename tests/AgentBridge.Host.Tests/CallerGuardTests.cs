@@ -378,6 +378,201 @@ public sealed class CallerGuardTests
     static string[] Named(string payload, List<string>? notes = null) =>
         [.. (SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable, notes is null ? null : notes.Add) ?? throw new Xunit.Sdk.XunitException("not an installation")).Select(Final)];
 
+    [Fact]
+    public void The_named_entries_are_the_pointer_s_current_and_verified_previous_or_what_the_launcher_falls_back_to()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-slot-").FullName;
+        try
+        {
+            var current = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "current")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(current, "app");
+            var a = Install(root, "0.1.2", 'a');
+            var b = Install(root, "0.1.1", 'b');
+            var payload = Path.GetDirectoryName(current)!;
+
+            // Not an installation without Update.exe: the caller keeps the app beside the host.
+            Assert.Null(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            Assert.Null(SlotLayout.NamedEntries(root, CallerGuard.AppExecutable));
+            // No pointer: current\ alone.
+            Assert.Equal([Final(current)], Named(payload));
+            // A pointer: Current even without a kept verification (Ruling A), Previous only once verified, never current\.
+            Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
+            var notes = new List<string>();
+            Assert.Equal([Final(a)], Named(payload, notes));
+            Assert.Contains(notes, n => n.Contains("0.1.2-") && n.Contains("(Current)") && n.Contains("accepted without a kept verification"));
+            Assert.Contains(notes, n => n.Contains("0.1.1-") && n.Contains("(Previous)") && n.Contains("no verification"));
+            Verify(root, "0.1.2", 'a');
+            Assert.Equal([Final(a)], Named(payload));
+            Verify(root, "0.1.1", 'b');
+            Assert.Equal([Final(a), Final(b)], Named(Path.GetDirectoryName(b)!));
+            Point(root, Target("0.1.2", 'a'), null);
+            Assert.Equal([Final(a)], Named(payload));
+
+            // A kept verification binds this target and this app, or Current is refused. With nothing else named, current\
+            // is NOT trusted either (Fable's design call on #8485): for a mismatched kept file SlotEntry.Current ->
+            // SlotPointer.Read -> Restore -> Launch finds Recall null and takes a full Pin, which rewrites the kept file and
+            // starts the slot; it reaches LegacyFallback (current\) only if that Pin and a Repair both fail, which a host
+            // cannot tell beforehand. So it stays refused, said in one line, until the launcher has verified the slot again.
+            foreach (var (target, entry, length) in new (string?, string, long)[]
+            {
+                (Target("0.1.1", 'b'), CallerGuard.AppExecutable, 3),       // another slot's
+                (Target("0.1.2", 'a').Replace("\"m\"", "\"n\""), CallerGuard.AppExecutable, 3), // another build of it
+                (null, "Other.exe", 3),                                     // without the app
+                (null, CallerGuard.AppExecutable, 4),                       // the app at another length
+            })
+            {
+                Verify(root, "0.1.2", 'a', target, entry, length);
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Current)", notes[0]);
+                Assert.Contains("verifies it again in full", notes[0]);
+                Assert.Contains("no app is trusted", notes[0]); // the phrase the update lab (#8528) counts as a refusal
+                Assert.DoesNotContain("falls back to", notes[0]);
+            }
+            var t = Target("0.1.2", 'a');
+            foreach (var damaged in new[]
+            {
+                "", "{}", "{not json", $$"""{"Target":{{t}},"PackageLength":10,"Files":[],"Required":[],"Extra":1}""",
+                // What SlotPointer.Recall rejects is a Mismatch too (#8485 Copilot): it reads null and the launcher pins again.
+                $$"""{"Target":{{t}},"PackageLength":0,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('c')}}"}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"},{"Name":"agentbridge.EXE","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":["../x"]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"},{"Name":"\uD800","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+            })
+            {
+                File.WriteAllText(Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json"), damaged);
+                Assert.Empty(Named(payload));
+            }
+            // A byte order mark, which Recall's stream read skips, is no damage.
+            File.WriteAllText(Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json"),
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+                new System.Text.UTF8Encoding(true));
+            Assert.Equal([Final(a)], Named(payload));
+            Verify(root, "0.1.2", 'a', entry: "Other.exe");
+            // A verified Previous is still trusted beside a mismatched Current: the launcher starts it if the Pin fails.
+            Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
+            Assert.Equal([Final(b)], Named(payload));
+            Point(root, Target("0.1.2", 'a'), null);
+            Verify(root, "0.1.2", 'a');
+            Assert.Equal([Final(a)], Named(payload));
+
+            // A directory where the kept verification goes is not an absent one: Current is refused, not accepted unverified.
+            var kept = Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json");
+            File.Delete(kept);
+            Directory.CreateDirectory(kept);
+            notes.Clear();
+            Assert.Empty(Named(payload, notes));
+            Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+            Directory.Delete(kept);
+            // Nor is a linked one (#8485 Copilot): Recall's NoLinks reads null for it, so it is a Mismatch, not current\.
+            var elsewhere = Directory.CreateTempSubdirectory("ab-slot-link-").FullName;
+            try
+            {
+                Junction(kept, elsewhere);
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+                Directory.Delete(kept);
+            }
+            finally { Directory.Delete(elsewhere, true); }
+            Verify(root, "0.1.2", 'a');
+
+            // A kept verification that is there but cannot be opened is not a reason to trust current\ (#8485 Q12 P2): the
+            // launcher's Recall reads null, so it verifies the slot again in full and starts it.
+            using (new FileStream(kept, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+            }
+            Assert.Equal([Final(a)], Named(payload));
+
+            // Anything the launcher would not load is a damaged pointer: current\, as the launcher falls back to.
+            var good = Target("0.1.2", 'a');
+            foreach (var bad in new[]
+            {
+                good.Replace(@"slots\\0.1.2-", @"slots\\..\\0.1.2-"), good.Replace(@"slots\\0.1.2-", @"current\\0.1.2-"),
+                good.Replace(",\"ManifestIdentity\":\"m\"", ""),
+                good.Replace("packages/p.nupkg", "elsewhere/p.nupkg"), good.Replace("\"Package\"", "\"Extra\":1,\"Package\""),
+            })
+            {
+                Point(root, good, bad);
+                notes.Clear();
+                Assert.Equal([Final(current)], Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("not one the launcher would load") && n.Contains("falls back"));
+            }
+            // A string LoadState cannot decode (a lone surrogate) is damage too, not a throw past the fallback.
+            Point(root, good.Replace("\"m\"", "\"\\uD800\""), null);
+            notes.Clear();
+            Assert.Equal([Final(current)], Named(payload, notes));
+            Assert.Single(notes, n => n.Contains("not one the launcher would load"));
+            // A byte order mark, which LoadState's stream read skips, is not.
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1}""", new System.Text.UTF8Encoding(true));
+            Assert.Equal([Final(a)], Named(payload));
+            // A folder not named for its version and digest, which the launcher loads (CheckReference does not tie them),
+            // is refused alone (#8485 GPT P2): as Previous, Current is still trusted and current\ is not.
+            var unbound = new[]
+            {
+                good.Replace($"0.1.2-{Hex('a')}", "0.1.2-ab"), good.Replace($"0.1.2-{Hex('a')}", $"0.1.3-{Hex('a')}"),
+                good.Replace($"\"Hex\":\"{Hex('A')}\"", $"\"Hex\":\"{Hex('B')}\""),
+            };
+            foreach (var bad in unbound)
+            {
+                Assert.Contains("\"Hex\"", bad);
+                Assert.NotEqual(good, bad);
+                Point(root, good, bad);
+                notes.Clear();
+                Assert.Equal([Final(a)], Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Previous) is not named for its version and digest", notes[0]);
+            }
+            // As Current: nothing is trusted (the launcher would start it, not current\), unless a verified Previous is usable.
+            foreach (var bad in unbound)
+            {
+                Point(root, bad, null);
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Current) is not named for its version and digest", notes[0]);
+                Assert.Contains("no app is trusted", notes[0]);
+                Assert.DoesNotContain("falls back", notes[0]);
+                Point(root, bad, Target("0.1.1", 'b'));
+                Assert.Equal([Final(b)], Named(payload));
+            }
+            Point(root, good, null, generation: "0");
+            Assert.Equal([Final(current)], Named(payload));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1,"Next":null}""");
+            Assert.Equal([Final(current)], Named(payload));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1}""" + new string(' ', 8192));
+            Assert.Equal([Final(current)], Named(payload));
+            // A hand-truncated pointer (the update lab's case): current\, in one line saying the pointer could not be read.
+            var whole = $$"""{"Current":{{good}},"Previous":null,"Generation":1}""";
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), whole[..(whole.Length / 2)]);
+            notes.Clear();
+            Assert.Equal([Final(current)], Named(payload, notes));
+            Assert.Single(notes);
+            Assert.Contains("could not be read", notes[0]);
+            Assert.Contains("falls back", notes[0]);
+            // A pointer naming a folder that is not there names no usable folder.
+            Point(root, Target("0.1.3", 'c'), null);
+            Assert.Equal([Final(current)], Named(payload));
+
+            // Without current\ either, nothing is trusted, and the line says so.
+            File.Delete(current);
+            notes.Clear();
+            Assert.Empty(Named(payload, notes));
+            Assert.Single(notes, n => n.Contains("names no usable folder") && n.Contains("no app is trusted"));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), "{not json");
+            Assert.Empty(Named(payload));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     // SlotPreparation names a SHA1 release's folder for the package's SHA256, which the pointer does not carry, so the
     // name binds no digest: such a Current is trusted only once its kept verification matches (#8485 review).
     [Fact]
@@ -453,6 +648,15 @@ public sealed class CallerGuardTests
             { if (j is not null && Directory.Exists(j) && new DirectoryInfo(j).LinkTarget is not null) { Directory.Delete(j); } }
             Directory.Delete(top, recursive: true);
         }
+    }
+
+    static void Junction(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows()) { Directory.CreateSymbolicLink(link, target); return; }
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target])
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+        mklink.WaitForExit();
+        Assert.True(mklink.ExitCode == 0, $"mklink /J {link} {target}: {mklink.StandardError.ReadToEnd()}");
     }
 
     [Fact]
