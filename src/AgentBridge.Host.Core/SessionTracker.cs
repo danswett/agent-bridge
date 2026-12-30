@@ -397,14 +397,18 @@ internal sealed class SessionTracker
     }
 
     // A failed replay's partial parse laid over the last build: Build reads the effective status, the question and the hooks, but its
-    // record of the status shown stays the last build's, as the partial parse is no evidence of an Idle.
+    // record of the status shown stays the last build's, as the partial parse is no evidence of an Idle. The turn's own status and what is
+    // beside a form go with whichever build is shown (#10017 CCR), so a form set aside shows neither the wrong turn nor the wrong question.
     Session Unfinished(Session before)
     {
-        var kept = (_lastStatus, _lastSince, _undated, _stall, TurnStatus);
+        var kept = (_lastStatus, _lastSince, _undated, _stall);
+        var turn = (TurnStatus, TurnStatusSince, _lastTurnStatus, BesideForm);
         var partial = Build();
-        (_lastStatus, _lastSince, _undated, _stall, TurnStatus) = kept;
+        (_lastStatus, _lastSince, _undated, _stall) = kept;
         static int Busy(SessionStatus s) => s switch { SessionStatus.Waiting => 2, SessionStatus.Working => 1, _ => 0 };
-        var last = Busy(partial.Status) > 0 && Busy(partial.Status) >= Busy(before.Status)
+        var busier = Busy(partial.Status) > 0 && Busy(partial.Status) >= Busy(before.Status);
+        if (!busier) { (TurnStatus, TurnStatusSince, _lastTurnStatus, BesideForm) = turn; }
+        var last = busier
             ? before with { Status = partial.Status, StatusSince = partial.StatusSince, Question = partial.Question, WaitingOn = partial.WaitingOn }
             : before;
         return partial.Activity.Background is null && partial.BackgroundUnaged is null ? last : last with
@@ -740,6 +744,8 @@ internal sealed class SessionTracker
     // The turn's own status, before a pending question makes it Waiting: what a restored session
     // shows once a question the interrupted run left is set aside (SessionSource.Commit, #780).
     public SessionStatus TurnStatus { get; private set; }
+    // Whether the turn shown is left out of TurnCount (SessionState.UncountedTurn): a Waiting session counts its turn only once it is Idle.
+    public bool TurnUncounted => _state.UncountedTurn;
     // N8 (#10017 CCR): what the session would list with its shown form set aside (a keeper reports it closed): another pending question,
     // a delegate's approval often, which still needs a person. Chosen as the shown one is; answered at the machine whenever it is not alone.
     public Question? BesideForm { get; private set; }

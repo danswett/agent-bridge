@@ -142,6 +142,8 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         open = (false, closed);
         await source.KeeperQuestionChangedAsync(Id);
         Assert.Equal((SessionStatus.Idle, (DateTimeOffset?)closed), (source.Get(Id)!.Status, source.Get(Id)!.StatusSince));
+        // #10017 CCR: Idle counts the ended turn, though the Waiting build it overlays did not.
+        Assert.Equal(1, source.Get(Id)!.Activity.TurnCount);
         open = (false, closed.AddMinutes(1));
         await source.KeeperQuestionChangedAsync(Id);
         Assert.Equal((SessionStatus.Idle, (DateTimeOffset?)closed), (source.Get(Id)!.Status, source.Get(Id)!.StatusSince));

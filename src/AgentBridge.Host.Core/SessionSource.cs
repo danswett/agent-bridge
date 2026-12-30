@@ -1744,6 +1744,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             shown = shown with { Question = null, WaitingOn = null, Status = turnStatus,
                 StatusSince = turnStatus == SessionStatus.Working ? shown.TurnStartedAt ?? shown.StatusSince
                     : (entry.FormClosedSince?.At is { } closedSince && entry.Tracker.TurnStatusSince is { } ended && ended > closedSince ? ended : entry.FormClosedSince?.At) ?? shown.StatusSince };
+            // The Waiting build left the turn uncounted (SessionTracker.Build); Idle counts it (#10017 CCR).
+            if (turnStatus == SessionStatus.Idle && !entry.Tracker.TurnUncounted && shown.Activity.TurnCount is { } counted && counted < entry.Tracker.Prompts)
+            {
+                shown = shown with { Activity = shown.Activity with { TurnCount = counted + 1 } };
+            }
         }
         entry.CommittedFormClosed = formClosed;
         entry.CommittedFleetTitle = fleetTitle;
