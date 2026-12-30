@@ -51,7 +51,8 @@ public interface ISessionSource : IAsyncDisposable
     SessionStopSafetySnapshot? CaptureStopSafety() => null;
     // A discovery pass whose transcript searches look again rather than trust a cached "none": a switch's health report
     // runs one first, so every pass it reads proves a transcript's absence by a search made since it began (Q35 R1 on #10559).
-    Task SearchAfreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    // A source that caches no search has nothing to bypass: its pass is RefreshAsync's.
+    Task SearchAfreshAsync(CancellationToken cancellationToken = default) => RefreshAsync(cancellationToken);
     // Changes for every discovery/tailing pass, even when presentation Revision does not.
     // Null while a pass is in progress or after one failed.
     long? StopSafetyGeneration => null;
@@ -181,6 +182,8 @@ public sealed record SessionStopSafety(Session Session, SessionProcess? Process,
 {
     public bool TranscriptDropped { get; init; }
     public bool TranscriptMissing { get; init; }
+    // How far the transcript was read (just past its last complete line); null when this pass did not read one.
+    public long? TranscriptLength { get; init; }
 }
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
