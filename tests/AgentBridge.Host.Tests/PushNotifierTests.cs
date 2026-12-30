@@ -25,6 +25,7 @@ public sealed class PushNotifierTests : IDisposable
     readonly string folder = Path.Combine(Path.GetTempPath(), "abpush-" + Guid.NewGuid().ToString("N"));
     PushNotifier notifier = null!;
     PushStore store = null!;
+    ApnsStore apns = null!;
     RemoteAuthorization? trust;
 
     public PushNotifierTests() => Directory.CreateDirectory(folder);
@@ -42,7 +43,8 @@ public sealed class PushNotifierTests : IDisposable
     {
         source.Sessions.AddRange(existing);
         store = PushStore.Load(StorePath, Account);
-        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, options, logs.Add, time, trust);
+        apns = ApnsStore.Load(ApnsPath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, options, logs.Add, time, trust, apns);
         if (trust is not null) { trust.Changed += notifier.RevalidateTrust; notifier.RevalidateTrust(); }
         notifier.Attach(sender);
         return notifier;
@@ -1096,12 +1098,108 @@ public sealed class PushNotifierTests : IDisposable
         Subscribe(Phone);
 
         notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
-        notifier.NotifyHeld("Urgent mail is held behind a turn", "Held over 10 min: b");
+        notifier.NotifyHeld([new("b", "t1", true)]);
         await After(TimeSpan.FromSeconds(1));
 
         var sent = Received();
         Assert.Equal(["1 session needs you", "Urgent mail is held behind a turn"], sent.Select(r => r.Notification.GetProperty("title").GetString()).Order());
         Assert.All(sent, r => Assert.Equal(("question", "high"), (Kind(r.Notification), r.Urgency)));
+    }
+
+    // Loop report review: a held-mail notice waiting offline goes only for the turns still holding mail, and none if all have moved on.
+    [Fact]
+    public async Task A_queued_held_mail_notice_names_only_turns_still_holding_mail_and_is_dropped_when_none_do()
+    {
+        Start();
+        Subscribe(Phone);
+        var holding = new HashSet<(string, string)> { ("aaaaaaaa", "t1"), ("bbbbbbbb", "t2") };
+        notifier.StillHeld = d => holding.Contains((d.Session, d.Turn));
+        sender.Connected = false;
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true), new("bbbbbbbb", "t2", false)]);
+        holding.Remove(("aaaaaaaa", "t1"));
+        sender.Connected = true;
+        await notifier.PumpAsync();
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("A turn may be looping", "Mail held over 10 min, may be looping: bbbbbbbb"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+
+        sender.Connected = false;
+        notifier.NotifyHeld([new("bbbbbbbb", "t2", true)]);
+        holding.Clear();
+        sender.Connected = true;
+        await notifier.PumpAsync();
+        Assert.Single(Received());
+        Assert.Equal(0, notifier.Pending);
+    }
+
+    // Loop report review: a queued notice that named a turn urgent is downgraded once that turn's urgent mail has drained but other mail stays.
+    [Fact]
+    public async Task A_queued_held_mail_notice_is_downgraded_when_a_turn_no_longer_holds_urgent_mail()
+    {
+        Start();
+        Subscribe(Phone);
+        var urgent = true;
+        notifier.StillHeld = d => (d.Session, d.Turn) == ("aaaaaaaa", "t1");
+        notifier.StillUrgent = _ => urgent;
+        sender.Connected = false;
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true)]);
+        urgent = false;
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("A turn may be looping", "Mail held over 10 min, may be looping: aaaaaaaa"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+    }
+
+    // Loop report review: a newer held-mail notice takes in the turns of one not yet sent, urgent first, so none is lost.
+    [Fact]
+    public async Task A_newer_held_mail_notice_merges_the_turns_of_one_not_yet_sent()
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", false)]);
+        notifier.NotifyHeld([new("bbbbbbbb", "t2", true)]);
+        Assert.Equal(1, notifier.Pending);
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: bbbbbbbb; Mail held over 10 min, may be looping: aaaaaaaa"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+    }
+
+    // #8151 review: a held-mail notice that fails while a newer one for the device is already waiting has its turns taken into
+    // that one, so a turn the loop report has marked told is never lost.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_held_mail_notice_that_fails_in_flight_hands_its_turns_to_the_newer_one_waiting(bool relayDown)
+    {
+        Start();
+        Subscribe(Phone);
+        var first = true;
+        sender.Respond = _ =>
+        {
+            if (!first) { return new PushResult(201, null); }
+            first = false;
+            notifier.NotifyHeld([new("bbbbbbbb", "t2", false)]);
+            return relayDown ? throw new IOException("relay connection ended") : new PushResult(503, "busy");
+        };
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true)]);
+        await notifier.PumpAsync();
+        if (relayDown)
+        {
+            notifier.Attach(sender);
+            await notifier.PumpAsync();
+        }
+        await After(TimeSpan.FromSeconds(30));
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: aaaaaaaa; Mail held over 10 min, may be looping: bbbbbbbb"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+        Assert.Equal(0, notifier.Pending);
     }
 
     async Task QueuePromptWatch()
@@ -1111,6 +1209,194 @@ public sealed class PushNotifierTests : IDisposable
             new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
             notifier.NotifyWatch, logs.Add, cts.Token, () => T,
             _ => { cts.Cancel(); return Task.CompletedTask; })!;
+    }
+
+    async Task QueueFinishedWatch(params Session[] sessions)
+    {
+        source.Sessions.Clear();
+        source.Sessions.AddRange(sessions.Select(s => s with { Status = SessionStatus.Working }));
+        using var cts = new CancellationTokenSource();
+        var now = T;
+        var passes = 0;
+        await SessionWatchLoop.StartIfEnabled(true, true, source.Snapshot, () => source.Held is not null,
+            new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
+            notifier.NotifyWatch, logs.Add, cts.Token, () => now, _ =>
+            {
+                source.Sessions.Clear();
+                source.Sessions.AddRange(sessions);
+                now = T.AddMinutes(30);
+                if (++passes == 2) cts.Cancel();
+                return Task.CompletedTask;
+            })!;
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("?host=old&session=old&question=old", "")]
+    [InlineData("?theme=dark&%68ost=old&session=old&question=old#stale", "theme=dark&")]
+    [InlineData("?needsyou=1", "")]
+    [InlineData("?signin=claude", "")]
+    [InlineData("?theme=dark&%6Eeedsyou=1&%73ignin=claude", "theme=dark&")]
+    public async Task Finished_offers_reach_the_person_as_one_push_without_ending_or_replying_to_sessions(string route, string kept)
+    {
+        Start();
+        Subscribe(Phone, app: "https://danswett.github.io/agent-bridge/app/" + route);
+        var sessions = Enumerable.Range(0, 150).Select(i =>
+            S($"done-{i:000}", SessionStatus.Idle, response: "Delivered.", title: "private title")).ToArray();
+        await QueueFinishedWatch(sessions);
+        await notifier.PumpAsync();
+
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: an all-finished digest is news, not a call: silent, done, normal urgency.
+        Assert.Equal("150 sessions finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("finished", Kind(notice));
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
+        Assert.Equal("150 finished and idle: " +
+            string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.GetProperty("body").GetString());
+        Assert.Equal($"https://danswett.github.io/agent-bridge/app/?{kept}host={Machine}&session={sessions[0].Id}", notice.GetProperty("navigate").GetString());
+        Assert.DoesNotContain("private", notice.GetRawText());
+        Assert.Equal(sessions, source.Sessions);
+        Assert.DoesNotContain(logs, l => l.StartsWith("session watch:", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("idle")]
+    [InlineData("working")]
+    [InlineData("error")]
+    [InlineData("sign-in")]
+    [InlineData("question")]
+    public async Task A_finished_offer_is_revalidated_after_a_transient_push_failure(string change)
+    {
+        Start();
+        Subscribe(Phone);
+        var session = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(session);
+        sender.Respond = _ => new PushResult(503, "unavailable");
+        await notifier.PumpAsync();
+        Assert.Equal(1, sender.Attempts);
+        Assert.Equal(1, notifier.Pending);
+
+        source.Sessions[0] = change switch
+        {
+            "working" => session with { Status = SessionStatus.Working },
+            "error" => session with { Attention = new Attention { Kind = AttentionKind.Error, Since = T } },
+            "sign-in" => session with { Attention = SignedOut },
+            "question" => session with { Question = Q("q1") },
+            _ => session,
+        };
+        sender.Respond = null;
+        await After(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(change == "idle" ? 2 : 1, sender.Attempts);
+        Assert.Equal(change == "idle" ? 1 : 0, Received().Count);
+        Assert.Equal(0, notifier.Pending);
+    }
+
+    [Theory]
+    [InlineData(false, AttentionKind.Error)]
+    [InlineData(false, AttentionKind.SignInNeeded)]
+    [InlineData(true, AttentionKind.Error)]
+    [InlineData(true, AttentionKind.SignInNeeded)]
+    public async Task A_failed_finished_offer_stays_withdrawn_after_attention_clears(bool retry, AttentionKind kind)
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = retry;
+        var session = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(session);
+        sender.Respond = _ => new PushResult(503, "unavailable");
+        await notifier.PumpAsync();
+        Assert.Equal(retry ? 1 : 0, sender.Attempts);
+        Assert.Equal(1, notifier.Pending);
+
+        source.Sessions[0] = session with { Attention = new Attention { Kind = kind, Since = T } };
+        source.Upsert(source.Sessions[0]);
+        source.Sessions[0] = session;
+        source.Upsert(session);
+        sender.Connected = true;
+        sender.Respond = null;
+        await After(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(retry ? 1 : 0, sender.Attempts);
+        Assert.Empty(Received());
+        Assert.Equal(0, notifier.Pending);
+
+        source.Sessions[0] = session with { StatusSince = T.AddMinutes(1) };
+        WatchNotice[] later = [new(WatchRule.Finished, session.Id, null, TimeSpan.FromMinutes(30), false) { Since = source.Sessions[0].StatusSince }];
+        var digest = WatchDigest.Compose(later, WatchDigest.SessionLabel)!.Value;
+        notifier.NotifyWatch(digest.Title, digest.Body, later);
+        await notifier.PumpAsync();
+        Assert.Single(Received());
+    }
+
+    [Fact]
+    public async Task A_mixed_watch_digest_keeps_the_current_finished_offer_when_the_prompt_resolves()
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = false;
+        var finished = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(finished);
+        var prompt = S("bbbbbbbb-2222", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        source.Sessions.Add(prompt);
+        WatchNotice[] notices =
+        [
+            new(WatchRule.Finished, finished.Id, null, TimeSpan.FromMinutes(30), false) { Since = finished.StatusSince },
+            new(WatchRule.Prompt, prompt.Id, null, TimeSpan.FromMinutes(6), false) { Since = prompt.StatusSince, Question = "q1" },
+        ];
+        var digest = WatchDigest.Compose(notices, WatchDigest.SessionLabel)!.Value;
+        notifier.NotifyWatch(digest.Title, digest.Body, notices);
+        source.Sessions.Remove(prompt);
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var (_, notice, _, urgency, _) = Assert.Single(Received());
+        // #10326: with the prompt gone the refreshed digest is passive and goes quiet.
+        Assert.Equal("1 session finished/idle", notice.GetProperty("title").GetString());
+        Assert.Equal("1 finished and idle: aaaaaaaa", notice.GetProperty("body").GetString());
+        Assert.Equal("done", notice.GetProperty("data").GetProperty("class").GetString());
+        Assert.True(notice.GetProperty("silent").GetBoolean());
+        Assert.Equal("normal", urgency);
+        Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, finished.Id, null), notice.GetProperty("navigate").GetString());
+    }
+
+    [Theory]
+    [InlineData("working")]
+    [InlineData("ending")]
+    [InlineData("removed")]
+    [InlineData("new-episode")]
+    [InlineData("held")]
+    [InlineData("error")]
+    [InlineData("sign-in")]
+    [InlineData("question")]
+    public async Task A_queued_finished_offer_is_dropped_when_the_idle_episode_is_no_longer_current(string change)
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = false;
+        var session = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(session);
+        Assert.Equal(1, notifier.Pending);
+
+        source.Sessions.Clear();
+        if (change != "removed")
+            source.Sessions.Add(change switch
+            {
+                "working" => session with { Status = SessionStatus.Working },
+                "ending" => session with { Status = SessionStatus.Ending },
+                "new-episode" => session with { StatusSince = T.AddMinutes(1) },
+                "error" => session with { Attention = new Attention { Kind = AttentionKind.Error, Since = T } },
+                "sign-in" => session with { Attention = SignedOut },
+                "question" => session with { Question = Q("q1") },
+                _ => session,
+            });
+        if (change == "held") source.Held = new DiscoveryHeld("incomplete", [AgentKind.Copilot]);
+        sender.Connected = true;
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+        Assert.Equal(0, notifier.Pending);
     }
 
     [Theory]
@@ -1148,6 +1434,143 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, notifier.Pending);
     }
 
+    // Session watch S3 (#6584): a queued R2 is kept while its idle episode is current, a queued R3 while the session is still gone.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_queued_idle_or_missing_watch_is_kept_only_while_still_true(bool changed)
+    {
+        var idle = S("aaaaaaaa-1111", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, idle);
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("2 sessions need you", "x", [new WatchNotice(WatchRule.Idle, idle.Id, null, TimeSpan.FromMinutes(21), false) { Since = idle.StatusSince },
+            new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false)]);
+        if (changed)
+        {
+            source.Sessions.Clear();
+            source.Sessions.Add(idle with { Status = SessionStatus.Working });
+            source.Sessions.Add(S("bbbbbbbb-2222", SessionStatus.Working));
+        }
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        if (changed) { Assert.Empty(Received()); return; }
+        Assert.Equal("1 idle with work, 1 missing: aaaaaaaa, bbbbbbbb", Assert.Single(Received()).Notification.GetProperty("body").GetString());
+    }
+
+    // An idle session with no question is not in Needs you: an R2-only digest opens it, as R4 does.
+    [Fact]
+    public async Task An_idle_with_work_digest_opens_its_session()
+    {
+        var idle = S("aaaaaaaa-1111", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, idle);
+        Subscribe(Phone);
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: aaaaaaaa",
+            [new WatchNotice(WatchRule.Idle, idle.Id, null, TimeSpan.FromMinutes(21), false) { Since = idle.StatusSince }]);
+        await notifier.PumpAsync();
+        Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, idle.Id, null),
+            Assert.Single(Received()).Notification.GetProperty("navigate").GetString());
+    }
+
+    // A queued R3 whose vanish a delayed stop or clean exit now explains is withdrawn, not sent on reconnect.
+    [Fact]
+    public async Task A_queued_missing_watch_that_is_now_explained_is_not_sent()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "1 missing: bbbbbbbb", [new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false)]);
+        notifier.MissingExplained = id => id == "bbbbbbbb-2222";
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // #9712 review: a host warning queued while offline is not sent on reconnect once its condition has cleared.
+    [Fact]
+    public async Task A_queued_host_notice_whose_condition_cleared_is_not_sent()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("This host needs you", "Host CPU high.",
+            [new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high.", Condition = "cpu" }]);
+        notifier.HostStillTrue = _ => false;
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // #10081: each device gets the watch notices its own filters want: a prompt as a question, an idle, missing or finished
+    // session as that session's finished turn. One pass gives two devices with different filters different digests.
+    [Fact]
+    public async Task Each_device_gets_only_the_watch_notices_its_filters_want()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        Subscribe(Laptop, notify: Filters(questions: false, pins: [b.Id]));
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+
+        var received = Received().ToDictionary(r => r.Device, r => r.Notification.GetProperty("body").GetString());
+        Assert.Equal("1 waiting at a prompt: aaaaaaaa", received[Phone]);
+        Assert.Equal("1 idle with work: bbbbbbbb", received[Laptop]);
+    }
+
+    [Fact]
+    public async Task A_device_that_wants_none_of_a_watch_digest_gets_no_push()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters());
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // A queued digest is refreshed against the device's filters too: once the one notice it wants clears, nothing is sent.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_once_the_notices_the_device_wants_have_cleared()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        sender.Connected = false;
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        source.Sessions.Remove(a);
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // A queued digest is refreshed against the device's current filters: a still-true notice the device stopped wanting is dropped.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_when_the_device_stops_wanting_its_still_current_notice()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters(pins: [b.Id]));
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        Subscribe(Phone, notify: Filters());
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {
@@ -1165,6 +1588,24 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
         Assert.Equal("1 waiting at a prompt: bbbbbbbb", notice.GetProperty("body").GetString());
         Assert.DoesNotContain("secret", notice.GetRawText());
+    }
+    // #6579 (S5c): a host notice is not about a session, so a rebuilt digest keeps it even after every session part has gone.
+    [Fact]
+    public async Task A_queued_watch_keeps_its_host_notice_when_the_session_part_has_gone()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "x", [new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false),
+            new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high." }]);
+        source.Sessions.Add(S("bbbbbbbb-2222", SessionStatus.Working));
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        var shown = Assert.Single(Received()).Notification;
+        Assert.Equal("This host needs you", shown.GetProperty("title").GetString());
+        Assert.Equal("Host CPU high.", shown.GetProperty("body").GetString());
     }
 
     [Fact]
@@ -2247,6 +2688,133 @@ public sealed class PushNotifierTests : IDisposable
     }
 
     static PushPeer PinnedPeer(P256KeyPair key) => new(Wire.DeviceId(key.Public), "Person", Account, true, key.Public);
+
+    string ApnsPath => Path.Combine(folder, "apns-subscriptions.json");
+
+    // push.apns.* as an iPhone sends it (#2439): an OS token for a configured target and its extension's keys.
+    object? Native(string op, PushPeer? peer = null, string target = "ios-prod", string token = "0a0a", string? name = null)
+    {
+        using var key = P256KeyPair.Generate();
+        object data = op == ApnsPushRequest.Subscribe
+            ? new { token, target, keyId = B64Url.Encode(new byte[32]), keys = new { p256dh = B64Url.Encode(key.Public), auth = B64Url.Encode(new byte[16]) }, device = name }
+            : op == ApnsPushRequest.Unsubscribe ? new { target } : new { };
+        return notifier.Handle(peer ?? Peer(Phone), op, JsonSerializer.SerializeToElement(data));
+    }
+
+    [Fact]
+    public void A_native_registration_is_one_per_device_and_target_and_is_listed_without_its_token_or_keys()
+    {
+        Start();
+        Assert.Equal(new PushSubscribeResult(true, 1), Native(ApnsPushRequest.Subscribe, token: "c0ffee01"));
+        Assert.Equal(new PushSubscribeResult(true, 1), Native(ApnsPushRequest.Subscribe, token: "c0ffee02", name: "iPad"));
+        Assert.Equal(new PushSubscribeResult(true, 2), Native(ApnsPushRequest.Subscribe, target: "ios-dev", token: "c0ffee03"));
+        // The same OS token sent again from another device is the same phone: it is not notified twice.
+        Assert.Equal(new PushSubscribeResult(true, 2), Native(ApnsPushRequest.Subscribe, Peer(Laptop), token: "c0ffee02"));
+        var list = Assert.IsType<PushListResult>(Native(ApnsPushRequest.List));
+        Assert.Equal(new[] { (Phone, "apns:ios-dev", true), (Laptop, "apns:ios-prod", false) }, list.Devices.Select(d => (d.Device, d.Service, d.Current)).Order());
+        var json = JsonSerializer.Serialize(list, ProtocolJson.Options);
+        Assert.DoesNotContain("c0ffee", json);
+        Assert.DoesNotContain("keyId", json);
+        Assert.Empty(store.All);
+        Assert.Empty(Assert.IsType<PushListResult>(notifier.Handle(Peer(Phone), Ops.PushList, JsonSerializer.SerializeToElement(new { })))!.Devices);
+    }
+
+    [Fact]
+    public void A_renewal_survives_a_late_failure_of_the_registration_it_replaced_and_a_restart()
+    {
+        Start();
+        Native(ApnsPushRequest.Subscribe, token: "0a0a");
+        var old = Assert.Single(apns.All);
+        Native(ApnsPushRequest.Subscribe, token: "0b0b");
+        var renewed = Assert.Single(apns.All);
+        Assert.True(renewed.Generation > old.Generation);
+        Assert.False(apns.RemoveIfGeneration(Phone, "ios-prod", old.Generation));
+        var reloaded = ApnsStore.Load(ApnsPath, Account);
+        var saved = Assert.Single(reloaded.All);
+        Assert.Equal(("0b0b", renewed.Generation), (saved.Token, saved.Generation));
+        if (!OperatingSystem.IsWindows()) { Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(ApnsPath)); }
+        // Generations never repeat across a restart, so a failure from before it cannot match a renewal after.
+        Assert.True(reloaded.Put(saved with { Token = "0c0c" }, Account)!.Generation > renewed.Generation);
+        Assert.True(reloaded.RemoveIfGeneration(Phone, "ios-prod", Assert.Single(reloaded.All).Generation));
+        Assert.Empty(ApnsStore.Load(ApnsPath, Account).All);
+        Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
+    }
+
+    [Fact]
+    public void Only_this_accounts_devices_may_register_list_or_remove_native_push_and_only_their_own()
+    {
+        Start();
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.Subscribe, Peer(Phone, account: "2")));
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.List, Peer(Phone, inAccount: false)));
+        Assert.Throws<ArgumentException>(() => Native(ApnsPushRequest.Subscribe, token: "xyz"));
+        Assert.Empty(apns.All);
+        Native(ApnsPushRequest.Subscribe);
+        Assert.Equal(new PushUnsubscribeResult(false), Native(ApnsPushRequest.Unsubscribe, Peer(Laptop)));
+        Assert.Equal(new PushUnsubscribeResult(false), Native(ApnsPushRequest.Unsubscribe, target: "ios-dev"));
+        Assert.Equal(new PushUnsubscribeResult(true), Native(ApnsPushRequest.Unsubscribe));
+        Assert.Empty(ApnsStore.Load(ApnsPath, Account).All);
+        Native(ApnsPushRequest.Subscribe);
+        notifier.Attach(new FakeSender("2"));
+        Assert.Empty(apns.All);
+        Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
+    }
+
+    // Holds the first clock read after Arm until Release: a request paused between its account
+    // check and its commit.
+    sealed class PausingTime(DateTimeOffset now) : TimeProvider
+    {
+        readonly ManualResetEventSlim paused = new(), release = new();
+        volatile bool armed;
+        public void Arm() => armed = true;
+        public void WaitPaused() => Assert.True(paused.Wait(TimeSpan.FromSeconds(30)));
+        public void Release() => release.Set();
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (armed) { armed = false; paused.Set(); release.Wait(TimeSpan.FromSeconds(30)); }
+            return now;
+        }
+    }
+
+    [Fact]
+    public async Task A_native_registration_authorized_before_a_switch_to_another_account_is_not_kept_for_it()
+    {
+        var clock = new PausingTime(T);
+        store = PushStore.Load(StorePath, Account);
+        apns = ApnsStore.Load(ApnsPath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, log: logs.Add, time: clock, apns: apns);
+        notifier.Attach(sender);
+        clock.Arm();
+        var request = Task.Run(() => Native(ApnsPushRequest.Subscribe));
+        clock.WaitPaused();
+        notifier.Attach(new FakeSender("2"));
+        clock.Release();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => request);
+        Assert.Equal("2", apns.Account);
+        Assert.Empty(apns.All);
+        Assert.Empty(ApnsStore.Load(ApnsPath, "2").All);
+    }
+
+    [Fact]
+    public void Enforcing_hosts_take_native_registrations_only_from_a_pinned_person_and_keep_its_grant()
+    {
+        using var host = P256KeyPair.Generate();
+        using var person = P256KeyPair.Generate();
+        Enforce(host, person);
+        Start();
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.Subscribe));
+        Native(ApnsPushRequest.Subscribe, PinnedPeer(person));
+        Assert.Equal(B64Url.Encode(person.Public), Assert.Single(ApnsStore.Load(ApnsPath, Account).All).Grant!.PublicKey);
+    }
+
+    [Fact]
+    public void A_host_without_native_push_refuses_it_rather_than_taking_it_as_web_push()
+    {
+        store = PushStore.Load(StorePath, Account);
+        notifier = new PushNotifier(source, new MachineInfo(Machine, "DEV", "windows", "0.1.0"), store, time: time);
+        notifier.Attach(sender);
+        Assert.Throws<InvalidOperationException>(() => Native(ApnsPushRequest.Subscribe));
+        Assert.Empty(store.All);
+    }
 
     [Fact]
     public async Task Enforcing_restart_drops_legacy_subscriptions_even_for_a_currently_pinned_device()

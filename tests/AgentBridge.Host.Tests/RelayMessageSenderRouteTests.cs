@@ -32,13 +32,14 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         public void TurnOff(string why) => On = false;
         public void RaiseEpoch(long epoch) { }
     }
-    // Nobody is present: the relay route must queue for a known target without a presence lookup or a lite channel.
+    // Nobody is present unless a receipt test advertises the target: the relay route must queue for a known target without a presence lookup or a lite channel.
     sealed class Link : ILiteLink
     {
         public int Opened, PresenceRead;
         public string Self => RelayMessageSenderRouteTests.Self;
         public string Account => RelayMessageSenderRouteTests.Account;
-        public IReadOnlyList<PresenceEntry> Presence { get { PresenceRead++; return []; } }
+        public IReadOnlyList<PresenceEntry> Present = [];
+        public IReadOnlyList<PresenceEntry> Presence { get { PresenceRead++; return Present; } }
         public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
         { Opened++; throw new LitePeerOfflineException("no lite channel in these tests"); }
     }
@@ -61,9 +62,10 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         {
             Relay = new RelayMessageSender(outbox, resolve ?? (host => { resolved++; Assert.Equal(Target, host); return (target.Public, 7); }), relay,
                 watchEvery: TimeSpan.FromMilliseconds(20)),
-            ReceiptPeers = _ => true,
         };
     RelayMessageOutbox Outbox() => new(folder, Assert.Fail);
+    // #9133: a receipt asks only a present host that advertises receipt.
+    void Advertise() => link.Present = [new(Target, "target", "host", DateTimeOffset.UnixEpoch, [PeerCaps.Receipt])];
     LiteSendInput Input(string text = "hello over the relay", string? request = null) => new(Target, Session, text, Request: request);
 
     public void Dispose()
@@ -113,6 +115,26 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal((0, 0, 1), (link.Opened, link.PresenceRead, signed));
     }
 
+    // #10507: the compaction-cap alert goes by this route as the host's own caller. The target host must open and verify it as
+    // agent:<this host>/host:compaction-cap, signed with the live instance AgentCredentials keeps.
+    [WindowsFact(WindowsOnly)]
+    public async Task The_hosts_own_caller_is_queued_by_the_relay_and_verified_by_the_target_as_its_host_principal()
+    {
+        var credentials = new AgentCredentials(Path.Combine(folder, "credentials"), Self);
+        var host = credentials.HostCaller("host:compaction-cap", AgentProtocol.ScopeReadReply);
+        using var outbox = Outbox();
+        var sender = new AgentLiteSender(mode, link, credentials.IsLive, () => { signed++; return signing; }, OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
+        { Relay = new RelayMessageSender(outbox, _ => (target.Public, 7), relay, watchEvery: TimeSpan.FromMilliseconds(20)) };
+
+        var outcome = await sender.SendAsync(host, Input("compaction cap"), default);
+
+        Assert.Equal(LiteKind.Queued, outcome.Kind);
+        var put = Assert.Single(relay.Puts);
+        Assert.Equal($"agent:{Self}/host:compaction-cap", put.Binding.SenderPrincipal);
+        var peers = new Pinned(new LitePeer(Self, RelayMessageEvidenceTests.Point(signKey), "self"));
+        var delivery = new RelayMessageDelivery(put.Binding.Request, Session, Self, put.Binding.SenderPrincipal, put.Capsule, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Assert.Equal(("compaction cap", null), RelayMessageEvidence.Verify(DurableMessageCapsule.Open(put.Capsule, put.Binding, target), delivery, Account, Target, peers));
+    }
     [WindowsFact(WindowsOnly)]
     public async Task A_retry_after_a_lost_answer_and_a_restart_puts_the_same_id_and_ciphertext_without_a_new_key()
     {
@@ -145,6 +167,7 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     {
         using var outbox = Outbox();
         relay.Answer = _ => throw new IOException("socket lost after the put left");
+        Advertise();
         var sender = Sender(outbox);
         var sent = await sender.SendAsync(Caller, Input(), default);
         Assert.Equal(LiteKind.Unconfirmed, sent.Kind);
@@ -161,6 +184,7 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     {
         using var outbox = Outbox();
         relay.Answer = _ => throw new IOException("socket lost after the put left");
+        Advertise();
         var sender = Sender(outbox);
         var other = Caller with { Id = "cred-2" };
         var request = Guid.NewGuid().ToString("D");
@@ -180,6 +204,7 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     {
         using var outbox = Outbox();
         relay.Answer = c => new RelayMessageRefused(c, "quota");
+        Advertise();
         var sender = Sender(outbox);
         var sent = await sender.SendAsync(Caller, Input() with { ExpectsReply = expects }, default);
         Assert.Equal((LiteKind.Refused, false), (sent.Kind, sent.NothingSent));

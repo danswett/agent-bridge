@@ -52,6 +52,9 @@ public sealed class TurnClock
         working = false;
     }
 
+    // Settled turns not yet taken out by Drain.
+    public bool Pending => done.Count > 0;
+
     // Milliseconds of each settled turn, oldest first.
     public IReadOnlyList<int> Recent => done.Select(t => t.Ms).ToArray();
 

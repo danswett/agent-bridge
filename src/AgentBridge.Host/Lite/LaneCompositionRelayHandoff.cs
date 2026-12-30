@@ -20,7 +20,7 @@ internal sealed class LaneCompositionRelayHandoff(LaneComposition lane) : IRelay
         var status = lane.Offer(message.Request, message.Target, message.Sender, message.Body,
             () => message.Current() && current(),
             revoked: () => message.Revoked?.Invoke() == true || revoked(), durable: relay, verifiedPrincipal: message.VerifiedPrincipal,
-            admissionCurrent: () => message.Current() && admit());
+            admissionCurrent: () => message.Current() && admit(), trust: () => message.Current() && message.Revoked?.Invoke() != true);
         // #7468: remember the verified digest of what the lane took, so the sender's direct probe after a lost relay ack can match it.
         if (message.DataSha256 is { } digest && status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped))
         { lane.RelayDigests.Record(message.Request, message.Sender.Id, message.Target, digest); }
