@@ -113,7 +113,6 @@ public sealed partial class LaunchView : UserControl
             case "resume": viewModel.Resume = choice; break;
             case "agent": viewModel.Agent = choice; break;
             case "workspace": viewModel.Workspace = choice; break;
-            case "profile": viewModel.Profile = choice; break;
             case "model": viewModel.Model = choice; break;
             case "effort": viewModel.Effort = choice; break;
             case "context": viewModel.Context = choice; break;
