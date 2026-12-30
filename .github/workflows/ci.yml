@@ -129,6 +129,8 @@ jobs:
     outputs:
       # 'true' for a draft, or a ready pull request still awaiting both review receipts: only the fast ring runs.
       fast-ring: ${{ (github.event.pull_request.draft || steps.receipts.outputs.awaiting == 'true') && 'true' || 'false' }}
+      # The static rules step's outcome ('failure' when over the size cap), for quality-gate's size cap step.
+      static-rules: ${{ steps.static-rules.outcome }}
       # 'true' when gated jobs and steps run whatever the selector says, except app and installer:
       # a ready pull request or main's change touches what decides selection, main's base is
       # unknown, or a run is by hand (the whole-ring step below).
@@ -143,9 +145,9 @@ jobs:
       light-pwa: ${{ steps.select.outputs.light-pwa }}
       suites: ${{ steps.select.outputs.suites }}
       test-projects: ${{ steps.select.outputs.test-projects }}
-      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2).
+      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2), and not the release train: the leg is waived, and a train waited on it (Dec 23).
       whole-solution: ${{ steps.whole-ring.outputs.whole-ring == 'true' && 'true' || steps.select.outputs.whole-solution }}
-      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
       product-ref: ${{ steps.reuse-head.outputs.ref }}
       # Main's trusted open flaky issues, compacted (KnownFlakes); empty elsewhere or when the read failed.
@@ -568,9 +570,13 @@ jobs:
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
       # The merge rule's static rules (quality/README.md, "plan job"), on merge-rule's own facts: main's current quality/merge-rule.yml (never
       # this tree's, so a pull request can't loosen its own check, and a grant that lands on main counts on a rerun) and GitHub's compare of
-      # main...head. A size_cap failure fails here in a minute, not only in merge-rule's status; outcome_guard only warns, as the description
-      # can satisfy it; a failed read only warns, as merge-rule stays the gate. Both reads need only contents: read.
+      # main...head. A size_cap failure shows in a minute here, and fails quality-gate's 'Within the size cap' step, not only merge-rule's status;
+      # outcome_guard only warns, as the description can satisfy it; a failed read only warns, as merge-rule stays the gate. Both reads need
+      # only contents: read.
+      # It doesn't stop the plan: when it did, an over-cap head got no product selection and ran no product test (#10412).
       - name: Merge rule's static rules (size cap, paired test)
+        id: static-rules
+        continue-on-error: true
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && env.LANDING_CANDIDATE != 'true'
         timeout-minutes: 2
         shell: pwsh
@@ -1052,7 +1058,7 @@ jobs:
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || matrix.os == 'ubuntu-latest' && 40 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'windows-11-arm' && 45 || matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || matrix.os == 'ubuntu-latest' && 40 || 30 }}
     # A release dispatch's windows-11-arm leg may fail without failing the run: both gates already waive that failure (#2454),
     # so it never stopped a release, yet it painted one that shipped red (Dec 16: the train's run 49833308434 published
     # v0.1.14443 and is red on this leg alone), and a red run that shipped teaches everyone to ignore red. The job itself stays
@@ -1349,7 +1355,7 @@ jobs:
         # and 49692295258: 796/781/764/749/923/761/772/739/842 s serial per shard, the two runs' mean (Dec 12's plan
         # gave 683-1067 s on the same runs). Linux keeps quality/test-shards.json's four.
         # Keep the per-test 5m hang timeout.
-        timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
+        timeout-minutes: ${{ (matrix.os == 'windows-11-arm' || matrix.os == 'windows-latest' && matrix.shard == 9) && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
           TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}
@@ -1824,6 +1830,9 @@ jobs:
       - &app-stop-build-servers
         name: Stop this job's build servers
         if: always()
+        # Cleanup only: the C# compiler server sometimes won't stop on win-arm64 and exits 1 after every
+        # build and test step passed (#9885). Actions still shows the step failed, but the job's result is the build's and tests'.
+        continue-on-error: true
         run: dotnet build-server shutdown
 
   app-shards:
@@ -3187,6 +3196,18 @@ jobs:
             "::error title=quality-gate::selected but did not succeed: $missing"
             exit 1
           }
+      # #10412: the size cap no longer stops the plan, so an over-cap head still gets its product selection and product tests;
+      # quality-gate fails here instead, in a step of its own named for it (merge-rule also judges the size cap and blocks the merge).
+      # app-gate shares these steps and passes it. Not a step if: on the plan's output, for the same reason as FAST_RING below.
+      - name: Within the size cap
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          STATIC_RULES: ${{ needs.plan.outputs.static-rules }}
+        run: |
+          if ($env:GITHUB_JOB -cne 'quality-gate' -or $env:STATIC_RULES -cne 'failure') { exit 0 }
+          "::error title=size cap::The merge rule's static rules failed in plan: over the size cap, or a stack layer's compare couldn't be read. That step has merge-rule's text and the numbers; the product tests still ran."
+          exit 1
       # A green fast ring is not a green PR gate; its check is named apart (above).
       - name: A draft's result is partial
         # The plan's outputs reach a step's if: only through the catalog check's shape, so the script tests FAST_RING.

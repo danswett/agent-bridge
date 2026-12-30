@@ -199,8 +199,8 @@ export class SessionsPage {
   // diagnose: a DiagnoseControl for each machine's Diagnose (#802), or null.
   // shell: the pages and app bar (./shell.js), or null: where a session shown goes, and where
   // machines online and a waiting folder-trust question are said.
-  constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
-    Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
+  constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, makeChief = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
+    Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, makeChief, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
     this.#loads = new LoadFeed({ onChange: () => this.drawMachines() });
     const current = (hostId) => hosts.route(hostId);
     const timing = retryMs ? { retryMs } : {};
@@ -247,6 +247,7 @@ export class SessionsPage {
       waiting: (on) => this.shell?.setAttention('launch', on),
       sessions: (hostId) => hosts.sessions.list().filter((e) => e.hostId === hostId).map((e) => e.session.id),
       session: (hostId, id) => hosts.sessions.get(hostId, id),
+      titles: () => hosts.sessions.list().map((e) => e.session.title).filter(Boolean),
     });
     this.launchOptions.watch((hostId) => this.launchPanel.cacheChanged(hostId));
     this.order = new SessionOrder({ storage });
@@ -341,7 +342,10 @@ export class SessionsPage {
       // A session registered may be the one a launch's machine was busy with, or the one a launch
       // reported unconfirmed started (#896).
       if (c?.type === 'upsert') { this.launchPanel.sessionSeen(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      this.launchPanel.rosterChanged?.();
       if (c?.type === 'upsert') { this.replies.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      // An answer a headless session's inbox queued is asked after as the session moves (#8467).
+      if (c?.type === 'upsert') { this.answers.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
       // A question that came or went in the session shown is said again (sessions.focus).
       if (c?.type === 'upsert') { this.#reportOpen(); }
     });
@@ -588,6 +592,8 @@ export class SessionsPage {
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),
       // Signs an escaped approval's confirmation for this machine (#803), or null.
       confirm: this.confirm(hostId),
+      // #10503 S2: signs and sends Make Chief for a session of this machine, or null.
+      makeChief: this.makeChief(hostId),
     };
   }
 
@@ -1259,7 +1265,7 @@ export class SessionsPage {
       facts: this.facts,
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
-      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
+      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total, verified: c.verified } : null; },
       load: (id) => this.#loads?.load(id) ?? null,
       known: connection.known ?? null,
       forget: this.forget,

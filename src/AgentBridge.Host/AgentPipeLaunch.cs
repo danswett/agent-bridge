@@ -12,7 +12,7 @@ public sealed record AgentLaunchStatus(string Request, string State, string? Ses
     DateTimeOffset QueuedAt, DateTimeOffset ChangedAt, DateTimeOffset? KeptUntil);
 
 // #3237 S3: session.launch on the pipe from a live read+reply+launch agent credential, with the
-// caller's request id on the record HA's launch card uses (#2743), and launch.status to read it.
+// caller's request id on the launch request record (#2743), and launch.status to read it.
 // The record keeps no principal, so an id is kept under a hash of the principal and the id:
 // another caller's id never matches, and reading it finds nothing.
 public sealed class AgentPipeLaunch
@@ -28,6 +28,8 @@ public sealed class AgentPipeLaunch
     readonly LocalApi.RefusalAudits refusals;
     readonly TimeProvider clock;
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
+    // #10503 S2: the Chief's launches into agents.chiefRole, each handing the seat to its session at bind (HandOff).
+    readonly Dictionary<Guid, (AgentCredential From, string Principal, string Role)> handoffs = [];
     // The host log: a refused fleet launch names its request and its cause here, and a 'policy' refusal says which check it was,
     // since the receipt and audit carry only the fixed code.
     public Action<string>? Log { get; set; }
@@ -88,6 +90,10 @@ public sealed class AgentPipeLaunch
     // S3 row 3b: the remote route's start-slot revalidation of its source (LaunchSlotChallenger.ProveAsync). Unset, a remote launch
     // starts on the admission attestation as before; rollout across a fleet of mixed versions is its own decision.
     internal Func<FleetLaunchContext, Func<string?>, CancellationToken, Task<SlotProof>>? RemoteSlotProof { get; set; }
+    // #10503 S2: FleetStopCommands.Chief; unset, no launch hands the Chief seat on.
+    internal Func<AgentCredential, bool>? IsChief { get; set; }
+    // The successor's launch-recorded incarnation, which the seat it is handed binds (SessionService.SeatableProcess).
+    internal Func<string, AgentBridge.Host.Core.SessionProcess?>? SeatProcess { get; set; }
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
@@ -102,7 +108,7 @@ public sealed class AgentPipeLaunch
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
     {
         try { LocalApi.AuditRefusal(AgentProtocol.Principal(device, "unmatched"), [], LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-        catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
+        catch (InvalidOperationException) { Write(Log, $"fleet launch {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
         return reason;
     }
     async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
@@ -128,7 +134,7 @@ public sealed class AgentPipeLaunch
             if (e is not FleetLaunchDenied && reason == "policy") { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             // Owner (Dec 14): nothing launches either way, so an unwritten refusal row is logged and the refusal keeps its own reason.
-            catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused {reason}; its refusal audit row was not written"); }
+            catch (InvalidOperationException) { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused {reason}; its refusal audit row was not written"); }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
@@ -225,10 +231,14 @@ public sealed class AgentPipeLaunch
         if (held.Status == EnqueueStatus.Existing)
         {
             // #9431: one a restart left failed "restarted" is matched to its audited start (same launcher id and binding) and settled.
+            // #9821: the start it proved is told even when settling its record cannot be written.
             if (held.Record is { State: LaunchRequestState.Failed, Code: "restarted" }
                 && await sessions.RecoverAgentLaunchAsync(request with { Request = LaunchId(principal, request.Request).ToString("D") },
                     principal, audit, fleet?.Input.Grant.ToString()) is { Outcome: LaunchOutcome.Started, Session: { } recovered })
-            { Save(() => store.Recovered(key, recovered)); }
+            {
+                Save(() => store.Recovered(key, recovered));
+                return new(LaunchOutcome.Started) { Session = recovered };
+            }
             return Told(store.Get(key) ?? held.Record!, LaunchId(principal, request.Request));
         }
         if (held.Status != EnqueueStatus.Added)
@@ -259,6 +269,8 @@ public sealed class AgentPipeLaunch
             catch (FleetLaunchDenied) { gate.LaunchFinished(principal, request.Request); Save(() => store.Refuse(key, "refused")); throw; }
         }
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, new(LaunchOutcome.Unconfirmed));
+        if (fleet is not null && caller.Credential is { } chief && request.SeatRole is { } seatRole && seatRole == settings.Agents.ChiefRole
+            && IsChief?.Invoke(chief) == true) { lock (unconfirmed) { handoffs[id] = (chief, principal, seatRole); } }
         Pending(id, principal, request.Request, key, fleet);
         // Launching on the record first: a restart from here reads it as unconfirmed, never as one to start.
         try { store.Begin(key); }
@@ -279,11 +291,14 @@ public sealed class AgentPipeLaunch
         {
             // A registration is told before its outcome, so one still pending here is the audit's replay of
             // an earlier start (perhaps long ended): nothing new is live, and its slot is let go.
+            // Nor does it hand the Chief seat to anyone (r5080630882): a registration has handed it over already.
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
+            lock (unconfirmed) { handoffs.Remove(id); }
             Save(() => store.Launched(key, session));
         }
         else if (result.Outcome is LaunchOutcome.Busy or LaunchOutcome.Refused)
         {
+            lock (unconfirmed) { handoffs.Remove(id); }
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
             Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : result.Code is { } code
                 && (code == "queue-full" || KeptCodes.Contains(code, StringComparer.Ordinal)) ? code
@@ -339,7 +354,32 @@ public sealed class AgentPipeLaunch
         if (p.Fleet?.Ungranted != true)
         { try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session, fleet: p.Fleet is not null); } catch (InvalidOperationException) { } }
         Save(() => store!.Launched(p.Key, session));
+        HandOff(id, session);
         if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
+    }
+
+    // #10503 S2 (owner ruling A): the seat moves to the session the Chief launched into agents.chiefRole when it binds, once, only while the
+    // launcher is still the Chief and the role unchanged, and only after its audit row: the predecessor stops being Chief at that write. It binds
+    // the successor's launch-recorded incarnation; with none, it does not move. The config's lock and the seat's own hold the last check and
+    // the write together (r5080630915), so a person's change of the role, seat or clear comes wholly before or after it.
+    void HandOff(Guid id, string session)
+    {
+        (AgentCredential From, string Principal, string Role) h;
+        lock (unconfirmed) { if (!handoffs.Remove(id, out h)) { return; } }
+        AgentAuditEntry Row(string outcome) => new("local", id.ToString("D"), h.Principal, h.From.Chain, "fleet.chief.handoff", session, outcome, h.From.Session);
+        var moved = false;
+        try
+        {
+            using var held = HostConfigFile.Lock(folder);
+            var (settings, problem) = HostSettings.Load(folder);
+            moved = problem is null && settings.Agents.ChiefRole == h.Role && SeatProcess?.Invoke(session) is { StartedAt: { } started } process
+                && audit.Append(Row("attempted"))
+                && ChiefSeat.Write(folder, new(ChiefSeat.Version, h.Role, session, DateTimeOffset.UtcNow, $"handoff:{h.From.Session}", process.Id, started),
+                    still: _ => IsChief?.Invoke(h.From) == true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        audit.Append(Row(moved ? "done" : "refused"));
+        Write(Log, $"chief handoff to {session}: {(moved ? "done" : "refused; the seat is unchanged")}");
     }
 
     public void Failed(Guid id) => Finish(id, "failed", new(LaunchOutcome.Failed) { Code = LaunchService.StartFailedCode });
@@ -347,6 +387,7 @@ public sealed class AgentPipeLaunch
 
     void Finish(Guid id, string code, LaunchResult result, string? observed = null)
     {
+        lock (unconfirmed) { handoffs.Remove(id); }
         if (Take(id) is not { } p) { return; }
         if (observed is not null && p.Fleet?.Ungranted != true)
         { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, observed, fleet: p.Fleet is not null); }
@@ -378,7 +419,7 @@ public sealed class AgentPipeLaunch
 
     // A launch service refusal's fixed code, kept on the request's record so a repeat of it is told the same code.
     static readonly string[] KeptCodes = [LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode,
-        LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode];
+        LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode, LaunchService.CopilotAccountCode];
     // #7799: an unfinished record this host is still queueing, starting or following is said to be starting, so a caller follows it
     // by its id instead of launching again under a new one. One left launching by a restart reads failed ("restarted") on load.
     LaunchResult Told(LaunchRequestRecord r, Guid id)

@@ -31,6 +31,46 @@ public class SourceTests
         Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).QueueDeferral);
     }
 
+    // Chief S53, HOLD plan B2: a stuck mailbox hold is on the session itself, read on each commit, and goes with the hold.
+    [Fact]
+    public async Task A_stuck_mailbox_hold_is_published_on_the_session_and_cleared_when_it_ends()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        MailboxStuck? stuck = new("reader-unproven", 2, f.Time.GetUtcNow());
+        source.MailboxStuck = _ => stuck;
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Equal(stuck, source.Get(Id)!.MailboxStuck);
+        Assert.Equal(stuck, ((Session)Assert.Single(Drain(subscription)).Data).MailboxStuck);
+        stuck = null;
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.MailboxStuck);
+        Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).MailboxStuck);
+    }
+
+    // #10391: the cap's flag is shown as soon as the host records it, not at the next transcript change.
+    [Fact]
+    public async Task A_compaction_cap_is_published_on_the_session_as_soon_as_it_is_recorded()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        CompactionCap cap = new(15, 15, "reached", f.Time.GetUtcNow());
+        source.CompactionCap = _ => cap;
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.CompactionCapChangedAsync(Id);
+        Assert.Equal(cap, source.Get(Id)!.CompactionCap);
+        Assert.Equal(cap, ((Session)Assert.Single(Drain(subscription)).Data).CompactionCap);
+        Assert.Null(source.GetForDelivery(Id)!.CompactionCap);
+    }
+
     [Theory]
     [InlineData("composer-unverified")]
     [InlineData("foreign-draft")]

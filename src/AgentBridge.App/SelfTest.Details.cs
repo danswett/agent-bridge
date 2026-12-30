@@ -37,6 +37,7 @@ static partial class SelfTest
         Question = null,
         WaitingOn = null,
         Activity = new Activity { Response = s.Activity.Response, TurnCount = 12, Compactions = 3, Background = new Background { Agents = 2, Shells = 1 } },
+        MailboxStuck = new("reader-unproven", 3, now.AddMinutes(-18)),
     };
 
     static Session DetailsSparse(Session s, DateTimeOffset now) => s with

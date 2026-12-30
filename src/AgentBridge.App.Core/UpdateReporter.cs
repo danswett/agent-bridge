@@ -40,7 +40,7 @@ public sealed class UpdateReporter : IDisposable
         this.log = log;
         retry = host.Time.CreateTimer(_ => host.Ui.Post(Report), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         host.Changed += OnHost;
-        if (updater is not null) { updater.StateChanged += Report; }
+        if (updater is not null) { updater.StateChanged += Report; updater.Reporting = ReportAsync; }
         OnHost();
     }
 
@@ -78,12 +78,13 @@ public sealed class UpdateReporter : IDisposable
     // still lists an ask this app has taken.
     public void Report() => _ = ReportAsync();
 
-    public async Task ReportAsync()
+    // True once the host has ACKed this state (now, or an identical one before).
+    public async Task<bool> ReportAsync()
     {
         await sending.WaitAsync();
         try
         {
-            if (Volatile.Read(ref disposed) != 0 || host.State != LinkState.Connected || host.Status is not { } status) { return; }
+            if (Volatile.Read(ref disposed) != 0 || host.State != LinkState.Connected || host.Status is not { } status) { return false; }
             var instance = Connection();
             Volatile.Write(ref triedTo, instance);
             List<string> done;
@@ -92,20 +93,22 @@ public sealed class UpdateReporter : IDisposable
             // hands this app the presses (an older app says nothing, and is told old-app).
             var report = new UpdateReport(State, done.Count > 0 ? done : null, CarriesUpdateNow: updater is not null);
             var json = JsonSerializer.Serialize(report, ProtocolJson.Options);
-            if (instance == sentTo && json == sent) { return; }
+            if (instance == sentTo && json == sent) { return true; }
             await host.CallAsync(HostOps.UpdateReport, report, TimeSpan.FromSeconds(10), stop.Token);
             (sentTo, sent, failed) = (instance, json, false);
             ScheduleRetry(Timeout.InfiniteTimeSpan);
+            return true;
         }
         // A refusal is not a lost report: wait for a state/connection change. Transport faults
         // retry the latest state even if nothing else changes, without acknowledging a failed send.
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or ObjectDisposedException or OperationCanceledException or InvalidOperationException)
         {
-            if (Volatile.Read(ref disposed) != 0) { return; }
+            if (Volatile.Read(ref disposed) != 0) { return false; }
             if (!failed) { log($"update: the host was not told the updater's state: {e.Message}"); }
             failed = true;
             if (e is not HostErrorException) { sent = null; }
             ScheduleRetry(e is HostErrorException ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(5));
+            return false;
         }
         finally { sending.Release(); }
     }
@@ -129,6 +132,6 @@ public sealed class UpdateReporter : IDisposable
         }
         stop.Cancel();
         host.Changed -= OnHost;
-        if (updater is not null) { updater.StateChanged -= Report; }
+        if (updater is not null) { updater.StateChanged -= Report; updater.Reporting = null; }
     }
 }

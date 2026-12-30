@@ -91,7 +91,7 @@ test.describe('on a phone', () => {
     const [sent] = await log(page);
     expect(sent).toEqual({
       request: expect.stringMatching(UUID), agent: 'copilot', workspace: 'agent-bridge',
-      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'ask', prompt,
+      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'ask', prompt, fleetName: 'Copilot agent-bridge',
     });
     const id = await page.evaluate(() => window.agentBridgeDemo.launches.get('demo').detail.session);
     // Jumped to: its session's view, pushed on a phone (#179).
@@ -178,6 +178,156 @@ test.describe('on a phone', () => {
     expect(sent).toMatchObject({ workspace: 'agent-bridge', model: 'gpt-6-sol', effort: 'high', permissions: 'ask' });
   });
 
+  // #7711 L7e (Q6): the Profile picked is remembered on the machine for that agent; another agent starts from its own, and one no longer
+  // offered falls back to the default with its note and is never sent.
+  test('Launch remembers the profile picked for each agent and says when it is gone', async ({ page }) => {
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', { configurable: true, get: () => demo, set: (v) => {
+        demo = v;
+        const profiles = JSON.parse(sessionStorage.getItem('profiles') ?? '["work","home"]');
+        const agents = v.host.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles, defaults: { ...a.defaults, profile: 'home' } } : { ...a, profiles: ['home'] }));
+        v.host.launchOptions = { ...v.host.launchOptions, agents };
+      } });
+    });
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'profile')).toHaveValue('home');
+    await field(page, 'profile').selectOption('work');
+    await field(page, 'agent').selectOption('codex');
+    await expect(field(page, 'profile')).toHaveValue('');
+    const reopen = async () => { await page.reload(); await page.waitForSelector('html[data-demo-ready]'); await openPanel(page); };
+    await reopen();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(field(page, 'profile')).toHaveValue('work');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(0);
+
+    await page.evaluate(() => sessionStorage.setItem('profiles', '["home"]'));
+    await reopen();
+    await expect(field(page, 'profile')).toHaveValue('home');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText(['work is no longer offered on Demo machine. Using the default.']);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0]).toMatchObject({ agent: 'copilot', profile: 'home' });
+  });
+
+  // #7711 L7e: an agent with no profiles between leaves no old scope behind, so a remembered profile offered again meanwhile comes back.
+  test('A remembered profile offered again while an agent without profiles is picked comes back', async ({ page }) => {
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', { configurable: true, get: () => demo, set: (v) => {
+        demo = v;
+        const profiles = JSON.parse(sessionStorage.getItem('profiles') ?? '["work","home"]');
+        const agents = v.host.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles, defaults: { ...a.defaults, profile: 'home' } } : { ...a, profiles: undefined }));
+        v.host.launchOptions = { ...v.host.launchOptions, agents };
+      } });
+    });
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'profile').selectOption('work');
+    await page.evaluate(() => sessionStorage.setItem('profiles', '["home"]'));
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await openPanel(page);
+    await expect(field(page, 'profile')).toHaveValue('home');
+    await field(page, 'agent').selectOption('codex');
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, agents: h.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles: ['work', 'home'] } : a)) };
+    });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).getByRole('button', { name: 'Reload choices' })).toBeEnabled();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(field(page, 'profile')).toHaveValue('work');
+  });
+  // ui.md 6.15 rule 9 and 9.1 A6 (#7714): a control is named by its label alone, its note is its description, and a failure is said
+  // assertively, once.
+  test('a note at a control is its description, not its name, and a failed launch is said once, on the alert line (#7714)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'prompt')).toHaveAccessibleName('First message');
+    await expect(field(page, 'fleetName')).toHaveAccessibleName('Fleet name');
+    await field(page, 'workspace').selectOption('notes');
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem('agent-bridge.app.launchChoices'));
+      for (const id of Object.keys(all)) { all[id].workspace = 'retired-folder'; }
+      localStorage.setItem('agent-bridge.app.launchChoices', JSON.stringify(all));
+    });
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await openPanel(page);
+    await expect(field(page, 'workspace')).toHaveAccessibleName('Workspace');
+    await expect(field(page, 'workspace')).toHaveAccessibleDescription('retired-folder is no longer offered on Demo machine. Using the default.');
+
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    const said = await status(page).textContent();
+    expect(said).toMatch(/\S/);
+    await expect(page.locator('.receipt-alert')).toHaveText(said);
+    await expect(status(page)).toHaveAttribute('aria-live', 'off');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    await expect(status(page)).toHaveAttribute('aria-live', 'polite');
+  });
+
+  // #8002: a failure is said once per launch attempt or press, not each time it is shown again.
+  test('a failed launch shown again is not said again, and a new failure or local complaint is', async ({ page }) => {
+    const alertLine = page.locator('.receipt-alert');
+    const hush = () => page.evaluate(() => { document.querySelector('.receipt-alert').textContent = ''; });
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    const failed = await status(page).textContent();
+    await expect(alertLine).toHaveText(failed);
+    // Another machine picked and back: the same failure, shown again, is not said again.
+    await hush();
+    await field(page, 'machine').selectOption('demo-laptop');
+    await expect(panel(page)).not.toHaveAttribute('data-launch', 'refused');
+    await field(page, 'machine').selectOption('demo');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await page.waitForTimeout(300);
+    await expect(alertLine).toHaveText('');
+    // The form's own complaint is said; when it is cleared, the launch failure under it is not said again.
+    await field(page, 'agent').selectOption('codex');
+    await launchButton(page).tap();
+    await expect(alertLine).toHaveText('Not launched: Codex starts its session only on a first message; give it a prompt.');
+    await hush();
+    await field(page, 'prompt').fill('Add pagination.');
+    await expect(panel(page)).not.toHaveAttribute('data-launch', 'invalid');
+    await page.waitForTimeout(300);
+    await expect(alertLine).toHaveText('');
+    // The same complaint on a new press is said again, and so is a new launch's failure.
+    await field(page, 'prompt').fill('');
+    await launchButton(page).tap();
+    await expect(alertLine).toHaveText('Not launched: Codex starts its session only on a first message; give it a prompt.');
+    await field(page, 'prompt').fill('Add pagination.');
+    await hush();
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(alertLine).not.toHaveText('');
+  });
+
+  test('a machine\'s failed launch is not said again however many local complaints came after it', async ({ page }) => {
+    const alertLine = page.locator('.receipt-alert');
+    const hush = () => page.evaluate(() => { document.querySelector('.receipt-alert').textContent = ''; });
+    await openDemo(page);
+    await openPanel(page);
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await field(page, 'agent').selectOption('codex');
+    for (let i = 0; i < 65; i++) { await launchButton(page).click(); }
+    await expect(alertLine).toHaveText('Not launched: Codex starts its session only on a first message; give it a prompt.');
+    await hush();
+    await field(page, 'prompt').fill('Add pagination.');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await page.waitForTimeout(300);
+    await expect(alertLine).toHaveText('');
+  });
+
   test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
     await page.addInitScript(() => {
       let demo;
@@ -257,7 +407,7 @@ test.describe('on a phone', () => {
     await expect(panel(page).locator('.launch-more-summary')).toHaveText(`Resume: ${title}`);
   });
 
-  // The fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
+  // The fleet name box (#7614): a new session's name, as typed; one the host would refuse is not sent; it clears once its session
   // started, as that session holds it; resuming has none.
   test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
     await openDemo(page);
@@ -267,15 +417,129 @@ test.describe('on a phone', () => {
     await expect(status(page)).toContainText('a fleet name is 1 to 64');
     expect(await log(page)).toEqual([]);
 
+    // Spaces at either end are refused, as the host refuses them, not trimmed away (#7713).
     await field(page, 'fleetName').fill(' SG Headless 1 ');
+    await expect(panel(page).locator('.launch-name-error')).toHaveText('A fleet name has no space at either end.');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: a fleet name has no space at either end.');
+    expect(await log(page)).toEqual([]);
+
+    await field(page, 'fleetName').fill('SG Headless 1');
     await launchButton(page).tap();
     await expect(status(page)).toHaveText('Session started in a new worktree.');
     expect((await log(page))[0].fleetName).toBe('SG Headless 1');
-    await expect(field(page, 'fleetName')).toHaveValue('');
+    await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge');
 
     await go(page, 'launch');
     await field(page, 'resume').selectOption(RESUMABLE);
     await expect(field(page, 'fleetName')).toBeHidden();
+  });
+
+  // ui.md 6.15 rule 5 (#7713): suggested from the agent and workspace, past a name a live session holds or this page launched with;
+  // an edit or a clear outlives a redraw, and a clear sends none.
+  test('the fleet name is suggested past a taken name, and an edit or a clear is kept', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    const error = panel(page).locator('.launch-name-error');
+    await expect(name).toHaveValue('Copilot agent-bridge');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started in a new worktree.');
+    expect((await log(page))[0].fleetName).toBe('Copilot agent-bridge');
+    await go(page, 'launch');
+    await expect(name).toHaveValue('Copilot agent-bridge 2');
+
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'listed-1', agent: 'copilot', title: 'Codex agent-bridge', cwd: 'C:\\Users\\demo\\repos\\agent-bridge', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300 }); });
+    await field(page, 'agent').selectOption('codex');
+    await expect(name).toHaveValue('Codex agent-bridge 2');
+    await name.fill('Codex agent-bridge');
+    await expect(error).toHaveText('A live session is already named Codex agent-bridge.');
+    await expect(name).toHaveAttribute('aria-describedby', 'launch-fleet-name-error');
+    await field(page, 'prompt').fill('Add pagination.');
+    await launchButton(page).tap();
+    await expect(status(page)).toContainText('a live session is already named Codex agent-bridge');
+
+    // That session ends: once the choices are drawn again, the name is free, and the edit is kept.
+    await page.evaluate(() => window.agentBridgeDemo.remove('listed-1'));
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.refresh());
+    await expect(error).toBeHidden();
+    await expect(name).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(name).toHaveValue('Codex agent-bridge');
+
+    await name.fill('');
+    await expect(error).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(name).toHaveValue('');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started in a new worktree.');
+    expect((await log(page)).at(-1).fleetName).toBeUndefined();
+
+    // That launch used the clear: the blank box is suggested afresh, as after a named launch (#7970).
+    await expect(name).toHaveValue('Copilot agent-bridge 2');
+    await openPanel(page);
+    await field(page, 'agent').selectOption('codex');
+    await expect(name).toHaveValue('Codex agent-bridge');
+  });
+
+  test('a clear made on one machine is suggested afresh once an unnamed launch on another starts', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    await name.fill('');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    expect((await log(page))[0].fleetName).toBeUndefined();
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.setTarget(null));
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    // Settled while no machine is picked: one settled after retarget opens its session instead (#10207).
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.launches.get('demo')?.state)).toBe('done');
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await field(page, 'agent').selectOption('codex');
+    await expect(name).toHaveValue('Codex agent-bridge');
+  });
+
+  test('a session that takes the typed fleet name marks the box at once, before Launch is pressed', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    await name.fill('Taken later');
+    await expect(name).not.toHaveAttribute('aria-invalid', 'true');
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'taker-1', agent: 'copilot', title: 'Taken later', cwd: 'C:\\Users\\demo\\repos\\agent-bridge', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4301 }); });
+    await expect(panel(page).locator('.launch-name-error')).toHaveText('A live session is already named Taken later.');
+    await expect(name).toHaveAttribute('aria-invalid', 'true');
+  });
+
+  test('a launch that starts after another machine was picked still holds its fleet name: it is not suggested again', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.setTarget(null));
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    // Settled while no machine is picked: one settled after retarget opens its session instead (#10207).
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.launches.get('demo')?.state)).toBe('done');
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await field(page, 'agent').selectOption('codex');
+    await field(page, 'agent').selectOption('copilot');
+    await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge 2');
+  });
+
+  test('a fleet name edited to differ only by spaces while its launch runs is kept, its problem shown, once it starts', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    await name.fill('Team');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    await name.fill(' Team ');
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(status(page)).toHaveText(/^Session started/);
+    await expect(name).toHaveValue(' Team ');
+    await expect(panel(page).locator('.launch-name-error')).toHaveText('A fleet name has no space at either end.');
   });
 
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
@@ -431,6 +695,34 @@ test.describe('on a phone', () => {
     const [, , sent] = await log(page);
     expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, effort: 'high', prompt: 'Hello.' });
     await expect(tick).toBeChecked();
+  });
+
+  // L1b: while the machine says the person's agents.headless.forms is off, a ticked Copilot Headless tick says its forms are cancelled.
+  test('a ticked Headless tick says agent forms are off while the machine says so', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true, headlessForms: false }; });
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    const hint = panel(page).locator('.launch-forms-off');
+    await field(page, 'workspace').selectOption('notes');
+    await expect(tick).toBeChecked();
+    await expect(hint).toBeVisible();
+    await expect(hint).toHaveText("Agent forms are off on this machine: a headless session's forms are cancelled.");
+    await tick.uncheck();
+    await expect(hint).toBeHidden();
+    await tick.check();
+    await expect(hint).toBeVisible();
+    await field(page, 'workspace').selectOption('agent-bridge');
+    await expect(hint).toBeHidden();
+  });
+
+  test('a ticked Headless tick says nothing of forms while the machine leaves them on', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    await expect(field(page, 'headless')).toBeChecked();
+    await expect(panel(page).locator('.launch-forms-off')).toBeHidden();
   });
 
   // #8558: a machine that says a headless launch needs Allow all (a headless session cannot answer permission prompts): with Ask picked the
@@ -615,6 +907,81 @@ test.describe('on a phone', () => {
     expect(sent.headless).toBeUndefined();
     await expect(tick).toBeChecked();
   });
+
+  // #1008: Claude's Bypass Permissions warning, word for word, answered here before the launch where the machine takes this device's yes.
+  const withClaude = (page, bypass) => page.evaluate((b) => {
+    const h = window.agentBridgeDemo.host;
+    const claude = { id: 'claude', label: 'Claude', kind: 'claude', models: [], efforts: [], contexts: [], profiles: null, defaults: {}, attachments: false, needsPrompt: false };
+    h.launchOptions = { ...h.launchOptions, agents: [...h.launchOptions.agents, claude], ...(b ? { bypass: true } : {}) };
+  }, bypass);
+  const bypassSheet = (page) => page.getByRole('alertdialog', { name: "Claude's Bypass Permissions warning" });
+
+  test("Claude with Allow all shows its Bypass Permissions warning first, and only Yes, I accept sends the launch with that yes", async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, true);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await field(page, 'prompt').fill('Tidy the docs.');
+    await launchButton(page).tap();
+    await expect(bypassSheet(page).locator('.bypass-warning')).toHaveText(/^WARNING: Claude Code running in Bypass Permissions mode\s+In Bypass Permissions mode,[\s\S]+running in Bypass Permissions mode\.$/);
+    // #9519 Q35: the alert's description is the warning itself, so a screen reader reads it with the title.
+    await expect(bypassSheet(page)).toHaveAccessibleDescription(/^WARNING: Claude Code running in Bypass Permissions mode\s+In Bypass Permissions mode,[\s\S]+running in Bypass Permissions mode\.$/);
+    await expect(bypassSheet(page).getByRole('button', { name: 'No, exit' })).toBeFocused();
+    await bypassSheet(page).getByRole('button', { name: 'No, exit' }).tap();
+    await expect(status(page)).toHaveText("Not launched: Claude's Bypass Permissions warning was not accepted.");
+    expect(await log(page)).toEqual([]);
+
+    await launchButton(page).tap();
+    await bypassSheet(page).getByRole('button', { name: 'Yes, I accept' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'claude', permissions: 'allowAll', prompt: 'Tidy the docs.' });
+    const body = JSON.parse(Buffer.from(sent.bypass.body, 'base64url').toString('utf8'));
+    expect(body).toMatchObject({ action: 'launch.bypass:accept', request: sent.request, target: { session: sent.request, shown: 'f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11' } });
+  });
+
+  test('a presence update for the same machine while the warning is open does not drop the accepted launch', async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, true);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await launchButton(page).tap();
+    await expect(bypassSheet(page)).toHaveCount(1);
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await bypassSheet(page).getByRole('button', { name: 'Yes, I accept' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'claude', permissions: 'allowAll' });
+    expect(sent.bypass).toBeTruthy();
+  });
+
+  test("a machine that would not take this device's yes shows no warning, and sends none", async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, false);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    await expect(bypassSheet(page)).toHaveCount(0);
+    expect((await log(page)).map((l) => 'bypass' in l)).toEqual([false]);
+  });
+
+  for (const [agent, permissions] of [['claude', 'ask'], ['copilot', 'allowAll']]) {
+    test(`${agent} with ${permissions} shows no warning even where the machine would take the yes`, async ({ page }) => {
+      await openDemo(page);
+      await withClaude(page, true);
+      await openPanel(page);
+      await field(page, 'agent').selectOption(agent);
+      await field(page, 'permissions').selectOption(permissions);
+      await launchButton(page).tap();
+      await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+      await expect(bypassSheet(page)).toHaveCount(0);
+      expect((await log(page)).map((l) => 'bypass' in l)).toEqual([false]);
+    });
+  }
 
   test('a machine with no approved folder says to approve one at it, never here', async ({ page }) => {
     await openDemo(page);
@@ -1652,7 +2019,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await expect(status(page)).toHaveClass(/\bok\b/);
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     await expect(field(page, 'prompt')).toHaveValue('');
-    await expect(field(page, 'fleetName')).toHaveValue('');
+    await expect(field(page, 'fleetName')).toHaveValue('Codex agent-bridge');
     // Said once: the machine listed again redraws the status, but leaves its words alone.
     await page.evaluate(() => {
       window.__statusChanges = 0;
