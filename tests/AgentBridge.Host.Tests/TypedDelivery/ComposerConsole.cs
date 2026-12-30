@@ -174,6 +174,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     void Submit(SubmitKey key)
     {
         Submits.Add(key);
+        // A real Ctrl+U (#8504, Codex) from the cursor at the box's end empties it and submits nothing.
+        if (key == SubmitKey.Clear) { Box = ""; return; }
         // An open picker takes Enter or Tab as "select": the highlighted item replaces what was typed from the '#', so the
         // box no longer holds the host's words and nothing is recorded. A swallowed Enter leaves the box as it was.
         if (picker && key is SubmitKey.Enter or SubmitKey.Tab)
