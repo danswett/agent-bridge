@@ -27,17 +27,21 @@ public static class KeeperServe
     // The host's events to its keeper, on the keeper's own pipe connection.
     public const string Wake = "keeper.wake", End = "keeper.end", EndIfBetween = KeeperEndIfBetween.Event;
     // Exit codes besides the runtime's own and KeeperMain.Refused.
-    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9, ModeRefused = 10;
+    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9, ModeRefused = 10, TransportClosed = 11;
     // The keeper's log line (to its stderr, which the host logs) when the session it was spawned to resume could not be loaded.
     public const string ResumeFailedCode = "[keeper-resume-failed]";
     // #9322: the keeper's log line when the launch's mode was refused or not offered, so the launch ended before its first prompt.
     public const string ModeRefusedCode = "[keeper-mode-refused]";
+    // #8600: the keeper's log line when its ACP transport closed under a live runtime. The adapter is dead then (its held prompts were
+    // withdrawn), so the keeper ends the runtime and exits TransportClosed rather than hold its session's drain with nothing able to send.
+    public const string TransportClosedCode = "[keeper-transport-closed]";
+    static readonly TimeSpan TransportGrace = TimeSpan.FromSeconds(2);
 
     // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
         Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null,
-        Func<CancellationToken, Task<bool>>? endIfBetween = null)
+        Func<CancellationToken, Task<bool>>? endIfBetween = null, Task? closed = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
@@ -45,17 +49,28 @@ public static class KeeperServe
         Action? wake = null;
         // Outstanding workers only: a wake's pass leaves the set when it finishes, so a long-lived keeper holds no history.
         var passes = new HashSet<Task>();
+        // #8600: never completes when the caller has no transport to watch.
+        var transportClosed = closed ?? new TaskCompletionSource().Task;
         var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), endIfBetween, stop.Token);
         KeeperDrainHandle? drain = null;
         var runtimeEnded = false;
         async Task EndRuntime() { if (!runtimeEnded) { runtimeEnded = true; await endRuntime(); } }
         // A terminal signal already seen wins over setup that finished at the same moment: the runtime's exit, the host's end, cancellation.
-        bool Halted() => exited.IsCompleted || ended.IsCompleted || stop.IsCancellationRequested;
+        bool Halted() => exited.IsCompleted || ended.IsCompleted || transportClosed.IsCompleted || stop.IsCancellationRequested;
         // The runtime's exit code; the host's end ends the runtime first, and cancellation throws (the catch ends the runtime).
         async Task<int> Halt()
         {
             // The runtime ended by itself (not by the host's end): the caller may tell what that exit means (a resume that never loaded).
             if (exited.IsCompleted) { var code = await exited; return runtimeExited?.Invoke(code) ?? code; }
+            if (transportClosed.IsCompleted)
+            {
+                // A runtime exiting by itself closes its stdout first: a short grace lets that exit win, so only a live runtime reads 11.
+                await Task.WhenAny(exited, Task.Delay(TransportGrace, stop.Token));
+                if (exited.IsCompleted) { var code = await exited; return runtimeExited?.Invoke(code) ?? code; }
+                await EndRuntime();
+                await exited.WaitAsync(stop.Token);
+                return TransportClosed;
+            }
             if (ended.IsCompletedSuccessfully && ended.Result) { await EndRuntime(); return await exited.WaitAsync(stop.Token); }
             throw new OperationCanceledException(stop.Token);
         }
@@ -67,7 +82,7 @@ public static class KeeperServe
                 if (Halted()) { return false; }
                 using var halt = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
                 var work = Begin(() => step(halt.Token));
-                await Task.WhenAny(work, exited, ended);
+                await Task.WhenAny(work, exited, ended, transportClosed);
                 if (!Halted()) { await work; return true; }
                 halt.Cancel();
                 await Quietly(work);
@@ -103,7 +118,7 @@ public static class KeeperServe
                 lock (passes) { passes.Add(pass = Pass(async () => { if (await Succeeded(started)) { await open.Drain(stop.Token); } }, failed)); }
                 _ = pass.ContinueWith(done => { lock (passes) { passes.Remove(done); } }, TaskScheduler.Default);
             });
-            await Task.WhenAny(exited, ended, startFailed);
+            await Task.WhenAny(exited, ended, startFailed, transportClosed);
             if (Halted()) { return await Halt(); }
             await EndRuntime();
             // A runtime slow to exit after its end still yields to cancellation, so the drain is always disposed.
@@ -158,11 +173,13 @@ public static class KeeperServe
                     "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
                     "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
                     "recovered" => "acp-recovered",
+                    "fault:turn-silent" => "acp-turn-silent: the turn has shown no runtime activity",
+                    "turn-heard" => "acp-turn-heard: the turn shows runtime activity again",
                     _ => null,
                 };
                 if (code is null) { continue; }
                 log($"keeper: {code} ({e.TurnId ?? "-"})");
-                if (e.Kind == "recovered" || trace is null) { continue; }
+                if (e.Kind is "recovered" or "turn-heard" || trace is null) { continue; }
                 foreach (var (seq, line) in trace(dumped)) { log($"keeper: acp-trace: {line}"); dumped = seq; }
             }
         }
@@ -171,15 +188,35 @@ public static class KeeperServe
     }
 
     // keeper.attention (#7646 PR 2): the adapter's fault raised to the host as the session's Error attention (acp-prompt-failed or
-    // acp-prompt-stalled), and cleared (null) once it recovers.
-    public static async Task RaiseFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Func<string?, CancellationToken, Task> raise, CancellationToken ct)
+    // acp-prompt-stalled), and cleared (null) once it recovers. #8493: a silent turn (TurnSettle) is raised as acp-turn-silent, below a prompt
+    // fault in the one slot, and cleared by the turn's next activity or its end; it is sent only when what the slot shows changes.
+    // S2b: unshown, when given, reads the adapter's Unshown count (requests it could not open as questions). It is re-read on
+    // request-unopened, request-closed, question (a retry opened one), the turn's end and the adapter going down (unknown, or a failed answer or cancel write: question-unknown,
+    // cancel-requested), and while above zero raises claude-request-unshown below both of those.
+    public static async Task RaiseFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Func<string?, CancellationToken, Task> raise, CancellationToken ct,
+        Func<CancellationToken, Task<int>>? unshown = null)
     {
+        string? prompt = null, sent = null;
+        var silent = false;
+        var waiting = 0;
+        static bool ReRead(string kind) => kind is "request-closed" or "question" or "unknown" or "question-unknown" or "cancel-requested" || kind.StartsWith("request-unopened:", StringComparison.Ordinal);
+        string? Shown() => prompt ?? (silent ? "acp-turn-silent" : waiting > 0 ? "claude-request-unshown" : null);
         try
         {
             await foreach (var e in events.WithCancellation(ct))
             {
-                if (e.Kind is "fault:prompt-failed" or "fault:prompt-stalled") { await raise("acp-" + e.Kind["fault:".Length..], ct); }
-                else if (e.Kind == "recovered") { await raise(null, ct); }
+                bool always;
+                if (e.Kind is "fault:prompt-failed" or "fault:prompt-stalled") { prompt = "acp-" + e.Kind["fault:".Length..]; always = true; }
+                else if (e.Kind == "recovered") { prompt = null; always = true; }
+                else if (e.Kind == "fault:turn-silent") { silent = true; always = false; }
+                else if (e.Kind is "turn-heard" or "prompt-error" || e.Kind.StartsWith("turn-end:", StringComparison.Ordinal)) { silent = false; always = false; }
+                else if (unshown is null || !ReRead(e.Kind)) { continue; }
+                else { always = false; }
+                if (unshown is not null && (ReRead(e.Kind) || e.Kind.StartsWith("turn-end:", StringComparison.Ordinal))) { waiting = await unshown(ct); }
+                var shown = Shown();
+                if (!always && shown == sent) { continue; }
+                sent = shown;
+                await raise(shown, ct);
             }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { }

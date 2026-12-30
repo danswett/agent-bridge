@@ -33,6 +33,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
     Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
     Func<string, bool>? fit; // the visible composer's fit for a typed handoff; unset, everything fits
+    Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? inherit; // a newer incarnation's rebuilt authority (#6760)
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -111,6 +112,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
 
     readonly List<string> logged = [];
     readonly List<(string Session, string Text)> flags = [];
+    AgentBridge.Host.Delivery.IInputOwnership? owners;
+    sealed class OwnedByInbox(string id) : AgentBridge.Host.Delivery.IInputOwnership { public bool InboxOwns(string sessionId) => sessionId == id; }
 
     Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null, DeliveryQueueStore? queue = null)
     {
@@ -125,7 +128,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
             _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
-            _ => new HashSet<Guid>()) { Current = bound, Log = logged.Add } : null;
+            _ => new HashSet<Guid>()) { Current = bound, Log = logged.Add, Inherit = inherit, Ownership = owners } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -135,6 +138,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             Mailbox = mail,
             Flag = (session, text) => flags.Add((session, text)),
             QueueStore = queue,
+            Log = logged.Add,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 if (fit is { } fits && request.LimitHandoff?.Invoke(fits) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
                 var text = request.HandoffText!();
@@ -152,6 +156,26 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow()) { Owner = queued ? new OwnerReplyAuthority("me") : null };
         return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget,
             priority: priority is null ? null : new(priority));
+    }
+
+    // #8824 Q17 (QL R11b): a resumed session inherits its unread mail on its new incarnation, but the offer's own sender trust
+    // (the exact key a relay envelope verified, a live credential) still binds it; recovery alone pins only the sender's host.
+    [Fact]
+    public void Mail_a_resumed_session_inherits_stays_bound_to_the_sender_trust_it_was_filed_under_and_is_owed_to_the_new_incarnation()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1);
+        var now = target;
+        inherit = (_, _) => (() => true, () => false); bound = _ => now;
+        var rig = Open();
+        var pinned = true;
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item, trust: () => pinned).State);
+        current = false; doors.Close(target); doors.Advertise(resumed); now = resumed; // the resume: the filing fence is gone
+        Assert.True(rig.Mail!.Readable(item, () => false));
+        Assert.Equal(resumed, rig.Mail.Owed(S));
+        pinned = false; // the sender is repinned to another key
+        Assert.False(rig.Mail.Readable(item, () => false));
     }
 
     [Fact]
@@ -281,6 +305,47 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Empty(composer.Typed);
     }
 
+    // Owner (Dec 14): typed words waiting behind a box that has held other text at an idle prompt for StuckAfter are flagged once, in the
+    // log and to the Chief, however far apart the lane's readings are; a busy turn is not stuck, and an empty box ends the stretch.
+    [Fact]
+    public async Task Typed_words_behind_a_box_holding_text_for_ten_minutes_flag_a_stuck_box_once()
+    {
+        var rig = Open(withMailbox: false); // the typed route
+        Offer(rig);
+        box = (false, false); // a busy turn: not stuck however long
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(30));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(DeliveryLaneScheduler.StuckAfter - TimeSpan.FromSeconds(1)); // one late reading, well past ObservationLifetime
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.DoesNotContain(logged, l => l.StartsWith("typed stuck:", StringComparison.Ordinal));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S)); // hands the flag over outside the lock
+        Assert.Single(logged, l => l.StartsWith($"typed stuck: session={S} reason=composerNotEmpty pending=1 ", StringComparison.Ordinal));
+        var (flaggedSession, flagText) = Assert.Single(flags);
+        Assert.Equal(S, flaggedSession);
+        Assert.Contains("input box stuck", flagText);
+        Assert.Empty(typed);
+        box = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("private words", Assert.Single(typed), StringComparison.Ordinal);
+        // A later episode is its own: logged and flagged again (past the hourly limit), never carrying the first one's state.
+        time.Advance(TimeSpan.FromHours(2));
+        Offer(rig); box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(flags);
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, logged.Count(l => l.StartsWith("typed stuck:", StringComparison.Ordinal)));
+        Assert.Equal(2, flags.Count);
+    }
+
     // Owner HOLD (Dec 13 12:50 PT): an unproven covered incarnation's agent mail stays in custody, never typed as a fallback; its probe is
     // repeated every Reprobe, which leaves no ring record, and a hold still standing after StuckAfter is flagged once in the host log.
     [Fact]
@@ -354,15 +419,17 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     [InlineData("off", false)]
     [InlineData("notFleetLaunched", false)]
     [InlineData("noIncarnation", false)]
+    [InlineData("inboxOwned", false)]
     public void DoorbellOff_names_a_covered_unproven_session_and_nothing_else(string state, bool named)
     {
         bound = _ => target;
         switch (state)
         {
-            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
+            case "unproven": doors.Close(target); owners = new OwnedByInbox("another"); break; // advertised at construction, then its reader disconnected
             case "off": doors.Close(target); mode = MessageDeliverySettings.Off; break;
             case "notFleetLaunched": doors.Close(target); mode = MessageDeliverySettings.Fleet; break;
             case "noIncarnation": doors.Close(target); bound = null; break;
+            case "inboxOwned": doors.Close(target); owners = new OwnedByInbox(S); break; // #10374 (C): its keeper reads the inbox, not a reader
         }
         var rig = Open();
         Assert.Equal(named ? LiteDoorbell.Unproven : null, rig.Mail!.DoorbellOff(S));
@@ -584,6 +651,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
 
     sealed class NoSessions(SessionProcess? process = null) : AgentBridge.Host.Core.ISessionSource
     {
+        public SessionProcess? Process { get => process; set => process = value; } // a resume replaces it
         public long Revision => 0;
         public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed;
         public void Raise() => Changed?.Invoke(this, new(AgentBridge.Host.Core.SessionChangeKind.Upserted, S, null, 1));
