@@ -88,6 +88,10 @@ internal sealed class SessionTracker
     public DiscoveredSession Discovered { get; private set; }
     public bool TranscriptRead { get; private set; }
     public bool TranscriptComplete { get; private set; }
+    // A record of the transcript's parsed part was dropped (TranscriptTail.Dropped), not merely left unread by its bounded cold read.
+    public bool TranscriptDropped { get; private set; }
+    // The transcript file does not exist yet (a Copilot session writes none before its first turn).
+    public bool TranscriptMissing { get; private set; }
     public DateTimeOffset? LastEventAt => _state.LastEventAt;
 
     // Tests: the transcript being followed.
@@ -167,6 +171,8 @@ internal sealed class SessionTracker
     {
         TranscriptRead = false;
         TranscriptComplete = false;
+        TranscriptDropped = false;
+        TranscriptMissing = false;
         TranscriptConsumed = null;
         TranscriptAnchor = null;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
@@ -207,6 +213,8 @@ internal sealed class SessionTracker
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             if (!TranscriptRead) { _anchor = null; }
             TranscriptComplete = _tail.Complete;
+            TranscriptDropped = _tail.Dropped || _parser.Lost;
+            TranscriptMissing = outcome is TailOutcome.Missing;
             TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
             TranscriptAnchor = !TranscriptRead || !TranscriptComplete ? null
                 : outcome == TailOutcome.Unchanged && _anchor is { } kept ? kept : _anchor = _tail.Anchor;
@@ -236,6 +244,10 @@ internal sealed class SessionTracker
                 if (!nested.SequenceEqual(_nested)) { (_nested, changed) = (nested, true); }
             }
         }
+        // None named yet (Claude names it at the first message): nothing written, so nothing to restore, when
+        // the search proved none (SessionSource.SearchFailed). One gone since a switch's baseline is caught once S2 #10560
+        // records its length there.
+        else { TranscriptMissing = true; }
         FinishMainText();
         if (discovered.StateDirectory is { } dir)
         {
