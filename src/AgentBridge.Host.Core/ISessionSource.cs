@@ -49,6 +49,9 @@ public interface ISessionSource : IAsyncDisposable
     // One coherent, untrimmed stop-safety read, including process bindings and transcript
     // read success. Unsupported, incomplete or in-progress acquisition is unknown.
     SessionStopSafetySnapshot? CaptureStopSafety() => null;
+    // A discovery pass whose transcript searches look again rather than trust a cached "none": a switch's health report
+    // runs one first, so every pass it reads proves a transcript's absence by a search made since it began (Q35 R1 on #10559).
+    Task SearchAfreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
     // Changes for every discovery/tailing pass, even when presentation Revision does not.
     // Null while a pass is in progress or after one failed.
     long? StopSafetyGeneration => null;
@@ -68,6 +71,9 @@ public interface ISessionSource : IAsyncDisposable
     // (a field Fit trims): no Changed and no upsert, as no client would see anything new, but a
     // consumer of GetUnbudgeted has. Raised with the session's id.
     event EventHandler<string>? UnbudgetedChanged { add { } remove { } }
+
+    // Held began, ended or changed (#7697): what can be resumed follows it, and no session change marks it.
+    event Action? HeldChanged { add { } remove { } }
 
     // session.get { id, agent }: one of the session's sub-agents with its own response,
     // reasoning and tool history, within the session budget. Null when the session has gone
@@ -168,8 +174,14 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
 }
 
 // LastEventAt: the transcript's last record of any kind, including model and hook records that show no activity.
+// TranscriptDropped: part of the transcript was not applied: a record dropped or malformed, or skimmed or skipped by a bounded cold read
+// (failed closed until #10563).
 public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete,
-    DateTimeOffset? LastEventAt = null);
+    DateTimeOffset? LastEventAt = null)
+{
+    public bool TranscriptDropped { get; init; }
+    public bool TranscriptMissing { get; init; }
+}
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }

@@ -24,6 +24,27 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
+    // #9043 review: an update can leave a suspended keeper alive (outside the installation, its image unreadable) while the new host resumes
+    // its session. Two loaders, one session: the resume claims the session's drain lock before it loads, so one wins; the other waits its
+    // bound for the first to go, and past it refuses, never loading alongside it.
+    [Fact]
+    public async Task A_resume_claims_its_session_before_loading_and_waits_out_a_keeper_still_holding_it()
+    {
+        var locks = Path.Combine(root, "locks");
+        var old = Drain(Store())!;
+        Assert.Null(await KeeperDrain.ClaimAsync(locks, "acct", "ls", TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20)));
+        var waiting = KeeperDrain.ClaimAsync(locks, "acct", "ls", TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(20));
+        await Task.Delay(100);
+        Assert.False(waiting.IsCompleted);
+        old.Dispose();
+        var claim = await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(claim);
+        using var store = Store();
+        Assert.Null(Drain(store));
+        using var resumed = KeeperDrain.TryOpen(locks, Store(), "acct", "ls", runtime, () => now, claim);
+        Assert.NotNull(resumed);
+        Assert.Null(Drain(store));
+    }
     Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary, MessageClass cls = MessageClass.Normal)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
@@ -165,6 +186,116 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b], runtime.Order);
     }
 
+    // #8104 review: a launch's first prompt is urgent, so it leaves the ordered pass; normal mail admitted after it (a reply sent right after
+    // the launch) must still not overtake it while it waits for a retry.
+    [Fact]
+    public async Task Normal_mail_does_not_overtake_earlier_urgent_mail_waiting_for_a_retry()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E()));
+        runtime.RefuseOnce.Add(a);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 1);
+        await Task.Delay(100);
+        Assert.Equal([a], runtime.Order);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 3);
+        Assert.Equal([a, a, b], runtime.Order);
+    }
+
+    // #8104 review (r5043140624): an urgent sweep that sends one message resumes only the ordered pass. Re-sweeping urgent mail there spent a
+    // transiently refused message's retries in one wake and held it for good before its condition could clear.
+    [Fact]
+    public async Task One_wake_tries_refused_urgent_mail_once_after_earlier_urgent_mail_is_sent()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E(cls: MessageClass.Urgent)));
+        runtime.Refuse.Add(b);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(b) >= 1);
+        await Task.Delay(300);
+        Assert.Equal((1, 1), (runtime.Sends(a), runtime.Sends(b)));
+        Assert.StartsWith("no-effect 1/", host.Outcome(b)!.Value.Receipt.Reason);
+        runtime.Refuse.Remove(b);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(b) >= 2);
+        await WaitUntil(() => host.Outcome(b)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
+    // #8104 review (r5083764198): a wake while the ordered pass waits on a held prompt sweeps urgent mail once; the pass it lets go on
+    // does not sweep it again in the same wake.
+    [Fact]
+    public async Task A_wake_during_a_held_pass_tries_refused_urgent_mail_once()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var urgent = Admit(host, E(schedule: Schedule.NextTurn, cls: MessageClass.Urgent));
+        runtime.Refuse.Add(urgent);
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() => runtime.Sends(urgent) >= 1);
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+        Assert.Equal(1, runtime.Sends(urgent));
+    }
+
+    // #8104 review (r5083764233): urgent mail sent in a wake lets the ordered pass go on, but refused normal mail is still tried once per
+    // wake, whichever was admitted first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task One_wake_tries_refused_normal_mail_once_beside_sent_urgent_mail(bool urgentFirst)
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var first = Admit(host, urgentFirst ? E(cls: MessageClass.Urgent) : E());
+        var second = Admit(host, urgentFirst ? E() : E(cls: MessageClass.Urgent));
+        var (urgent, normal) = urgentFirst ? (first, second) : (second, first);
+        runtime.Refuse.Add(normal);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(normal) >= 1 && runtime.Sends(urgent) >= 1);
+        await Task.Delay(300);
+        Assert.Equal((1, 1), (runtime.Sends(urgent), runtime.Sends(normal)));
+        runtime.Refuse.Remove(normal);
+        await drain.DrainAsync();
+        await WaitUntil(() => host.Outcome(normal)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
+    // #8104 review (r5084437509): urgent mail sent in a wake resumes the ordered pass, but a refused answer is still tried once per wake,
+    // so a transient refusal does not spend its retries in one wake.
+    [Fact]
+    public async Task One_wake_tries_a_refused_answer_once_beside_sent_urgent_mail()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var q = Guid.NewGuid();
+        runtime.Query = true;
+        runtime.Open.Add(q);
+        var answer = Admit(host, Answer(q));
+        runtime.Refuse.Add(answer);
+        var urgent = Admit(host, E(cls: MessageClass.Urgent));
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Sends(urgent) >= 1 && runtime.Answered.Count >= 1);
+        await Task.Delay(300);
+        Assert.Equal(1, runtime.Answered.Count(id => id == answer));
+        Assert.StartsWith("no-effect 1/", host.Outcome(answer)!.Value.Receipt.Reason);
+        runtime.Refuse.Remove(answer);
+        await drain.DrainAsync();
+        await WaitUntil(() => host.Outcome(answer)!.Value.Receipt.State == S.ProviderAdmitted);
+    }
+
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
     {
@@ -214,6 +345,13 @@ public sealed class KeeperDrainTests : IDisposable
         var o = store.Outcome(waiting)!.Value;
         Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
+
+        // Owner, Dec 18: an update goes over a running turn. Asked to, the store suspends a session in a turn too, and leaves the turn's
+        // receipt exactly as its keeper left it: a claim, for the resumed keeper to reconcile, never settled or sent again by the suspension.
+        var over = store.SuspendAll([(b.Request, b.Keeper)], overTurns: true);
+        Assert.Equal((null, b.Request), (over.Busy, Assert.Single(over.Suspended).Request));
+        Assert.True(store.Launch(b.Request)!.Suspended);
+        Assert.Equal((S.Queued, true, InboxHost.Dispatching), (store.Outcome(turn)!.Value.Receipt.State, store.Outcome(turn)!.Value.Receipt.Reconciling, store.Outcome(turn)!.Value.Receipt.Reason));
     }
 
     // Keeper-turn-never-ends (Eng R5 and Fable rulings): once the host closed a stuck turn, what that runtime ingested keeps its state, outcome
@@ -907,6 +1045,54 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
     }
 
+    // #10374: a keeper restart (an update) ends the runtime that admitted a prompt, and that turn with it. Its replacement never admitted the
+    // prompt, so the receipt stayed live for good, and an update's hold counted the session in a turn on every try.
+    [Theory]
+    [InlineData(S.ProviderAdmitted)]
+    [InlineData(S.RuntimeIngested)]
+    public async Task A_turn_whose_runtime_ended_is_final_and_no_longer_holds_an_update(S state)
+    {
+        var (session, request, nonce) = (Guid.NewGuid().ToString("D"), Guid.NewGuid(), Guid.NewGuid());
+        using var host = Store();
+        Assert.Null(host.BeginLaunch(request, nonce));
+        Assert.Null(host.Register(request, nonce, "keeper"));
+        Assert.Null(host.NameSession(request, "keeper", session));
+        var id = Admit(host, E(session));
+        var drain = Drain(Store(), session, live)!;
+        await drain.StartAsync();
+        live.Progress[id] = state;
+        await drain.DrainAsync();
+        await drain.DrainAsync();
+        Assert.Equal((state, false), host.Outcome(id)!.Value.Receipt is var open ? (open.State, open.IsTerminal) : default); // the live turn stays open
+        Assert.NotEmpty(host.SuspendIdle([(request, "keeper")]).Busy);
+        drain.Dispose();
+
+        using var again = Drain(Store(), session, new LiveRuntime())!;
+        await again.StartAsync();
+        await again.DrainAsync();
+        Assert.Equal(new Receipt(state, false, Receipt.RuntimeGone), host.Outcome(id)!.Value.Receipt);
+        Assert.Empty(host.SuspendIdle([(request, "keeper")]).Busy);
+    }
+
+    // #10374: a turn that failed before its input was ingested stayed provider-admitted and live for good, the same deaf hold.
+    [Fact]
+    public async Task A_turn_that_ended_before_ingestion_is_final_and_no_longer_holds_an_update()
+    {
+        var (session, request, nonce) = (Guid.NewGuid().ToString("D"), Guid.NewGuid(), Guid.NewGuid());
+        using var host = Store();
+        Assert.Null(host.BeginLaunch(request, nonce));
+        Assert.Null(host.Register(request, nonce, "keeper"));
+        Assert.Null(host.NameSession(request, "keeper", session));
+        var id = Admit(host, E(session));
+        using var drain = Drain(Store(), session, live)!;
+        await drain.StartAsync();
+        (live.Progress[id], live.Reasons[id]) = (S.ProviderAdmitted, Receipt.TurnSettled);
+        await drain.DrainAsync();
+        await drain.DrainAsync();
+        Assert.Equal(new Receipt(S.ProviderAdmitted, false, Receipt.TurnSettled), host.Outcome(id)!.Value.Receipt);
+        Assert.Empty(host.SuspendIdle([(request, "keeper")]).Busy);
+    }
+
     // Self-review: the runtime's terminal evidence is asked again until the receipt holds it; a pass whose persist failed (store backpressure)
     // must find it once more, never fall back to admission for good.
     [Fact]
@@ -1001,6 +1187,19 @@ public sealed class KeeperDrainTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+    // #9018: a cancel that lands between the timer's delay and its next tick ends it the same way as one during the delay, not with a
+    // normal return. An already-cancelled token is that window, held open.
+    [Fact]
+    public async Task The_timer_ends_cancelled_even_when_the_cancel_lands_between_ticks()
+    {
+        using var host = Store();
+        Admit(host, E());
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.OpenAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => drain.RunAsync(TimeSpan.FromMilliseconds(20), new CancellationToken(true)));
+        Assert.Equal(0, live.Sends);
+    }
+
     // Self-review: the runtime admitted it but the journal could not record that (store backpressure): the receipt is uncertain, and this
     // runtime's own evidence for the operation still settles it, with nothing resent.
     [Fact]
@@ -1061,6 +1260,7 @@ public sealed class KeeperDrainTests : IDisposable
         public readonly List<Guid> Order = [];
         public TaskCompletionSource<AdapterResult>? Hold;
         public readonly HashSet<Guid> RefuseOnce = [];
+        public readonly HashSet<Guid> Refuse = [];
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int FailNegotiations;
         public bool Query;
@@ -1077,7 +1277,7 @@ public sealed class KeeperDrainTests : IDisposable
         {
             lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }
             Started.TrySetResult();
-            if (RefuseOnce.Remove(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
+            if (Refuse.Contains(e.Fields.OperationId) || RefuseOnce.Remove(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
             var held = Hold;
             if (held is not null) { Hold = null; return held.Task; }
             return Task.FromResult(new AdapterResult(Outcome.Admitted, "native"));
@@ -1097,6 +1297,7 @@ public sealed class KeeperDrainTests : IDisposable
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
         {
             lock (sends) { Answered.Add(e.Fields.OperationId); }
+            if (Refuse.Contains(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
             return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
         }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();

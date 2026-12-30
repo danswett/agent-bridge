@@ -33,7 +33,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     readonly List<SessionSubscription> _subscribers = [];
     readonly Channel<SessionChange> _changes = Channel.CreateUnbounded<SessionChange>(new UnboundedChannelOptions { SingleReader = true });
     readonly Channel<bool> _wake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
-    readonly Dictionary<string, (string? Path, DateTimeOffset At)> _transcriptSearch = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (string? Path, bool Failed, DateTimeOffset At)> _transcriptSearch = new(StringComparer.Ordinal);
+    // Under _pass: SearchAfreshAsync's pass, which trusts no cached "none".
+    bool _searchAfresh;
     // Who holds each Codex thread lock, as the OS last said. Only touched under _pass.
     readonly Dictionary<string, CodexLockHolding> _codexLockHolders = new(StringComparer.OrdinalIgnoreCase);
     // Sessions the host is ending, and since when. Under _gate.
@@ -89,6 +91,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
     // The lane's stuck mailbox hold (session.mailboxStuck), read as it is on each commit, like QueueDeferral.
     public Func<string, MailboxStuck?>? MailboxStuck { get; set; }
+    // The host's compaction cap (session.compactionCap, #10391), read as it is on each commit, like MailboxStuck.
+    public Func<string, CompactionCap?>? CompactionCap { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
@@ -134,6 +138,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session Full = null!;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public bool TranscriptDropped;
+        public bool TranscriptMissing;
         public long? TranscriptConsumed;
         public byte[]? TranscriptAnchor;
         public DateTimeOffset? LastEventAt;
@@ -155,6 +161,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session? CommittedFull;
         public QueueDeferral? CommittedDeferral;
         public MailboxStuck? CommittedStuck;
+        public CompactionCap? CommittedCap;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
         public bool CommittedHeldOpen;
@@ -302,7 +309,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
             return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
                 new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
-                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt))]);
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt) { TranscriptDropped = e.TranscriptDropped, TranscriptMissing = e.TranscriptMissing })]);
         }
     }
 
@@ -511,6 +518,21 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (_loop is not null && DiscoveryDelay() < before) { Wake(activity: false); }
         }
         finally { _pass.Release(); }
+    }
+
+    public async Task SearchAfreshAsync(CancellationToken cancellationToken = default)
+    {
+        await _pass.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _searchAfresh = true;
+            Pass(discover: true);
+        }
+        finally
+        {
+            _searchAfresh = false;
+            _pass.Release();
+        }
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -722,7 +744,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             Entry? entry;
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
             var tracker = entry?.Tracker ?? NewTracker(discovered);
-            if (entry is not null) { entry.TranscriptRead = false; }
+            // What a pass read is this pass's alone: one whose read fails keeps none of the last pass's (Copilot on #7279).
+            if (entry is not null) { (entry.TranscriptRead, entry.TranscriptMissing, entry.TranscriptDropped) = (false, false, false); }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -731,7 +754,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 tracker.SetQuestionsFrom(restoreMark?.Given.At, restoreMark?.Known);
             }
             Session full;
-            try { full = tracker.Update(discovered); }
+            try
+            {
+                _options.BeforeTrackerUpdate?.Invoke(discovered.Id);
+                full = tracker.Update(discovered);
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
             {
                 // One unreadable session must not stall every other; it is tried again
@@ -746,7 +773,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 if (_restoreMarks.TryGetValue(discovered.Id, out var read) && tracker.QuestionsFrom == read.Given.At) { read.Interrupted = tracker.InterruptedQuestions; }
             }
             entry ??= new Entry(tracker);
-            Commit(entry, full, (tracker.TranscriptRead, tracker.TranscriptComplete, tracker.TranscriptConsumed, tracker.TranscriptAnchor, tracker.LastEventAt));
+            Commit(entry, full, (tracker.TranscriptRead, tracker.TranscriptComplete, tracker.TranscriptConsumed, tracker.TranscriptAnchor, tracker.LastEventAt,
+                tracker.TranscriptDropped, tracker.TranscriptMissing && !SearchFailed(discovered)));
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
@@ -1227,7 +1255,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _held = held;
             foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.DiscoveryChanged, new DiscoveryChanged(held))); }
         }
+        HeldChanged?.Invoke();
     }
+
+    public event Action? HeldChanged;
 
     static bool Same(DiscoveryHeld? a, DiscoveryHeld? b) =>
         a is null ? b is null : b is not null && a.Reason == b.Reason && a.Agents.SequenceEqual(b.Agents);
@@ -1389,34 +1420,49 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     // A registration written before the agent reported its transcript: Claude's is
-    // projects/<slug>/<id>.jsonl, Codex's sessions/<y>/<m>/<d>/rollout-*-<id>.jsonl.
+    // projects/<slug>/<id>.jsonl, Codex's sessions/<y>/<m>/<d>/rollout-*-<id>.jsonl. Failed is a search
+    // that could not look everywhere (denied, unreadable, not a file): its null proves no absence.
     string? FindClaudeTranscript(string id) => Search("claude:" + id, () =>
     {
         var projects = Path.Combine(_options.ClaudeHome, "projects");
         var name = RegistrationDiscovery.SafeKey(id) + ".jsonl";
-        return CopilotDiscovery.SafeEnumerateDirectories(projects).Select(d => Path.Combine(d, name)).FirstOrDefault(File.Exists);
+        if (CopilotDiscovery.ProbeFolder(projects) is var folder && folder is CopilotDiscovery.Folder.Absent) { return (null, false); }
+        if (folder is CopilotDiscovery.Folder.Unreadable || !CopilotDiscovery.TryEnumerateDirectories(projects, out var dirs)) { return (null, true); }
+        var failed = false;
+        foreach (var path in dirs.Select(d => Path.Combine(d, name)))
+        {
+            try
+            {
+                if (CopilotDiscovery.Attributes(path) is not { } attributes) { continue; }
+                if (!attributes.HasFlag(FileAttributes.Directory)) { return (path, false); }
+                failed = true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; }
+        }
+        return (null, failed);
     });
 
     string? FindCodexTranscript(string id) => Search("codex:" + id, () =>
     {
         var sessions = Path.Combine(_options.CodexHome, "sessions");
-        try
-        {
-            return Directory.Exists(sessions)
-                ? Directory.EnumerateFiles(sessions, $"rollout-*-{RegistrationDiscovery.SafeKey(id)}.jsonl", SearchOption.AllDirectories).FirstOrDefault()
-                : null;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        if (CopilotDiscovery.ProbeFolder(sessions) is var folder && folder is CopilotDiscovery.Folder.Absent) { return (null, false); }
+        if (folder is CopilotDiscovery.Folder.Unreadable) { return (null, true); }
+        try { return (Directory.EnumerateFiles(sessions, $"rollout-*-{RegistrationDiscovery.SafeKey(id)}.jsonl", SearchOption.AllDirectories).FirstOrDefault(), false); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (null, true); }
     });
 
-    string? Search(string key, Func<string?> search)
+    string? Search(string key, Func<(string? Path, bool Failed)> search)
     {
         var now = _time.GetUtcNow();
-        if (_transcriptSearch.TryGetValue(key, out var known) && (known.Path is not null || now - known.At < TranscriptSearchCache)) { return known.Path; }
-        var path = search();
-        _transcriptSearch[key] = (path, now);
+        if (_transcriptSearch.TryGetValue(key, out var known) && (known.Path is not null || (!_searchAfresh && now - known.At < TranscriptSearchCache))) { return known.Path; }
+        var (path, failed) = search();
+        _transcriptSearch[key] = (path, failed, now);
         return path;
     }
+
+    // A session with no transcript path whose last search could not look: not "none written yet" (Q35 R1 on #10559).
+    bool SearchFailed(DiscoveredSession d) => d.TranscriptPath is null
+        && _transcriptSearch.TryGetValue((d.Agent == AgentKind.Claude ? "claude:" : "codex:") + d.Id, out var known) && known.Failed;
 
     // Under _pass, like every Commit, so a pass that read the transcript before the override
     // changed cannot commit after it and undo it.
@@ -1445,6 +1491,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
     public Task KeeperAttentionChangedAsync(string id) => RecommitDriverAsync(id);
+    public Task CompactionCapChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
     {
@@ -1578,7 +1625,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     bool HeldOpen(Session full) => full.Status == SessionStatus.Idle && full.Activity.Background is { Agents: > 0 } && Headless?.Invoke(full.Id) == true;
 
     // The transcript flags are published under _gate with the snapshot, so no reader pairs a new flag with an old snapshot.
-    static void ApplyTranscript(Entry entry, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt)? transcript)
+    static void ApplyTranscript(Entry entry, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt, bool Dropped, bool Missing)? transcript)
     {
         if (transcript is not { } t) { return; }
         entry.TranscriptRead = t.Read;
@@ -1586,9 +1633,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         entry.TranscriptConsumed = t.Consumed;
         entry.TranscriptAnchor = t.Anchor;
         entry.LastEventAt = t.LastEventAt;
+        entry.TranscriptDropped = t.Dropped;
+        entry.TranscriptMissing = t.Missing;
     }
 
-    void Commit(Entry entry, Session full, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt)? transcript = null)
+    void Commit(Entry entry, Session full, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt, bool Dropped, bool Missing)? transcript = null)
     {
         entry.Full = full;
         DateTimeOffset? endingSince;
@@ -1649,6 +1698,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var attempted = _answerAttempted?.Invoke(full) == true;
         var deferral = QueueDeferral?.Invoke(full.Id);
         var stuck = MailboxStuck?.Invoke(full.Id);
+        var cap = CompactionCap?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var heldOpen = HeldOpen(full);
@@ -1660,7 +1710,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && stuck == entry.CommittedStuck && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && heldOpen == entry.CommittedHeldOpen && keeperAttention == entry.CommittedKeeperAttention)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && stuck == entry.CommittedStuck && cap == entry.CommittedCap && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && heldOpen == entry.CommittedHeldOpen && keeperAttention == entry.CommittedKeeperAttention)
         {
             lock (_gate)
             {
@@ -1732,6 +1782,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         entry.CommittedFull = full;
         entry.CommittedDeferral = deferral;
         entry.CommittedStuck = stuck;
+        entry.CommittedCap = cap;
         entry.CommittedWith = inputs;
         // Last, from the session as clients are shown it, the ending override included (#913).
         // classSince carries over from what was last sent while the tier is unchanged (an episode).
@@ -1739,7 +1790,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
         // A parked lane is delivery evidence, not proof that the session failed (#6566).
-        shown = shown with { QueueDeferral = deferral, MailboxStuck = stuck };
+        shown = shown with { QueueDeferral = deferral, MailboxStuck = stuck, CompactionCap = cap };
         tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)

@@ -60,6 +60,26 @@ public sealed class KeeperChannelsTests
         Assert.Empty(keeper.Sent);
     }
 
+    // #8396 review: what a keeper reported is forgotten with the connection it came over, and only with that one: an old connection's
+    // close never takes a reconnect's.
+    [Fact]
+    public void A_closed_connection_takes_only_its_own_report_heard_with_it()
+    {
+        var channels = Channels();
+        var before = new Chan();
+        channels.Registered(request, before);
+        channels.Report(before, Turn(request, null, null), DateTimeOffset.UtcNow);
+        before.Closing.SetResult();
+        Assert.Equal(0, channels.HeardCount);
+
+        var (old, fresh) = (new Chan(), new Chan());
+        channels.Registered(request, old);
+        channels.Registered(request, fresh);
+        channels.Report(fresh, Turn(request, null, null), DateTimeOffset.UtcNow);
+        old.Closing.SetResult();
+        Assert.True(channels.Heard(request));
+    }
+
     [Fact]
     public async Task A_reconnected_keeper_replaces_the_old_connection()
     {
@@ -436,6 +456,49 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.BackgroundOf(Session, now));
     }
 
+    // N6b (#8288 row 6, Eng m1040): the form the keeper's session has open rides keeper.turn (§11.4 openQuestion) and becomes the session's:
+    // an id is open, null is none (Guid.Empty here), absent or malformed is unknown (null), never a refused turn; a stale report or a closed
+    // connection forgets it.
+    [Fact]
+    public void A_keepers_open_question_is_the_sessions_and_its_absence_is_unknown()
+    {
+        var channels = Channels();
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        var q = Guid.Parse("5f0c8f1e-2b7a-4c3d-9e1f-0a1b2c3d4e5f");
+        JsonElement With(string? turn, string? json)
+        {
+            var data = KeeperTurnReport.Payload(request, turn is null ? null : new KeeperTurn(turn, now, 0, 0));
+            if (json is not null) { data["openQuestion"] = System.Text.Json.Nodes.JsonNode.Parse(json); }
+            return JsonSerializer.SerializeToElement(data);
+        }
+
+        Assert.Equal("reported", Result(channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request,
+            new KeeperTurn("acp-turn-1", now, 0, 0), openQuestion: q)), now)));
+        Assert.Equal(q, channels.OpenQuestionOf(Session, now));
+        Assert.Null(channels.OpenQuestionOf(Session, now + KeeperTurnReport.Stale));
+        Assert.Null(channels.OpenQuestionOf("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now));
+
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, "null"), now)));
+        Assert.Equal(Guid.Empty, channels.OpenQuestionOf(Session, now));
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, null), now)));
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+
+        foreach (var bad in new[] { "\"\"", "\"not-a-guid\"", "\"00000000-0000-0000-0000-000000000000\"", "\"5f0c8f1e2b7a4c3d9e1f0a1b2c3d4e5f\"", "1", "true", "[]", "{}" })
+        {
+            channels.Report(keeper, With(null, "null"), now);
+            Assert.Equal("reported", Result(channels.Report(keeper, With("acp-turn-2", bad), now)));
+            Assert.Equal("acp-turn-2", channels.TurnOf(Session, now)?.Turn.Turn);
+            Assert.Null(channels.OpenQuestionOf(Session, now));
+        }
+
+        channels.Report(keeper, With(null, $"\"{q:D}\""), now);
+        Assert.Equal(q, channels.OpenQuestionOf(Session, now));
+        keeper.Closing.SetResult();
+        Assert.Null(channels.OpenQuestionOf(Session, now));
+    }
+
     // #10009 CCR: a close landing between a report's registration check and its writes forgets the connection first, so the report is refused
     // and caches nothing a closed connection could leave behind.
     [Fact]
@@ -519,6 +582,35 @@ public sealed class KeeperChannelsTests
         channels.Registered(request, new Chan { Fails = new IOException("pipe broken") });
         Assert.False(await channels.EndAsync(Session, default));
         Assert.False(await channels.WakeAsync(Session, default));
+    }
+    // #8353 part 2: a keeper's turn report carries its fault (turn-silent), only on an open turn, said in the log when it is raised or cleared.
+    [Fact]
+    public void A_turn_report_carries_the_turns_fault_and_the_log_says_when_it_changes()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { Log = log.Add };
+        var keeper = new Chan();
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        channels.Registered(request, keeper);
+        JsonElement Faulted(string? turn, object? fault) => JsonSerializer.SerializeToElement(new { request = request.ToString("D"), turn,
+            since = turn is null ? null : "2026-12-16T18:00:00.0000000+00:00", held = 1, urgent = 0, fault });
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted(null, "turn-silent"), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", ""), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", 7), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", new string('x', 65)), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", "Turn-Silent"), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", "turn silent\nforged log line"), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", null), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", "turn-silent"), now)));
+        Assert.Equal("turn-silent", channels.TurnOf(Session, now)?.Turn.Fault);
+        Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", "turn-silent"), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 1), now)));
+        Assert.Null(channels.TurnOf(Session, now)?.Turn.Fault);
+        Assert.Equal([
+            $"[keeper-turn] launch {request:D} turn acp-turn-1 opened 18:00:00Z, 1 held (0 urgent)",
+            $"[keeper-turn] launch {request:D} turn acp-turn-1: fault turn-silent",
+            $"[keeper-turn] launch {request:D} turn acp-turn-1: recovered",
+        ], log);
     }
 
     // #8439: each connected keeper's release, read by the host at registration. Keepers on an older release than this host's are named, one
@@ -639,5 +731,21 @@ public sealed class KeeperChannelsTests
         Assert.NotNull(channels.Report(keeper, Ends(request), DateTimeOffset.UtcNow));
         Assert.Equal(KeeperEndAnswer.Unanswered, await channels.EndIfBetweenAsync(request, default).WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal([KeeperEndIfBetween.Event], keeper.Sent);
+    }
+
+    // #10271 Q36: a refresh ends only the connection it found idle; one that replaced it since (registered mid-refresh) is sent nothing.
+    [Fact]
+    public async Task A_refresh_end_reaches_only_the_connection_it_found_idle()
+    {
+        var channels = new KeeperChannels(s => s == Session ? request : null);
+        var (idle, replacement) = (new Chan(), new Chan());
+        channels.Registered(request, idle);
+        Assert.NotNull(channels.Report(idle, Ends(request), DateTimeOffset.UtcNow));
+        Assert.Same(idle, channels.Idle(request, DateTimeOffset.UtcNow));
+        channels.Registered(request, replacement);
+        Assert.Null(await channels.EndAsync(request, idle, default));
+        Assert.Equal(new KeeperEndAnswer(false, null), await channels.EndIfBetweenAsync(request, default, idle));
+        Assert.Empty(replacement.Sent);
+        Assert.Empty(idle.Sent);
     }
 }

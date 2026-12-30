@@ -178,12 +178,41 @@ public sealed class SessionService
     // The exact process a stop bound, still provable after its root has left discovery (a held tree's recovery).
     internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
+    internal Func<int, AgentBridge.Local.ProcessAncestry> Ancestry { get; init; } = AgentBridge.Local.ProcessChain.Read;
+    // #10503 (Jz-6U): a headless session's credential is rooted at its keeper, while its launch recorded the copilot --acp runtime the keeper
+    // started; that runtime is the session's process only when its own ancestry proves the keeper (#7509), else the credential's root.
+    SessionProcess Incarnation(AgentCredential caller) => Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, Ancestry);
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
-    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
-        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole && RunsAsLead(caller);
+    // This credential's own live process is a lead, by its proven incarnation (Jz-6U).
+    internal bool RunsAsLead(AgentCredential caller) => launcher is { } l
+        && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
+    // #10503 S2 (r5080630975, Q37): the Chief seat's holder is this credential only as the incarnation the seat was given, proven (Jz-6U) and
+    // still its session's launch record; never a one-shot launch, and a person-launched holder (a recorded role) still runs as a lead. An
+    // agent's --role chief launch records neither role nor session role, so the seat, not a lead check, is what makes it the Chief.
+    internal bool HoldsSeat(AgentCredential caller, int pid, DateTimeOffset started)
+    {
+        if (launcher is not { } l) { return false; }
+        var incarnation = Incarnation(caller);
+        return incarnation.Is(pid, started.UtcTicks) && Seatable(l, caller.Session, incarnation);
+    }
+    static bool Seatable(ISessionLauncher l, string session, SessionProcess incarnation)
+    {
+        if (!l.LaunchedSession(session, incarnation)) { return false; }
+        var word = l.SessionRoleOf(session, incarnation);
+        // Role evidence from this incarnation's own records, so another launch still naming its session cannot drop the seat (r5082045160).
+        return word != SessionRoles.OneShot && (l.LaunchRoleOf(session, incarnation) is null || word == SessionRoles.Lead);
+    }
+    // The incarnation a Make Chief press or a handoff seats: the session's live process, only while it could then hold the seat by
+    // HoldsSeat's own rule (r5081523497), so no press evicts the holder for a session that could not be the Chief; else none.
+    internal SessionProcess? SeatableProcess(string session)
+    {
+        try { return launcher is { } l && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process && Seatable(l, session, process) ? process : null; }
+        catch (InvalidOperationException) { return null; }
+    }
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
-        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+        && l.SessionRoleOf(caller.Session, Incarnation(caller)) == SessionRoles.Lead;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
@@ -451,8 +480,21 @@ public sealed class SessionService
             case Ops.PushList:
                 return new PushListResult([]);
             case LaunchProtocol.Options when launcher is not null:
-                var options = await launcher.OptionsAsync();
-                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q))] };
+                // #7697 H2: ifVersion only as a whole JSON number, and only the version last sent on this link: a restarted host numbers
+                // its answers from 1 again, so the same number from another link (or from before a restart) may name other content.
+                // Copilot r5090092446: what this link is offered (Bypass, which questions it may answer) follows the relay's presence too,
+                // which no version tracks, so the answer is unchanged only while that reading is also the one last sent here.
+                var sent = optionsSent.GetOrCreateValue(channel);
+                var bypass = BypassOffered(channel);
+                var who = NotAPerson(channel);
+                var link = $"{bypass}|{who}";
+                int? since = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("ifVersion", out var held) && held.ValueKind == JsonValueKind.Number
+                    && held.TryGetInt32(out var v) && Volatile.Read(ref sent.Value) == new OptionsSent(v, link) ? v : null;
+                var options = since is { } ifVersion ? await launcher.OptionsSinceAsync(ifVersion) : await launcher.OptionsAsync();
+                if (options is null) { return new LaunchOptionsUnchanged { Version = since!.Value }; }
+                if (options.Version is { } version) { Volatile.Write(ref sent.Value, new OptionsSent(version, link)); }
+                options = options with { Bypass = bypass ? true : null };
+                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q, who))] };
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
             // Host to host, through the relay only: another machine of the account asking for a
@@ -801,8 +843,10 @@ public sealed class SessionService
         if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }
         Action<AnswerOutcome>? terminal = null;
         if (prepare is not null && (terminal = prepare(question)) is null) { return new(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
-        // The session's question re-read too, now the intent is written: one that took the prompt's place leaves it stale.
+        // G5, the confirmation and the session's question again just before the verdict (#9517 review): any can lapse during the durable
+        // audit write; a question that took the prompt's place leaves it stale.
         var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff)
+            : AnswerService.EscapedRefusal(question, request, confirmed) is { } lapsed ? new AnswerResult(AnswerOutcome.Refused, lapsed)
             : now is not null && now()?.Id != question.Id ? new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question") : Settle();
         terminal?.Invoke(result.Outcome);
         return result;
@@ -1242,11 +1286,25 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     // (LaunchService.RequestBinding). Kept while the launcher remembers the launch, so only that device's exact resend is answered.
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Peer, string Binding)> bypassAdmitted = new();
 
+    // #1008: whether this caller's yes to Claude's Bypass Permissions warning would be taken now, by FolderTrustAnswers.BypassRefusal's
+    // own conditions short of the command itself, so a device offers the warning only where its yes would not refuse the launch.
+    bool BypassOffered(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers && launcher is { RemoteFolderTrust: true }
+        && launcher.TrustDevices.Contains(secure.PeerId) && answers.NotAPerson(secure.PeerId) is null;
+
     // A folder-trust question as this caller may answer it: the machine says whether it can be
     // answered at all, and this says whether by this device. Only a device a person approved at
     // the machine, through the relay; never this machine's pipe, which agents and the MCP server
     // reach. So a card never offers buttons that would only be refused.
-    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question)
+    // #7697 H2: the launch.options version each link was last sent, with the presence reading it was shaped by (null: none yet).
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<IProtocolChannel, System.Runtime.CompilerServices.StrongBox<OptionsSent?>> optionsSent = [];
+    sealed record OptionsSent(int Version, string Link);
+
+    // Why the relay says this link's device is not a person's now; read once per answer, so what is sent is what is remembered.
+    string? NotAPerson(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers ? answers.NotAPerson(secure.PeerId) : null;
+
+    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question) => ForPeer(channel, question, NotAPerson(channel));
+
+    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question, string? notAPerson)
     {
         if (!question.Answerable) { return question; }
         string? why = null;
@@ -1254,7 +1312,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         {
             why = "Answer at the machine, or from a phone, browser or Windows app through the relay.";
         }
-        else if (TrustAnswers.NotAPerson(secure.PeerId) is { } who)
+        else if (notAPerson is { } who)
         {
             why = $"Answer at the machine: {who}.";
         }

@@ -277,7 +277,7 @@ public sealed record LaunchConfig
         if (source == "login" && members.All(m => m == "source")) { return AgentAccount.StoredLogin; }
         if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Name(n, $"{at}.name") is { } name)
         {
-            return AgentToken.IsName(name) ? new(false, name) : throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)");
+            return AgentToken.IsName(name) ? new(false, name) : throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -, never a token value)");
         }
         throw new FormatException($"{at} is not {{\"source\":\"login\"}} or {{\"source\":\"token\",\"name\":\"<name>\"}}");
     }
@@ -294,12 +294,14 @@ public sealed record LaunchConfig
                 || e.EnumerateObject().GroupBy(p => p.Name, StringComparer.Ordinal).Any(g => g.Count() > 1))
             { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note, each at most once"); }
             var name = Get(e, "name") is { } n ? Name(n, $"{at}.name") : null;
-            if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)"); }
+            if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -, never a token value)"); }
             // Windows credential targets ignore case, so `work` and `Work` would be one secret.
             if (tokens.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))) { throw new FormatException($"launch.tokens names '{name}' twice"); }
             var agent = Get(e, "agent") is { } g ? Text(g, $"{at}.agent") : null;
             if (agent is null || !LaunchProtocol.Agents.Contains(agent)) { throw new FormatException($"{at}.agent is not one of {string.Join(", ", LaunchProtocol.Agents)}"); }
-            tokens.Add(new(name!, agent, Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null)
+            var expected = Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null;
+            if (expected is not null && !AgentToken.IsLogin(expected)) { throw new FormatException($"{at}.expectedLogin is not a GitHub login (1-39 of A-Za-z0-9 -, never a token value)"); }
+            tokens.Add(new(name!, agent, expected)
             { Note = Get(e, "note") is { } note ? Text(note, $"{at}.note") : null });
         }
         return tokens;
@@ -411,6 +413,32 @@ public sealed record AgentToken(string Name, string Agent, string? ExpectedLogin
     // The credential-store target for a name, as an opaque key (Eng ruling Q1): built only from a validated name, never parsed.
     public string Target => "AgentBridge/agent-token/" + Name;
 
+    // A name is never token-shaped (Q35 P1): a pasted value is refused here, so it is never stored, repeated or logged as a name.
     public static bool IsName(string? name) => name is { Length: >= 1 and <= 64 } && char.IsAsciiLetterOrDigit(name[0])
-        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') && !LooksLikeSecret(name);
+
+    // The one way to log a name: a name as written, anything else withheld and never echoed.
+    public static string LogName(string? name) => name is null ? "(no name)" : IsName(name) ? name : "(withheld: not a token name)";
+
+    // A GitHub login (1-39 of A-Za-z0-9 and -) that is not token-shaped, so a pasted token is never kept or repeated as one (Q35 P1).
+    public static bool IsLogin(string? login) => login is { Length: <= 39 } && IsName(login) && login.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');
+
+    // The one way to show a configured login: as written when it is one, otherwise withheld.
+    public static string LogLogin(string? login) => IsLogin(login) ? login! : "(withheld: not a login)";
+
+    static readonly string[] SecretPrefixes = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-"];
+
+    // A known token prefix, or a run of 32+ letters and digits mixing both (a key, hash or token body anywhere in it).
+    static bool LooksLikeSecret(string name)
+    {
+        if (SecretPrefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase))) { return true; }
+        int run = 0; bool letter = false, digit = false;
+        foreach (var c in name)
+        {
+            if (!char.IsAsciiLetterOrDigit(c)) { run = 0; letter = digit = false; continue; }
+            run++; letter |= char.IsAsciiLetter(c); digit |= char.IsAsciiDigit(c);
+            if (run >= 32 && letter && digit) { return true; }
+        }
+        return false;
+    }
 }

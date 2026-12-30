@@ -51,7 +51,7 @@ public static class FleetRecordSigning
     public static byte[] BaseBytes(JsonElement record) => SignedBytes(RosterMetadataSignature.Base(record));
     public static byte[] MetadataBytes(JsonElement record) => Framing.F(Framing.Label(MetadataContext), CanonicalBytes(record, Signatures));
 
-    // No producer emits metadata yet (#8996); this is the signing a producer will use.
+    // #9130: the launch group is the first producer (#8996), through SignExisting.
     public static JsonElement SignWithMetadata(JsonElement record, Func<byte[], byte[]> signer)
     {
         if (!RosterMetadataSignature.Carries(record)) { return Sign(record, signer); }
@@ -75,7 +75,7 @@ public static class FleetRecordSigning
     {
         if (OperatingSystem.IsWindows())
         {
-            try { using var key = HostSignKey.OpenExisting(profile); return Sign(record, key.Sign); }
+            try { using var key = HostSignKey.OpenExisting(profile); return SignWithMetadata(record, key.Sign); }
             catch (InvalidDataException e) when (e.Message == "missing-key") { }
         }
         return JsonSerializer.Deserialize<JsonElement>(CanonicalBytes(record));

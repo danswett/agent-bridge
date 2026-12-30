@@ -32,6 +32,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     readonly ConcurrentDictionary<Guid, (IReadOnlyList<string> Commands, DateTimeOffset At)> commands = new();
     // N9 (#8288 row 9): and its last background work count (0 is none), forgotten likewise.
     readonly ConcurrentDictionary<Guid, (int Count, DateTimeOffset At)> backgrounds = new();
+    // N6b (#8288 row 6): and the form its session has open (Guid.Empty: none), forgotten likewise.
+    readonly ConcurrentDictionary<Guid, (Guid Question, DateTimeOffset At)> openQuestions = new();
     public Action<string> Log { get; init; } = _ => { };
     // Test seam: runs after a report's registration check, before its writes, so a test can land a close in between.
     internal Action? ReportChecked { get; init; }
@@ -45,6 +47,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     readonly ConcurrentDictionary<Guid, IProtocolChannel> between = new();
     // #10271 review: a connection that replaced one with a turn open, until its first report; its turn is unknown, never between turns.
     readonly ConcurrentDictionary<Guid, IProtocolChannel> unreported = new();
+    // #8396: the launches whose keeper has reported its turn (open or none) over its present connection: until then nothing is known of its turn.
+    readonly ConcurrentDictionary<Guid, IProtocolChannel> heard = new();
+    public bool Heard(Guid request) => heard.TryGetValue(request, out var over) && channels.TryGetValue(request, out var now) && ReferenceEquals(over, now);
+    internal int HeardCount => heard.Count;
     readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, TaskCompletionSource<KeeperEndAnswer> Answer)> asked = new();
     public TimeSpan EndAnswer { get; init; } = TimeSpan.FromSeconds(5);
 
@@ -63,7 +69,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate)
         {
             // #8458 review: a connection replacing another takes none of its turn; what the old one reported is forgotten with it.
-            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { if (turns.TryRemove(request, out var _)) { unreported[request] = channel; } Forget(request); }
+            // #10271 Q36: a connection that had not reported since its replacement, or that closed with a turn open or unreported, hands that
+            // on, however many reconnects follow and whether or not it closed first.
+            var held = unreported.TryGetValue(request, out var mark) && !ReferenceEquals(mark, channel) && (!channels.TryGetValue(request, out var now) || ReferenceEquals(now, mark));
+            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { held |= turns.TryRemove(request, out var _); Forget(request); }
+            if (held) { unreported[request] = channel; }
             channels[request] = channel;
             releases[request] = release;
         }
@@ -71,10 +81,13 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
+                var current = channels.TryRemove(new(request, channel));
+                if (current) { if (turns.TryRemove(request, out var _)) { unreported[request] = channel; } usages.TryRemove(request, out var _); commands.TryRemove(request, out var _); backgrounds.TryRemove(request, out var _); openQuestions.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); }
                 ending.TryRemove(new(request, channel));
                 between.TryRemove(new(request, channel));
-                unreported.TryRemove(new(request, channel));
+                heard.TryRemove(new(request, channel));
+                // Kept for the next registration unless another connection is current (a replayed registration's second close keeps it too).
+                if (!current && channels.TryGetValue(request, out var other) && !ReferenceEquals(other, channel)) { unreported.TryRemove(new(request, channel)); }
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -87,7 +100,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn. oldest {op, since} is the oldest op waiting
         // behind the turn (#8600), absent when none: the writer leaves it out, so a null oldest or an empty-GUID op is refused (#9334), and it names
         // one only behind an open turn holding mail, so an oldest between turns or with nothing held is refused too.
-        JsonElement t = default, s = default, e = default, o = default;
+        JsonElement t = default, s = default, e = default, f = default, o = default;
         Guid epoch = default, oldest = default;
         DateTimeOffset queued = default;
         if (data.ValueKind != JsonValueKind.Object
@@ -106,9 +119,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
                     || !o.TryGetProperty("op", out var op) || op.ValueKind != JsonValueKind.String || !Guid.TryParseExact(op.GetString(), "D", out oldest)
                     || oldest == Guid.Empty
                     || !o.TryGetProperty("since", out var q) || q.ValueKind != JsonValueKind.String
-                    || !DateTimeOffset.TryParseExact(q.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out queued)))
+                    || !DateTimeOffset.TryParseExact(q.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out queued))
+            || data.TryGetProperty("fault", out f) && f.ValueKind is not JsonValueKind.Null
+                && (f.ValueKind != JsonValueKind.String || f.GetString() is not { Length: > 0 and <= 64 } token || !token.All(ch => ch is (>= 'a' and <= 'z') or '-') || t.ValueKind != JsonValueKind.String))
         {
-            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch and oldest op");
+            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch, oldest op and turn fault (a lower-case token)");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
@@ -135,16 +150,25 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
             if (data.TryGetProperty("backgroundWork", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt32(out var count)
                 && count is >= 0 and <= KeeperTurnReport.MaxBackgroundWork) { backgrounds[request] = (count, now); }
             else { backgrounds.TryRemove(request, out _); }
+            // N6b: the open form likewise: null is none; absent, or anything but a nonzero UUID, is unknown.
+            if (data.TryGetProperty("openQuestion", out var oq) && (oq.ValueKind == JsonValueKind.Null ? Guid.Empty
+                : oq.ValueKind == JsonValueKind.String && Guid.TryParseExact(oq.GetString(), "D", out var asked) && asked != Guid.Empty ? asked : (Guid?)null) is { } open)
+            { openQuestions[request] = (open, now); }
+            else { openQuestions.TryRemove(request, out _); }
             turns.TryGetValue(request, out var was);
             if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
             {
                 if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
                 Forget(request);
+                // Review of #8396: heard only once the turn state it vouches for is in place, as Heard reads without the lock.
+                heard[request] = channel;
                 return new { result = "reported" };
             }
             var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch,
-                o.ValueKind == JsonValueKind.Object ? (oldest, queued) : null);
+                Oldest: o.ValueKind == JsonValueKind.Object ? (oldest, queued) : null,
+                Fault: f.ValueKind == JsonValueKind.String ? f.GetString() : null);
             turns[request] = (turn, now);
+            heard[request] = channel;
             claim = Claim(request, now);
             if (was.Turn?.Turn != id)
             {
@@ -153,6 +177,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
                 Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent){first}");
             }
             else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
+            if (turn.Fault != (was.Turn?.Turn == id ? was.Turn.Fault : null))
+            { Log($"[keeper-turn] launch {request:D} turn {id}: " + (turn.Fault is { } fault ? $"fault {fault}" : "recovered")); }
         }
         if (claim is not null) { Remember(request, claim, now); }
         return new { result = "reported" };
@@ -163,6 +189,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // No turn open on any keeper (the usual case) answers without the store-backed launch lookup.
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         !turns.IsEmpty && launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
+
+    // #8151 review: TurnOf's null, told apart. Known with its open turn (a fresh report); known between turns (the keeper on its current
+    // connection has reported, #8396's Heard, and has no turn open); unknown otherwise (no keeper connected, a stale report, or a keeper that
+    // has not reported since it connected), which is not an end.
+    public (bool Known, KeeperTurn? Turn) ReportOf(string session, DateTimeOffset now) =>
+        launchOf(session) is not { } request || !channels.ContainsKey(request) ? (false, null)
+        : turns.TryGetValue(request, out var report) ? (now - report.At < KeeperTurnReport.Stale ? (true, report.Turn) : (false, null))
+        : (Heard(request), null);
 
     // KeeperTurnWatch.Stuck: when the session's open turn began, from memory; null if none, unresolved or stale.
     public DateTimeOffset? OpenTurnSince(string session, DateTimeOffset now) =>
@@ -257,6 +291,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public int? BackgroundOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && backgrounds.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Count : null;
 
+    // N6b: the form a session has open from its keeper's fresh report (Guid.Empty: none); null when unknown, with no keeper connected or once stale.
+    public Guid? OpenQuestionOf(string session, DateTimeOffset now) =>
+        launchOf(session) is { } request && openQuestions.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Question : null;
+
     public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;
 
@@ -303,7 +341,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // The launches whose keepers are connected now (an app update suspends these), and ending one by its launch.
     public IReadOnlyList<Guid> Connected() => [.. channels.Where(c => c.Value.IsOpen).Select(c => c.Key)];
 
-    public Task<bool> EndAsync(Guid request, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct);
+    public async Task<bool> EndAsync(Guid request, CancellationToken ct) => await SendAsync(request, KeeperServe.End, ct) is true;
+
+    // #10271 Q36: ends only the connection a refresh found idle; null, sending nothing, once another connection has replaced it.
+    public Task<bool?> EndAsync(Guid request, IProtocolChannel on, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct, on);
 
     // #9148: the launch's keeper said, on its connection now, that it can be asked to end only between turns.
     public bool EndsBetween(Guid request)
@@ -311,18 +352,26 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && between.TryGetValue(request, out var said) && ReferenceEquals(channel, said); }
     }
 
-    // #10271 review: the launch's connection replaced another and has not reported since.
-    public bool Unreported(Guid request)
+    // #10271 Q36: the launch's connection, observed in one step: open, never asked to end, reported since any replacement (one that has not is
+    // not between turns: its predecessor's open turn was the evidence), and with no fresh open turn. A refresh ends only this connection.
+    public IProtocolChannel? Idle(Guid request, DateTimeOffset now)
     {
-        lock (gate) { return channels.TryGetValue(request, out var channel) && unreported.TryGetValue(request, out var mark) && ReferenceEquals(channel, mark); }
+        lock (gate)
+        {
+            return channels.TryGetValue(request, out var channel) && channel.IsOpen && !(ending.TryGetValue(request, out var asked) && ReferenceEquals(channel, asked))
+                && !(unreported.TryGetValue(request, out var mark) && ReferenceEquals(channel, mark))
+                && !(turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale) ? channel : null;
+        }
     }
 
     // #9148: asks the keeper to end only if its session is between turns, and waits up to EndAnswer, from before the send, for its
     // keeper.end-result. Null when no keeper was reached (as EndAsync's false). No answer in time (a keeper that stops reading holds the send
     // no longer), or the connection closing first, is Unanswered: neither ending nor turn-open is inferred.
-    public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct)
+    // #10271 Q36: asked only on the connection on, if given; another connection in its place answers as a turn open.
+    public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null)
     {
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return null; }
+        if (on is not null && !ReferenceEquals(channel, on)) { return new(false, null); }
         var answer = new TaskCompletionSource<KeeperEndAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!asked.TryAdd(request, (channel, answer))) { return KeeperEndAnswer.Unanswered; }
         try
@@ -369,14 +418,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && !(ending.TryGetValue(request, out var asked) && ReferenceEquals(channel, asked)); }
     }
 
-    Task<bool> SendAsync(string session, string name, CancellationToken ct) =>
-        launchOf(session) is { } request ? SendAsync(request, name, ct) : Task.FromResult(false);
+    async Task<bool> SendAsync(string session, string name, CancellationToken ct) => launchOf(session) is { } request && await SendAsync(request, name, ct) is true;
 
     static object Refused(string reason, string message) => new { result = "refused", reason, message };
 
-    async Task<bool> SendAsync(Guid request, string name, CancellationToken ct)
+    async Task<bool?> SendAsync(Guid request, string name, CancellationToken ct, IProtocolChannel? on = null)
     {
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return false; }
+        if (on is not null && !ReferenceEquals(channel, on)) { return null; }
         // Marked before the send: a refresh that claims right after a person's end never sees the keeper as not ending. A close forgets it.
         if (name == KeeperServe.End) { lock (gate) { if (channels.TryGetValue(request, out var now) && ReferenceEquals(now, channel)) { ending[request] = channel; } } }
         // The connection can break between the open check and the send; that is the same as no keeper (the stop then terminates it).

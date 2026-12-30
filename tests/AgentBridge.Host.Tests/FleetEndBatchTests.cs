@@ -16,6 +16,7 @@ public sealed class FleetEndBatchTests : IDisposable
     readonly string[] ids = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
     string? denied;
     long generation = 1;
+    bool chief;
     string Folder => Path.Combine(fixture.Root, "default");
     static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     FleetEndBatchRequest Request(Guid? request = null) => new(request ?? Guid.NewGuid(), Guid.NewGuid(), ids);
@@ -24,9 +25,20 @@ public sealed class FleetEndBatchTests : IDisposable
         {
             lock (calls) { calls.Add(input); }
             return end?.Invoke(input) ?? Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null));
-        }, (_, _) => (denied, generation), _ => "agent:fixture/caller") { LeaseAttempted = leaseAttempted };
+        }, (_, _) => (denied, generation, chief), _ => "agent:fixture/caller") { LeaseAttempted = leaseAttempted };
     public FleetEndBatchTests() => Directory.CreateDirectory(Folder);
     public void Dispose() => fixture.Dispose();
+
+    // #10511 (r5081108003): a batch admitted for the Chief ends each item only as the Chief's, so a role withdrawn while an item waits
+    // for its lease refuses that item (chief-override) instead of letting it run under the caller's ordinary standing.
+    [Fact]
+    public async Task Every_item_of_a_batch_admitted_for_the_chief_goes_as_the_chiefs()
+    {
+        chief = true;
+        await Open().HandleAsync(caller, new(Guid.NewGuid(), Guid.Empty, ids));
+        Assert.Equal(ids.Length, calls.Count);
+        Assert.All(calls, input => Assert.True(input.ChiefOverride));
+    }
 
     [Theory]
     [InlineData(false)]
@@ -677,5 +689,22 @@ public sealed partial class FleetStopTests
         var adopted = caller with { LaunchId = AgentCredentials.AdoptedLaunch };
         // By record (empty grant), so the restrictions adopted-caller check is what decides.
         Assert.Equal("ended", (await Open().HandleBatchAsync(adopted, new(Guid.NewGuid(), Guid.Empty, [id]))).Results.Single().Outcome);
+    }
+
+    [Fact]
+    public async Task A_low_scope_batch_by_record_is_refused_before_reserving_with_restrictions_off()
+    {
+        // #10262 (after #10240): restrictions off, only read+reply+launch ends by record; a refused caller leaves no reservation.
+        Settings();
+        Own();
+        foreach (var low in new[] { caller with { Scope = AgentProtocol.ScopeRead }, caller with { Scope = AgentProtocol.ScopeReadReply },
+            caller with { LaunchId = AgentCredentials.AdoptedLaunch, Scope = AgentProtocol.ScopeReadReply } })
+        {
+            var receipt = await Open().HandleBatchAsync(low, new(Guid.NewGuid(), Guid.Empty, [id]));
+            Assert.Equal("policy", receipt.Reason);
+            Assert.Empty(receipt.Results);
+        }
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == FleetEndBatch.Op);
+        Assert.Equal(0, injector.Calls);
     }
 }
