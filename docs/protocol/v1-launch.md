@@ -102,8 +102,9 @@ A client keeps the last answer per host and draws from it at once ([#7697](https
 again only when that may be out of date: a notice naming another version (at once while it shows the choices, otherwise when it next
 does), its link to the host having dropped since, or a reason of its own to look again (a launch's outcome, a trust answer, a busy
 machine's wait). It also asks once each time the Launch page opens, since some of what it shows has no event (above): with
-`ifVersion` naming the answer it holds, so an answer that still stands costs a few bytes ([below](#asking-again-with-a-version)), and
-the held answer is drawn while it waits. It never asks on a timer or because other machines came and went. A host without the capability
+`ifVersion` naming the answer it holds when that answer came over the link it has now (after a drop or a gap it asks in full), so an
+answer that still stands costs a few bytes ([below](#asking-again-with-a-version)), and the held answer is drawn while it waits. It
+never asks on a timer or because other machines came and went. A host without the capability
 is asked in the same way. The sessions other machines can hand on are read from the
 answer kept for each one's own link in the same way; only a machine with no usable link of its own is asked over a short channel,
 closed at the deadline ([v1-transfer.md](v1-transfer.md), #7708): on
@@ -114,9 +115,10 @@ the page, this machine's own are labelled by workspace and another's by machine.
 A client holding an answer with a `version` may ask `launch.options` with `{ "ifVersion": <that version> }` ([#7697](https://github.com/danswett/agent-bridge/issues/7697)).
 The host answers `{ "unchanged": true, "version": <int> }` only when all of these hold, and the client then keeps the answer it holds:
 
-- `ifVersion` is a whole JSON number, and the version of the last whole answer sent on this same link, once that answer was sent. A
-  restart numbers versions from 1 again, and a new link (or another device's) may hold other content under the same number. When two
-  whole answers to one link are in flight at once, neither counts, so the next ask is answered in whole.
+- `ifVersion` is a whole JSON number, and the version of the last whole answer sent on this same link. A restart numbers versions from
+  1 again, and a new link (or another device's) may hold other content under the same number. Through the relay, an answer counts once
+  it was sent, and when two whole answers to one link are in flight at once neither counts, so the next ask is answered in whole. On
+  this machine's pipe an answer counts when it is made, and overlapping answers are not tracked.
 - What this link is offered beyond the version (whether `bypass` is offered and whether the asker is a person) is what it was offered then.
 - The host's read for this ask moved nothing, and its answer is exactly the one it gave at that version.
 - The answer carries no `trust` question, which is worded for each device.
