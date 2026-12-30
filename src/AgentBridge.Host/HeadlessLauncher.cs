@@ -146,6 +146,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         Channels = new(session => Existing()?.LaunchOf(session)) { Log = this.log };
     }
 
+    // N8: the session a launch's keeper named, if any.
+    public string? SessionOf(Guid request) => Existing()?.Launch(request)?.Session;
+
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
     {

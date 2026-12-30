@@ -122,6 +122,7 @@ if (command == "stop")
 }
 if (command == "send" && arguments.ElementAtOrDefault(1) == "status") { return await SendStatusCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "send") { return await SendCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "outbox") { return OutboxCommands.Run(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "bundles")
 {
     if (arguments.ElementAtOrDefault(1) == "pin" && Refused("pin a managed bundle", stateOnly: true)) { return 4; }
@@ -498,6 +499,7 @@ switch (command)
         Console.Error.WriteLine("usage: agent-bridge-host sessions [--compact] | get <id> | watch [--json] | usage | history <id> [--before <cursor>] [--limit <n>] | reply <id> <request-uuid> \"<text>\" | sign-in --relay <url> | serve [--relay <url>] [--name <name>] [--local-only] | whoami");
         Console.Error.WriteLine(SendCommands.Usage);
         Console.Error.WriteLine("       " + SendStatusCommands.Usage);
+        Console.Error.WriteLine("       " + OutboxCommands.Usage);
         Console.Error.WriteLine("       agent-bridge-host approve <session> <question> <request-uuid> <approve|deny> [--profile <name>]");
         Console.Error.WriteLine("       agent-bridge-host rename <session-id> \"<fleet name>\" [--profile <name>] (empty name clears)");
         Console.Error.WriteLine("       agent-bridge-host host-sign init [--profile <name>]");
@@ -718,6 +720,14 @@ async Task<int> ServeAsync(HostHandover handover)
     { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
+    // N8 (#8288 row 8): a headless form its keeper reports not open leaves the list (and so the phones' notice is resolved); with no fresh
+    // report it is unknown, and the event log's question stands. A change in the report makes the list again.
+    source.KeeperFormOpen = (id, toolCall) => Owned(id)
+        ? headless.Channels.FormOpenOf(id, AgentBridge.Inbox.Adapters.Copilot.CopilotAcpAdapter.FormQuestionId(id, toolCall), DateTimeOffset.UtcNow) : null;
+    headless.Channels.OpenQuestionChanged = request =>
+    {
+        if (headless.SessionOf(request) is { } id) { _ = source.KeeperQuestionChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
+    };
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
         { OpenQuestion = headless.Questions.Find };
@@ -1381,7 +1391,9 @@ async Task<int> ServeAsync(HostHandover handover)
             return enrollment;
         }
     }
-    var senderOutbox = OperatingSystem.IsWindows() ? new AgentBridge.Host.Lite.LiteSenderOutbox(identity.Folder) : null;
+    var senderOutbox = OperatingSystem.IsWindows() ? new AgentBridge.Host.Lite.LiteSenderOutbox(identity.Folder) { Log = Log } : null;
+    // #9847: an idle message archived unsent tells its sender session, by message id.
+    if (senderOutbox is not null) { senderOutbox.Archived = item => liteDeliver.SystemNotices?.Notify(item.Sender, "custody-archived:" + item.Request.ToString("N"), $"Message {item.Request:D} to {item.Session} on {item.Peer} was archived unsent after {AgentBridge.Host.Lite.LiteSenderOutbox.IdleFor.TotalDays:0} days; send it again if it still matters."); }
     var control = new HostControl(new HostControlOptions
     {
         RosterStats = () => rosterStatsView(),
@@ -1504,7 +1516,12 @@ async Task<int> ServeAsync(HostHandover handover)
     // Owner S54: a lead launch takes its role seat once its session registers; the claim never fails or delays the launch.
     var seatHook = new AgentBridge.Host.Fleet.RoleSeatLaunchHook(launcher, async (role, kind, session, activation, retry, ct) =>
     { var c = await roleSeats.ClaimAsync(role, kind, session, activation, retry, ct); return (c.Error, c.Epoch); }, Log,
-        end: roleSeats.EndAsync, processOf: id => AgentBridge.Host.Lite.LiteComposition.LiveProcess(source, id), processEnded: AgentBridge.Host.Lite.LiteComposition.ProcessEnded);
+        end: roleSeats.EndAsync, processOf: id => AgentBridge.Host.Lite.LiteComposition.LiveProcess(source, id), processEnded: AgentBridge.Host.Lite.LiteComposition.ProcessGone,
+        records: new AgentBridge.Host.Fleet.RoleSeatRecords(identity.Folder, Log), device: Wire.DeviceId(identity.Key.Public),
+        scope: () => identity.Account?.AccountId is { } account && ServeRelay() is { } relay ? $"{account} {relay}" : null,
+        recover: async (role, kind, session, activation, _, ct) => { var c = await roleSeats.RecoverAsync(role, kind, session, activation, ct); return (c.Error, c.Epoch); });
+    // #8601: the seats this host's launches held before a restart get their renewal and exit watch back.
+    _ = seatHook.RestoreAsync(stop.Token);
     var namedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log);
     launcher.NamedLaunch = seatHook.Wrap(namedLaunch.RunAsync);
     launcher.FleetNamesOn = namedLaunch.Enabled;
@@ -1627,7 +1644,7 @@ async Task<int> ServeAsync(HostHandover handover)
         // #6854: a held message the host stops resending is told to its sending session; Unavailable is tried again next round.
         var resendNotices = liteDeliver.SystemNotices;
         _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log,
-            idleSince: senderOutbox.IdleSince,
+            idleSince: senderOutbox.IdleSince, reap: senderOutbox.Reap,
             notify: resendNotices is null ? null : (s, k, t) => resendNotices.Notify(s, k, t).Outcome != SystemNoticeOutcome.Unavailable)
             .RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token);
     }
