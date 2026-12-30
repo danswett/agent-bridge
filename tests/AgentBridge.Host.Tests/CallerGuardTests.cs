@@ -317,17 +317,30 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
-    public void After_a_slot_switch_the_app_of_the_active_slot_is_the_app_and_others_are_not()
+    public void In_an_installation_only_the_named_apps_are_the_app_and_outside_one_the_app_beside_the_host_is()
     {
         const string Slot = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab\AgentBridge.exe";
-        string? active = Slot;
-        var guard = new CallerGuard(() => [], App, activeApp: () => active);
+        const string Previous = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe";
+        IReadOnlyList<string>? named = [Slot, Previous];
+        var guard = new CallerGuard(() => [], App, namedApps: () => named);
         PeerProcess[] desktop = [P(4, @"C:\Windows\explorer.exe")];
 
         Assert.Equal(CallerKind.App, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, Previous, 5), .. desktop]).Kind);
+        // The folder beside the host is no app's once it is not named.
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, App, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.0-ef\AgentBridge.exe", 5), .. desktop]).Kind);
+        // An agent above any app is still an agent's, from every folder.
+        foreach (var image in new[] { Slot, Previous, App, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.0-ef\AgentBridge.exe" })
+        { Assert.Equal(CallerKind.Agent, guard.Classify([P(10, image, 5), P(9, @"C:\tools\copilot.exe", 3), .. desktop]).Kind); }
+        // A lookalike of a named folder is not it, and is refused with the text released apps match on.
+        var lookalike = guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab-evil\AgentBridge.exe", 5), .. desktop]);
+        Assert.Equal(CallerKind.Other, lookalike.Kind);
+        Assert.EndsWith($"which is not the {Product.App} beside this host", lookalike.Description);
+        named = [];
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+        named = null;
         Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
-        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe", 5), .. desktop]).Kind);
-        active = null;
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
     }
 
@@ -586,6 +599,55 @@ public sealed class CallerGuardTests
             Assert.Equal([Final(a)], Named(payload));
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+    // #8415 Q2: a link above the installation's root (a redirected profile folder) names on as before, in the spelling the
+    // caller's image is reported in; a link on one named folder refuses that folder alone.
+    [Fact]
+    public void The_named_entries_ignore_a_link_above_the_root_and_refuse_one_below_it()
+    {
+        var top = Directory.CreateTempSubdirectory("ab-slot-link-").FullName;
+        var link = Path.Combine(top, "profile");
+        var outside = Path.Combine(top, "outside");
+        string? previousLink = null;
+        try
+        {
+            var real = Directory.CreateDirectory(Path.Combine(top, "real")).FullName;
+            Junction(link, real);
+            var root = Path.Combine(link, "AgentBridge");
+            var current = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "current")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(current, "app");
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            var slot = Install(root, "0.1.2", 'a');
+            Verify(root, "0.1.2", 'a');
+            var payload = Path.GetDirectoryName(current)!;
+            // The host as installed (its folder spelled through the link) and the app as Windows reports its image.
+            var guard = new CallerGuard(() => [], current, namedApps: () => SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            PeerProcess[] desktop = [P(4, @"C:\Windows\explorer.exe")];
+
+            Assert.Equal(CallerKind.App, guard.Classify([P(10, Final(current), 5), .. desktop]).Kind);
+            Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
+            Assert.Equal([Final(slot)], Named(payload));
+            if (OperatingSystem.IsWindows()) { Assert.DoesNotContain(@"\profile\", Final(slot), StringComparison.OrdinalIgnoreCase); }
+            Assert.Equal(CallerKind.App, guard.Classify([P(10, Final(slot), 5), .. desktop]).Kind);
+            Assert.Equal(CallerKind.Other, guard.Classify([P(10, Final(current), 5), .. desktop]).Kind);
+
+            // A named folder that is itself a link is refused, and only it: Current still names its app.
+            var elsewhere = Directory.CreateDirectory(Path.Combine(outside, $"0.1.1-{Hex('b')}")).FullName;
+            File.WriteAllText(Path.Combine(elsewhere, CallerGuard.AppExecutable), "app");
+            Verify(root, "0.1.1", 'b');
+            previousLink = Path.Combine(root, "slots", $"0.1.1-{Hex('b')}");
+            Junction(previousLink, elsewhere);
+            var notes = new List<string>();
+            Assert.Equal([Final(slot)], Named(payload, notes));
+            Assert.Contains(notes, n => n.Contains("(Previous)") && n.Contains("reparse points"));
+            Assert.Equal(CallerKind.Other, guard.Classify([P(10, Final(Path.Combine(elsewhere, CallerGuard.AppExecutable)), 5), .. desktop]).Kind);
+        }
+        finally
+        {
+            foreach (var j in new[] { previousLink, link })
+            { if (j is not null && Directory.Exists(j) && new DirectoryInfo(j).LinkTarget is not null) { Directory.Delete(j); } }
+            Directory.Delete(top, recursive: true);
+        }
     }
 
     static void Junction(string link, string target)
