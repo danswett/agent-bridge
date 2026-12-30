@@ -227,7 +227,21 @@ public sealed partial class HostManager
         this.userSid = userSid ?? CurrentUserSid();
         OtherProfiles = ProfilesBeside;
         PackageHosts = HostsFromApp;
-        PackageKeepers = () => [.. NativeHostProcesses.Keepers(layout.AppFolder, NativeHostProcesses.Running()).Select(p => p.Pid)];
+        PackageKeepers = () => KeepersUnderRoot(layout.AppFolder, NativeHostProcesses.Running());
+    }
+
+    // Velopack's apply ends every process under the installation root (force_stop_package), not only the app's own folder,
+    // so a keeper running from current\ or a sibling slot is ended mid-turn just the same (#10398): count them all. A build
+    // folder has no root and keeps its own. A root that can't be read refuses the install: not knowing is not permission.
+    internal static IReadOnlyCollection<int> KeepersUnderRoot(string appFolder, IEnumerable<NativeHostProcesses.Observed> running, Func<string, string?>? rootOf = null)
+    {
+        string scope;
+        try { scope = (rootOf ?? SlotEntry.RootForPayload)(appFolder) ?? appFolder; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            throw new HostBusyException($"the installation root above {appFolder} could not be read ({e.Message}), so its headless sessions' keepers could not be counted and nothing was installed; try again");
+        }
+        return [.. NativeHostProcesses.Keepers(scope, running).Select(p => p.Pid)];
     }
 
     // A host replaying a large journal answers late: 30 s on one VM (#8992), where 20 s called a slow start a failed one.

@@ -190,6 +190,20 @@ the TPM. Known gaps:
 - The relay has no record-change push yet, so `OnChanged` is not wired.
 - The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
 
+`SessionOrder.syncStore()` (S6a) is the store. Only a person's move or pin writes row registers,
+keying unkeyed rows of that list in drawn order (or re-keying it when keys disagree); placements
+and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
+it in and redraws: registered rows take their register's order in the slots they hold, and
+unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+A group delete's lift is a move too. A role adopting a row takes its register (a role row's own
+register keeps precedence) and ends the session's; unadoption keys it again. A full machine list
+ends every row it drops, registered or not; a reload keeps a staged batch owed; and a newer
+staged membership is never expired before its batch draws it. "Newer" means any different
+register, including a same-counter tie the merge broke by value. A move leaves alone a row that a
+staged register moves to the other list. A new or renamed group refuses a control character, as
+a record does (order-records.md §3); a name kept from before stays on this device and is left out
+of the record until renamed.
+
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
 refresh, with `shift` motion; instant with reduced motion. Focus stays on its row. Nothing is

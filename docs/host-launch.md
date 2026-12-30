@@ -82,21 +82,14 @@ that gate. Builders and standing leads remain interactive by default.
 
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
-another machine is a launch too: [host-transfer.md](host-transfer.md). So is a press of Launch on
-agent-ha-bridge's card for a migrated machine: the Home Assistant connector hands it to the same
-launcher, as the peer `home-assistant` ([ha-connector.md](ha-connector.md#stage-5-launch)). The settings
+another machine is a launch too: [host-transfer.md](host-transfer.md). Home Assistant cards no
+longer launch: since HA retirement H3 (#7686) the connector publishes status only. The settings
 they draw on are the profile's `config.json` ([host-config.md](host-config.md)). The code is
 `src/AgentBridge.Host.Delivery/Launch/`.
 
-For an HA-enabled receiving host, launches explicitly overlay `AGENT_HA_URL` with
-that host's configured `homeAssistant.baseUrl` plus `/api`, replacing any inherited
-URL. An existing trailing `/api` or `/api/` is normalized to a single `/api`.
-No caller environment or User-scope URL is needed. A missing endpoint or one with a
-query, fragment or userinfo refuses the launch with "reply path is not ready", even
-when settings validation disabled the connector. Credential-issuance and process-start
+A launch sets no Home Assistant address in the agent's environment, and `homeAssistant` settings
+never refuse a launch (HA retirement H3, #7686). Credential-issuance and process-start
 errors log only the exception type, never its potentially credential-bearing message.
-Non-HA launches and all credential handling stay unchanged;
-providing this URL does not itself establish that an HA agent credential is available.
 
 Every launch also sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`, replacing any inherited
 value, so Claude Code does not show its grayed-out prompt suggestions in the sessions the host
@@ -108,6 +101,8 @@ The variable wins over a person's `promptSuggestionEnabled` setting. A Claude se
 did not start keeps the person's own setting.
 
 ## Home Assistant launch busy holder
+
+*Historical: retired by HA retirement H3 (#7686).*
 
 The connector's production busy gate has a named `HaConnectorOptions.LaunchHolderTimeout`
 (10 minutes by default, longer than the normal 60-second registration answer).
@@ -157,7 +152,12 @@ their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy k
 interrupted. A person's Update press waits for turns only up to its bound, then goes on: a keeper still in a turn that runs
 outside the installation is left running (it registers again with the new host), while one running from the
 installation, or one whose image cannot be read is suspended over its turn and asked to
-end, and the new host resumes it (#9043). The app installs only once every such keeper has exited; one still running past its keeper wait (its host crashed or never got the Stop) refuses the install, so a live turn is never ended without a resume record (#10128). A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
+end, and the new host resumes it (#9043). The stopping host keeps a record of every keeper and its open turn
+(`update-turns.json` in the inbox folder, replaced at every stop, kept only once the stop goes ahead); the next
+host reads it once and says, in its log (`[keeper-update-turn]`) and to the account's devices, what became of
+each keeper: the same process connected again (and whether its turn is still open), resumed under another
+keeper (the turn did not carry over; its outcome unknown), not yet resumed, could not be resumed, silent (its keeper has not connected again and is not proven exited: it may still be running, its turn's outcome unknown), or gone
+(resume it from Launch). No receipt is touched; an abandoned stop says nothing (#8396). The app installs only once every such keeper running anywhere under the installation root (`current\` or any slot; #10398) has exited; one still running past its keeper wait (its host crashed or never got the Stop) refuses the install, so a live turn is never ended without a resume record (#10128). A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
 so a copy cut short, partly deleted or altered at the same length is moved aside and copied again. The host
 hashes a copy once per process, then holds every file open shared only for reading until its package changes,
 so on Windows the verified copy cannot be written, deleted or moved while that host may start it; other
@@ -219,7 +219,7 @@ subject, and the target applies these same rules to its own launch record ([flee
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0,
 adopted or not (#10155; the same subject check as a granted launch). A `read` or `read+reply` caller is refused
-`policy` whether `agents.restrictions` is on or off, for a local end and one sent to another host alike (#10240); a batch end by record refuses it before reserving any Standing entry, so nothing leaks (#10262). Phase 1 is grantless (owner, Dec 15, "don't make it overly
+`policy` whether `agents.restrictions` is on or off, for a local end and one sent to another host alike (#10240); a batch end by record refuses it before reserving any Standing entry, so nothing leaks (#10262). The one exception is the Chief (#10503): a live session that a person's launch recorded in the role `agents.chiefRole` names, running as that launch's lead, may end by record at whatever scope its launch gave it, with restrictions on or off, here or sent to another host of the account. Each such end writes a `fleet.end.chief-override` row first, and the role is read again before dispatch (and before and after signing a sent one), so clearing `agents.chiefRole` revokes it. `--chief-override` from anyone else is refused `policy` with a refused row. No agent can make itself the Chief: only the person sets `agents.chiefRole` or seats a session with the app's **Make Chief** tap, and an agent's launch records no role. The seat (`chief-seat.json`, one holder) replaces the person's launch once it exists; it holds the incarnation it seated (the launch-recorded process, never a one-shot), so a resumed session is not the Chief until a person seats it or the Chief hands it on; the Chief moves it by launching its successor with `--role` set to that role, which writes `fleet.chief.handoff` rows; anyone else's launch moves nothing, and an unreadable seat means nobody is the Chief. Phase 1 is grantless (owner, Dec 15, "don't make it overly
 restrictive"): any such session may end any session on this host whose process the host knows, whoever started it. No launch
 record, role, display role, standing, workspace or provenance is asked for, and uncommitted or unpushed work does not refuse it.
 The only guard is a working (mid-turn) session: it is refused `working` unless the end says `force` (`fleet end --force`). A

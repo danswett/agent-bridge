@@ -344,6 +344,13 @@ and headless keepers run from ([host-launch.md](../host-launch.md)), which gains
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
+**The switch exception: the installation's update observer may restart it for a switch.** The root
+observer of a no-restart update ([no-restart-update-architecture.md](../design/no-restart-update-architecture.md),
+section 5 step 3) is the installation's own root launcher, `agent-bridge-hostw.exe` beside `Update.exe`. With its whole
+ancestry read and no agent in it, it may call `host.restart` carrying `switch` (`{"transaction","generation"}`), and
+nothing else. The host still leaves only once it has written that switch's baseline, which it writes only for the
+installation's own pending transaction (`update-txn.json`: that id and generation, pending health).
+
 ## Person-set display titles (`session.title`)
 
 The local app and person-invoked host CLI may send `{ "id", "title" }` to `session.title`;
@@ -697,7 +704,7 @@ code in the message:
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
 | `text` | at most 4096 characters (UTF-16 code units, not bytes); CLI `send` and MCP `send_to_agent_session` send longer text whole as an attached `message.md` instead (below) | `textTooLong` |
-| `roleId`, `epoch` | optional, together (send `--role` or `--role-id`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
+| `roleId`, `epoch` | optional, together (send `--role`, `--role-id` or `--role-class` with `--subject`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
 `refused` with `noSuchMachine`, naming the ID, before signing or opening a channel. Invalid
@@ -991,8 +998,9 @@ completes again:
 { "id": 4, "op": "keeper.attention", "data": { "request": "<launch request id>", "code": "acp-prompt-failed" } }
 ```
 
-`code` is `acp-prompt-failed`, `acp-prompt-stalled` or `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
-cleared by its next activity or its end; a prompt fault outranks it); leaving it out clears the attention. The host takes it only from the keeper that named
+`code` is `acp-prompt-failed`, `acp-prompt-stalled`, `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
+cleared by its next activity or its end; a prompt fault outranks it) or `claude-request-unshown` (#8493: a Claude turn waits on requests
+the adapter could not show as questions, cleared when none remain or the adapter goes down (`unknown`); its attention names the Claude agent and says to cancel the turn; both of the others outrank it); leaving it out clears the attention. The host takes it only from the keeper that named
 the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
 in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
 `{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,
