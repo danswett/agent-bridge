@@ -331,6 +331,68 @@ public sealed class CallerGuardTests
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
     }
 
+    // A slot as SlotPreparation names it and SlotPointer points at and verifies it.
+    static string Hex(char c) => new(c, 64);
+    static string Target(string version, char hex) =>
+        $$"""{"Slot":{"RelativePath":"slots\\{{version}}-{{Hex(hex)}}","Version":"{{version}}","Digest":{"Algorithm":"SHA256","Hex":"{{Hex(hex).ToUpperInvariant()}}"},"ManifestIdentity":"m"},"Package":"packages/p.nupkg"}""";
+    static string Install(string root, string version, char hex)
+    {
+        var app = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "slots", $"{version}-{Hex(hex)}")).FullName, CallerGuard.AppExecutable);
+        File.WriteAllText(app, "app");
+        return app;
+    }
+    static void Verify(string root, string version, char hex, string? target = null, string entry = CallerGuard.AppExecutable, long length = 3) =>
+        File.WriteAllText(Path.Combine(root, "slots", $"{version}-{Hex(hex)}.verified.json"),
+            $$"""{"Target":{{target ?? Target(version, hex)}},"PackageLength":10,"Files":[{"Name":"{{entry}}","Length":{{length}},"Sha256":"{{Hex('C')}}"}],"Required":[]}""");
+    static void Point(string root, string current, string? previous, string generation = "1") =>
+        File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{current}},"Previous":{{previous ?? "null"}},"Generation":{{generation}}}""");
+
+    // The path a running image is reported under (QueryFullProcessImageNameW): links, subst and short names resolved.
+    static string Final(string file)
+    {
+        if (!OperatingSystem.IsWindows()) { return file; }
+        using var handle = File.OpenHandle(file);
+        var buffer = new char[32768];
+        var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
+        Assert.InRange(length, 1u, 32767u);
+        var path = new string(buffer, 0, (int)length);
+        return path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + path[8..] : path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..] : path;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file, [System.Runtime.InteropServices.Out] char[] path, uint length, uint flags);
+
+    static string[] Named(string payload, List<string>? notes = null) =>
+        [.. (SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable, notes is null ? null : notes.Add) ?? throw new Xunit.Sdk.XunitException("not an installation")).Select(Final)];
+
+    // SlotPreparation names a SHA1 release's folder for the package's SHA256, which the pointer does not carry, so the
+    // name binds no digest: such a Current is trusted only once its kept verification matches (#8485 review).
+    [Fact]
+    public void A_sha1_current_is_trusted_only_once_verified_as_its_folder_name_binds_no_digest()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-slot-sha1-").FullName;
+        try
+        {
+            var current = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "current")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(current, "app");
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            var a = Install(root, "0.1.2", 'a');
+            var payload = Path.GetDirectoryName(current)!;
+            var sha1 = Target("0.1.2", 'a').Replace("\"SHA256\"", "\"SHA1\"").Replace($"\"Hex\":\"{Hex('A')}\"", $"\"Hex\":\"{new string('D', 40)}\"");
+            Assert.Contains("\"SHA1\"", sha1);
+            Point(root, sha1, null);
+            var notes = new List<string>();
+            Assert.Empty(Named(payload, notes));
+            Assert.Single(notes);
+            Assert.Contains("(Current)", notes[0]);
+            Assert.Contains("no app is trusted", notes[0]);
+            Assert.DoesNotContain("falls back to", notes[0]);
+            Verify(root, "0.1.2", 'a', sha1);
+            Assert.Equal([Final(a)], Named(payload));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public void The_active_entry_is_the_app_of_the_slot_the_pointer_names_from_either_payload()
     {
