@@ -148,7 +148,7 @@ public sealed partial class SessionDriver
     public DateTimeOffset? PendingAt
     {
         get { lock (gate) { return pendingAt; } }
-        set { lock (gate) { pendingAt = value; } }
+        set { lock (gate) { pendingAt = value; if (value is null) { expectedPrompts.RemoveAll(p => p.Send == expectedSend); } } }
     }
 
     public (DriverKind? Kind, string? Principal) Shown
@@ -177,8 +177,9 @@ public sealed partial class SessionDriver
     // nothing to compare against. wordsToCome: they will be known later (Expect).
     // label: what the host's delivery knows of the sender from the verified envelope, shown as the
     // prompt's sender; without one it is the principal, as for the Home Assistant connector.
-    public void ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
-        Apply(by, now, agentPrincipal, null, false, words, wordsToCome, null, label);
+    // Returns the send it armed, for Expect and Retire to name it after a later arm replaced it.
+    public long ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
+        Swap(by, now, agentPrincipal, null, false, words, wordsToCome, null, label).Generation;
 
     // The whole launch, opening turn included, before anyone hears of it: a source told first
     // would observe an opening turn already here without spending the arm on it. Its words are
@@ -219,12 +220,25 @@ public sealed partial class SessionDriver
     internal void ApplyIf(string by, DateTimeOffset? pending, long generation) => Apply(by, pending, null, null, false, null, false, generation);
 
     // The words the reply armed for is being sent with, once they are known (a press of Send arms
-    // before the box is read). For the arm pending now; a later arm forgets them.
-    public void Expect(string text)
+    // before the box is read). For the arm pending now; a later arm forgets them. send: the send
+    // the words are for; once another arm replaced it, only that send's own expectation takes them.
+    public void Expect(string text, long? send = null)
     {
         lock (gate)
         {
-            if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said) { (expected, wordsToCome) = (said, false); }
+            if (send is { } s && s != expectedSend)
+            {
+                var own = expectedPrompts.FindIndex(p => p.Send == s);
+                if (own >= 0 && Collapse(text) is { Length: > 0 } words) { expectedPrompts[own] = expectedPrompts[own] with { Words = words }; }
+                return;
+            }
+            if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
+            {
+                var index = expectedPrompts.FindIndex(p => p.Send == expectedSend);
+                if (index >= 0) { expectedPrompts[index] = expectedPrompts[index] with { Words = said }; }
+                else if (pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null) { ExpectPrompt(expectedSend, at, said, armedLabel); }
+                (expected, wordsToCome) = (said, false);
+            }
         }
     }
 
@@ -246,18 +260,23 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             if (onlyAt is { } g && generation != g) { return default; }
-            was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel);
+            was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel, expectedSend);
             var before = ShownLocked();
-            expected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
+            var nextExpected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
+            var nextLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
+            if (by == SessionDrivers.Agent && pending is { } at && opening is null && (nextExpected is not null || toCome))
+            { ExpectPrompt(generation + 1, at, nextExpected, nextLabel); }
+            expected = nextExpected;
             wordsToCome = toCome && expected is null;
             driver = by;
             principal = by == SessionDrivers.Agent ? agentPrincipal : null;
-            armedLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
+            armedLabel = nextLabel;
             pendingAt = pending;
             openingPrompt = opening;
             openingResumed = resumed;
             openingSeen = resumed ? lastMessage : null;
             generation++;
+            expectedSend = generation;
             made = generation;
             changed = before != ShownLocked();
         }
@@ -266,7 +285,7 @@ public sealed partial class SessionDriver
     }
 
     // The driver and its arm as they are, to be put back when an arm turns out to be for nothing.
-    public readonly record struct Saved(string Driver, string? Principal, DateTimeOffset? Pending, string? Expected = null, bool WordsToCome = false, string? Label = null);
+    public readonly record struct Saved(string Driver, string? Principal, DateTimeOffset? Pending, string? Expected = null, bool WordsToCome = false, string? Label = null, long Send = 0);
 
     // Keeps a waiting arm waiting (docs/message-delivery.md, #3856): moves only its time, so the words, the principal and the label stay as they were and nothing new is granted.
     // Only the arm of that generation, and only while it is still waiting; one spent, replaced or put back is left as it is.
@@ -280,19 +299,22 @@ public sealed partial class SessionDriver
         }
     }
 
-    public Saved Save() { lock (gate) { return new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel); } }
+    public Saved Save() { lock (gate) { return new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel, expectedSend); } }
 
     // onlyAt: put back only while the arm of that generation is still waiting for its prompt; one that was
-    // spent, or replaced by a later arm, is left as it is.
+    // spent, or replaced by a later arm, is left as it is. Its own send's words go either way: every caller
+    // restores a send whose words will not reach the agent (LiteDeliver's failed delivery, an untyped doorbell,
+    // an empty Send press), so they must not claim a later prompt.
     public void Restore(Saved saved, long? onlyAt = null, bool notify = true)
     {
         bool changed;
         lock (gate)
         {
+            expectedPrompts.RemoveAll(p => p.Send == (onlyAt ?? expectedSend));
             if (onlyAt is { } g && (generation != g || pendingAt is null)) { return; }
             var before = ShownLocked();
             (awaitingAgentPrompt, awaitingLabel) = (false, null);
-            (driver, principal, pendingAt, expected, wordsToCome, armedLabel) = (saved.Driver, saved.Principal, saved.Pending, saved.Expected, saved.WordsToCome, saved.Label);
+            (driver, principal, pendingAt, expected, wordsToCome, armedLabel, expectedSend) = (saved.Driver, saved.Principal, saved.Pending, saved.Expected, saved.WordsToCome, saved.Label, saved.Send);
             generation++;
             changed = before != ShownLocked();
         }
@@ -306,7 +328,7 @@ public sealed partial class SessionDriver
     // prompt: which prompt the session's userMessage is (SessionTracker.PromptKey); without one, its
     // words stand for it.
     // prompts: the transcript's prompt count (SessionTracker.Prompts), where the source knows it.
-    public bool Observe(Session full, DateTimeOffset now, TimeSpan arm, string? prompt = null, int? prompts = null)
+    public bool Observe(Session full, DateTimeOffset now, TimeSpan arm, string? prompt = null, int? prompts = null, bool discarded = false)
     {
         // A turn is a prompt started: TurnCount counts those whose turn has finished, one fewer
         // while one is in progress, so an agent's turn ending is no new turn. The count alone: its
@@ -317,6 +339,7 @@ public sealed partial class SessionDriver
             : "\n" + full.Activity.UserMessage;
         lock (gate)
         {
+            if (!owner.SourceObserves) { expectedPrompts.Clear(); }
             var before = ShownLocked();
             var added = prompts is { } count && lastPrompts is { } was ? count - was : 0;
             var waited = awaitingAgentPrompt;
@@ -330,7 +353,8 @@ public sealed partial class SessionDriver
                 awaitingAgentPrompt = driver == SessionDrivers.Agent;
                 awaitingLabel = armedLabel;
                 pendingAt = null;
-                openingPrompt = null;
+                // Codex can start the turn before its launch prompt has arrived.
+                if (Prompt(full, prompt) != lastMessage) { openingPrompt = null; }
             }
             // A new prompt the count did not show, since a notice's uncounted turn was running when
             // it came: the arm waiting for the next prompt is for this one.
@@ -362,8 +386,11 @@ public sealed partial class SessionDriver
             }
             // The agent's turn's own text: the first message it brings that is new.
             // More than one prompt since the last look (an agent's and the person's in one read), or
-            // another after the one awaited began: which is the arm's cannot be told, so neither is.
-            if (added > 1 || (waited && added > 0)) { awaitingAgentPrompt = false; }
+            // another after the one awaited began: which is the arm's cannot be told, so neither is. Nor when prompt evidence was
+            // discarded: the person's prompt in the arm's own words may be among the lost.
+            if (added > 1 || (waited && added > 0) || discarded) { awaitingAgentPrompt = false; }
+            // A wordless arm cannot tell its own prompt from one the loss hid, so the loss spends it (#10018).
+            if (discarded && expected is null && !wordsToCome) { pendingAt = null; }
             var said = Prompt(full, prompt);
             if (awaitingAgentPrompt && said is not null && said != lastMessage && Sent(full))
             {
@@ -421,11 +448,11 @@ public sealed partial class SessionDriver
     // Whether a shown prompt was cut to its limit: judged on the prompt as shown, before any opening line is taken off it.
     static bool Cut(string? shown) => shown is not null && System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4;
 
-    static bool Matches(string words, string? shown, bool? cut = null)
+    static bool Matches(string words, string? shown, bool? cut = null, string? normalized = null)
     {
         if (shown is null) { return false; }
         // The words as they are first: a reply may itself begin with "@README.md" or "[Image #1]".
-        var said = Collapse(shown);
+        var said = normalized ?? Collapse(shown);
         if (said == words) { return true; }
         // Then only what delivery put before them, whole: nothing of the reply's own is taken off.
         if (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)])) { return true; }
