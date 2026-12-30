@@ -25,29 +25,33 @@ public sealed class KeeperTranscriptToolTests : IDisposable
 
     const string Command = "gh api graphql -f query='query { repository(owner:\"o\", name:\"r\") {\n  pullRequests(first: 50) { nodes { number title } } } }'";
 
+    // S58's ruling B on #10512: no command text in history, so the title (the command) is kept nowhere in the call.
+    static void NoCommand(ToolCall tool) => Assert.DoesNotContain("graphql", JsonSerializer.Serialize(tool), StringComparison.Ordinal);
+
     [Fact]
-    public void A_tool_call_is_named_by_its_kind_with_the_agents_description_as_its_line_and_the_whole_command_in_detail()
+    public void A_tool_call_is_named_by_its_kind_with_the_agents_description_as_its_line_and_never_its_command()
     {
         var tool = Recorded(
             new { sessionUpdate = "tool_call", toolCallId = "t1", title = Command, kind = "execute", status = "pending", rawInput = new { command = Command, description = "List open PRs" } },
             new { sessionUpdate = "tool_call_update", toolCallId = "t1", status = "completed" });
-        Assert.Equal(("execute", "List open PRs", Command, ToolStatus.Done), (tool.Name, tool.Summary, tool.Detail, tool.Status));
+        Assert.Equal(("execute", "List open PRs", ToolStatus.Done), (tool.Name, tool.Summary, tool.Status));
+        NoCommand(tool);
     }
 
     [Fact]
-    public void A_tool_call_without_a_description_has_no_line_of_its_own_so_its_command_is_never_shown_collapsed()
+    public void A_tool_call_without_a_description_has_no_line_of_its_own_so_its_command_is_never_shown()
     {
         var tool = Recorded(new { sessionUpdate = "tool_call", toolCallId = "t1", title = Command, kind = "execute", status = "completed", rawInput = new { command = Command } });
-        Assert.Equal(("execute", null, Command), (tool.Name, tool.Summary, tool.Detail));
+        Assert.Equal(("execute", null), (tool.Name, tool.Summary));
+        NoCommand(tool);
     }
 
     [Fact]
-    public void A_long_description_is_one_line_within_the_summary_limit_and_a_long_title_within_the_detail_limit()
+    public void A_long_description_is_one_line_within_the_summary_limit()
     {
         var tool = Recorded(new { sessionUpdate = "tool_call", toolCallId = "t1", title = new string('x', 5000), status = "completed", rawInput = new { description = "first\n" + new string('é', 300) } });
         Assert.Equal("tool", tool.Name);
         Assert.StartsWith("first ", tool.Summary);
         Assert.InRange(Encoding.UTF8.GetByteCount(tool.Summary!), 1, Limits.ToolSummary);
-        Assert.Equal(Limits.ToolDetail, Encoding.UTF8.GetByteCount(tool.Detail!));
     }
 }

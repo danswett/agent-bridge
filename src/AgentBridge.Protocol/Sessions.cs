@@ -105,7 +105,6 @@ public static class Limits
     // activity.userMessageLabel: a schedule's number, say (#489).
     public const int UserMessageLabel = 64;
     public const int ToolSummary = 200;
-    public const int ToolDetail = 1024;
     public const int DriverPrincipal = 128;
     // session.effort and session.context: an agent's own option id (v1-launch.md); a longer one is left out.
     public const int OptionId = 64;
@@ -698,8 +697,6 @@ public sealed record ToolCall
     public required string Id { get; init; }
     public required string Name { get; init; }
     public string? Summary { get; init; }
-    // The call as its agent titled it, shown only when a person expands the row (#10499).
-    public string? Detail { get; init; }
     public required ToolStatus Status { get; init; }
     public required DateTimeOffset StartedAt { get; init; }
     public DateTimeOffset? EndedAt { get; init; }

@@ -67,13 +67,13 @@ const OPEN_TOOLS_KEPT = 200;
 let toolIds = 0;
 
 // One collapsed line per call (#10499): its status and description, else its name, never its
-// command; a tap shows the name and the call as its agent wrote it, and another hides them.
+// command; a tap shows its name and whole description, and another hides them.
 // key: the row's stable identity, or null; openTools: the view's set of opened rows, or null.
 function toolView(tool, at, key, openTools) {
   if (!openTools) { key = null; }
   const open = key !== null && openTools.has(key);
   const full = h('div', { class: 'history-tool-full', id: `history-tool-${++toolIds}`, hidden: !open },
-    h('p', { class: 'history-tool-name' }, tool.name), h('p', { class: 'history-tool-detail' }, tool.detail ?? tool.summary ?? ''));
+    h('p', { class: 'history-tool-name' }, tool.name), h('p', { class: 'history-tool-detail' }, tool.summary ?? ''));
   const label = tool.summary ?? tool.name;
   const toggle = h('button', { type: 'button', class: 'history-tool-toggle', dataset: key === null ? undefined : { toolKey: key }, 'aria-expanded': String(open), 'aria-controls': full.id, 'aria-label': `${label}, ${tool.status}` },
     glyph(TOOL_GLYPH[tool.status] ?? 'done', { size: 12, label: tool.status }), h('span', { class: 'history-tool-label' }, label));
@@ -355,6 +355,8 @@ export class HistoryView {
   #records = new Map();
   // The tool rows a person opened in this view (toolView).
   #openTools = new Set();
+  // The opened rows, shared with another view of the same session (a tail drawn below the reader).
+  get openTools() { return this.#openTools; }
 
   // machineName(id) -> a known machine's name, or null (turnView).
   machineName = null;
@@ -401,8 +403,9 @@ export class HistoryView {
   }
 
   // opts: now, setTimer, clearTimer, doc (message-time-view's timeTicker), and pace (Coalesced's
-  // clock options, for the latest turn's replies), for a test's clock.
+  // clock options, for the latest turn's replies), for a test's clock; openTools, a set of opened rows to share.
   constructor(opts = {}) {
+    if (opts.openTools) { this.#openTools = opts.openTools; }
     this.#ticker = timeTicker(this.element, opts);
     this.#replies = new PacedReplies({
       make: () => h('div', { class: 'md history-reply' }),

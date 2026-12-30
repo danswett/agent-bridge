@@ -2124,18 +2124,6 @@
           }
         },
         {
-          "name": "detail",
-          "json": {
-            "id": "call_detail",
-            "name": "execute",
-            "summary": "List open pull requests",
-            "detail": "gh pr list --state open\n  --json number,title",
-            "status": "done",
-            "startedAt": "2026-10-28T04:22:43.182Z",
-            "endedAt": "2026-10-28T04:22:45.182Z"
-          }
-        },
-        {
           "name": "an-unknown-status-reads-as-done",
           "json": {
             "id": "call_8",

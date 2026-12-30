@@ -263,13 +263,12 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                 var status = Text(update, "status") switch { "completed" => ToolStatus.Done, "failed" => ToolStatus.Failed, null => old?.Status ?? ToolStatus.Running, _ => ToolStatus.Running };
                 var now = clock();
                 // ACP's title is the whole command, which drawn as the name filled a phone's screen (#10499): the name is the call's kind, its
-                // one line only the agent's description (never the command), and the title is kept for a person who expands the row.
+                // one line only the agent's description. The title is never kept: history holds no command text.
                 var input = update.ValueKind == JsonValueKind.Object && update.TryGetProperty("rawInput", out var raw) ? raw : default;
                 var tool = new ToolCall
                 {
                     Id = id, Name = Text(update, "kind") ?? old?.Name ?? "tool", Status = status, StartedAt = old?.StartedAt ?? now,
                     Summary = Line(Text(input, "description"), Limits.ToolSummary) ?? old?.Summary,
-                    Detail = Kept(Text(update, "title"), Limits.ToolDetail) ?? old?.Detail,
                     EndedAt = status == ToolStatus.Running ? null : old?.EndedAt ?? now,
                 };
                 var part = new HistoryPart { Id = at >= 0 ? turn.Parts[at].Id : Unique(turn, id), Kind = HistoryPartKind.Tool, At = old?.StartedAt ?? now, Tool = tool };

@@ -492,21 +492,24 @@ public class LimitsTests
     [Fact]
     public void A_tool_summary_prefers_the_description_then_the_main_argument_on_one_line()
     {
-        static string? Summary(string json)
+        static string? Summary(string json, bool command = false)
         {
             using var doc = JsonDocument.Parse(json);
-            return ToolSummary.From(doc.RootElement);
+            return ToolSummary.From(doc.RootElement, command);
         }
 
         Assert.Equal("Build the app", Summary("""{ "command": "dotnet build", "description": "Build the app" }"""));
-        Assert.Equal("git status", Summary("""{ "command": "git status\ngit log" }"""));
         Assert.Equal("/src/a.cs", Summary("""{ "path": "/src/a.cs", "old_str": "x" }"""));
         Assert.Equal("/src/b.cs", Summary("""{ "file_path": "/src/b.cs" }"""));
         Assert.Equal("TODO", Summary("""{ "pattern": "TODO", "glob": "*.cs" }"""));
-        Assert.Equal("npm test", Summary("""{ "command": ["bash", "-lc", "npm test"] }"""));
-        Assert.Equal("echo hi", Summary("\"{\\\"cmd\\\":\\\"echo hi\\\"}\""));
         Assert.Equal("first string", Summary("""{ "n": 3, "other": "first string" }"""));
         Assert.Null(Summary("""{ "n": 3 }"""));
-        Assert.Equal(Limits.ToolSummary, Encoding.UTF8.GetByteCount(Summary($$"""{ "command": "{{new string('x', 500)}}" }""")!));
+        // S58's ruling B on #10512: a command is never a tool's line (nor any other argument beside it); only an approval shows it.
+        Assert.Null(Summary("""{ "command": "git status\ngit log" }"""));
+        Assert.Null(Summary("""{ "call_id": "c1", "cwd": "/src", "command": ["bash", "-lc", "npm test"] }"""));
+        Assert.Null(Summary("\"{\\\"cmd\\\":\\\"echo hi\\\"}\""));
+        Assert.Equal("git status", Summary("""{ "command": "git status\ngit log" }""", command: true));
+        Assert.Equal("npm test", Summary("""{ "command": ["bash", "-lc", "npm test"] }""", command: true));
+        Assert.Equal(Limits.ToolSummary, Encoding.UTF8.GetByteCount(Summary($$"""{ "command": "{{new string('x', 500)}}" }""", command: true)!));
     }
 }

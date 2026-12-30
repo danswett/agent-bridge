@@ -58,8 +58,8 @@ export class ScrollFollow {
   #announceTimer = null;
   #announceReady = false;
 
-  constructor(element, { input = element, content = () => element.children, scroll = (fn) => fn(), visible = () => element.getClientRects().length > 0, canFollow = () => true, canDefer = () => true, onFollow = () => {}, onPosition = () => {}, onUnread = () => {} } = {}) {
-    Object.assign(this, { element, input, content, scroll, visible, canFollow, canDefer, onFollow, onPosition, onUnread });
+  constructor(element, { input = element, content = () => element.children, scroll = (fn) => fn(), visible = () => element.getClientRects().length > 0, canFollow = () => true, canDefer = () => true, onFollow = () => {}, onPosition = () => {}, onUnread = () => {}, openTools = null } = {}) {
+    Object.assign(this, { element, input, content, scroll, visible, canFollow, canDefer, onFollow, onPosition, onUnread, openTools });
     const { signal } = this.#listeners;
     element.addEventListener('scroll', () => this.read(), { signal, passive: true });
     for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
@@ -185,6 +185,9 @@ export class ScrollFollow {
     this.#clearUnread();
     this.#tell();
     this.shown = this.#latest;
+    // A row opened in the tail is opened in the main view too (shared openTools); its focus moves there.
+    const focused = this.#tail?.root.ownerDocument.activeElement;
+    const toolKey = this.#tail?.root.contains(focused) && focused.classList.contains('history-tool-toggle') ? focused.dataset.toolKey : undefined;
     this.onFollow();
     if (this.#tail) {
       this.#observer?.unobserve(this.#tail.root);
@@ -192,6 +195,7 @@ export class ScrollFollow {
       this.#tail.root.remove();
     }
     this.#tail = null;
+    if (toolKey !== undefined) { [...this.element.querySelectorAll('.history-tool-toggle')].find((b) => b.dataset.toolKey === toolKey)?.focus({ preventScroll: true }); }
     this.after();
   }
 
@@ -233,7 +237,7 @@ export class ScrollFollow {
       return { ...snapshot, turns: head };
     }
     if (!this.#tail) {
-      const view = new HistoryView();
+      const view = new HistoryView({ openTools: this.openTools ?? undefined });
       this.#tail = { view, root: h('div', { class: 'stream' }, view.element) };
       this.#tail.root.style.marginBlockStart = 'var(--ab-space-6)';
       this.element.append(this.#tail.root);

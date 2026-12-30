@@ -2918,7 +2918,7 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(live.Id, mine.Id);
             Assert.Equal((AgentBridge.Protocol.TurnKind.User, "mine"), (mine.Kind!.Value, mine.Prompt!.Text));
             Assert.Equal<string>(["Reasoning:think", "Response:hello", "Tool:t1"], mine.Parts.Select(p => $"{p.Kind}:{p.Text ?? p.Id}"));
-            Assert.Equal(("read", "Read file", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Detail, mine.Parts[2].Tool!.Status));
+            Assert.Equal(("read", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Status));
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
 
             // A runtime turn's prompt comes only as its user.message, before its turn_start (#9600 review).

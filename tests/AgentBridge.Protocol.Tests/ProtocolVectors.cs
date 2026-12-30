@@ -416,7 +416,6 @@ public static class ProtocolVectors
         f.Record<ToolCall>(Host)
             .Valid("done", Finished)
             .Valid("running", Running with { Summary = null })
-            .Valid("detail", Finished with { Id = "call_detail", Name = "execute", Summary = "List open pull requests", Detail = "gh pr list --state open\n  --json number,title" })
             .Reads("an-unknown-status-reads-as-done", """{"id":"call_8","name":"Bash","status":"queued","startedAt":"2026-10-28T04:22:43.182Z"}""");
         f.Record<Option>(Host)
             .Valid("labelled", new Option("approve", "Approve once"))

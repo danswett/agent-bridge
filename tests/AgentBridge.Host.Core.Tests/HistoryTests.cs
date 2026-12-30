@@ -757,6 +757,20 @@ public class HistoryTests
         Assert.True(page.Partial);
     }
 
+    // History never keeps command text (#10512, owner ruling B): a call with only a command has no
+    // summary, and a described call keeps its description, never the command.
+    [Fact]
+    public async Task A_history_tool_row_never_holds_its_command()
+    {
+        await using var s = new Copilot_();
+        await s.After(Copilot.User("Run", 1), Copilot.TurnStart(2),
+            Copilot.ToolStart("bare", "powershell", new { command = "gh api secret" }, 3),
+            Copilot.ToolStart("told", "powershell", new { command = "gh api secret", description = "Read the PR" }, 4));
+
+        var tools = (await s.Page()).Turns!.Single().Parts.Where(p => p.Tool is not null).Select(p => p.Tool!.Summary);
+        Assert.Equal([null, "Read the PR"], tools);
+    }
+
     [Fact]
     public async Task Queuing_another_prompt_leaves_the_active_owners_tool_running_on_every_page()
     {

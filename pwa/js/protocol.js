@@ -149,7 +149,6 @@ export function readTool(raw) {
     id: str(t.id) ?? '',
     name: str(t.name) ?? 'tool',
     summary: str(t.summary),
-    detail: str(t.detail),
     status: readToolStatus(t.status),
     startedAt: str(t.startedAt),
     endedAt: str(t.endedAt),
