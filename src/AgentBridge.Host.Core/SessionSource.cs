@@ -140,6 +140,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public bool TranscriptComplete;
         public bool TranscriptDropped;
         public bool TranscriptMissing;
+        public long? TranscriptLength;
         public long? TranscriptConsumed;
         public byte[]? TranscriptAnchor;
         public DateTimeOffset? LastEventAt;
@@ -309,7 +310,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
             return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
                 new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
-                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt) { TranscriptDropped = e.TranscriptDropped, TranscriptMissing = e.TranscriptMissing })]);
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt) { TranscriptDropped = e.TranscriptDropped, TranscriptMissing = e.TranscriptMissing, TranscriptLength = e.TranscriptLength })]);
         }
     }
 
@@ -745,7 +746,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
             var tracker = entry?.Tracker ?? NewTracker(discovered);
             // What a pass read is this pass's alone: one whose read fails keeps none of the last pass's (Copilot on #7279).
-            if (entry is not null) { (entry.TranscriptRead, entry.TranscriptMissing, entry.TranscriptDropped) = (false, false, false); }
+            if (entry is not null) { (entry.TranscriptRead, entry.TranscriptMissing, entry.TranscriptDropped, entry.TranscriptLength) = (false, false, false, null); }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -774,7 +775,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             }
             entry ??= new Entry(tracker);
             Commit(entry, full, (tracker.TranscriptRead, tracker.TranscriptComplete, tracker.TranscriptConsumed, tracker.TranscriptAnchor, tracker.LastEventAt,
-                tracker.TranscriptDropped, tracker.TranscriptMissing && !SearchFailed(discovered)), readPrompts: true);
+                tracker.TranscriptDropped, tracker.TranscriptMissing && !SearchFailed(discovered), tracker.TranscriptLength), readPrompts: true);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
@@ -1625,7 +1626,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     bool HeldOpen(Session full) => full.Status == SessionStatus.Idle && full.Activity.Background is { Agents: > 0 } && Headless?.Invoke(full.Id) == true;
 
     // The transcript flags are published under _gate with the snapshot, so no reader pairs a new flag with an old snapshot.
-    static void ApplyTranscript(Entry entry, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt, bool Dropped, bool Missing)? transcript)
+    static void ApplyTranscript(Entry entry, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt, bool Dropped, bool Missing, long? Length)? transcript)
     {
         if (transcript is not { } t) { return; }
         entry.TranscriptRead = t.Read;
@@ -1635,9 +1636,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         entry.LastEventAt = t.LastEventAt;
         entry.TranscriptDropped = t.Dropped;
         entry.TranscriptMissing = t.Missing;
+        entry.TranscriptLength = t.Length;
     }
 
-    void Commit(Entry entry, Session full, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt, bool Dropped, bool Missing)? transcript = null, bool readPrompts = false)
+    void Commit(Entry entry, Session full, (bool Read, bool Complete, long? Consumed, byte[]? Anchor, DateTimeOffset? LastEventAt, bool Dropped, bool Missing, long? Length)? transcript = null, bool readPrompts = false)
     {
         entry.Full = full;
         DateTimeOffset? endingSince;

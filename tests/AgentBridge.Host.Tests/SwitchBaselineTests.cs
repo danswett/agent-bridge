@@ -165,6 +165,19 @@ public sealed class SwitchBaselineTests : IDisposable
         Assert.Equal(found ? root : null, SwitchBaseline.InstallRoot(Path.Combine([root, .. payload])));
     }
 
+    // Program's top-level code cannot be run in a test without starting a host, so its wiring is read here.
+    [Fact]
+    public void The_host_writes_its_baseline_from_its_own_root_machine_and_sessions()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("""
+                    SwitchBaseline = (transaction, generation) => SwitchBaseline.ForSwitch(identity.Folder, SwitchBaseline.InstallRoot(AppContext.BaseDirectory),
+                        transaction, generation, Wire.DeviceId(identity.Key.Public), source),
+            """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
+    }
+
     // A refused request (a stale generation, or one sent to another profile's host) leaves the switch's marks as they were:
     // the baseline comes first, and only a written one marks the profile's next host its successor.
     [Fact]
@@ -263,5 +276,15 @@ public sealed class SwitchBaselineTests : IDisposable
             Assert.Null(SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
         }
         Assert.False(File.Exists(record));
+    }
+
+    [Fact]
+    public void The_host_knows_its_installations_observer_image()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("""observerImage: OperatingSystem.IsWindows() && SwitchBaseline.InstallRoot(AppContext.BaseDirectory) is { } installation ? Path.Combine(installation, "agent-bridge-hostw.exe") : null);""",
+            File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")));
     }
 }
