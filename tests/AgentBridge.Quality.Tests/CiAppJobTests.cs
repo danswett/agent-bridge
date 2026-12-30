@@ -110,6 +110,31 @@ public sealed class CiAppJobTests
         Assert.Null(Field(steps[build], "continue-on-error"));
     }
 
+    [Theory]
+    [InlineData("app-pack")]
+    [InlineData("app")]
+    public void Only_the_listed_steps_may_fail_without_failing_the_job(string job)
+    {
+        var steps = JobSteps(job);
+        var cleanup = Assert.Single(steps, s => Field(s, "name") == "Stop this job's build servers");
+        Assert.Equal("dotnet build-server shutdown", Field(cleanup, "run"));
+        Assert.Equal("always()", Field(cleanup, "if"));
+        // Every step that may fail without failing the job, keyed by id, else name, else condition. Packaging, the
+        // x64 self-test and the recorded second win-arm64 failure are not here, so none of them can be forgiven.
+        var expected = new Dictionary<string, string> { ["SDK and runner image"] = "true", ["Stop this job's build servers"] = "true" };
+        if (job == "app")
+        {
+            expected["selftest"] = "${{ matrix.runtime == 'win-arm64' }}";
+            expected["selftest-retry"] = "true";
+            expected["stage-whole"] = "true";
+            expected["steps.stage-whole.outcome == 'success'"] = "true";
+            expected["selftest-text"] = "true";
+        }
+        var forgiven = steps.Where(s => Field(s, "continue-on-error") is not null)
+            .ToDictionary(s => Field(s, "id") ?? Field(s, "name") ?? Field(s, "if")!, s => Field(s, "continue-on-error")!);
+        Assert.Equal(expected.OrderBy(p => p.Key, StringComparer.Ordinal), forgiven.OrderBy(p => p.Key, StringComparer.Ordinal));
+    }
+
     [Fact]
     public void App_checks_both_host_flavors_natively_with_the_same_paths_and_fail_closed_comparisons()
     {

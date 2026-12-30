@@ -1,3 +1,4 @@
+using AgentBridge.Blueprint.Briefs;
 using System.Net;
 using System.Text.Json;
 using AgentBridge.Host;
@@ -206,6 +207,31 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         Assert.Equal(("copilot", "App", "gpt-6-sol", "high", "reviewer", Key, "Read only.\n\nReview it."),
             (r.Agent, r.Workspace, r.Model, r.Effort, r.DisplayRole, r.Claim, r.Prompt));
         Assert.Null(AgentLaunchRequestCheck.Check(body, [], false));
+    }
+
+    // r5091685042 (Eng R8): a reader class with a briefRole relaunches with its brief composed as launch does, the provider taken from the
+    // claim's repository form (owner/repo is GitHub, org/project/repo is ADO); an unrecognised form is refused and logged, never guessed.
+    [Theory]
+    [InlineData("danswett/agent-bridge", "github")]
+    [InlineData("org/project/repo", "ado")]
+    [InlineData("solo", null)]
+    public async Task A_reader_class_with_a_brief_role_relaunches_with_the_brief_for_its_repository_form(string repository, string? provider)
+    {
+        var (host, sent, _) = HostActions("""{"agents":{"reviewClaims":{"relaunchWorkspace":"App"}},"fleet":{"roles":{"reader-gpt":{"kind":"reviewer","agent":"copilot","models":[{"model":"m"}],"briefRole":"reviewer"}}}}""");
+        var log = new List<string>();
+        host.Log = log.Add;
+        var claim = ReviewClaimSweeper.Parse(Key)! with { Repository = repository };
+        var session = await host.RelaunchAsync(claim, "Review it.", CancellationToken.None);
+        if (provider is null)
+        {
+            Assert.Null(session);
+            Assert.Empty(sent);
+            Assert.Equal($"review-claim relaunch not sent claim={Key} reason=no provider for repository solo", Assert.Single(log));
+            return;
+        }
+        Assert.Equal("s-new", session);
+        Assert.Equal(LaunchBrief.Compose("reviewer", provider, "Review it.").Brief!.Prompt,
+            Assert.Single(sent).Body.Deserialize<LaunchRequest>(ProtocolJson.Options)!.Prompt);
     }
 
     [Theory]
