@@ -1413,7 +1413,7 @@ async Task<int> ServeAsync(HostHandover handover)
         PathWarning = () => PathHealth.Capture().Warning,
         SenderCustody = () => senderOutbox?.StatusLine(),
         InboxStore = () => hostInbox.Attention,
-        UpdateTurnWait = () => headless.TurnWaiting is { } w ? new UpdateTurnWait(w.Busy, w.Until) : null,
+        UpdateTurnWait = HostTurnWait.Reader(headless),
         Agents = agentReadiness,
         AgentSetup = agentSetup,
         AgentInstall = agentInstall,
@@ -1470,7 +1470,7 @@ async Task<int> ServeAsync(HostHandover handover)
     personRoster.Changed += control.Refresh;
     // An inbox store fault raised or cleared (#7788) changes the Settings host line.
     hostInbox.Changed += control.Refresh;
-    headless.TurnWaitingChanged += control.Refresh;
+    HostTurnWait.Push(headless, control);
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.
