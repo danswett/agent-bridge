@@ -93,7 +93,8 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
         await Task.Delay(200);
         Assert.Equal(3, asked);
         ui.Post(launch.Opened);
-        await Wait.UntilAsync(() => asked == 4, "asked once on opening");
+        // Until the page has taken that answer, opening again would ride its read or ask in full (#10650 CI).
+        await Wait.UntilAsync(() => asked == 4 && launch.CanReload, "asked once on opening, and drawn");
         Assert.Equal(1, unchanged);
         await Reopen();
         await Wait.UntilAsync(() => (asked, unchanged) == (5, 2), "asked whether it changed");
