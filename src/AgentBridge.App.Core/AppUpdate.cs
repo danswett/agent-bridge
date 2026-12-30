@@ -131,8 +131,18 @@ public sealed class AppUpdateViewModel : Observable
         : Restarts;
     static readonly string Restarts = $"{Product.Name} closes for a moment and opens again by itself. Your agents keep running.";
     // #10469: what a screen reader hears of the line as turns finish (ReceiptMarkView.Announcement), only while the screen is up. With
-    // no wait the line is the screen's opening words, read with the heading as it takes focus, so they are not said again.
-    public string UpdatingAnnouncement => IsUpdating && turnWait() is not null ? UpdatingBody : "";
+    // no wait the line is the screen's opening words, read with the heading as it takes focus, so they are not said again; unless a
+    // wait stood under this screen and cleared (#10575 Q35): then its line is said, raising LiveRegionChanged, never left silent.
+    public string UpdatingAnnouncement
+    {
+        get
+        {
+            var waiting = IsUpdating && turnWait() is not null;
+            waited = IsUpdating && (waited || waiting);
+            return waited ? UpdatingBody : "";
+        }
+    }
+    bool waited;
 
     // The new version's first start, where the window was open for the update (#1167): a success
     // bar the person can close, with What's new.

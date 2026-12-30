@@ -32,8 +32,27 @@ public sealed class ManualUpdateFeedbackTests
         wait = wait with { Busy = 1 };
         Assert.Equal(screen.UpdatingBody, screen.UpdatingAnnouncement);
         Assert.Contains("for 1 session", screen.UpdatingAnnouncement, StringComparison.Ordinal);
-        // No wait: the screen's opening line is read with its heading, which takes focus; not said twice.
+    }
+
+    // #10575 Q35 P2: a wait that clears under the Updating screen is said too (the line it leaves), never left silent; a screen opened
+    // with no wait still says nothing beyond its heading, and a new screen starts afresh.
+    [Fact]
+    public void The_Updating_screen_announces_a_turn_wait_clearing()
+    {
+        UpdateTurnWait? wait = null;
+        string? updating = "0.2.0";
+        var screen = new AppUpdateViewModel(() => null, _ => Task.FromResult<string?>(null), () => updating, turnWait: () => wait);
+        Assert.Equal("", screen.UpdatingAnnouncement);
+        wait = new(1, new DateTimeOffset(2026, 12, 28, 17, 40, 0, TimeSpan.Zero));
+        Assert.Contains("for 1 session", screen.UpdatingAnnouncement, StringComparison.Ordinal);
+
         wait = null;
+        Assert.Equal(screen.UpdatingBody, screen.UpdatingAnnouncement);
+        Assert.DoesNotContain("Waiting", screen.UpdatingAnnouncement, StringComparison.Ordinal);
+
+        updating = null;
+        Assert.Equal("", screen.UpdatingAnnouncement);
+        updating = "0.3.0";
         Assert.Equal("", screen.UpdatingAnnouncement);
     }
 
