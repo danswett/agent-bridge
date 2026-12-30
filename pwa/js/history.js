@@ -110,7 +110,12 @@ export function readPart(raw) {
 // sender is not text: left out of its page, the turns around it kept (rule 2).
 export function readTurn(raw) {
   const t = readTurnHeader(raw);
-  return t ? { ...t, parts: Array.isArray(raw.parts) ? raw.parts.map(readPart).filter(Boolean) : [] } : null;
+  if (!t) { return null; }
+  const parts = Array.isArray(raw.parts) ? raw.parts.map(readPart).filter(Boolean) : [];
+  // A headless session's latest turn, named by its keeper, is held under the id activity names it by (#10386); later
+  // pages, which name it as its keeper does, find it by that wire id and time, as a repeated id's turn is found.
+  return typeof raw.liveId === 'string' && raw.liveId && raw.liveId !== t.id
+    ? { ...t, id: raw.liveId, wireId: t.id, parts } : { ...t, parts };
 }
 
 // Where the history a host serves begins: { at } the session's first record, { limited } the host

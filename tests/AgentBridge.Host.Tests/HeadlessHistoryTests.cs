@@ -84,6 +84,33 @@ public sealed class HeadlessHistoryTests
         Assert.Equal("kept", ((HistoryResult)(await pending.WaitAsync(TimeSpan.FromSeconds(10)))!).Turns!.Single().Prompt!.Text);
     }
 
+    // #10386: the keeper names a turn apart from activity.turn, so the newest page's last turn says activity's id when it is activity's prompt.
+    [Fact]
+    public async Task The_newest_pages_last_turn_says_activitys_id_when_it_has_activitys_prompt()
+    {
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 101);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var live = source.Get(Headless)!.Activity.Turn;
+        Assert.NotNull(live);
+        HistoryTurn Turn(string id, string text, bool? cut = null) => new() { Id = id, Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = text, Truncated = cut } };
+        var kept = new HistoryResult();
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        async Task<string> Read(string? before = null) => string.Join(",", ((HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op,
+            JsonSerializer.SerializeToElement(new { id = Headless, before }, ProtocolJson.Options)))!).Turns!.Select(t => t.LiveId ?? "-"));
+
+        kept = new() { Turns = [Turn("k1", "own"), Turn("k2", "own\r\n")] };
+        Assert.Equal($"-,{live}", await Read());
+        Assert.Equal("-,-", await Read("k3"));
+        kept = new() { Turns = [Turn("k1", "ow", cut: true)] };
+        Assert.Equal(live, await Read());
+        kept = new() { Turns = [Turn("k1", "own"), Turn("k2", "other")] };
+        Assert.Equal("-,-", await Read());
+        kept = new() { Turns = [Turn("k1", "ow")] };
+        Assert.Equal("-", await Read());
+    }
+
     static void Listed(Fixture fixture, string id, int pid)
     {
         Fixture.Append(fixture.CopilotSession(id, pid), Copilot.User("own", 1), Copilot.TurnEnd(2));

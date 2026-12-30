@@ -588,10 +588,24 @@ public sealed class SessionService
         var limit = request.Limit ?? HistoryLimits.DefaultTurns;
         // A headless session's page is its keeper's, redacted for another reader as any other's is (#8316 review).
         var headless = HeadlessHistory is { } keeper ? await source.KeptHistoryAsync(request.Id, () => keeper(request.Id, request.Before, limit)) : null;
+        if (headless is { Turns: { Count: > 0 } kept } && request.Before is null) { headless = headless with { Turns = Live(kept, source.GetUnbudgeted(request.Id)?.Activity) }; }
         var result = headless ?? await source.HistoryAsync(request.Id, request.Before, limit);
         // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
         if (headless is null && request.Replies == true && request.Before is null && source.ServesReplies) { result = source.WithReplies(request.Id, result); }
         return person() || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
+    }
+
+    // A headless session's turns are named by its keeper, not as activity.turn names the latest (#10386): the newest page's last
+    // turn, when its prompt is activity's (its line endings and ends aside, or the start of it where either was cut to its limit),
+    // says the id activity gives it, so a client holds it once. None does when a turn on the page already has that id.
+    static IReadOnlyList<HistoryTurn> Live(IReadOnlyList<HistoryTurn> turns, Activity? activity)
+    {
+        static string Plain(string text) => text.ReplaceLineEndings("\n").Trim();
+        if (activity is not { Turn: { } live, UserMessage: { } said } || turns[^1].Prompt is not { } prompt || turns.Any(t => t.Id == live)) { return turns; }
+        var (kept, now) = (Plain(prompt.Text), Plain(said));
+        var same = kept == now || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
+            || (System.Text.Encoding.UTF8.GetByteCount(said) >= Limits.UserMessage - 4 && kept.StartsWith(now, StringComparison.Ordinal));
+        return kept.Length > 0 && same ? [.. turns.Take(turns.Count - 1), turns[^1] with { LiveId = live }] : turns;
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)

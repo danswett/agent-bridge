@@ -1,0 +1,55 @@
+// #10386: a headless session's history is read from its keeper's transcript, whose turn ids are not
+// activity.turn's. The host gives the newest page's last turn, when it is activity's, activity's id
+// as liveId: the latest turn is drawn once, as the live exchange, and still once when it is not the
+// latest, on a page that names it as its keeper does.
+import { test, expect } from '@playwright/test';
+import { open, view } from './nav.mjs';
+
+const ID = 'signin-1';
+const AT = new Date(Date.now() - 120000).toISOString();
+
+const kept = (n, prompt, reply, liveId) => ({ id: `kept-${n}`, at: AT, kind: 'user', prompt: { text: prompt, from: 'agent' },
+  parts: [{ id: `kept-${n}.r`, kind: 'response', at: AT, text: reply }], partsMore: 0, truncated: false, unreadable: false,
+  ...(liveId ? { liveId } : {}) });
+
+const serve = (page, turns) => page.evaluate(({ ID, turns }) => { window.agentBridgeDemo.host.historyTurns.set(ID, turns); }, { ID, turns });
+
+const say = (page, activity) => page.evaluate(({ ID, activity }) => {
+  const { host } = window.agentBridgeDemo;
+  const s = host.sessions.get(ID);
+  host.upsert({ ...s, status: 'idle', activity: { ...s.activity, own: undefined, source: undefined, kind: 'user', userMessageFrom: 'agent', ...activity } });
+}, { ID, activity });
+
+const inOrder = async (page, ...texts) => {
+  const body = await view(page, ID).locator('.stream-scroll').innerText();
+  const at = texts.map((t) => body.indexOf(t));
+  expect(at, body).not.toContain(-1);
+  expect(at, body).toEqual([...at].sort((a, b) => a - b));
+  for (const t of texts) { expect(body.split(t).length - 1, `${t} drawn once`).toBe(1); }
+};
+
+async function start(page, turns, activity) {
+  await page.goto('?demo=1&static=1&signin=1&name=Desktop#/sessions');
+  await page.waitForSelector('html[data-demo-ready]');
+  await serve(page, turns);
+  await say(page, activity);
+  await open(page, ID);
+}
+
+test('the latest turn its keeper names is drawn once, after its prompt', async ({ page }) => {
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')],
+    { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', userMessage: 'Prompt B', response: 'Reply B' });
+  await expect(view(page, ID)).toContainText('Reply B');
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B');
+});
+
+test('once the next turn starts, a page naming it as its keeper does still draws it once', async ({ page }) => {
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')],
+    { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', userMessage: 'Prompt B', response: 'Reply B' });
+  await expect(view(page, ID)).toContainText('Reply B');
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B'), kept(3, 'Prompt C', 'Reply C', 'live-3')]);
+  await say(page, { turnCount: 3, turn: 'live-3', responseTurn: 'live-3', userMessage: 'Prompt C', response: 'Reply C' });
+  await expect(view(page, ID)).toContainText('Reply C');
+  await page.evaluate(async (ID) => { const d = window.agentBridgeDemo; await d.view.history.open(d.host.machine.id, ID); }, ID);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B', 'Prompt C', 'Reply C');
+});
