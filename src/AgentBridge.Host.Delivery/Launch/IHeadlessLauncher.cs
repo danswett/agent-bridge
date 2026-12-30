@@ -44,6 +44,8 @@ public interface IHeadlessLauncher
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
     // A resume of a launch already starting: nothing is given up (the starting one owns the row).
     const string AlreadyStarting = "its launch is already starting";
+    // #8976: a resume whose row another state owns now (held again since it was read, or no longer suspended): nothing is given up.
+    const string HeldAgain = "its session is held again";
     // Whether this request's row is a suspended one (an adoption, or an update's keeper, not yet resumed): RecoverHeadless keeps its record.
     bool Adopting(Guid key) => false;
     // #8257 review: whether this request's resume is still owned (suspended, or claimed by an attempt whose keeper is loading the session): an

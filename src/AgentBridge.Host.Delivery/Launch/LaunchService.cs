@@ -2369,7 +2369,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             return HeldPrefix + late;
         }
         if (stale is not null && failed == stale) { log($"launch {Short(s.Key)}: not resumed, {stale}; it stays suspended"); return HeldPrefix + stale; }
-        if (failed == IHeadlessLauncher.AlreadyStarting) { log($"launch {Short(s.Key)}: not resumed, {failed}; it stays suspended"); return HeldPrefix + failed; }
+        if (failed is IHeadlessLauncher.AlreadyStarting or IHeadlessLauncher.HeldAgain) { log($"launch {Short(s.Key)}: not resumed, {failed}; it stays suspended"); return HeldPrefix + failed; }
         // FollowHeadless (Committed) binds an unfinished record; FollowResumedAsync's SessionResumed
         // restores the new process's delivery grant (LiteReplyGate), so both run (#9858 Q33).
         if (failed is null) { _ = FollowResumedAsync(headless, s, ct); }

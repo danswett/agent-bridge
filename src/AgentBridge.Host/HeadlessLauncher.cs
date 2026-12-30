@@ -44,8 +44,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // Until its keeper names a session, however long that takes: a commit after the launch stopped waiting still hands over the first prompt.
     readonly ConcurrentDictionary<Guid, Pending> pending = new();
     // #8945 (c): launches a person's update holds now: suspended, but not to be resumed (their hold gives them back, or the update suspends them).
-    // #10374: each with when it was first held, for MaxHeld.
-    readonly ConcurrentDictionary<Guid, DateTimeOffset> holding = new();
+    // #10374: each with when it was first held, for MaxHeld. #8974 (2): marked before their rows commit; one whose link was lost stays
+    // unresumed while its keeper (Keeper) still runs. By: the turn hold that published it, so a give-back lets go of that entry only.
+    readonly ConcurrentDictionary<Guid, Hold> holding = new();
+    sealed class Hold(DateTimeOffset since, string? keeper = null, KeeperHold? by = null)
+    {
+        public DateTimeOffset Since => since; public string? Keeper => keeper; public KeeperHold? By => by;
+    }
+    // #8976: orders marking, publishing, letting go and reading holds (System.Threading.Lock is reentrant).
+    readonly Lock holdGate = new();
     // #10374: keepers an update gave back early (Wake, MaxHeld), each with its session: not held again while that session is Undrained.
     readonly ConcurrentDictionary<Guid, (string Session, DateTimeOffset At)> released = new();
     // #10374: held keepers a person's message asked to wake; the update's wait gives them back at its next check.
@@ -820,7 +827,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         foreach (var (key, session) in current.SuspendedLaunches())
         {
             // #8257 review: an adopted row is suspended until its keeper registers; one a launch here still waits on is not recovery's.
-            if (holding.ContainsKey(key) || pending.ContainsKey(key) || !take(key)) { continue; }
+            if (Holds(key) || pending.ContainsKey(key) || !take(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -869,7 +876,21 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         bool started;
         string? held = null;
         // #8257 review: the session's holders are read inside the nonce update, so one that took it after the caller's check refuses here.
-        try { started = await headless.ResumeAsync(start.Key, nonce, ct, start.Holder, said => held = said); }
+        try
+        {
+            string? said;
+            // #8976: claimed under holdGate, so a candidate read before its session was resumed and held again is neither resumed beside
+            // the held keeper nor given up: the hold owns the row.
+            lock (holdGate) { said = Holds(start.Key) ? IHeadlessLauncher.HeldAgain : headless.Claim(start.Key, nonce, start.Holder, h => held = h); }
+            if (said is not null && held is null)
+            {
+                // A refused claim: another state owns the row now (registered again, or since held), so it is left to that owner.
+                AfterResumeRefused?.Invoke();
+                pending.TryRemove(new(start.Key, waiting));
+                return IHeadlessLauncher.HeldAgain;
+            }
+            started = said is null && await headless.SpawnResumedAsync(start.Key, nonce, ct);
+        }
         catch
         {
             // The row was not changed (or only its nonce): it stays suspended, for the next host start.
@@ -1024,9 +1045,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             else
             {
                 holds.AddRange(held.Take());
-                var (busy, late) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                var (busy, late) = HoldIdle(current, keepers.Where(k => holds.All(h => h.Request != k.Key)));
                 holds.AddRange(late);
-                Holding(late);
                 // Q2: a keeper that registered and began a turn after an unattended hold refuses the stop; no turn is cut without a press.
                 if (!held.OverTurns && busy.Count > 0)
                 {
@@ -1291,7 +1311,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                                 if (resumed is { } done) { held = !done; return done ? request : null; }
                                 // Held before the refresh lets go of it, so no bulk resume starts the session beside its open turn meanwhile.
                                 open = suspended[0];
-                                Holding([open]);
+                                holding[request] = new(clock(), null, open);
                             }
                         }
                         finally { if (!held) { refreshing.TryRemove(request, out _); } }
@@ -1423,9 +1443,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 holds = Free(current, holds, at);
                 var keepers = Connected(current).Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).ToList();
                 var reading = keepers.Select(k => Reading(current, k.Key, at)).OfType<string>().ToList();
-                var (inTurn, held) = current.SuspendIdle([.. keepers.Where(k => !released.ContainsKey(k.Key)).Select(k => (k.Key, k.Value))]);
+                var (inTurn, held) = HoldIdle(current, keepers.Where(k => !released.ContainsKey(k.Key)));
                 holds.AddRange(held);
-                Holding(held);
                 busy = [.. inTurn, .. reading];
                 total = busy.Count + Loading(current);
                 TurnWaiting = total == 0 ? null : (total, until);
@@ -1457,17 +1476,65 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     {
         var open = Channels.Connected();
         var lost = holds.Where(h => !open.Contains(h.Request) || (alive is { } a && Process(h.Keeper) is { } p && !a(p))).ToList();
+        var failed = new List<KeeperHold>();
         foreach (var h in holds.Except(lost))
         {
-            try { if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
-            catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
+            try { BeforeUnsuspend?.Invoke(h); if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                failed.Add(h);
+                log($"a headless keeper held for the update could not be given back ({e.GetType().Name}); its session is resumed once the keeper exits");
+            }
         }
-        foreach (var h in holds) { holding.TryRemove(h.Request, out _); waking.TryRemove(h.Request, out _); }
+        BeforeHoldsReleased?.Invoke();
+        lock (holdGate)
+        {
+            foreach (var h in holds)
+            {
+                waking.TryRemove(h.Request, out _);
+                if (!holding.TryGetValue(h.Request, out var hold) || hold.By != h) { continue; }
+                // #8974 (2): a lost one, or one whose give-back threw, stays suspended, unresumed until its keeper has exited.
+                if (lost.Contains(h) || failed.Contains(h)) { holding.TryUpdate(h.Request, new(hold.Since, h.Keeper), hold); } else { holding.TryRemove(new(h.Request, hold)); }
+            }
+        }
         if (lost.Count == 0) { return null; }
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
         return [.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()];
     }
-    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding.TryAdd(h.Request, clock()); } }
+    // The idle sessions held here, each marked (gated on its keeper) before its row can commit suspended, so recovery never reads one
+    // between its commit and its hold; published under holdGate, so no give-back or recovery reads the gap. A mark whose row was not
+    // taken is let go; on a throw every mark stays, gated on its keeper, as its row may have committed suspended.
+    (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held) HoldIdle(InboxStore current, IEnumerable<KeyValuePair<Guid, string>> keepers)
+    {
+        var candidates = keepers.ToList();
+        lock (holdGate)
+        {
+            var marks = candidates.Select(k => new KeyValuePair<Guid, Hold>(k.Key, new(clock(), k.Value))).Where(m => holding.TryAdd(m.Key, m.Value)).ToList();
+            var taken = current.SuspendIdle([.. candidates.Select(k => (k.Key, k.Value))]);
+            BeforeHoldsPublished?.Invoke();
+            foreach (var h in taken.Held) { holding[h.Request] = new(marks.FirstOrDefault(m => m.Key == h.Request).Value?.Since ?? clock(), null, h); }
+            foreach (var m in marks.Where(m => taken.Held.All(h => h.Request != m.Key))) { holding.TryRemove(m); }
+            return taken;
+        }
+    }
+    // Whether a launch is held here: by a live hold, or gated on a keeper not proven exited, or awaited by an update's suspension (CCR
+    // 5094658372). A gate whose keeper is proven exited is let go; one that cannot be read is not (CCR 5094658392).
+    bool Holds(Guid key)
+    {
+        lock (holdGate)
+        {
+            if (!holding.TryGetValue(key, out var hold)) { return Awaited(key); }
+            if (hold.Keeper is null || Process(hold.Keeper) is { } p && (exited is { } e ? e(p) != true : alive is { } a && a(p))) { return true; }
+            holding.TryRemove(new(key, hold));
+            return false;
+        }
+    }
+    // Test seams: once GiveBack has unsuspended its holds, before it lets go of their entries; once HoldIdle has suspended, before it
+    // publishes; once a resume's claim is refused; before each hold is given back.
+    internal Action? BeforeHoldsReleased { get; set; }
+    internal Action<KeeperHold>? BeforeUnsuspend { get; set; }
+    internal Action? BeforeHoldsPublished { get; set; }
+    internal Action? AfterResumeRefused { get; set; }
 
     // #10374 (B, Eng R8): the longest an update holds a keeper, carried across its tries or not. Past it the keeper is given back to read its
     // mail; an unattended update that never finds every session idle at once held some sessions deaf for hours.
@@ -1476,7 +1543,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // Holds past MaxHeld or woken by a person's message, given back and kept from the next hold until their mail is read; the rest returned.
     List<KeeperHold> Free(InboxStore current, List<KeeperHold> holds, DateTimeOffset now)
     {
-        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var since) && now - since >= MaxHeld)).ToList();
+        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var hold) && now - hold.Since >= MaxHeld)).ToList();
         if (free.Count == 0) { return holds; }
         foreach (var h in free) { released[h.Request] = (h.Session, now); }
         log($"{free.Count} headless session(s) held for the update are given back to read their mail (a person wrote, or held {MaxHeld.TotalMinutes:0.#} min)");
@@ -1517,7 +1584,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         if (holds.Count == 0) { return; }
         var carry = new Carried(current, holds);
         if (Interlocked.Exchange(ref carried, carry) is { } older) { GiveBack(older.Store, older.Holds); }
-        var due = holds.Select(h => holding.TryGetValue(h.Request, out var since) ? since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
+        var due = holds.Select(h => holding.TryGetValue(h.Request, out var hold) ? hold.Since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
         _ = Task.Delay(due > TimeSpan.Zero ? due : TimeSpan.Zero).ContinueWith(_ =>
         {
             if (Interlocked.CompareExchange(ref carried, null, carry) != carry) { return; }
@@ -1557,16 +1624,26 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         }
     }
 
-    // From the resume's nonce, or a still-suspended row's (taken now): marked resume-failed, so it is never loaded again. A keeper that
-    // registered meanwhile is ended. Another state having won (resumed, given up) changes nothing.
+    // From the resume's nonce only; without one (no resume owns it), a still-suspended row's, taken now under holdGate so a row an update
+    // holds is left to the hold: marked resume-failed, so it is never loaded again. A keeper that registered meanwhile is ended. Another
+    // state having won (resumed, given up, held) changes nothing.
     void GiveUpResume(Guid key, string session, string reason, Guid? nonce)
     {
-        bool marked;
+        var marked = false;
         try
         {
-            var current = Existing();
-            marked = current is not null && (nonce is { } at && current.FailResume(key, at)
-                || current.Launch(key) is { Suspended: true } && Guid.NewGuid() is var fresh && current.Resume(key, fresh) && current.FailResume(key, fresh));
+            if (Existing() is { } current)
+            {
+                if (nonce is { } at) { marked = current.FailResume(key, at); }
+                else
+                {
+                    lock (holdGate)
+                    {
+                        marked = !Holds(key) && current.Launch(key) is { Suspended: true } && Guid.NewGuid() is var fresh && current.Resume(key, fresh)
+                            && current.FailResume(key, fresh);
+                    }
+                }
+            }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {

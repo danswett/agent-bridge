@@ -42,11 +42,20 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     public async Task<bool> ResumeAsync(Guid requestId, Guid nonce, CancellationToken ct = default, Func<string?>? holder = null, Action<string>? refused = null)
     {
         if (holder is null) { return store.Resume(requestId, nonce) && await Spawn(requestId, nonce, ct); }
+        return Claim(requestId, nonce, holder, refused) is null && await Spawn(requestId, nonce, ct);
+    }
+
+    // The two halves of ResumeAsync, for a caller that claims the row under its own lock (#8976) and spawns outside it. Claim: null once
+    // the row took the nonce, else why not ("not-suspended", or the holder's refusal, also reported to refused).
+    public string? Claim(Guid requestId, Guid nonce, Func<string?>? holder = null, Action<string>? refused = null)
+    {
+        if (holder is null) { return store.Resume(requestId, nonce) ? null : "not-suspended"; }
         string? held = null;
         var said = store.Resume(requestId, nonce, () => held = holder());
         if (said is not null && said == held) { refused?.Invoke(said); }
-        return said is null && await Spawn(requestId, nonce, ct);
+        return said;
     }
+    public Task<bool> SpawnResumedAsync(Guid requestId, Guid nonce, CancellationToken ct = default) => Spawn(requestId, nonce, ct);
 
     // Headless resume of an ended headless session (ruling A): the new request is born suspended with the session as the source launch is given
     // up (InboxStore.Adopt with from, one transaction), and its keeper is spawned at the nonce. A replay of the same request while its row is
