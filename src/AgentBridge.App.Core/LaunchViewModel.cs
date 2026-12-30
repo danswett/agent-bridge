@@ -417,6 +417,9 @@ public sealed partial class LaunchViewModel : Observable
         Raise(nameof(Problem));
     }
     public Tone StatusTone { get; private set; }
+    // Said assertively (ui.md 9.1 A6): a launch that failed, was refused or could not be sent stops the person and needs them to
+    // act, whatever its tone (a host error or a still-headless refusal is a warning); progress and success are said politely.
+    public bool StatusUrgent => StatusTone == Tone.Bad || State is "failed" or "refused";
     public bool CanLaunch => options is not null && !InspectOnly && !Pending;
     // Try again: a launch that could not be sent goes again with the same request; one the machine
     // reports failed (the agent did not start) goes as a new one, since the machine keeps the
