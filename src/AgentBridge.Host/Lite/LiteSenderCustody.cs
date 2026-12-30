@@ -186,6 +186,7 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
                 {
                     if (plain.Length > MaxItemBytes) { throw new LiteCustodyException(Full); }
                     var protectedBytes = Protect(plain, unprotect: false);
+                    if (protectedBytes.LongLength > maxBytes - usage.Bytes && ReapLocked() > 0) { usage = ReadUsage(); }
                     if (protectedBytes.LongLength > maxBytes - usage.Bytes) { throw new LiteCustodyException(Full); }
                     var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     try
@@ -246,8 +247,11 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
         var moved = 0;
         foreach (var path in Directory.GetFiles(Folder, "*.bin"))
         {
-            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) || InFlight?.Invoke(id) == true) { continue; }
-            var idle = File.Exists(IdleOf(id));
+            // An unnamed file still counts toward the caps, so it ages out too; only a valid id can be in flight or idle.
+            var named = Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id);
+            if (named && InFlight?.Invoke(id) == true) { continue; }
+            var name = named ? id.ToString("D") : Path.GetFileName(path);
+            var idle = named && File.Exists(IdleOf(id));
             var age = now - File.GetLastWriteTimeUtc(path);
             if (age < (idle ? IdleFor : KeptFor)) { continue; }
             LiteCustodyItem? item = null;
@@ -261,16 +265,16 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
                 if (idle) { File.Move(IdleOf(id), Path.ChangeExtension(to, ".idle")); }
                 File.Move(path, to);
             }
-            catch (Exception e) when (Unavailable(e)) { Log?.Invoke($"Sender outbox: cannot archive {id:D}: {e.Message}"); return moved; }
+            catch (Exception e) when (Unavailable(e)) { Log?.Invoke($"Sender outbox: cannot archive {name}: {e.Message}"); continue; }
             moved++; archived++;
             var what = item is null ? "unreadable" : $"to {item.Session} on {item.Peer}";
             if (idle)
             {
                 abandoned++;
-                Log?.Invoke($"Sender outbox: archived {id:D} ({what}), unsettled and unsent for {age.TotalDays:0} days; its sender is told");
+                Log?.Invoke($"Sender outbox: archived {name} ({what}), unsettled and unsent for {age.TotalDays:0} days; its sender is told");
                 if (item is not null) { try { Archived?.Invoke(item); } catch (Exception e) { Log?.Invoke($"Sender outbox: cannot tell the sender of {id:D}: {e.Message}"); } }
             }
-            else { Log?.Invoke($"Sender outbox: archived {id:D} ({what}), its fate unknown for {age.TotalHours:0} hours"); }
+            else { Log?.Invoke($"Sender outbox: archived {name} ({what}), its fate unknown for {age.TotalHours:0} hours"); }
         }
         if (moved > 0) { sync(Folder); sync(archive!); }
         return moved;

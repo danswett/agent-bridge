@@ -265,4 +265,87 @@ public partial class AgentLiteSenderTests
         }
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
     }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public async Task A_send_still_in_flight_through_the_custodial_link_is_never_archived()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        using var cut = new CancellationTokenSource();
+        try
+        {
+            using var rig = new Rig();
+            var outbox = new LiteSenderOutbox(profile, maxItems: 1);
+            rig.Link.Reply = async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return null!; };
+            var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, outbox),
+                _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromSeconds(60), TimeSpan.FromMilliseconds(20));
+            var request = Guid.NewGuid();
+            var send = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "flying", Request: request.ToString("D")), cut.Token);
+            while (!outbox.Holds(request)) { await Task.Delay(10); }
+            File.SetLastWriteTimeUtc(Path.Combine(profile, "lite-outbox", request.ToString("N") + ".bin"), DateTime.UtcNow - TimeSpan.FromDays(30));
+
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "next", "normal", null, null, DateTimeOffset.UnixEpoch);
+            Assert.Equal(LiteSenderOutbox.Full, Assert.Throws<LiteCustodyException>(() => outbox.Hold(item)).Code);
+            Assert.True(outbox.Holds(request));
+            cut.Cancel();
+            try { await send; } catch (OperationCanceledException) { }
+        }
+        finally { cut.Cancel(); if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public async Task The_resend_tick_archives_aged_items_once_the_outbox_is_three_quarters_full()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var rig = new Rig();
+            var outbox = new LiteSenderOutbox(profile, maxItems: 4);
+            for (var i = 0; i < 3; i++) { Aged(outbox, profile, TimeSpan.FromHours(25)); }
+
+            await new LiteSenderResend(Custodial(rig, outbox), () => [], reap: outbox.Reap).RunOnceAsync(default);
+            Assert.Equal(0, outbox.ReadUsage().Count);
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void A_payload_past_the_remaining_bytes_archives_an_aged_item_to_make_room()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var old = Aged(new LiteSenderOutbox(profile), profile, TimeSpan.FromHours(25));
+            var bytes = new LiteSenderOutbox(profile).ReadUsage().Bytes;
+            var outbox = new LiteSenderOutbox(profile, maxBytes: bytes * 2 - 1);
+
+            Assert.True(outbox.Hold(old with { Request = Guid.NewGuid() }));
+            Assert.False(outbox.Holds(old.Request));
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void A_full_outbox_archives_an_aged_unnamed_file_past_one_it_cannot_move()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var outbox = new LiteSenderOutbox(profile, maxItems: 2);
+            var locked = Aged(outbox, profile, TimeSpan.FromDays(30));
+            var named = Aged(outbox, profile, TimeSpan.FromDays(30));
+            var folder = Path.Combine(profile, "lite-outbox");
+            var unnamed = Path.Combine(folder, "unreadable.bin"); // sorts after every hex name
+            File.Move(Path.Combine(folder, named.Request.ToString("N") + ".bin"), unnamed);
+            File.SetLastWriteTimeUtc(unnamed, DateTime.UtcNow - TimeSpan.FromDays(30));
+
+            using (File.Open(Path.Combine(folder, locked.Request.ToString("N") + ".bin"), FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Assert.True(outbox.Hold(locked with { Request = Guid.NewGuid() }));
+            }
+            Assert.False(File.Exists(unnamed));
+            Assert.True(File.Exists(Path.Combine(profile, "lite-outbox-archive", "unreadable.bin")));
+            Assert.True(outbox.Holds(locked.Request));
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
 }
