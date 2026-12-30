@@ -795,6 +795,31 @@ public sealed class FleetLaunchCommandsTests
         finally { Directory.Delete(root, true); }
     }
 
+    // Owner S54: a lead class takes its seat on this host only; a --target host may predate seatRole, so none is sent there.
+    [Theory]
+    [InlineData(false, "chief")]
+    [InlineData(true, null)]
+    public async Task A_lead_role_takes_its_seat_on_this_host_only(bool targeted, string? seat)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-seat-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName),
+                """{ "fleet": { "roles": { "chief": { "kind": "lead", "models": [ { "model": "m" } ] } } } }""");
+            JsonElement? sent = null;
+            string[] target = targeted ? ["--target", new string('a', 32)] : [];
+            var result = await Run([.. Flags, "--role", "chief", .. target], (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root);
+            Assert.Equal(0, result.Exit);
+            Assert.Equal(seat, sent!.Value.TryGetProperty("seatRole", out var s) ? s.GetString() : null);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     // #6071 (N9): --role puts the class's brief ahead of the prompt the caller gives (inline or from a file); the two over the prompt
     // limit together refuse before any host call.
     [Theory]
