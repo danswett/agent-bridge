@@ -409,6 +409,29 @@ public class TranscriptFileSizeTests
         Assert.Equal(SessionStatus.Working, tracker.TurnStatus);
     }
 
+    // #10017 CCR: a failed replay that stopped after an old form and its turn's end, before the turn now running, is no evidence of an Idle:
+    // the turn stays Working, so a keeper's close does not show the running session Idle.
+    [Fact]
+    public void A_failed_replay_that_stopped_at_an_old_form_keeps_the_running_turn()
+    {
+        using var f = new Fixture();
+        const string id = "6f6f6f6f-6f6f-46f6-86f6-6f6f6f6f6f71";
+        var path = f.CopilotSession(id, 100);
+        string[] prefix = [Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", new { message = "Which?" }, 3), Copilot.TurnEnd(4)];
+        Fixture.Append(path, [.. prefix, Copilot.ToolDone("q1", 5), Copilot.User("next", 6), Copilot.TurnStart(7)]);
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        var built = tracker.Update(discovered);
+        Assert.Equal((SessionStatus.Working, null), (built.Status, built.Question?.Id));
+        File.WriteAllText(path, "");
+        Fixture.Append(path, prefix);
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        var failed = tracker.Update(discovered);
+        Assert.Equal((SessionStatus.Waiting, "q1"), (failed.Status, failed.Question?.Id));
+        Assert.False(tracker.TranscriptRead);
+        Assert.Equal(SessionStatus.Working, tracker.TurnStatus);
+    }
+
     // #10017 CCR: a failed replay that keeps the last build's form keeps what is beside it, so a keeper's close still lists a delegate's
     // pending approval.
     [Fact]
