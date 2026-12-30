@@ -382,6 +382,33 @@ public sealed partial class AgentReplyFlowTests
         Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
     }
 
+    // #10593 review (Copilot): the placeholder credits a clear only as the box's one row, with the caret on its first cell.
+    [Theory]
+    [InlineData("draft-row")]
+    [InlineData("caret")]
+    public async Task A_stopped_Codex_handoff_credits_its_placeholder_only_alone_and_under_the_caret(string mode)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        const string frame = "journal envelope q1 harmless";
+        console.OnInject = plan =>
+        {
+            if (!Withdrawing(plan)) { console.Rows = CodexIdle(frame); return; }
+            console.Rows = mode == "draft-row" ? [.. CodexIdle()[..5], "  half a thought", .. CodexIdle()[5..]] : CodexIdle();
+            if (mode == "caret") { console.Cursor = new ScreenCell(5, 4); }
+        };
+        console.Result = plan => plan.Sends.Any(s => s.Submit == SubmitKey.Enter)
+            ? new InjectionResult(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged)
+            : null;
+
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+    }
+
     sealed class MemoryMarks : IFragmentMarks
     {
         public readonly System.Collections.Concurrent.ConcurrentDictionary<string, FragmentMark> Kept = new(StringComparer.Ordinal);

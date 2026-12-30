@@ -182,7 +182,12 @@ public sealed partial class ReplyService
             else { emptySince = null; }
             if (box.Empty && (!t.Pressed || t.Lost)) { return EmptiedUnpressed; }
             if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
-            if (box.Empty && t.Agent == AgentKind.Codex) { return box.Rows[0].Text == t.Placeholder ? null : "composer-unverified"; }
+            // #10593 review (Copilot): the placeholder alone on its row, the row under it blank and the caret on its first cell.
+            if (box.Empty && t.Agent == AgentKind.Codex)
+            {
+                return box.Rows[0].Text == t.Placeholder && (box.Rows.Count < 2 || string.IsNullOrWhiteSpace(box.Rows[1].Text))
+                    && screen.Cursor == new ScreenCell(2, box.Rows[0].Row) ? null : "composer-unverified";
+            }
             // #8962 review: trimmed rows hide a person's space past the cursor, so after the Ctrl+E look only a known cursor on the
             // box's first cell credits the clear (Find already reads any other known cursor as a box not empty).
             if (box.Empty && t.Probed) { return screen.Cursor == new ScreenCell(2, box.Rows[1].Row) ? null : "composer-unverified"; }
