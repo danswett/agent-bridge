@@ -502,7 +502,8 @@ public class LimitsTests
         Assert.Equal("/src/a.cs", Summary("""{ "path": "/src/a.cs", "old_str": "x" }"""));
         Assert.Equal("/src/b.cs", Summary("""{ "file_path": "/src/b.cs" }"""));
         Assert.Equal("TODO", Summary("""{ "pattern": "TODO", "glob": "*.cs" }"""));
-        Assert.Equal("first string", Summary("""{ "n": 3, "other": "first string" }"""));
+        Assert.Null(Summary("""{ "n": 3, "other": "first string" }"""));
+        Assert.Equal("first string", Summary("""{ "n": 3, "other": "first string" }""", command: true));
         Assert.Null(Summary("""{ "n": 3 }"""));
         // S58's ruling B on #10512: a command is never a tool's line (nor any other argument beside it); only an approval shows it.
         Assert.Null(Summary("""{ "command": "git status\ngit log" }"""));
