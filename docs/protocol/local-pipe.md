@@ -704,7 +704,7 @@ code in the message:
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
 | `text` | at most 4096 characters (UTF-16 code units, not bytes); CLI `send` and MCP `send_to_agent_session` send longer text whole as an attached `message.md` instead (below) | `textTooLong` |
-| `roleId`, `epoch` | optional, together (send `--role` or `--role-id`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
+| `roleId`, `epoch` | optional, together (send `--role`, `--role-id` or `--role-class` with `--subject`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
 `refused` with `noSuchMachine`, naming the ID, before signing or opening a channel. Invalid
@@ -998,8 +998,9 @@ completes again:
 { "id": 4, "op": "keeper.attention", "data": { "request": "<launch request id>", "code": "acp-prompt-failed" } }
 ```
 
-`code` is `acp-prompt-failed`, `acp-prompt-stalled` or `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
-cleared by its next activity or its end; a prompt fault outranks it); leaving it out clears the attention. The host takes it only from the keeper that named
+`code` is `acp-prompt-failed`, `acp-prompt-stalled`, `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
+cleared by its next activity or its end; a prompt fault outranks it) or `claude-request-unshown` (#8493: a Claude turn waits on requests
+the adapter could not show as questions, cleared when none remain or the adapter goes down (`unknown`); its attention names the Claude agent and says to cancel the turn; both of the others outrank it); leaving it out clears the attention. The host takes it only from the keeper that named
 the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
 in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
 `{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,

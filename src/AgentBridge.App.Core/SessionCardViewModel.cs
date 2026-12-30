@@ -101,8 +101,11 @@ public sealed partial class SessionCardViewModel : Observable
     string? wholeDigest;
     string? wholeWhy;
     long wholeAskedOn = -1;
+    long wholeRetriedOn = -1;
     // The connection the whole or its failure came on: another one may be another host process.
     long wholeOn = -1;
+    // What became of the last ask for the whole, for a test's timeout to say (#10581).
+    internal string WholeFetch { get; private set; } = "not asked";
     // The whole question's form as it was when a reconnect dropped back to the cut listing, which may
     // have no fields at all: its draft goes back on when the same question comes whole again (#9122).
     QuestionViewModel? heldDraft;
@@ -655,6 +658,7 @@ public sealed partial class SessionCardViewModel : Observable
         if (wholeWhy is null && ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
         {
             wholeAskedOn = host.ConnectionNumber;
+            WholeFetch = $"asked on {wholeAskedOn}";
             _ = FetchWholeAsync(host, wholeListed, wholeAskedOn);
         }
         return (listed, null, wholeWhy);
@@ -664,11 +668,26 @@ public sealed partial class SessionCardViewModel : Observable
     {
         QuestionResult? result;
         try { result = await host.ReadAsync<QuestionResult>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
-        catch (Exception e) when (e is not OutOfMemoryException) { return; }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // An ask that failed is not an answer: the next change asks again, once a connection, rather than only on the
+            // next connection; a host that keeps failing it is not asked at every change (#10581).
+            (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
+            {
+                if (ReferenceEquals(wholeListed, listed) && wholeAskedOn == on && wholeRetriedOn != on) { wholeRetriedOn = on; wholeAskedOn = -1; }
+                WholeFetch = $"failed on {on}: {e.GetType().Name}: {e.Message}";
+            });
+            return;
+        }
+        WholeFetch = $"answered on {on}";
         (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
         {
             // A reply on a connection since replaced is dropped: the next one asks again.
-            if (!ReferenceEquals(wholeListed, listed) || result is null || host.ConnectionNumber != on) { return; }
+            if (!ReferenceEquals(wholeListed, listed) || result is null || host.ConnectionNumber != on)
+            {
+                WholeFetch = $"dropped on {on}: listing changed {!ReferenceEquals(wholeListed, listed)}, empty {result is null}, now on {host.ConnectionNumber}";
+                return;
+            }
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
             // The digest covers Waiting, so a whole for another Waiting is a different answer target (#9122).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
@@ -679,7 +698,12 @@ public sealed partial class SessionCardViewModel : Observable
             { wholeWhy = $"Whole, this question is {Kb(bytes)}, more than the {Kb(max)} one message from the machine can carry, so it can't be answered from here."; }
             else if (result.Outcome == QuestionProtocol.Cut)
             { wholeWhy = "The machine itself gave only part of this question, so it can't be answered from here."; }
-            else { return; }
+            else
+            {
+                WholeFetch = $"not taken on {on}: question {result.Question?.Id ?? "none"}, waiting {result.Question?.Waiting} for {listed.Waiting}, digest {(result.Digest is { Length: > 0 } ? "yes" : "no")}, outcome {result.Outcome ?? "none"}";
+                return;
+            }
+            WholeFetch = $"taken on {on}";
             wholeOn = on;
             Sync();
             RaiseAll();

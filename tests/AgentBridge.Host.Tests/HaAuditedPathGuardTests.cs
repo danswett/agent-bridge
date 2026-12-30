@@ -7,10 +7,11 @@ public sealed class HaAuditedPathGuardTests
 {
     static readonly (string What, Regex Pattern)[] Forbidden =
     [
-        ("a plain AnswerAsync", new(@"\.AnswerAsync\(")),
-        // No audited wrapper is exempt any more (#7686 review): the connector has no stop or launch path at all.
-        ("a stop", new(@"\.StopAsync\(")),
-        ("a launch", new(@"\.LaunchAsync\(")),
+        // No audited wrapper is exempt any more (#7686 review): the connector has no answer, stop or launch path at all, so a
+        // member access matches with or without a call, which also catches a delegate binding such as stops.StopAsync.
+        ("an answer", new(@"\.Answer(?:Audited)?Async\b")),
+        ("a stop", new(@"\.Stop(?:Audited)?Async\b")),
+        ("a launch", new(@"\.LaunchAsync\b")),
         ("another launch entry", new(@"\b(?:LaunchGateAsync|LaunchFleetAsync|LaunchAuditedAsync)\b")),
         ("a SessionService start", new(@"\bSessionService\s*\.\s*Start|\bnew\s+SessionService\b")),
     ];
@@ -58,6 +59,9 @@ public sealed class HaAuditedPathGuardTests
     [InlineData("return StopAudit.StopAsync(stops, audit, request, ct);")]
     [InlineData("return GateLaunchAudit.LaunchAsync(launcher, audit, request, ct);")]
     [InlineData("return audit is null ? launcher.LaunchAsync(request, \"home-assistant\", dispatch, ct)")]
+    [InlineData("return answers.AnswerAuditedAsync(request, audit, ct);")]
+    [InlineData("return stops.StopAuditedAsync(request, audit, ct);")]
+    [InlineData("Func<StopRequest, CancellationToken, Task<StopResult>> stop = stops.StopAsync;")]
     public void A_planted_direct_call_in_HaRunning_turns_the_guard_red(string planted)
     {
         var real = File.ReadAllText(Path.Combine(SourceRoot(), "AgentBridge.Host", "HaRunning.cs"));
