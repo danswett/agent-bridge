@@ -32,8 +32,8 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     // start), and no later event says what it lost, so the status is not known to be the runtime's own until the transcript is read anew.
     internal bool Malformed { get; private set; }
 
-    // A line that parsed but lacks what its event needs: the reading it would have given is lost.
-    protected void MarkMalformed() => Malformed = true;
+    // A line that parsed but lacks what its event needs: the reading it would have given is lost (r5092250782).
+    protected void MarkMalformed() => Malformed = Lost = true;
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
 
