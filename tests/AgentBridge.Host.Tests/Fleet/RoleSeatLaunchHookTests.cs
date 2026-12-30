@@ -193,6 +193,9 @@ public sealed class RoleSeatLaunchHookTests
     [InlineData("moved-before-end")]
     [InlineData("quiesced")]
     [InlineData("gone-after-lost")]
+    [InlineData("moved-during-probe")]
+    [InlineData("unwritable")]
+    [InlineData("killed")]
     public async Task A_restarted_host_restores_the_seats_its_launches_claimed(string mode)
     {
         var folder = Directory.CreateTempSubdirectory().FullName;
@@ -222,47 +225,48 @@ public sealed class RoleSeatLaunchHookTests
                 File.WriteAllText(file, rows.ToJsonString());
             }
             var kept = File.ReadAllText(file);
+            if (mode == "unwritable") { File.SetAttributes(file, FileAttributes.ReadOnly); }
 
             // The host restarts: a new hook over the same folder; the old one's watch is gone with its process.
             exited = mode == "exited";
             if (mode == "other-account") { signedIn = "acct-b https://relay-a/"; }
             var answered = 0;
             // slow-publish: the relay refuses "not-allowed" well past a launch's retry window before the session is published.
-            seats.Answer = mode == "other-activation" ? () => ("held", 0) : mode == "quiesced" ? () => ("quiesced", 0)
+            seats.Answer = mode == "other-activation" ? () => ("held", 0) : mode == "killed" ? () => ("killed", 0) : mode == "quiesced" ? () => ("quiesced", 0)
                 : mode == "gone-after-lost" ? () => ++answered == 1 ? ("unavailable", 0) : ("gone", 0) : mode == "slow-publish" ? () => ++answered <= 15 ? ("not-allowed", 0) : (null, 2) : () => (null, 2);
             var (log, probes, waits) = (new List<string>(), 0, 0);
             var after = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ =>
                 {
-                    if (mode == "moved-before-end") { signedIn = "acct-b https://relay-a/"; }
+                    if (mode is "moved-before-end" or "moved-during-probe") { signedIn = "acct-b https://relay-a/"; }
                     // gone-after-lost: the process keeps running; a bound only so a wrongly kept watch ends rather than spins.
-                    if (mode is not ("slow-publish" or "gone-after-lost") || seats.Claims.Count > 16 || ++waits > 50) { exited = true; }
+                    if (mode is not ("slow-publish" or "gone-after-lost" or "moved-during-probe") || seats.Claims.Count > 16 || ++waits > 50) { exited = true; }
                     return Task.CompletedTask;
                 },
                 // A different start time is another process: the one recorded has ended, as ProcessEnded answers. An inconclusive
                 // probe (access denied) is neither.
-                end: end, processOf: _ => null, processEnded: p => mode == "inconclusive-exited" && probes++ < 2 ? null : p == bound ? exited : true,
+                end: end, processOf: _ => null, processEnded: p => mode is "inconclusive-exited" or "moved-during-probe" && probes++ < 2 ? null : p == bound ? exited : true,
                 records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: mode == "other-host" ? "dev-b" : "dev-a", scope: () => signedIn,
                 recover: seats.RecoverAsync);
             await after.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
 
-            Assert.Equal(mode switch { "running" or "other-activation" or "lost-reply" or "moved-before-end" or "quiesced" => 2, "gone-after-lost" => 3, "slow-publish" => 17, _ => 1 }, seats.Claims.Count);
+            Assert.Equal(mode switch { "running" or "other-activation" or "lost-reply" or "moved-before-end" or "quiesced" or "unwritable" or "killed" => 2, "gone-after-lost" => 3, "slow-publish" => 17, _ => 1 }, seats.Claims.Count);
             Assert.Equal(seats.Claims.Count - 1, seats.Recovered);
             Assert.All(seats.Claims, c => Assert.Equal(activation, c.Activation));
-            Assert.Equal(mode is "running" or "exited" or "lost-reply" or "inconclusive-exited" or "slow-publish" or "quiesced" ? [activation] : [], ended);
-            if (mode is "other-host" or "damaged" or "no-start-time" or "other-account") { Assert.Equal(kept, File.ReadAllText(file)); }
+            Assert.Equal(mode is "running" or "exited" or "lost-reply" or "inconclusive-exited" or "slow-publish" or "quiesced" or "unwritable" or "killed" ? [activation] : [], ended);
+            if (mode is "other-host" or "damaged" or "no-start-time" or "other-account" or "moved-during-probe" or "unwritable") { Assert.Equal(kept, File.ReadAllText(file)); }
             else if (mode == "moved-before-end") { Assert.Single(new RoleSeatRecords(folder, _ => { }).All()); }
             else { Assert.Empty(new RoleSeatRecords(folder, _ => { }).All()); }
             lock (log)
             {
                 Assert.Contains(log, l => l.Contains(mode switch
                 {
-                    "running" or "lost-reply" or "exited" or "slow-publish" or "quiesced" => "seat ended (confirmed)", "gone-after-lost" => "not claimed (gone)", "other-host" => "another host",
+                    "running" or "lost-reply" or "exited" or "slow-publish" or "quiesced" or "unwritable" or "killed" => "seat ended (confirmed)", "moved-during-probe" => "not claimed (moved)", "gone-after-lost" => "not claimed (gone)", "other-host" => "another host",
                     "other-activation" => "not claimed (held)", "other-account" => "another account or relay", "inconclusive-exited" => "process check inconclusive",
                     "moved-before-end" => "seat end left for its own", _ => "kept as found",
                 }, StringComparison.Ordinal));
             }
         }
-        finally { Directory.Delete(folder, recursive: true); }
+        finally { foreach (var f in Directory.GetFiles(folder)) { File.SetAttributes(f, FileAttributes.Normal); } Directory.Delete(folder, recursive: true); }
     }
     // A claim whose exact process cannot be saved first (no process, or a full record file, never evicted for it) is never sent:
     // a restart could neither renew it nor report its holder's exit.

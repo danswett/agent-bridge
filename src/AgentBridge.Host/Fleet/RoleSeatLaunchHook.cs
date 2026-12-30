@@ -117,7 +117,7 @@ public sealed class RoleSeatLaunchHook
                 var exited = await ProbeAsync(process, r.Role, Who(r.Session), ct);
                 log($"role seat: role={r.Role} session={Who(r.Session)} restored after restart ({(exited ? "process ended" : "running")})");
                 await (exited ? EndWhenExitedAsync(r.Role, r.Session, r.Activation, Who(r.Session), process, r.Scope)
-                    : ClaimAsync(r.Role, r.Class, r.Session, r.Activation, process, ct, restoring: true));
+                    : ClaimAsync(r.Role, r.Class, r.Session, r.Activation, process, ct, restoring: true, at: r.Scope));
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={r.Role} session={Who(r.Session)} not restored ({e.GetType().Name})"); }
         }));
@@ -134,10 +134,11 @@ public sealed class RoleSeatLaunchHook
         }
     }
 
-    async Task ClaimAsync(string role, string kind, string session, string activation, SessionProcess? bound, CancellationToken ct = default, bool restoring = false)
+    // at: a restore's recorded scope, so a sign-in elsewhere during its probe is "moved", never a rewrite of the record under it.
+    async Task ClaimAsync(string role, string kind, string session, string activation, SessionProcess? bound, CancellationToken ct = default, bool restoring = false, string? at = null)
     {
         var who = Who(session);
-        var at = scope?.Invoke();
+        at ??= scope?.Invoke();
         // An unavailable or unknown claim (a lost reply, or a commit the store could not confirm) may have committed: it is retried
         // with the same activation, which the client adopts if it did, and if it stays uncertain the exit is still watched, its end
         // fenced to this activation.
@@ -149,12 +150,14 @@ public sealed class RoleSeatLaunchHook
             try { var c = await (restoring ? recover! : claim)(role, kind, session, activation, retry, CancellationToken.None); uncertain |= c.Error is "unavailable" or "unknown"; return c; }
             catch (Exception e) when (e is not OutOfMemoryException) { uncertain = true; return ($"unavailable: {e.GetType().Name}", 0); }
         }
-        static bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
+        // A restore also retries busy, stale and killed (a lease lapsing mid-renew; a kill leaves a pending binding's end owed).
+        bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || restoring && e is "busy" or "stale" or "killed"
+            || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
         // Recorded before the first attempt: a claim the relay commits whose reply is lost, with the host stopping mid-retry, is still
         // restored and its exit watched. Epoch 0 until the claim's own epoch is known. A claim whose exact process cannot be saved is
-        // never sent: a restart could neither renew it nor report its holder's exit.
+        // never sent: a restart could neither renew it nor report its holder's exit. A restore's record is already saved (and its epoch kept).
         bool Record(int epoch) => records!.Put(new(role, kind, session, activation, device!, epoch, bound!.Id, bound.StartedAt!.Value, at!));
-        if (Persisting && (at is null || bound is not { StartedAt: not null } || !Record(0)))
+        if (Persisting && (at is null || bound is not { StartedAt: not null } || !restoring && !Record(0)))
         { log($"role seat: role={role} session={who} not claimed (its process could not be recorded); the session runs unseated"); return; }
         var (error, epoch) = await Attempt(retry: false);
         for (var attempt = 1; Retried(error) && (attempt < Attempts || restoring); attempt++)
