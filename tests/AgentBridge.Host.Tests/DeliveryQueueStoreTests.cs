@@ -1,7 +1,10 @@
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -129,7 +132,7 @@ public sealed class DeliveryQueueStoreTests : IDisposable
     public void Prefetch_reads_past_a_held_or_missing_payload_and_stops_when_asked()
     {
         DeliveryQueueStore.Prefetch(folder, () => throw new InvalidOperationException("nothing to read"));
-        var queue = Directory.CreateDirectory(Path.Combine(folder, "delivery-queue")).FullName;
+        var queue = PrivateFolder.Ensure(Path.Combine(folder, "delivery-queue"));
         for (var i = 0; i < 3; i++) { File.WriteAllBytes(Path.Combine(queue, Guid.NewGuid().ToString("N") + ".bin"), new byte[40_000]); }
         var asked = 0;
         using (new FileStream(Directory.GetFiles(queue)[1], FileMode.Open, FileAccess.ReadWrite, FileShare.None))
@@ -138,5 +141,31 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         asked = 0;
         DeliveryQueueStore.Prefetch(folder, () => ++asked > 1);
         Assert.Equal(2, asked);
+    }
+
+    // Copilot r5050836777, r5050836804: the warm runs before PrivateFolder.Ensure, so it reads only a queue Ensure would take as it is,
+    // and no payload recovery would refuse for its size.
+    [Fact]
+    public void Prefetch_reads_nothing_through_a_shared_or_linked_queue_nor_a_payload_recovery_refuses()
+    {
+        var queue = Directory.CreateDirectory(Path.Combine(PrivateFolder.Ensure(folder), "delivery-queue")).FullName;
+        File.WriteAllBytes(Path.Combine(queue, Guid.NewGuid().ToString("N") + ".bin"), new byte[40_000]);
+        if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(queue, (UnixFileMode)0b111_101_101); }
+        else { var acl = new DirectoryInfo(queue).GetAccessControl(); acl.AddAccessRule(new(new SecurityIdentifier("S-1-1-0"), FileSystemRights.Read, AccessControlType.Allow)); new DirectoryInfo(queue).SetAccessControl(acl); }
+        Assert.False(PrivateFolder.IsPrivate(queue));
+        Assert.Equal(0, DeliveryQueueStore.Prefetch(folder, () => false));
+        PrivateFolder.Ensure(queue);
+        File.WriteAllBytes(Path.Combine(queue, Guid.NewGuid().ToString("N") + ".bin"), new byte[128 * 1024 + 4097]);
+        File.WriteAllBytes(Path.Combine(queue, Guid.NewGuid().ToString("N") + ".bin"), []);
+        Assert.Equal(1, DeliveryQueueStore.Prefetch(folder, () => false));
+        var outside = PrivateFolder.Ensure(Path.Combine(folder, "outside"));
+        File.WriteAllBytes(Path.Combine(outside, Guid.NewGuid().ToString("N") + ".bin"), new byte[40_000]);
+        Directory.Delete(queue, true);
+        // Off Windows IsPrivate follows the link to its private target, so only the link check refuses it there.
+        if (!OperatingSystem.IsWindows()) { Directory.CreateSymbolicLink(queue, outside); }
+        else { using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", queue, outside]) { CreateNoWindow = true, RedirectStandardOutput = true })!; link.WaitForExit(); }
+        Assert.True(new DirectoryInfo(queue).Attributes.HasFlag(FileAttributes.ReparsePoint));
+        Assert.Equal(0, DeliveryQueueStore.Prefetch(folder, () => false));
+        Directory.Delete(queue);
     }
 }
