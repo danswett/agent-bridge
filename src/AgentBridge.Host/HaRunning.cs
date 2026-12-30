@@ -13,74 +13,13 @@ public sealed class HaRunning : IAsyncDisposable
     readonly HaConnector connector;
     readonly HttpClient http;
     readonly Mutex claim;
-    internal AgentBridge.Host.Core.Launch.LaunchRequestStore? LaunchRequests { get; private init; }
-    internal string? LaunchRequestsProblem { get; private init; }
-
     HaRunning(HaConnector connector, HttpClient http, Mutex claim) { this.connector = connector; this.http = http; this.claim = claim; }
 
 
-    // The one name the connector's audit rows carry (launch; answer and stop rows from before #7686 too): path legacy-ha, actorKind ha-component. Rows
-    // written before this carried "ha-component:local" for launches; they still read as the connector's.
-    internal const string Principal = "ha:connector";
-
-    // What the connector is given for a launch, composed here only (tests drive this very delegate, and a source scan keeps every
-    // other call to the answer, stop and launch services out of the HA files). OWNER DECISION (b), via the chief: send anyway and log
-    // the failure. It is audited; when its audit row cannot be written the launch is STILL performed and recorded as
-    // audit_write_failed, which the gate counts as an unaudited HA dispatch (design/ha-gate-counters.md). Only a host with no audit log
-    // at all (never so in production) takes the one plain line below, which the source scan allows by its exact text.
-
-    internal static Func<AgentBridge.Protocol.LaunchRequest, CancellationToken, Task<AgentBridge.Protocol.LaunchResult>> LaunchDelegate(
-        AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, AgentAuditLog? audit,
-        Func<(FleetRoleLaunchPolicy Policy, string? Problem)>? fleetRoleLaunch = null) =>
-        (request, ct) =>
-        {
-            // Asked at admission and again at dispatch (#5612): a request waiting on discovery or another start must not outlive a
-            // policy change, on any path, audited or not.
-            LaunchResult? Refusal()
-            {
-                var (policy, problem) = fleetRoleLaunch?.Invoke() ?? (FleetRoleLaunchPolicy.Off, null);
-                return policy.Enabled || problem is not null ? FleetRefusal(launcher, request, policy, problem) : null;
-            }
-            if (Refusal() is { } refused) { return Task.FromResult(refused); }
-            Func<string?> dispatch = () => Refusal()?.Reason;
-            return audit is null ? launcher.LaunchAsync(request, "home-assistant", dispatch, ct)
-                : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct, dispatch: dispatch);
-        };
-
-    // The code rides in the reason too: the connector publishes only the reason as Home Assistant's note.
-    static LaunchResult? FleetRefusal(AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, LaunchRequest request,
-        FleetRoleLaunchPolicy policy, string? problem)
-    {
-        bool FleetRole(string? role) => role is "builder" or "reviewer"
-            || role is not null && policy.LeadRoles.Contains(role, StringComparer.Ordinal);
-        var (why, code) = problem is null
-            ? ("Home Assistant fleet launch is disabled; use the native fleet launch route", "ha-fleet-launch-disabled")
-            : ("Home Assistant fleet launch is refused: its native fleet launch policy could not be read", "ha-fleet-launch-policy-unavailable");
-        var fleet = FleetRole(request.Role) || FleetRole(request.CoordinatorRole) || SessionRoles.Known(request.SessionRole) is not null;
-        if (!fleet && request.Resume is { } resumed)
-        {
-            // Fail closed: a resume whose fleet launch record cannot be read may be a fleet session's.
-            try { fleet = launcher.HasFleetLaunchProvenance(resumed); }
-            catch (Exception)
-            {
-                fleet = true;
-                (why, code) = ("Home Assistant resume is refused: this session's fleet launch record could not be read", "ha-fleet-launch-provenance-unavailable");
-            }
-        }
-        return fleet ? new LaunchResult(LaunchOutcome.Refused, $"{why} ({code}).") { Code = code } : null;
-    }
-
-    internal static (FleetRoleLaunchPolicy Policy, string? Problem) ReadRoleLaunch(string folder, Action<string> log)
-    {
-        var (policy, problem) = HostSettings.CurrentAgents(folder);
-        if (problem is not null) { log($"config.json: {problem}"); }
-        return (policy.FleetRoleLaunch, problem);
-    }
-
     public static HaRunning? Start(HostSettings settings, string folder, ISessionSource source, UsageMonitor? usage,
         Func<string?>? agentHaBridge, bool devBuild, string version, Action<string> log,
-        AgentBridge.Host.Delivery.Launch.ISessionLauncher? launcher = null, IHostUpdates? updates = null, SessionDrivers? drivers = null,
-        HaAuthGuard? auth = null, Func<AgentBridge.Host.Core.Load.ProcessLoadReport?>? load = null, AgentAuditLog? launchAudit = null)
+        IHostUpdates? updates = null, SessionDrivers? drivers = null,
+        HaAuthGuard? auth = null, Func<AgentBridge.Host.Core.Load.ProcessLoadReport?>? load = null)
     {
         // Retired (#7684): the connector never starts, whatever config.json says; serve removes its section and token first (RetiredConnector).
         log("the Home Assistant connector is off: it is retired and never starts");
