@@ -43,6 +43,32 @@ test('the latest turn its keeper names is drawn once, after its prompt', async (
   await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B');
 });
 
+const refresh = async (page) => {
+  await page.evaluate(async (ID) => { const d = window.agentBridgeDemo; await d.view.history.open(d.host.machine.id, ID); }, ID);
+  // Replies are drawn paced: let the last draw land before counting.
+  await page.waitForTimeout(1000);
+};
+
+test('a reply activity names by an id of its own is the keeper reply of the same words, drawn once', async ({ page }) => {
+  const live = { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B' };
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')], live);
+  await expect(view(page, ID)).toContainText('Reply B');
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B');
+  await say(page, { ...live, status: 'idle' });
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B');
+});
+
+test('a turn held by its keeper id before activity named it is drawn once when a page says it is activity', async ({ page }) => {
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B')], { turnCount: 1, turn: null, responseTurn: null, userMessage: null, response: null });
+  await expect(view(page, ID)).toContainText('Reply B');
+  await say(page, { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B' });
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')]);
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B');
+});
+
 test('once the next turn starts, a page naming it as its keeper does still draws it once', async ({ page }) => {
   await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')],
     { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', userMessage: 'Prompt B', response: 'Reply B' });

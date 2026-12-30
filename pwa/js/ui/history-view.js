@@ -8,7 +8,7 @@ import { renderMarkdown } from '../markdown.js';
 import { setTime, timeButton, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage } from './sent-message.js';
 import { renderResolved } from './question-view.js';
-import { closedQuestionIds } from '../history.js';
+import { closedQuestionIds, keptAs } from '../history.js';
 import { liveVoice } from '../attribution.js';
 import { messageInstant } from './message-time.js';
 import { Coalesced } from './draw-pace.js';
@@ -139,7 +139,7 @@ function part(p, inline = null, reply = null) {
 // A turn only activity has told has no stored parts yet: its reply, the words activity gave it while it
 // was the live turn, stays drawn under it until a page brings the stored ones.
 export function shownParts(t) {
-  if (t.live?.responseId && t.live.response && !t.parts.some((p) => p.id === t.live.responseId)) {
+  if (t.live?.responseId && t.live.response && !t.parts.some((p) => p.id === t.live.responseId) && !keptAs(t, t.live.response)) {
     return [...t.parts, { id: t.live.responseId, kind: 'response', text: t.live.response, truncated: t.live.responseTruncated === true }];
   }
   if (t.parts.some((p) => p.kind === 'response' && p.text) || !t.live?.response) { return t.parts; }

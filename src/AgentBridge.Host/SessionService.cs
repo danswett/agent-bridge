@@ -597,14 +597,15 @@ public sealed class SessionService
 
     // A headless session's turns are named by its keeper, not as activity.turn names the latest (#10386): the newest page's last
     // turn, when its prompt is activity's (its line endings and ends aside, or the start of it where either was cut to its limit),
-    // says the id activity gives it, so a client holds it once. None does when a turn on the page already has that id.
+    // says the id activity gives it, so a client holds it once. None does when a turn on the page already has that id. Activity's
+    // prompt is the start of the keeper's only when the host cut it: a whole one is not a longer prompt it begins (Q35, #10719).
     static IReadOnlyList<HistoryTurn> Live(IReadOnlyList<HistoryTurn> turns, Activity? activity)
     {
         static string Plain(string text) => text.ReplaceLineEndings("\n").Trim();
         if (activity is not { Turn: { } live, UserMessage: { } said } || turns[^1].Prompt is not { } prompt || turns.Any(t => t.Id == live)) { return turns; }
         var (kept, now) = (Plain(prompt.Text), Plain(said));
         var same = kept == now || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
-            || (System.Text.Encoding.UTF8.GetByteCount(said) >= Limits.UserMessage - 4 && kept.StartsWith(now, StringComparison.Ordinal));
+            || (System.Text.Encoding.UTF8.GetByteCount(prompt.Text) > Limits.UserMessage && Plain(Limits.KeepStart(prompt.Text, Limits.UserMessage)!) == now);
         return kept.Length > 0 && same ? [.. turns.Take(turns.Count - 1), turns[^1] with { LiveId = live }] : turns;
     }
 

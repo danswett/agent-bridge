@@ -111,9 +111,47 @@ public sealed class HeadlessHistoryTests
         Assert.Equal("-", await Read());
     }
 
-    static void Listed(Fixture fixture, string id, int pid)
+    // Q35 (#10719): activity's prompt is the start of the keeper's only when the host cut it, not when it is whole and merely long.
+    [Fact]
+    public async Task A_whole_long_prompt_is_not_the_start_of_a_longer_kept_one()
     {
-        Fixture.Append(fixture.CopilotSession(id, pid), Copilot.User("own", 1), Copilot.TurnEnd(2));
+        using var fixture = new Fixture();
+        var whole = new string('a', Limits.UserMessage - 4);
+        Listed(fixture, Headless, 101, whole);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var live = source.Get(Headless)!.Activity.Turn;
+        HistoryTurn Turn(string text) => new() { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = text } };
+        var kept = new HistoryResult();
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        async Task<string?> Read() => ((HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op,
+            JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!).Turns![0].LiveId;
+
+        kept = new() { Turns = [Turn(whole + "b")] };
+        Assert.Null(await Read());
+        kept = new() { Turns = [Turn(whole)] };
+        Assert.Equal(live, await Read());
+    }
+
+    [Fact]
+    public async Task A_prompt_the_host_cut_is_the_start_of_the_kept_one()
+    {
+        using var fixture = new Fixture();
+        var full = new string('a', Limits.UserMessage) + "tail";
+        Listed(fixture, Headless, 101, full);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var live = source.Get(Headless)!.Activity.Turn;
+        Assert.NotEqual(full, source.Get(Headless)!.Activity.UserMessage);
+        var kept = new HistoryResult { Turns = [new HistoryTurn { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = full } }] };
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        var page = (HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op, JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!;
+        Assert.Equal(live, page.Turns![0].LiveId);
+    }
+
+    static void Listed(Fixture fixture, string id, int pid, string said = "own")
+    {
+        Fixture.Append(fixture.CopilotSession(id, pid), Copilot.User(said, 1), Copilot.TurnEnd(2));
         fixture.Processes.Run(AgentKind.Copilot, pid);
     }
 
