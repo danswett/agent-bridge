@@ -68,12 +68,12 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     // console's cursor proves where the box ends: just past the last row's words, plus at most the spaces the host typed next.
     // #8962 review: that is the caret, not the input's end (a person's space stepped back over hides past it), so a withdrawal
     // erases only up to the caret and checks the input's end before crediting the box as empty.
+    // #10593 review (Q40): Codex's row is read trimmed too, so its caret must also sit where the written words end.
     internal bool BeginsExactly(AgentKind agent, string words, int typed, ScreenCell? cursor)
     {
         var mine = words[..Math.Clamp(typed, 0, words.Length)];
         if (Consumed(agent, mine, takeback: true) is not (var at and > 0)) { return false; }
-        if (agent != AgentKind.Claude) { return true; }
-        var last = Rows[^2];
+        var last = agent == AgentKind.Claude ? Rows[^2] : Rows[0];
         var drawn = Cells(last.Text[Math.Min(2, last.Text.Length)..]);
         var spaces = mine.Length - at - mine.AsSpan(at).TrimStart(' ').Length;
         return drawn >= 0 && cursor is { } c && c.Row == last.Row && c.Column >= 2 + drawn && c.Column <= 2 + drawn + spaces;
@@ -229,7 +229,8 @@ public static class ClaudeComposer
 // Codex 0.165: the input row starts with '›' (U+203A) at the left edge, any wrapped lines
 // follow it, then a blank row, the status line and the footer. An empty box shows one of
 // several placeholders ("Ask Codex to do anything"), so whether it is empty is read from the
-// footer instead: "? for shortcuts" shows only while nothing is typed, idle or working.
+// footer instead: "? for shortcuts" is taken to show only while nothing is typed, idle or working
+// (not probed live; WithdrawAsync also requires the placeholder before it credits an empty box).
 //
 //   › Ask Codex to do anything
 //

@@ -354,7 +354,59 @@ public sealed partial class AgentReplyFlowTests
         console.AfterRead = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
-        Assert.Single(console.Plans);
+        // #8504: Codex's take-back presses the real Ctrl+U on the paste once it shows; nothing else is typed after it.
+        Assert.Contains(console.Plans.Skip(1), p => p.Plan.Sends is [{ Submit: SubmitKey.Clear }]);
+        Assert.All(console.Plans.Skip(1), p => Assert.True(p.Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]));
+    }
+
+    // #10593 (Q40): a final Enter stopped after the paste showed hands over the typed rows; only the row before any send is the placeholder.
+    [Fact]
+    public async Task A_stopped_Codex_handoff_never_credits_the_last_typed_row_as_its_empty_placeholder()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        const string frame = "journal envelope q1 harmless";
+        console.OnInject = plan => console.Rows = Withdrawing(plan)
+            ? [.. CodexIdle(frame)[..^1], CodexIdle()[^1]]
+            : CodexIdle(frame);
+        console.Result = plan => plan.Sends.Any(s => s.Submit == SubmitKey.Enter)
+            ? new InjectionResult(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged)
+            : null;
+
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Single(console.Plans, p => Clears(p.Plan));
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+    }
+
+    // #10593 review (Copilot): the placeholder credits a clear only as the box's one row, with the caret on its first cell.
+    [Theory]
+    [InlineData("draft-row")]
+    [InlineData("caret")]
+    public async Task A_stopped_Codex_handoff_credits_its_placeholder_only_alone_and_under_the_caret(string mode)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        const string frame = "journal envelope q1 harmless";
+        console.OnInject = plan =>
+        {
+            if (!Withdrawing(plan)) { console.Rows = CodexIdle(frame); return; }
+            console.Rows = mode == "draft-row" ? [.. CodexIdle()[..5], "  half a thought", .. CodexIdle()[5..]] : CodexIdle();
+            if (mode == "caret") { console.Cursor = new ScreenCell(5, 4); }
+        };
+        console.Result = plan => plan.Sends.Any(s => s.Submit == SubmitKey.Enter)
+            ? new InjectionResult(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged)
+            : null;
+
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
     }
 
     sealed class MemoryMarks : IFragmentMarks
