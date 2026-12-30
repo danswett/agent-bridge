@@ -299,7 +299,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // registry: the negotiated caps (docs/protocol/roster.md, "Negotiated registry caps").
         conn.RegistryOffered = RegistryFitsReader(conn);
         // A host past its token and key proof whose token ends within the window: its fresh token, in this frame only (TokenRenewal).
-        var renewal = tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, knownBefore, admission) is { } renewed
+        var renewal = await tokenRenewal.OfferAsync(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, knownBefore,
+            () => deviceRoster.KindedAdmissionAsync(conn.Account.Id, conn.DeviceId)) is { } renewed
             ? new { token = renewed.Token, expiresAt = renewed.ExpiresAt } : null;
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised, renewal,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,

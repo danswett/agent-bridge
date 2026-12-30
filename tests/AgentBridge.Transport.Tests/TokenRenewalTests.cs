@@ -1,5 +1,6 @@
 using AgentBridge.Relay;
 using AgentBridge.Transport;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
@@ -27,20 +28,23 @@ public sealed class TokenRenewalTests
     readonly RelayOptions options = new() { TokenKey = Convert.ToBase64String(new byte[32]) };
     readonly Capture log = new();
 
+    static Func<Task<(DeviceRoster.Admission, string?)>> As(DeviceRoster.Admission admission, string? kind = "host") =>
+        () => Task.FromResult<(DeviceRoster.Admission, string?)>((admission, kind));
+
     (TokenRenewal Renewal, Tokens Tokens) Make() { var tokens = new Tokens(options, NullLogger<Tokens>.Instance); return (new TokenRenewal(options, tokens, time, log), tokens); }
 
     [Fact]
-    public void A_known_hosts_token_within_its_last_ten_days_is_renewed_once_a_day_and_never_logged()
+    public async Task A_known_hosts_token_within_its_last_ten_days_is_renewed_once_a_day_and_never_logged()
     {
         var (renewal, tokens) = Make();
         var ends = time.GetUtcNow().AddDays(9);
-        var renewed = renewal.Offer(Dana, Device, "host", ends, knownBefore: true, DeviceRoster.Admission.Approved);
+        var renewed = await renewal.OfferAsync(Dana, Device, "host", ends, knownBefore: true, As(DeviceRoster.Admission.Approved));
         Assert.NotNull(renewed);
         Assert.Equal(Dana, tokens.Validate(renewed!.Value.Token, out var expires));
         Assert.True(expires > ends.AddDays(20));
-        Assert.Null(renewal.Offer(Dana, Device, "host", ends, knownBefore: true, DeviceRoster.Admission.Open));
+        Assert.Null(await renewal.OfferAsync(Dana, Device, "host", ends, knownBefore: true, As(DeviceRoster.Admission.Open, null)));
         time.Advance(TimeSpan.FromHours(24));
-        Assert.NotNull(renewal.Offer(Dana, Device, "host", ends, knownBefore: true, DeviceRoster.Admission.Open));
+        Assert.NotNull(await renewal.OfferAsync(Dana, Device, "host", ends, knownBefore: true, As(DeviceRoster.Admission.Open, null)));
 
         Assert.Equal(2, log.Lines.Count(l => l.StartsWith("token renewed", StringComparison.Ordinal)));
         Assert.DoesNotContain(log.Lines, l => l.Contains(renewed.Value.Token, StringComparison.Ordinal) || l.Contains("4242", StringComparison.Ordinal)
@@ -56,15 +60,29 @@ public sealed class TokenRenewalTests
     [InlineData(9, true, "host", DeviceRoster.Admission.Unavailable, true)]
     [InlineData(9, true, "app", DeviceRoster.Admission.Approved, true)]     // only hosts save one
     [InlineData(9, true, "host", DeviceRoster.Admission.Approved, false)]   // the kill switch
-    public void Anything_else_is_not_renewed(int daysLeft, bool knownBefore, string kind, DeviceRoster.Admission admission, bool enabled)
+    [InlineData(9, true, "host", DeviceRoster.Admission.Approved, true, "app")]   // the signed roster binds it as another kind
+    [InlineData(9, true, "host", DeviceRoster.Admission.Approved, true, null)]
+    public async Task Anything_else_is_not_renewed(int daysLeft, bool knownBefore, string kind, DeviceRoster.Admission admission, bool enabled,
+        string? rosterKind = "host")
     {
         options.TokenRenewal.Enabled = enabled;
         var (renewal, _) = Make();
-        Assert.Null(renewal.Offer(Dana, Device, kind, time.GetUtcNow().AddDays(daysLeft), knownBefore, admission));
+        Assert.Null(await renewal.OfferAsync(Dana, Device, kind, time.GetUtcNow().AddDays(daysLeft), knownBefore, As(admission, rosterKind)));
         Assert.Empty(log.Lines);
     }
 
+    // #7627 review: the limit forgets a device once its interval has passed, so it holds only those renewed within the last one.
     [Fact]
+    public async Task A_renewal_past_the_interval_is_not_kept()
+    {
+        var (renewal, _) = Make();
+        Assert.NotNull(await renewal.OfferAsync(Dana, Device, "host", time.GetUtcNow().AddDays(9), true, As(DeviceRoster.Admission.Open)));
+        time.Advance(TimeSpan.FromHours(24));
+        Assert.NotNull(await renewal.OfferAsync(Dana, "other", "host", time.GetUtcNow().AddDays(9), true, As(DeviceRoster.Admission.Open)));
+        Assert.Equal(1, renewal.Tracked);
+    }
+
+    [Fact, Trait("Category", "Network")]
     public async Task A_host_reconnecting_near_its_tokens_end_is_given_a_fresh_one_it_can_use()
     {
         await using var relay = await TestRelay.StartAsync(o => { o.TokenLifetime = TimeSpan.FromDays(5); o.Roster.Backend = "memory"; });
@@ -88,7 +106,7 @@ public sealed class TokenRenewalTests
 
     // #7627 review: a fresh relay (restarted, or the account evicted) has not read the account's stored roster when the host's first
     // reconnect is admitted; a host that roster knows is still renewed then.
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task A_host_its_stored_roster_knows_is_renewed_on_its_first_reconnect_to_a_fresh_relay()
     {
         var store = new MemoryRosterStore();
@@ -105,6 +123,115 @@ public sealed class TokenRenewalTests
         await using var again = await TestRelay.StartAsync(Configure);
         await using var c = await RelayClient.ConnectAsync(again.Url, token, key, "vm", "host", CancellationToken.None);
         Assert.NotNull(c.Renewal);
+    }
+
+    // Holds the first read after it is armed until released.
+    sealed class Gate(IRosterStore inner) : IRosterStore
+    {
+        public readonly TaskCompletionSource Reading = new(TaskCreationOptions.RunContinuationsAsynchronously), Release = new();
+        public bool Armed;
+        public int Reads;
+        public async Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
+        {
+            if (Armed) { Reads++; }
+            if (Armed && Reading.TrySetResult()) { await Release.Task; }
+            return await inner.ReadAsync(name, CancellationToken.None);
+        }
+        public Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct) => inner.WriteAsync(name, body, etag, ct);
+        public Task<bool> DeleteAsync(string name, string etag, CancellationToken ct) => inner.DeleteAsync(name, etag, ct);
+    }
+
+    static P256KeyPair KeyOf(string device)
+    {
+        var k = World.Keys(device).Dh;
+        var d = k.D.ToByteArray(isUnsigned: true, isBigEndian: true);
+        if (d.Length < 32) { d = [.. new byte[32 - d.Length], .. d]; }
+        return P256KeyPair.FromParameters(d, k.Public[1..33], k.Public[33..65]);
+    }
+
+    static World Enforced()
+    {
+        var w = new World { AccountId = "1" };
+        w.Genesis();
+        w.Add("addH", "G", "H", "G", kind: "host");
+        return w;
+    }
+
+    static async Task<string> EnforceAsync(TestRelay relay, World w)
+    {
+        await relay.App.Services.GetRequiredService<DeviceRoster>().AppendAsync("1", [w.Entry("G").Canonical(), w.Entry("addH").Canonical()]);
+        var token = relay.TokenFor(1, "octo");
+        await using var phone = await RelayClient.ConnectAsync(relay.Url, token, KeyOf("G"), "phone-g", "phone", CancellationToken.None);
+        Assert.True(await phone.EnforceRosterAsync());
+        return token;
+    }
+
+    static async Task<bool> RenewedAsync(TestRelay relay, string token, string device)
+    {
+        await using var c = await RelayClient.ConnectAsync(relay.Url, token, KeyOf(device), device, "host", CancellationToken.None);
+        return c.Renewal is not null;
+    }
+
+    // #7627 review: in enforce, a device the signed roster binds as a person is not renewed for naming itself a host.
+    [Fact, Trait("Category", "Network")]
+    public async Task In_enforce_only_a_device_the_signed_roster_binds_as_a_host_is_renewed()
+    {
+        await using var relay = await TestRelay.StartAsync(o =>
+        { o.TokenKey = Convert.ToBase64String(new byte[32]); o.TokenLifetime = TimeSpan.FromDays(5); o.Roster.Backend = "memory"; });
+        var token = await EnforceAsync(relay, Enforced());
+        Assert.False(await RenewedAsync(relay, token, "G"));
+        Assert.False(await RenewedAsync(relay, token, "G"));
+        Assert.False(await RenewedAsync(relay, token, "H"));
+        Assert.True(await RenewedAsync(relay, token, "H"));
+    }
+
+    // #7627 r5057586776: a host removed while its admission awaits the machine roster is not renewed on the admission read before.
+    [Fact, Trait("Category", "Network")]
+    public async Task A_host_removed_while_it_is_admitted_is_not_renewed()
+    {
+        var machines = new Gate(new MemoryRosterStore());
+        var devices = new MemoryRosterStore();
+        void Configure(RelayOptions o)
+        {
+            o.TokenKey = Convert.ToBase64String(new byte[32]); o.TokenLifetime = TimeSpan.FromDays(5);
+            o.Roster.Store = machines; o.Roster.DevicesStore = devices;
+        }
+        var w = Enforced();
+        string token;
+        await using (var relay = await TestRelay.StartAsync(Configure))
+        {
+            token = await EnforceAsync(relay, w);
+            Assert.False(await RenewedAsync(relay, token, "H"));
+            await relay.App.StopAsync();
+        }
+        await using var again = await TestRelay.StartAsync(Configure);
+        machines.Armed = true;
+        var renewed = RenewedAsync(again, token, "H");
+        await machines.Reading.Task;
+        w.Remove("rmH", "G", "addH", "addH");
+        await again.App.Services.GetRequiredService<DeviceRoster>().AppendAsync("1", [w.Entry("rmH").Canonical()]);
+        machines.Release.SetResult();
+        Assert.False(await renewed);
+    }
+
+    // #7627 r5057586793: a flush while an admission reads the stored roster does not evict the account, so the one read counts.
+    [Fact]
+    public async Task A_flush_while_a_host_waits_for_the_stored_roster_keeps_its_account()
+    {
+        var o = new RelayOptions { TokenKey = Convert.ToBase64String(new byte[32]) };
+        var metrics = RosterTests.Metrics();
+        var stored = new MemoryRosterStore();
+        var first = new MachineRoster(o, metrics, NullLogger<MachineRoster>.Instance, stored);
+        await first.ConnectedAsync("1", Device, "vm", "host");
+        await first.FlushAsync(all: true);
+        var gate = new Gate(stored) { Armed = true };
+        var roster = new MachineRoster(o, metrics, NullLogger<MachineRoster>.Instance, gate);
+        var known = roster.ConnectedAsync("1", Device, "vm", "host");
+        await gate.Reading.Task;
+        await roster.FlushAsync(all: true);
+        gate.Release.SetResult();
+        Assert.True(await known);
+        Assert.Equal(1, gate.Reads);
     }
 
     // #7627 review: a sign-in by another process (the CLI's) that lands after the renewal compared the file waits for the renewal's

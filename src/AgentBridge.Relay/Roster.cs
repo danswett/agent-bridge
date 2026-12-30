@@ -289,27 +289,24 @@ public sealed class MachineRoster
     // so the first presence an account's device sees already lists its offline machines.
     // True when the account knew the device before this connection (TokenRenewal). The stored roster is read before the device is
     // recorded, so a fresh relay (restarted, or the account evicted) answers as one that had it all along (#7627 review); false when
-    // it could not be read.
+    // it could not be read. The connection is counted first, so a flush cannot evict the account while it loads (#7627 review).
     public async Task<bool> ConnectedAsync(string accountId, string device, string name, string kind, string? start = null)
     {
         if (!Enabled) { return false; }
-        var before = accounts.GetOrAdd(accountId, id => new AccountRoster(NameOf(id)) { RefreshedAt = Now });
-        if (!before.Loaded) { await LoadOnceAsync(before); }
-        var known = false;
-        var a = Hold(accountId, r =>
-        {
-            known = r.Loaded && r.Machines.ContainsKey(device);
-            r.Connections++;
-            if (kind != "host") { return; }
-            r.Online[device] = r.Online.GetValueOrDefault(device) + 1;
-            r.Machines[device] = new RosterMachine(device, name, kind, Now, start);
-            // A machine that comes back after being forgotten is the account's again.
-            r.Forgotten.Remove(device);
-            r.Dirty = true;
-            Cap(r);
-        });
+        var a = Hold(accountId, r => r.Connections++);
         if (!a.Loaded) { await LoadOnceAsync(a); }
-        return known;
+        lock (a)
+        {
+            var known = a.Loaded && a.Machines.ContainsKey(device);
+            if (kind != "host") { return known; }
+            a.Online[device] = a.Online.GetValueOrDefault(device) + 1;
+            a.Machines[device] = new RosterMachine(device, name, kind, Now, start);
+            // A machine that comes back after being forgotten is the account's again.
+            a.Forgotten.Remove(device);
+            a.Dirty = true;
+            Cap(a);
+            return known;
+        }
     }
 
     async Task LoadOnceAsync(AccountRoster a)
