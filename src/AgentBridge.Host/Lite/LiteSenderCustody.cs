@@ -492,13 +492,15 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             // Under the lock, so no new attempt can join between the check and the release.
             lock (flights)
             {
-                var before = ack is { Status: "refused" } && ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off });
+                // #10727 review (2): an inbox-busy (an older receiver says it pending) took nothing; the sender is told nothingSent, so it pins nothing.
+                var before = ack is { Status: "refused" } && ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off })
+                    || ack is { Status: "refused" or "pending" } && ack.Request == id && LiteDeliver.IsInboxBusy(ack.Code);
                 if (ack is { Status: "delivered" } or { Status: "queued", Durable: true } && ack.Request == id) { flight.Settled = true; }
                 else if (left && !before) { flight.Left = true; }
-                // #6854: a resend refused before delivery is never kept silently. Rate or off may pass, so it stays idle for a later round;
+                // #6854: a resend refused before delivery is never kept silently. Rate, off or inbox-busy may pass, so it stays idle for a later round;
                 // any other such refusal (the session ended, the sender not allowed) will not, so its custody is released.
                 flight.Other |= !offline && !(resend && before);
-                flight.Gone |= resend && before && ack!.Code is not (LiteReceiver.Rate or LiteReceiver.Off);
+                flight.Gone |= resend && before && ack!.Code is not (LiteReceiver.Rate or LiteReceiver.Off) && !LiteDeliver.IsInboxBusy(ack.Code);
                 if (--flight.Out == 0)
                 {
                     flights.Remove(item.Request);

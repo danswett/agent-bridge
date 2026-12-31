@@ -508,6 +508,20 @@ public sealed class HostInboxDeliveryTests : IDisposable
         delivery.Release(Guid.NewGuid()); // nothing held: no effect
     }
 
+    // #10727 review (1): an append that throws part way (here its clock; after Admit, its wake or outcome read) may be in the store, so it is
+    // never the inbox:unavailable a sender is told took nothing and retries under a new id.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task An_append_that_throws_part_way_is_custody_unknown_never_unavailable()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        Assert.Null(inbox.OrCreate()!.SetOwner("s1", InputOwner.Legacy, InputOwner.Inbox));
+        using var delivery = new HostInboxDelivery(inbox, () => account, () => readOnly, (_, _) => Task.FromResult(true),
+            () => throw new InvalidOperationException("clock"), logged.Add);
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:append-unknown"), await delivery.ReplyAsync(Reply(), "phone", default));
+        Assert.Contains(logged, line => line.Contains("did not complete", StringComparison.Ordinal));
+    }
+
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_reply_is_appended_and_wakes_the_keeper_and_signed_out_read_only_or_not_inbox_owned_it_takes_no_custody()
     {
@@ -517,7 +531,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(Reply(), "phone", default)).Outcome);
         Assert.Equal(["s1"], woken);
 
-        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:not-owned"), await delivery.ReplyAsync(Reply("legacy"), "phone", default));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Unconfirmed, "inbox:not-owned"), await delivery.ReplyAsync(Reply("legacy"), "phone", default));
         readOnly = "read-only for now";
         Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "read-only for now"), await delivery.ReplyAsync(Reply(), "phone", default));
         readOnly = null;
@@ -526,6 +540,21 @@ public sealed class HostInboxDeliveryTests : IDisposable
         account = "acct";
         Assert.Single(inbox.OrCreate()!.Outbox(0));
         Assert.Equal(["s1"], woken);
+    }
+
+    // #10727 review: ownership is read before the store finds a request it already took, so a session that left the inbox is unconfirmed,
+    // never a not-owned busy that its sender would vouch nothingSent and resend: a replay of a reply taken before the flip may be queued.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_replay_of_a_taken_reply_to_a_session_no_longer_inbox_owned_is_unconfirmed_not_busy()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        var taken = Reply();
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(taken, "phone", default)).Outcome);
+        Assert.Null(inbox.OrCreate()!.SetOwner("s1", InputOwner.Inbox, InputOwner.Legacy));
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Unconfirmed, "inbox:not-owned"), await delivery.ReplyAsync(taken, "phone", default));
+        Assert.Single(inbox.OrCreate()!.Outbox(0));
     }
 
     // The launch answers Started before its first prompt is appended; a reply arriving in between, or while the host is read-only, never
@@ -550,6 +579,19 @@ public sealed class HostInboxDeliveryTests : IDisposable
 
         Assert.Equal([launch, Guid.Parse(reply.Request)], store.Outbox(0).Select(o => o.Op).Distinct());
         Assert.Null(await delivery.DeliverFirstPromptAsync(launch, session, default));
+    }
+
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_reply_behind_a_busy_first_prompt_is_busy_and_takes_nothing()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = StoreLimits.Default with { SessionBytes = 4096 } };
+        using var delivery = Open(inbox);
+        var (launch, nonce, session, store) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"), inbox.OrCreate()!);
+        Assert.Null(store.BeginLaunch(launch, nonce) ?? store.Register(launch, nonce, "keeper-1") ?? store.NameSession(launch, "keeper-1", session));
+        Assert.True(delivery.Hold(launch, new string('x', 8192), "phone"));
+        var reply = Reply(session);
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:first-prompt-pending"), await delivery.ReplyAsync(reply, "phone", default));
+        Assert.True(store.Outbox(0).Count == 0 && store.Sent(Guid.Parse(reply.Request)) is null);
     }
 
     // A headless session's reply carries attachments as a console reply does (the same uploads, peer and limits): staged privately and named

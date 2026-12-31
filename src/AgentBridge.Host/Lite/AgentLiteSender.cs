@@ -380,6 +380,8 @@ public sealed partial class AgentLiteSender(
             return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null) with { At = ack.At?.ToUniversalTime() },
+                // #10725 (Dec 30, 2026): an inbox-busy refusal took nothing (no row, no keys), so it is vouched; an older receiver answers it pending.
+                "refused" or "pending" when LiteDeliver.IsInboxBusy(ack.Code) => Refusal(ack.Code!) with { NothingSent = true },
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),

@@ -1505,7 +1505,7 @@ async Task<int> ServeAsync(HostHandover handover)
     _ = Task.Run(async () =>
     {
         using var every = new PeriodicTimer(AgentBridge.Host.Fleet.RosterStats.LineEvery);
-        try { while (await every.WaitForNextTickAsync(stop.Token)) { Log(AgentBridge.Host.Fleet.RosterStats.Line(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines))); } }
+        try { while (await every.WaitForNextTickAsync(stop.Token)) { Log(AgentBridge.Host.Fleet.RosterStats.Line(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines))); liteDeliver.CheckStalls(); } }
         catch (OperationCanceledException) { }
     });
     hostRoster.Changed += fleetRoster.Refresh;

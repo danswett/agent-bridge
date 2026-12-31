@@ -124,6 +124,8 @@ public static class SendCommands
             {
                 "delivered" => ("acknowledged", 0),
                 "pending" or "queued" => ("queued", 6),
+                // #10725 (Eng, Dec 30, 2026): busy past every retry took nothing; its own exit, so a sender knows to resend later.
+                "refused" when reply is { Code: "busyExhausted", NothingSent: true } => ("notSent", 8),
                 "refused" or "off" or "undeliverable" => ("refused", 1),
                 "unconfirmed" or "discarded" => ("unconfirmed", 2),
                 _ => throw new JsonException(),
@@ -478,16 +480,19 @@ public static class SendCommands
                         error.WriteLine($"send: unconfirmed; do not resend; {response.Code}");
                         return response with { Outcome = "unconfirmed" };
                     }
-                    if (response is not { Outcome: "refused", Code: LiteCodes.Busy } || !retryBusy || replyTo is not null) { return response; }
+                    // #10725 (Dec 30, 2026): a receiver's inbox-busy (its inbox took nothing; the host vouches nothingSent) is retried like busy.
+                    // It used to come back pending and read queued (exit 6, never resend), and mail to a backpressured inbox was lost for hours.
+                    var vouchedBusy = response is { Outcome: "refused", NothingSent: true } && (response.Code == LiteCodes.Busy || LiteDeliver.IsInboxBusy(response.Code));
+                    if (!vouchedBusy || !retryBusy || replyTo is not null) { return response; }
                     sent = false; // Only the validated nothingSent receipt clears dispatch uncertainty before a retry.
                     if (attempt == BusyRetryDelays.Length)
                     {
-                        error.WriteLine($"send: refused; busyExhausted: the receiver was busy {attempt + 1} times");
+                        error.WriteLine($"send: not sent; busyExhausted: the receiver was busy {attempt + 1} times and took nothing ({response.Code}); resend later");
                         busyExhausted = true;
-                        return response with { Code = "busyExhausted" };
+                        return response with { Outcome = "refused", Code = "busyExhausted", NothingSent = true };
                     }
                     var delay = BusyRetryDelays[attempt];
-                    error.WriteLine($"send: receiver busy; retrying in {delay.TotalSeconds:0} s");
+                    error.WriteLine($"send: receiver busy ({response.Code}); retrying in {delay.TotalSeconds:0} s");
                     await (busyRetryDelay is null ? Task.Delay(delay, ct) : busyRetryDelay(delay));
                     // Minutes may have passed: a by-id retry re-checks the exact execution first, as before the first send.
                     if (recheckTarget is not null && await recheckTarget() is { } changed) { return changed; }

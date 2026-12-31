@@ -49,7 +49,7 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             var overlap = sender.Overlapped(item.Request);
             if (outcome is null || outcome.Code == CustodialLiteLink.Stale) { continue; }
             sent++;
-            if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = clock.GetUtcNow() + RefusedBackOff; } // from the refusal, not the round's start
+            if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off } || outcome is { Kind: LiteKind.Refused } && LiteDeliver.IsInboxBusy(outcome.Code)) { waiting[item.Request] = clock.GetUtcNow() + RefusedBackOff; } // from the refusal, not the round's start
             log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + Loggable(code) + ")" : "")}");
             if (tell is not null && (outcome.Kind is LiteKind.Unconfirmed or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused } && outcome.Code is not LiteReceiver.Busy)) { tried.Add((item, outcome, overlap)); }
         }
