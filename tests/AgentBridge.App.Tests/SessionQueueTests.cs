@@ -166,6 +166,28 @@ public sealed class SessionQueueTests
         Assert.Equal("{x:Bind DiscardId}", (string?)button.Attribute("AutomationProperties.AutomationId"));
     }
 
+    // A1/A2 for #10101's row actions: Move to urgent and Deliver now are named for their row and keyed by its request.
+    [Theory]
+    [InlineData("OnPromote", "Promote", "Move queued message from", "PromoteQueueMessage-")]
+    [InlineData("OnDeliver", "Deliver", "Deliver now: queued message from", "DeliverQueueMessage-")]
+    public async Task Each_promote_and_deliver_is_named_for_its_row_and_keyed_by_its_request(string click, string member, string start, string id)
+    {
+        var other = Message with { Request = "second", Sender = "Agent on other" };
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(new(true, 2, [Message, other], false)));
+        await queue.RefreshAsync();
+        string Get(QueueMessageRow row, string suffix) => (string)typeof(QueueMessageRow).GetProperty(member + suffix)!.GetValue(row)!;
+        var (first, second) = (queue.Messages[0], queue.Messages[1]);
+        Assert.StartsWith(start, Get(first, "Name"), StringComparison.Ordinal);
+        Assert.Contains("Agent on node", Get(first, "Name"), StringComparison.Ordinal);
+        Assert.Contains(first.QueuedTime, Get(first, "Name"), StringComparison.Ordinal);
+        Assert.NotEqual(Get(first, "Name"), Get(second, "Name"));
+        Assert.Equal(id + "request", Get(first, "Id"));
+        Assert.Equal(id + "second", Get(second, "Id"));
+        var button = QueueXaml().Descendants().Single(e => (string?)e.Attribute("Click") == click);
+        Assert.Equal($"{{x:Bind {member}Name}}", (string?)button.Attribute("AutomationProperties.Name"));
+        Assert.Equal($"{{x:Bind {member}Id}}", (string?)button.Attribute("AutomationProperties.AutomationId"));
+    }
+
     // ui.md §9.1 A6: WinUI raises no LiveRegionChanged when a bound TextBlock's text changes, so the view raises it.
     [Fact]
     public void The_action_status_line_is_announced_when_its_words_change()
@@ -203,6 +225,48 @@ public sealed class SessionQueueTests
         queue.Discarder = (_, _) => Task.FromException<QueueActionResult>(new HostErrorException("only the owner may discard"));
         Assert.Equal("Not discarded: only the owner may discard.", await queue.DiscardAsync(queue.Messages[0], () => Task.FromResult<string?>("stale")));
         Assert.Equal(Tone.Bad, queue.ActionTone);
+    }
+
+    // #4891 (c): promote and deliver now follow their own capabilities, send no reason, and a cancelled confirm sends nothing.
+    [Fact]
+    public async Task Promote_and_deliver_are_offered_per_capability_and_send_the_row_without_a_reason()
+    {
+        var reads = 0;
+        var sent = new List<(string Action, string Request, string? Reason)>();
+        var queue = new SessionQueueViewModel(() => { reads++; return Task.FromResult<SessionQueue?>(Snapshot()); });
+        await queue.RefreshAsync();
+        Assert.Contains("not offered promote", await queue.PromoteAsync(queue.Messages[0], () => Task.FromResult(true)));
+        Assert.Contains("not offered deliver now", await queue.DeliverAsync(queue.Messages[0], () => Task.FromResult(true)));
+        queue.Promoter = (r, why) => { sent.Add(("promote", r.Request, why)); return Task.FromResult(new QueueActionResult(QueueActionOutcome.Done)); };
+        var row = Assert.Single(queue.Messages);
+        Assert.True(row.Promotable);
+        Assert.False(row.Deliverable);
+        Assert.False(row.Discardable);
+        Assert.Equal("Not promoted.", await queue.PromoteAsync(row, () => Task.FromResult(false)));
+        Assert.Empty(sent);
+        Assert.Equal("Promoted: it is urgent now, typed next.", await queue.PromoteAsync(row, () => Task.FromResult(true)));
+        queue.Deliverer = (r, why) => { sent.Add(("deliver", r.Request, why)); return Task.FromResult(new QueueActionResult(QueueActionOutcome.Done)); };
+        row = Assert.Single(queue.Messages);
+        Assert.True(row.Deliverable);
+        Assert.Equal("Delivering now: this message and every one waiting before it are urgent.", await queue.DeliverAsync(row, () => Task.FromResult(true)));
+        Assert.Equal([("promote", "request", null), ("deliver", "request", null)], sent);
+        Assert.Equal(3, reads);
+        queue.Promoter = null;
+        queue.Deliverer = null;
+        Assert.False(Assert.Single(queue.Messages).Promotable);
+        Assert.False(queue.Messages[0].Deliverable);
+    }
+
+    [Theory]
+    [InlineData(QueueActionOutcome.Refused, "the message is being delivered now", Tone.Warn, "Not delivered now: the message is being delivered now.")]
+    [InlineData(QueueActionOutcome.Gone, null, Tone.Ok, "Already gone: it was typed or removed first.")]
+    public async Task Deliver_now_reports_the_host_outcome(QueueActionOutcome outcome, string? why, Tone tone, string status)
+    {
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(Snapshot()))
+        { Deliverer = (_, _) => Task.FromResult(new QueueActionResult(outcome, why)) };
+        await queue.RefreshAsync();
+        Assert.Equal(status, await queue.DeliverAsync(queue.Messages[0], () => Task.FromResult(true)));
+        Assert.Equal(tone, queue.ActionTone);
     }
 
     [Fact]
