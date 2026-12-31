@@ -67,7 +67,9 @@ internal sealed partial class DeliveryLaneScheduler
                 if (inFlight.Contains((session, id))) { return new(QueueActionOutcome.Refused, "the message is being delivered now"); }
                 using var fence = BeginFence?.Invoke();
                 try { Drop(session, item, Discarded, DeliveryNoticeCause.Discarded, notices); }
-                catch (Exception x) when (x is not MailboxDamagedException) { return new(QueueActionOutcome.Failed, "the host could not record the discard"); }
+                // Damaged mailbox history refuses this route without latching the journal uncertain (#10090 review).
+                catch (MailboxDamagedException) { return new(QueueActionOutcome.Refused, "damaged mailbox history refuses this message; check at the machine"); }
+                catch (Exception) { return new(QueueActionOutcome.Failed, "the host could not record the discard"); }
                 return new(QueueActionOutcome.Done);
             }
         }

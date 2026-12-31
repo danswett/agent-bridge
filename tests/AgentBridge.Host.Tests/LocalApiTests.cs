@@ -61,6 +61,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
     Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
     TimeSpan? updateTurnWait;
+    readonly TurnWaits turnWaits = new();
 
     public LocalApiTests()
     {
@@ -120,11 +121,13 @@ public sealed class LocalApiTests : IAsyncLifetime
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
-            PrepareUpdateStop = (wait, ct) => { updateTurnWait = wait; return prepareUpdateStop is { } update ? update(ct) : prepareStop(); },
+            PrepareUpdateStop = (wait, _, ct) => { updateTurnWait = wait; return prepareUpdateStop is { } update ? update(ct) : prepareStop(); },
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
             Crashes = () => crashes,
+            UpdateTurnWait = HostTurnWait.Reader(turnWaits),
         }, m => { lock (logged) { logged.Add(m); } });
+        HostTurnWait.Push(turnWaits, control);
         authorization = new RemoteAuthorization(false, new TrustedPeerStore(profile, hostKey.Public, () => "acct"));
         server = LocalServer.Start(LocalEndpoint.For(profile), LocalApi.Handler(service, control, callers, m => { lock (logged) { logged.Add(m); } }, authorization));
         owned.Add(server);
@@ -253,6 +256,41 @@ public sealed class LocalApiTests : IAsyncLifetime
         if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body))).Message); }
         else { await handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body); }
         Assert.Equal(!accepted, flags.MessagingOn);
+    }
+
+    // #9062 B2d: only the app, or a host CLI that passes PersonInvocation, writes another session's assignment. An agent's CLI,
+    // a host CLI with no person proof, or a session credential naming another session is refused; nothing is written.
+    [Theory]
+    [InlineData("app", true)]
+    [InlineData("hostCliNoProof", false)]
+    [InlineData("agent", false)]
+    [InlineData("otherSession", false)]
+    [InlineData("remote", false)]
+    public async Task Fleet_assign_for_another_session_needs_the_person_proof(string reason, bool accepted)
+    {
+        var shell = CallerGuard.DesktopShell() ?? new PeerProcess(7, Fixture.T0, @"C:\Windows\explorer.exe");
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!), shell with { Id = -1 }], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var activations = new AgentBridge.Host.Fleet.FleetActivations(profile, TimeProvider.System);
+        var assignments = new AgentBridge.Host.Fleet.FleetAssignments(profile, TimeProvider.System);
+        var target = activations.Get("sess-2", new SessionProcess(200, Fixture.T0));
+        var fleet = new AgentBridge.Host.Fleet.FleetList(credentials, null)
+        { Assign = new AgentBridge.Host.Fleet.FleetAssign(credentials, activations, assignments, processOf: id => id == "sess-2" ? new SessionProcess(200, Fixture.T0) : null) };
+        var held = new AgentBridge.Host.Fleet.FleetAssignment("agent-bridge", "danswett/agent-bridge", [8000], []);
+        Assert.Equal(AgentBridge.Host.Fleet.AssignmentWrite.Written, assignments.Bind(target, held));
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials, fleet: fleet);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "otherSession")
+        { credentials.Accept(local, credentials.Check(credentials.Mint("sess-1", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeReadReply), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { action = "claim", session = "sess-2",
+            assignment = new { project = "agent-bridge", repository = "danswett/agent-bridge", workItems = new[] { 9062 } } });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body))).Message); }
+        else { await handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body); }
+        // A refusal leaves the bound assignment exactly as it was.
+        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : AgentBridge.Host.Fleet.FleetAssignments.Launch, assignments.Read(target)!.By);
+        Assert.Equal(accepted ? [9062] : [8000], assignments.Read(target)!.Assignment!.WorkItems);
     }
 
     // #8568 item 4: the person's own terminal (no desktop-shell parent, which PersonInvocation would need) may clear; nothing else may.
@@ -803,6 +841,22 @@ public sealed class LocalApiTests : IAsyncLifetime
         Volatile.Write(ref haRefused, null);
         control.Refresh();
         Assert.Null((await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.HomeAssistant);
+    }
+
+    // #10469: the host's turn wait (#10449), wired as Program wires HeadlessLauncher's, reaches a subscriber in
+    // host.status as the wait starts, and is gone from it as the wait ends.
+    [Fact]
+    public async Task A_persons_update_waiting_out_turns_reaches_a_subscriber_as_it_starts_and_ends()
+    {
+        var ch = await ConnectAsync();
+        Assert.Null((await ch.CallAsync<HostStatus>(HostOps.Subscribe)).UpdateTurnWait);
+
+        var until = new DateTimeOffset(2026, 12, 29, 9, 3, 0, TimeSpan.Zero);
+        turnWaits.Set((2, until));
+        Assert.Equal(new UpdateTurnWait(2, until), (await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.UpdateTurnWait);
+
+        turnWaits.Set(null);
+        Assert.Null((await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.UpdateTurnWait);
     }
 
     [Fact]
@@ -1432,6 +1486,20 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(0, Volatile.Read(ref stops));
     }
 
+    // #9044: an update's stop refused for headless turns carries their session ids beside the reason (inTurn), through HostControl and the pipe.
+    [Fact]
+    public async Task An_update_stop_refused_for_turns_names_the_sessions_in_them_beside_the_reason()
+    {
+        var refused = new TurnsBusyException(2, HostStopRequest.PersonTurnWait, ["session-a", "session-b"]);
+        prepareUpdateStop = _ => throw refused;
+        var ch = await ConnectAsync();
+
+        var e = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: HostStopRequest.PersonTurnWait)));
+        Assert.Equal(refused.Message, e.Message);
+        Assert.Equal(["session-a", "session-b"], e.InTurn);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
     static bool IsDisposed(CancellationTokenSource source)
     {
         try { _ = source.Token; return false; }
@@ -1689,7 +1757,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Automatic = true };
         var app = await ConnectAsync();
         await app.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         // Not even the app asks through its own pipe: it updates this machine from Settings.
         var asked = await Assert.ThrowsAsync<HostErrorException>(() => app.CallAsync(UpdateProtocol.Install, new { request = Guid.NewGuid().ToString() }));
         Assert.Equal(UpdateService.ThroughTheRelay, asked.Message);
@@ -1702,7 +1770,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport, new UpdateReport(state with { Available = "9.9.9" })));
             Assert.StartsWith($"refused: this connection is from pid 4242; only the {Product.App}", refused.Message);
         }
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Fact]
@@ -1742,11 +1810,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Phase = UpdatePhase.Downloading, Progress = 25 };
 
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         chain = Chain(!agent);
         state = state with { Progress = 75 };
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
 
         foreach (var op in new[] { HostOps.Stop, HostOps.Restart, HostOps.UpdateDepart, UpdateProtocol.Install })
         {
@@ -1754,7 +1822,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         }
         Assert.Equal(0, stops);
         Assert.Equal(0, restarts);
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Theory]
@@ -1785,6 +1853,13 @@ public sealed class LocalApiTests : IAsyncLifetime
         await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport,
             new UpdateReport(new UpdateState { Current = "9.9.9", Installer = true })));
         Assert.NotEqual("9.9.9", updates.State().Current);
+    }
+
+    sealed class TurnWaits : ITurnWaiting
+    {
+        public (int Busy, DateTimeOffset Until)? TurnWaiting { get; private set; }
+        public event Action? TurnWaitingChanged;
+        public void Set((int Busy, DateTimeOffset Until)? to) { TurnWaiting = to; TurnWaitingChanged?.Invoke(); }
     }
 
     sealed class Callers : ICallerGuard

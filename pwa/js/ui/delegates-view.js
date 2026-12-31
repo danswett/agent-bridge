@@ -200,7 +200,9 @@ export class DelegateStrip {
   }
 
   update(session, now = Date.now(), selected = this.#selected) {
-    if (!this.#drawn || !this.shown()) { this.#update(session, now, selected); this.#drawn = true; return; }
+    // A hidden strip (a session with no delegates) has nothing drawn either: a streaming session
+    // updates it many times a second, and measuring it each time held up typing (#2736).
+    if (!this.#drawn || this.element.hidden || !this.shown()) { this.#update(session, now, selected); this.#drawn = true; return; }
     flip(this.element, () => this.#update(session, now, selected));
   }
 

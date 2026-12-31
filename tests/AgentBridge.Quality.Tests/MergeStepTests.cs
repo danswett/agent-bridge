@@ -102,6 +102,43 @@ public sealed class MergeStepTests : IDisposable
         Assert.StartsWith("merged=[]\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
+    // #10451 (b): a run merges one pull request, so the list's order is who lands first. P0s are judged first, each group
+    // still oldest first; P0s #10424 and #10408 once waited behind older pull requests (Dec 28).
+    [Fact]
+    public void P0_pull_requests_are_judged_and_merged_before_older_ones()
+    {
+        var run = Run(list: "7\n8 P0\n9\n10 P0\n");
+
+        Assert.Equal(["8", "10", "7", "9"], made.Where(m => m.StartsWith("snapshot ", StringComparison.Ordinal))
+            .Select(m => System.Text.RegularExpressions.Regex.Match(m, "number=([0-9]+)").Groups[1].Value));
+        Assert.StartsWith("merged=[{\"pr\":8,", File.ReadAllText(outputs), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_ranked_list_marks_P0_by_either_label_and_keeps_landing_plans_list_numbers_only()
+    {
+        Assert.StartsWith(MergeStepCommand.OpenJq[..^" | .number".Length], MergeStepCommand.RankedJq, StringComparison.Ordinal);
+        Assert.EndsWith(" | .number", MergeStepCommand.OpenJq, StringComparison.Ordinal);
+        Assert.Contains("""["P0", "priority:P0"]""", MergeStepCommand.RankedJq, StringComparison.Ordinal);
+    }
+
+    // Copilot on #10492: a listing of 20 labels ranked a PR whose P0 label came after its twentieth as ordinary. It reads as
+    // many as the snapshot arm-check judges (GitHub's most a page), so the listing sees every label the snapshot does.
+    [Fact]
+    public void The_listing_reads_as_many_labels_as_the_snapshot_so_a_P0_past_the_twentieth_still_ranks_first()
+    {
+        static int Labels(string query) => int.Parse(Regex.Match(query, @"labels\(first: ([0-9]+)\)").Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+
+        // GitHub returns only the first N labels: a PR with twenty others before its priority:P0 still reads as P0.
+        var names = Enumerable.Range(1, 20).Select(i => $"area:{i}").Append("priority:P0");
+        var p0 = Regex.Matches(Regex.Match(MergeStepCommand.RankedJq, @"IN\(\[([^\]]*)\]").Groups[1].Value, "\"([^\"]+)\"").Select(m => m.Groups[1].Value);
+        Assert.True(names.Take(Labels(MergeStepCommand.Open)).Intersect(p0).Any(), "the listing's page of labels drops a P0 after the twentieth");
+
+        Assert.Equal(100, Labels(File.ReadAllText(Path.Combine(Root, "quality", "auto-arm-snapshot.graphql"))));
+        Assert.Equal(100, Labels(MergeStepCommand.Open));
+
+    }
+
     static void Hold(JsonNode pr) => pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
 
     // auto-arm.yml's theory for the step, on the port: it merges only on arm-check's yes, a CLEAN or UNSTABLE state and main
@@ -117,8 +154,8 @@ public sealed class MergeStepTests : IDisposable
     [InlineData(false, "CLEAN", true, Main + " ", "main", 0, "main or its generation moved")]
     [InlineData(false, "BLOCKED", true, Judged, "", 0, "#7 waiting at " + Head + ": BLOCKED\n")]
     [InlineData(true, "BLOCKED", true, Judged, "disable", 0, "disarmed")]
-    [InlineData(false, "CLEAN", false, Judged, "", 0, "#7 arm: no reason=hold label 'hold'\n")]
-    [InlineData(true, "CLEAN", false, Judged, "disable", 0, "disarmed")]
+    [InlineData(false, "CLEAN", false, Judged, "marks comment", 0, "#7 arm: no reason=hold label 'hold'\n")]
+    [InlineData(true, "CLEAN", false, Judged, "disable marks comment", 0, "disarmed")]
     [InlineData(false, "CLEAN", true, "", "", 1, "::warning::#7 not merged at " + Head + ": the snapshot names no main commit or generation\n")]
     public void It_merges_only_on_arm_checks_yes_a_clean_state_and_mains_judged_commit_and_generation(
         bool armed, string state, bool yes, string mainNow, string calls, int exit, string logged)
@@ -204,6 +241,27 @@ public sealed class MergeStepTests : IDisposable
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
         Assert.Equal(named is null ? "" : Named + named + "\n", run.Summary);
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // A BLOCKED pull request with unresolved review threads says how many: the ruleset requires every thread resolved, and
+    // arm-check (which only refuses a P1 thread) still says yes. Resolved threads are not counted; one thread reads singular.
+    [Theory]
+    [InlineData("true false false", "BLOCKED: 2 unresolved review threads")]
+    [InlineData("false", "BLOCKED: 1 unresolved review thread")]
+    [InlineData("true", "BLOCKED")]
+    public void A_blocked_pull_request_names_its_unresolved_review_threads(string resolved, string why)
+    {
+        var run = Run(pr =>
+        {
+            pr["mergeStateStatus"] = "BLOCKED";
+            var nodes = new JsonArray([.. resolved.Split(' ').Select(r => (JsonNode)new JsonObject { ["isResolved"] = r == "true",
+                ["comments"] = new JsonObject { ["nodes"] = new JsonArray(new JsonObject { ["body"] = "a nit" }) } })]);
+            pr["reviewThreads"] = new JsonObject { ["totalCount"] = nodes.Count, ["nodes"] = nodes };
+        });
+
+        Assert.Equal((0, ""), (run.Exit, run.Calls));
+        Assert.Contains($"#7 waiting at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal(Named + "GitHub's merge state is " + why + "\n", run.Summary);
     }
 
     const string StackRefused = "GraphQL: Pull request #7 is part of a stack and must be merged with the asynchronous merge REST API";
@@ -311,7 +369,7 @@ public sealed class MergeStepTests : IDisposable
     // Only pull requests into main are listed, and arm-check refuses any other base; a rename's previous path comes from REST
     // before arm-check judges it, which refuses a rename without one.
     [Theory]
-    [InlineData("base", "", 0, "")]
+    [InlineData("base", "", 0, "marks comment")]
     [InlineData("renamed", "", 0, "files main merge")]
     [InlineData("renamed", "files", 1, "files")]
     public void A_base_other_than_main_never_merges_and_a_rename_is_judged_with_its_previous_path(string change, string failing, int exit, string calls)
@@ -319,6 +377,81 @@ public sealed class MergeStepTests : IDisposable
         var run = Run(pr => { if (change == "base") pr["baseRefName"] = "lane/layer-1"; else pr["files"]!["nodes"]![0]!["changeType"] = "RENAMED"; }, failing: failing);
 
         Assert.Equal((exit, calls), (run.Exit, run.Calls));
+    }
+
+    // #10089 slice 2: a candidate arm-check refuses (not only as stale; the refresh tells those) is told why on the pull
+    // request once a head: one bot comment with a head marker, edited when the reasons at that head change and left alone
+    // when they don't. Nothing is posted when the earlier comments can't be read; a failed post is a warning, not a failed run.
+    const string Refusal = "<!-- merge-step-refusal head=" + Head + " -->";
+    const string Told = "The merge step did not merge this pull request at " + Head + ": arm-check refused it.\n\n```text\nhold label 'hold'\n```\n\n"
+        + "Nothing more is posted for this head; this comment is edited if the reasons change. " + Refusal;
+
+    static string Posted(string call) => call[(call.IndexOf(" -f body=", StringComparison.Ordinal) + 9)..];
+
+    // #10451 (a): the refusal is named in the job summary every run too, told already or not, posted or not: P0s #10424 and
+    // #10408 were refused for 30 minutes with the reason only on the pull requests (Dec 28).
+    const string RefusedLine = "- #7 was not merged at " + Head + ": arm-check refused it: `hold label 'hold'`\n";
+
+    [Fact]
+    public void A_refusals_summary_line_quotes_each_reason_in_a_code_span_it_cannot_close()
+    {
+        Assert.Equal("arm-check refused it: `hold label 'hold'''@someone'`; `second`",
+            MergeStepCommand.Refused("warning: ignored\narm: no reason=hold label 'hold```@someone'\narm: no reason=second"));
+    }
+
+    [Fact]
+    public void A_refused_candidate_is_told_why_once_a_head()
+    {
+        var run = Run(Hold);
+
+        Assert.Equal((0, "marks comment", RefusedLine), (run.Exit, run.Calls, run.Summary));
+        var read = made.Single(m => m.StartsWith("marks ", StringComparison.Ordinal));
+        Assert.Contains("repos/o/r/issues/7/comments?per_page=100", read, StringComparison.Ordinal);
+        Assert.Contains($".user.type == \"Bot\" and (.body | contains(\"{Refusal}\"))) | {{id, body}}", read, StringComparison.Ordinal);
+        var post = made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal));
+        Assert.StartsWith("comment api repos/o/r/issues/7/comments -f body=", post, StringComparison.Ordinal);
+        Assert.Equal(Told, Posted(post));
+        Assert.Contains($"#7 told why it was not merged at {Head}\n", run.Log, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, "marks", "#7 was already told why it was not merged at " + Head + "\n")]
+    [InlineData(false, "marks comment", "#7 told why it was not merged at " + Head + " (its comment edited)\n")]
+    public void A_rerun_at_the_same_head_leaves_or_edits_its_one_comment(bool same, string calls, string logged)
+    {
+        var earlier = new JsonObject { ["id"] = 42, ["body"] = same ? Told : Told.Replace("hold label", "an older reason", StringComparison.Ordinal) }.ToJsonString();
+        var run = Run(Hold, marks: earlier + "\n");
+
+        Assert.Equal((0, calls, RefusedLine), (run.Exit, run.Calls, run.Summary));
+        Assert.Contains(logged, run.Log, StringComparison.Ordinal);
+        if (!same)
+        {
+            var edit = made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal));
+            Assert.StartsWith("comment api -X PATCH repos/o/r/issues/comments/42 -f body=", edit, StringComparison.Ordinal);
+            Assert.Equal(Told, Posted(edit));
+        }
+    }
+
+    [Theory]
+    [InlineData("marks", "", "marks", "its earlier comments could not be read")]
+    [InlineData("", "not json\n", "marks", "its earlier comments could not be read")]
+    [InlineData("comment", "", "marks comment", "the comment could not be posted")]
+    public void A_refusal_comment_GitHub_refuses_is_a_warning_not_a_failed_run(string failing, string marks, string calls, string why)
+    {
+        var run = Run(Hold, failing: failing, marks: marks);
+
+        Assert.Equal((0, calls, RefusedLine), (run.Exit, run.Calls, run.Summary));
+        Assert.Contains($"::warning::#7 not told why it was not merged at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
+    }
+
+    // A reason is quoted in a fenced block it can't close, so nothing it says is rendered or mentions anyone.
+    [Fact]
+    public void A_reason_cannot_close_its_fence()
+    {
+        var body = MergeStepCommand.Told(Head, "warning: ignored\narm: no reason=hold label 'hold```@someone'\narm: no reason=second");
+
+        Assert.Equal(2, Regex.Matches(body, "```").Count);
+        Assert.Contains("```text\nhold label 'hold'''@someone'\nsecond\n```", body, StringComparison.Ordinal);
     }
 
     // D6 refresh: a pull request refused only for a stale tested base (enforcement on), its CI done and older than the bound.
@@ -340,6 +473,16 @@ public sealed class MergeStepTests : IDisposable
 
     const string Reason = "tested base 29.5 h old (over 24 h)";
 
+    // #10451 (a), every refusal: a stale-only one is named in the summary too, refreshed or not (Copilot on #10492: one not
+    // refreshed, off, at the limit or a stack base, was in the log only). It is still not told on the pull request.
+    const string StaleRefused = "- #7 was not merged at " + Head + ": arm-check refused it: `stale head=" + Head + " ";
+
+    static void StaleSummary(string summary, string after = "")
+    {
+        Assert.StartsWith(StaleRefused, summary, StringComparison.Ordinal);
+        Assert.Equal(after, summary[(summary.IndexOf('\n', StringComparison.Ordinal) + 1)..]);
+    }
+
     // Closed and reopened so CI runs again on today's main, with one comment and one summary line; off, it only says so.
     [Fact]
     public void A_stale_only_pull_request_is_closed_reopened_and_told_once()
@@ -348,7 +491,7 @@ public sealed class MergeStepTests : IDisposable
 
         Assert.Equal((0, "stack marks stack close reopen comment"), (run.Exit, run.Calls));
         Assert.Contains($"#7 refreshed at {Head}: {Reason}\n", run.Log, StringComparison.Ordinal);
-        Assert.Equal($"- #7 refreshed at {Head}: {Reason}\n", run.Summary);
+        StaleSummary(run.Summary, $"- #7 refreshed at {Head}: {Reason}\n");
         Assert.Contains(made, m => m.StartsWith("close ", StringComparison.Ordinal) && m.Contains("-X PATCH repos/o/r/pulls/7 ", StringComparison.Ordinal));
         Assert.Contains(made, m => m.StartsWith("stack ", StringComparison.Ordinal) && m.Contains("head=feature", StringComparison.Ordinal));
     }
@@ -360,21 +503,22 @@ public sealed class MergeStepTests : IDisposable
     {
         var run = Run(Stale, vars: Fresh(refresh));
 
-        Assert.Equal((0, "stack marks", ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal((0, "stack marks"), (run.Exit, run.Calls));
+        StaleSummary(run.Summary);
         Assert.Contains($"#7 would refresh at {Head}: {Reason} (FRESHNESS_REFRESH is off)\n", run.Log, StringComparison.Ordinal);
     }
 
     // Anything that is not the stale-only line, or a guard that fails or can't be read, is no refresh.
     // arm-check refuses running, unlisted and other-head itself; Refresh's own guards for them are defense in depth.
     [Theory]
-    [InlineData("fresh", "0\n", "", "")]
-    [InlineData("rule-off", "0\n", "", "")]
+    [InlineData("fresh", "0\n", "marks comment", "")]
+    [InlineData("rule-off", "0\n", "marks comment", "")]
     [InlineData("stack-base", "1\n", "stack", "it is the base of another open pull request")]
     [InlineData("stack-unreadable", "x", "stack", "whether it is a stack base is unreadable")]
     [InlineData("no-branch", "0\n", "", "whether it is a stack base is unreadable")]
-    [InlineData("running", "0\n", "", "")]
-    [InlineData("unlisted", "0\n", "", "")]
-    [InlineData("other-head", "0\n", "", "")]
+    [InlineData("running", "0\n", "marks comment", "")]
+    [InlineData("unlisted", "0\n", "marks comment", "")]
+    [InlineData("other-head", "0\n", "marks comment", "")]
     [InlineData("dirty", "0\n", "", "it conflicts with main (DIRTY)")]
     public void It_refreshes_nothing_it_cannot_show_is_safe(string shape, string stack, string calls, string why)
     {
@@ -391,7 +535,10 @@ public sealed class MergeStepTests : IDisposable
             if (shape == "dirty") pr["mergeStateStatus"] = "DIRTY";
         }, vars: vars, stack: stack);
 
-        Assert.Equal((0, calls, ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        // Every refusal is named in the summary (#10451): one told on the pull request, and a stale-only one that is not.
+        if (calls.StartsWith("marks", StringComparison.Ordinal)) Assert.StartsWith($"- #7 was not merged at {(shape == "other-head" ? Main : Head)}: arm-check refused it: `", run.Summary, StringComparison.Ordinal);
+        else StaleSummary(run.Summary);
         Assert.DoesNotContain("#7 refreshed at", run.Log, StringComparison.Ordinal);
         Assert.DoesNotContain("would refresh", run.Log, StringComparison.Ordinal);
         if (why.Length > 0) Assert.Contains($"#7 not refreshed at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
@@ -424,7 +571,8 @@ public sealed class MergeStepTests : IDisposable
     {
         var run = Run(Stale, failing: failing, vars: Fresh());
 
-        Assert.Equal((exit, calls, summarised), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal((exit, calls), (run.Exit, run.Calls));
+        StaleSummary(run.Summary, summarised);
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
     }
 
@@ -508,7 +656,8 @@ public sealed class MergeStepTests : IDisposable
             return root.ToJsonString();
         });
 
-        Assert.Equal((0, shape == "stacked" ? "stack marks stack" : "stack marks", ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal((0, shape == "stacked" ? "stack marks stack" : "stack marks"), (run.Exit, run.Calls));
+        StaleSummary(run.Summary);
         Assert.Equal(2, made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)));
         Assert.Contains($"#7 not refreshed at {Head}: {why}", run.Log, StringComparison.Ordinal);
         Assert.Contains(" (read again just before closing)\n", run.Log, StringComparison.Ordinal);

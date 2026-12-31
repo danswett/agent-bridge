@@ -105,7 +105,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            if (!holds.TryGetValue(session, out var hold) || !hold.Flagged) { return null; }
+            if (!holds.TryGetValue(session, out var hold) || !hold.Flagged) { return UnrungStuck(session); }
             var count = Held(session);
             return count > 0 ? new(hold.Reason, count, hold.Since) : null;
         }

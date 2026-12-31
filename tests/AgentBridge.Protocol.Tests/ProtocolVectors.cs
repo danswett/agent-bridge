@@ -383,6 +383,11 @@ public static class ProtocolVectors
             .Valid("probe-unfit", new("probe-unfit", 1, T0))
             .Valid("mailbox-unfiled", new("mailbox-unfiled", int.MaxValue, T0))
             .Valid("unknown-reason-from-a-newer-host", new("future-reason", 1, T0));
+        var capped = new CompactionCap(16, 15, "reached", T0.AddMinutes(-3));
+        f.Record<CompactionCap>(Host)
+            .Valid("reached", capped)
+            .Valid("alerted-not-yet-told", new(15, 15, "alerted", T0) { Told = false })
+            .Valid("unknown-action-from-a-newer-host", new(15, 15, "future-action", T0));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -516,6 +521,7 @@ public static class ProtocolVectors
             .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
             .Valid("mail-stuck", MinimalSession with { MailboxStuck = stuck })
+            .Valid("compaction-cap", MinimalSession with { CompactionCap = capped })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })
@@ -1048,6 +1054,8 @@ public static class ProtocolVectors
             .Reads("a-count-left-out-of-zero-reads-as-absent", """{"defaults":{"permissions":"ask"},"resumableIncomplete":{"omitted":0,"reason":"deadline"}}""");
         // B2/B3 (#7697, #7698): what launch.options answers changed, with its version now.
         f.Record<LaunchOptionsChanged>(Host).Valid("changed", new LaunchOptionsChanged { Version = 7 });
+        // #7697 H2: launch.options asked with the version a client holds, still current.
+        f.Record<LaunchOptionsUnchanged>(Host).Valid("unchanged", new LaunchOptionsUnchanged { Version = 7 });
         f.Record<ResumableIncomplete>(Host)
             .Valid("deadline", new ResumableIncomplete(2, "deadline"))
             .Refused("none-left-out", """{"omitted":0,"reason":"deadline"}""")

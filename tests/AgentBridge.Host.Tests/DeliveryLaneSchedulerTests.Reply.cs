@@ -211,7 +211,9 @@ public sealed partial class DeliveryLaneSchedulerTests
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
                         ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
                             ? Text.Replace("  [ab:", " [ab:", StringComparison.Ordinal) : Text;
-                    Fixture.Append(events, Copilot.User(recorded, 5));
+                    Fixture.Append(events, send.Submit == SubmitKey.Queue
+                        ? Copilot.Event("user.message", new { content = recorded, attachments = Array.Empty<object>(), delivery = "queued" }, 5)
+                        : Copilot.User(recorded, 5));
                 }
             }
             AfterInject?.Invoke();
