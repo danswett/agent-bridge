@@ -374,6 +374,23 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
+    // Under _pass, so a pass that read the row before cannot commit it again after.
+    public async Task<bool> ForgetGoneAsync(string id, SessionProcess? gone)
+    {
+        await _pass.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_gate)
+            {
+                if (!_entries.TryGetValue(id, out var e)) { return true; }
+                if (e.Tracker.Discovered is var d && (d.ProcessId != gone?.Id || d.ProcessStartedAt != gone?.StartedAt)) { return false; }
+            }
+            Remove(id);
+            return true;
+        }
+        finally { _pass.Release(); }
+    }
+
     public string? OtherHolder(string id, ISet<SessionProcess> console) =>
         CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
 

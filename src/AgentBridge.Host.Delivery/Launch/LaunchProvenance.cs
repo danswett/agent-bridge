@@ -364,6 +364,17 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // #10751: some launch here bound this session to a process, read without throwing: unavailable, or unfinished, is not recorded.
+    public bool Recorded(string session)
+    {
+        lock (gate)
+        {
+            try { Check(); Unfinished(session); }
+            catch (InvalidOperationException) { return false; }
+            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process is not null);
+        }
+    }
+
     // Route refusal keeps any fleet marker; mixed history never grants fleet authority.
     public bool HasFleetLaunchProvenance(string session)
     {

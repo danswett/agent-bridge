@@ -9,6 +9,29 @@ public class SourceTests
 
     static List<SessionEvent> Drain(SessionSubscription s) => DiscoveryTests.Drain(s);
 
+    // #10751: an end that proved a session's process gone drops its row at once, so the fleet roster stops publishing it; a row bound to
+    // another process than the one proven gone is kept.
+    [Fact]
+    public async Task A_dead_session_is_no_longer_published_after_its_end()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        var bound = source.ProcessOf(Id);
+        Assert.False(await source.ForgetGoneAsync(Id, new(101, Fixture.T0)));
+        Assert.Single(source.Snapshot());
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        Assert.True(await source.ForgetGoneAsync(Id, bound));
+        Assert.Empty(source.Snapshot());
+        Assert.Null(source.Get(Id));
+        Assert.Contains(Drain(subscription), e => e.Name == Events.SessionRemove);
+        await source.RefreshAsync();
+        Assert.Empty(source.Snapshot());
+    }
+
     [Fact]
     public async Task Queue_deferrals_update_list_get_and_upserts_without_changing_the_delivery_guard()
     {

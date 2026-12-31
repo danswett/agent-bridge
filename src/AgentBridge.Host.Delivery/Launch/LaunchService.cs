@@ -63,6 +63,8 @@ public interface ISessionLauncher
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
     bool RecoveryHeld(string session, SessionProcess? process) => false;
     bool WasFleetLaunched(string session) => false;
+    // #10751: a launch here bound this session to a process, whether or not it still runs; false while a launch of it is unfinished.
+    bool RecordedSession(string session) => false;
     bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
     // The role the records of this one incarnation carry; a launcher without per-incarnation records answers LaunchRole.
@@ -1639,6 +1641,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool RecoveryHeld(string session, SessionProcess? process) => provenance.RecoveryHeld(session, process);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
+    public bool RecordedSession(string session) => provenance.Recorded(session);
     public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
     public string? LaunchRoleOf(string session, SessionProcess process) => provenance.RoleOf(session, process);

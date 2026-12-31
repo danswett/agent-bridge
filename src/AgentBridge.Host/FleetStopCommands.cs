@@ -132,6 +132,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         AgentAuditEntry? intent = null;
         Session? recoverySession = null;
         var recovery = false;
+        // #10751: the session's process was proven gone before anything was dispatched (ByRecord's Gone), and the one it was bound to.
+        var alreadyGone = false;
+        SessionProcess? goneProcess = null;
         // The Chief's standing (#6860, #10503): the Chief ends by record at any scope; the flag from anyone else is refused; audited once either way.
         bool chiefDenied = false, chiefOverride = false, chiefAudited = false;
         var standingBy = "chief";
@@ -310,6 +313,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
+                // #10751: once discovery is whole, a session this host knows but runs no process for is ended as already gone (only
+                // before a live process was bound: one that exits under the stop is the stop's to prove).
+                if (found is null && target is null && source.Held is null) { return Gone(); }
                 // #9129: a discovery hold (an unrecognised process somewhere on this machine) refuses only a target the host cannot place;
                 // one whose process the host knows is ended as a person's end is, StopService checking its process again before dispatch.
                 if (found is null) { return Scope(source.Held is not null ? "discovery-held" : "no-process"); }
@@ -320,6 +326,21 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (Machine() is { } machine) { return machine; }
                 return input.Force != true && (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null)) is { Status: SessionStatus.Working } busy && !StopService.Recoverable(busy)
                     ? "working" : null;
+            }
+            // #10751 (owner, Dec 31): a session this host lists, or a launch here bound, whose process is gone is ended as already gone, so a
+            // dead row can be cleared by any agent; an id the host never knew is still refused. The process it was bound to, if any, must be
+            // proven exited (a start the source could not read cannot tell it from a live one).
+            string? Gone()
+            {
+                if (string.Equals(selected, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
+                if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
+                if (!sessions.Knows(selected)) { return "target-not-found"; }
+                var bound = source.ProcessOf(selected);
+                if (bound is not null && (inspect ?? FleetGrantLaunch.Observe)(bound.Id).Status != GrantProcessStatus.Exited) { return Scope("no-process"); }
+                if (Machine() is { } machine) { return machine; }
+                (alreadyGone, goneProcess) = (true, bound);
+                target = new(selected, new(bound?.Id ?? 0, bound?.StartedAt ?? DateTimeOffset.UnixEpoch));
+                return null;
             }
             string? Check(GrantStore.State state, bool rootExited = false)
             {
@@ -356,10 +377,33 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (state.Counters?.Reservations.Any(r => r.Request == input.Request) == true) { return "duplicate-id"; }
                 return null;
             }
+            // Audited as any end: an intent, then its terminal. Nothing is typed or terminated; the row is dropped from this host's list (and
+            // so from its roster publication) between them, unless a pass has bound a process to it again meanwhile.
+            async Task<FleetStopReceipt> GoneAsync()
+            {
+                if (chiefOverride && !audit.Append(new(caller.Path, input.Request.ToString(), principal, caller.Chain, "fleet.end.chief-override",
+                    target!.Session, "attempted", standingBy))) { return Refused("audit-unavailable"); }
+                var row = Entry("intent", "attempted", "none");
+                intent = row;
+                if (!audit.Append(row)) { intent = null; return Refused("audit-unavailable"); }
+                if (!await source.ForgetGoneAsync(target!.Session, goneProcess))
+                {
+                    var voided = audit.Append(row with { Outcome = "refused", Gate = row.Gate! with { Phase = "terminal", ReasonCode = "cancelled" } });
+                    intent = null;
+                    return voided ? Receipt("refused", Scope("process-changed")) : Receipt("unconfirmed", "audit-unavailable");
+                }
+                if (!audit.Append(row with { Outcome = "ended", Gate = row.Gate! with { Phase = "terminal", ReasonCode = "none" } }))
+                { return Receipt("unconfirmed", "audit-unavailable"); }
+                credentials.LaunchGate.SessionEnded(target!.Session);
+                // The wire keeps "ended" with no reason, which every client knows; the host log says it was already gone.
+                log?.Invoke($"fleet end {Short(target.Session)}: ended already-gone");
+                return Receipt("ended", null);
+            }
             string? denial = null;
             var prepared = byRecord ? new GrantStoreResult(GrantStoreProblem.None) : store.Transaction(state => { denial = Check(state); return (null, new(GrantStoreProblem.None)); }, allowNew: false);
             if (byRecord) { denial = ByRecord(); }
             if (!prepared.Usable || denial is not null) { return Refused(denial ?? FleetGrantLaunch.StoreReason(prepared.Problem)); }
+            if (alreadyGone) { return await GoneAsync(); }
             recoverySession = source.GetForStop(target!.Session);
             recovery = recoverySession is { } observed && StopService.Recoverable(observed);
             // A recovery holds the tree in the session's own launch record; a session with none (a person's, or an unrecorded launch) is

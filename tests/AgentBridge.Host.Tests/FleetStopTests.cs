@@ -334,7 +334,7 @@ public sealed partial class FleetStopTests : IDisposable
             var r = await sender.SendEndAsync(caller, new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, Guid.NewGuid().ToString(), "agent_bridge_" + Device[..16]), null, default);
             reasons.Add(r.Outcome + "/" + r.Reason);
         }
-        Assert.Equal(["refused/scope", "refused/policy"], new[] { reasons[0], reasons[^1] });
+        Assert.Equal(["refused/target-not-found", "refused/policy"], new[] { reasons[0], reasons[^1] });
         Assert.Equal(0, injector.Calls);
     }
 
@@ -1434,20 +1434,66 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(why is null ? Array.Empty<string>() : [$"fleet end {id[..8]}: refused policy ({why})"], logs);
     }
     // #9129: a discovery hold (an unrecognised claude process, as on one VM) refuses only a target the host cannot place, as "scope" on the
-    // wire with the check in the host log; a session whose process the host knows is ended through it, as a person's end is.
+    // wire with the check in the host log; a session whose process the host knows is ended through it, as a person's end is. #10751: with no
+    // hold, an id this host never knew is refused target-not-found, not scope.
     [Theory]
-    [InlineData(true, "discovery-held")]
-    [InlineData(false, "no-process")]
-    public async Task A_discovery_hold_refuses_only_an_unknown_target(bool held, string why)
+    [InlineData(true, "scope", "refused scope (discovery-held)")]
+    [InlineData(false, "target-not-found", "refused target-not-found")]
+    public async Task A_discovery_hold_refuses_only_an_unknown_target(bool held, string reason, string logged)
     {
         if (held) { source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]); }
         var unknown = Guid.NewGuid().ToString();
         var logs = new List<string>();
         var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), unknown);
-        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
-        Assert.Equal([$"fleet end {unknown[..8]}: refused scope ({why})"], logs);
+        Assert.Equal(("refused", reason, 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal([$"fleet end {unknown[..8]}: {logged}"], logs);
         var known = await EndByRecord(Provenance((_, _) => false));
         Assert.Equal(("ended", null, 1), (known.Outcome, known.Reason, injector.Calls));
+    }
+    // #10751 (owner, Dec 31): a dead session stayed listed for days because every end of it was refused scope (no-process). Now it is ended as
+    // already gone, audited as any end, and leaves this host's list (so its roster publication); a bound process must be proven exited.
+    [Theory]
+    [InlineData("unbound", "ended")]
+    [InlineData("exited", "ended")]
+    [InlineData("running", "refused")]
+    public async Task An_end_of_a_listed_session_whose_process_is_gone_ends_it_as_already_gone(string process, string outcome)
+    {
+        source.Binding = _ => process == "unbound" ? null : new(700, null);
+        control.Exited = process == "exited";
+        var logs = new List<string>();
+        var request = Guid.NewGuid();
+        var handler = Provenance((_, _) => false, logs: logs);
+        var receipt = await handler.HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, request, Guid.Empty, id), ProtocolJson.Options));
+        Assert.Equal((outcome, outcome == "ended" ? null : "scope", outcome == "ended" ? id : null, 0), (receipt.Outcome, receipt.Reason, receipt.SessionId, injector.Calls));
+        Assert.Equal(outcome == "ended" ? [] : [id], source.Snapshot().Select(s => s.Id));
+        Assert.Equal([$"fleet end {id[..8]}: {(outcome == "ended" ? "ended already-gone" : "refused scope (no-process)")}"], logs);
+        if (outcome != "ended") { return; }
+        var rows = GateAuditProjection.Load(Folder).Rows.Where(r => r.Action == Ops.SessionStop && r.Request == request.ToString()).ToArray();
+        Assert.Equal([("intent", "attempted"), ("terminal", "ended")], rows.Select(r => (r.Gate!.Phase, r.Outcome)));
+        Assert.All(rows, r => Assert.Equal(id, r.Target));
+        // The same request again is the recorded end, not a refusal of a session that is no longer listed.
+        var again = await handler.HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, request, Guid.Empty, id), ProtocolJson.Options));
+        Assert.Equal(("ended", null), (again.Outcome, again.Reason));
+    }
+    [Fact]
+    public async Task A_dead_session_this_host_launched_is_ended_from_another_host_though_no_longer_listed()
+    {
+        var handler = Recorded("grant");
+        source.Sessions = [];
+        source.Binding = _ => null;
+        var receipt = await handler.HandleRemoteAsync(GrantRemote(), JsonSerializer.SerializeToElement(
+            new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Device), ProtocolJson.Options));
+        Assert.Equal(("ended", null, id, 0), (receipt.Outcome, receipt.Reason, receipt.SessionId, injector.Calls));
+    }
+    [Fact]
+    public async Task An_agent_still_cannot_end_its_own_session_once_its_process_is_gone()
+    {
+        source.Sessions = [.. source.Sessions, FleetPublisherTests.NewSession(2) with { Id = caller.Session, Cwd = f.Root }];
+        source.Binding = s => s == caller.Session ? null : new(700, started);
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), caller.Session);
+        Assert.Equal(("refused", "scope", 2), (receipt.Outcome, receipt.Reason, source.Snapshot().Count));
+        Assert.Equal([$"fleet end {caller.Session[..8]}: refused scope (self)"], logs);
     }
     [Fact]
     public async Task A_session_a_person_started_or_with_an_unreadable_launch_record_is_ended_too()
@@ -1906,7 +1952,7 @@ public sealed partial class FleetStopTests : IDisposable
     {
         var node = kind == "derived" ? id.Replace("-", "")[..16] : Guid.NewGuid().ToString();
         var receipt = await EndByRecord(Provenance((_, _) => true), node);
-        Assert.Equal(("refused", kind == "derived" ? "bad-argument" : "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal(("refused", kind == "derived" ? "bad-argument" : "target-not-found", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
     [Fact]
     public async Task A_record_ended_session_is_ended_over_unpushed_work_which_only_the_hosts_idle_end_checks()
@@ -1957,6 +2003,12 @@ public sealed partial class FleetStopTests : IDisposable
         readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> ending = new();
         public DiscoveryHeld? Held { get; set; }
         public SessionProcess? ProcessOf(string id) => Binding(id);
+        public Task<bool> ForgetGoneAsync(string id, SessionProcess? gone)
+        {
+            if (Binding(id) != gone) { return Task.FromResult(false); }
+            Sessions.RemoveAll(s => s.Id == id);
+            return Task.FromResult(true);
+        }
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => Sessions;

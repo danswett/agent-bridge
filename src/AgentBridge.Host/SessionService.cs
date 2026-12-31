@@ -222,6 +222,8 @@ public sealed class SessionService
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
+    // #10751: this host lists the session, or a launch here bound it, whether or not its process still runs.
+    internal bool Knows(string session) => source.Get(session) is not null || launcher?.RecordedSession(session) == true;
     internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null,
         Func<Func<string?>, CancellationToken, Task<SlotProof>>? slotProof = null)
     {

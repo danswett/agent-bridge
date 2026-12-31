@@ -549,7 +549,7 @@ public sealed partial class FleetStopTests
         var rows = result.GetProperty("results").Deserialize<AgentBridge.Protocol.FleetEndBatchResult[]>(ProtocolJson.Options)!;
         // Owner (Dec 15): only the working session is refused for itself; a lead's and a person's go to the stop (this fixture's one
         // process control ends one of them), never refused for provenance or standing; an unknown id is not found.
-        Assert.Equal((("refused", "working"), ("refused", "scope")), ((rows[0].Outcome, rows[0].Reason), (rows[3].Outcome, rows[3].Reason)));
+        Assert.Equal((("refused", "working"), ("refused", "target-not-found")), ((rows[0].Outcome, rows[0].Reason), (rows[3].Outcome, rows[3].Reason)));
         Assert.All(new[] { rows[1], rows[2], rows[4] }, r => Assert.DoesNotContain(r.Reason, new[] { "scope", "standing", "person-required" }));
         Assert.Contains(rows, r => r.Outcome == "ended");
         Assert.Equal(result.GetRawText(), (await ReceiveBatch(Receiver(), data)).GetRawText());
@@ -632,7 +632,7 @@ public sealed partial class FleetStopTests
         var result = await handler.HandleBatchAsync(caller, request);
         Assert.Null(result.Reason);
         var rows = result.Results;
-        Assert.Equal((("refused", "working"), ("refused", "scope")), ((rows[0].Outcome, rows[0].Reason), (rows[2].Outcome, rows[2].Reason)));
+        Assert.Equal((("refused", "working"), ("refused", "target-not-found")), ((rows[0].Outcome, rows[0].Reason), (rows[2].Outcome, rows[2].Reason)));
         Assert.All(new[] { rows[1], rows[3] }, r => Assert.DoesNotContain(r.Reason, new[] { "scope", "standing", "person-required" }));
         Assert.Contains(rows, r => r.Outcome == "ended");
         var calls = injector.Calls;
