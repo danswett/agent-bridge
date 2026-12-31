@@ -113,7 +113,7 @@ public sealed class LiteDeliver(
         return outcome;
     }
 
-    // VM5 P0 (Dec 30, 2026): QL's inbox refused all ordinary mail at "backpressure: session" from 12:05 to 18:15 PT, each refusal
+    // #10725 (Dec 30, 2026): QL's inbox refused all ordinary mail at "backpressure: session" from 12:05 to 18:15 PT, each refusal
     // one ordinary log line, and the fleet stalled waiting on mail it never got. A target that keeps refusing inbox-busy with nothing taken
     // in between is said once as an alarm after StallAlarmAfter, and once more when it takes mail again.
     internal static readonly TimeSpan StallAlarmAfter = TimeSpan.FromMinutes(15);
@@ -570,7 +570,7 @@ public sealed class LiteDeliver(
     }
 
     // An inbox that is busy refused admission and took nothing (no row, no keys), so its code says so and a sender may vouch nothingSent and
-    // retry it (#10507): its reasons are the store's own and vary. VM5 P0 (Dec 30, 2026): it was answered pending, which senders read as
+    // retry it (#10507): its reasons are the store's own and vary. #10725 (Dec 30, 2026): it was answered pending, which senders read as
     // queued (exit 6, never resend), and mail to a backpressured inbox was lost for hours. An older receiver still answers it pending.
     internal const string InboxBusy = "inbox-busy: ";
     internal static bool IsInboxBusy(string? code) => code is not null && code.StartsWith(InboxBusy, StringComparison.Ordinal);

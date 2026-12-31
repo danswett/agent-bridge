@@ -1893,7 +1893,7 @@ public sealed class SendCommandsTests
         Assert.Contains("busyExhausted", run.Error);
     }
 
-    // VM5 P0 (Dec 30, 12:15-17:55 PT): a full inbox answered pending "inbox-busy: ..." having taken nothing, the CLI printed it as
+    // #10725 (Dec 30, 12:15-17:55 PT): a full inbox answered pending "inbox-busy: ..." having taken nothing, the CLI printed it as
     // queued (exit 6, never resend), and the mail was lost. Now the sending host vouches it refused with nothingSent: retried like busy.
     static readonly (string, string?, bool?) InboxBusy = ("refused", "inbox-busy: backpressure: session", true);
 

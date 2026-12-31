@@ -144,8 +144,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             // Read before the store finds a request it already took (a replay across an ownership flip): unconfirmed, never a busy its sender
-            // vouches nothingSent; only InboxReplies' gate, after that lookup, is a not-owned busy (#10727 review). A held first prompt stays busy:
-            // its own retry, never a sender's vouch.
+            // vouches nothingSent; only InboxReplies' gate, after that lookup, is a not-owned busy (#10727 review). A held first prompt stays busy
+            // for its own retry; a reply behind it is then first-prompt-pending busy, which is vouched, and rightly: that reply reached no store.
             if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return new(first ? AnswerOutcome.Busy : AnswerOutcome.Unconfirmed, "inbox:not-owned"); }
             // The launch answers Started before its first prompt is appended: a reply that comes first appends that prompt first, so the keeper
             // (draining in admission order) never runs a follow-up before its instructions.

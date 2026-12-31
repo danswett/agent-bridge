@@ -166,7 +166,7 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.False(LiteDeliver.IsInboxBusy(result.Code));
     }
 
-    // VM5 P0 (Dec 30, 2026): an inbox stayed at "backpressure: session" for hours, every refusal one quiet log line among many, until
+    // #10725 (Dec 30, 2026): an inbox stayed at "backpressure: session" for hours, every refusal one quiet log line among many, until
     // the fleet stalled. A target refusing for StallAlarmAfter is said once as an alarm, and once more when it takes mail again.
     [Fact]
     public async Task A_target_refusing_inbox_busy_for_fifteen_minutes_alarms_once_and_clears_when_mail_lands()

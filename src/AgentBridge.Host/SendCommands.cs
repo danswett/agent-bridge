@@ -124,7 +124,7 @@ public static class SendCommands
             {
                 "delivered" => ("acknowledged", 0),
                 "pending" or "queued" => ("queued", 6),
-                // VM5 P0 (Eng, Dec 30, 2026): busy past every retry took nothing; its own exit, so a sender knows to resend later.
+                // #10725 (Eng, Dec 30, 2026): busy past every retry took nothing; its own exit, so a sender knows to resend later.
                 "refused" when reply is { Code: "busyExhausted", NothingSent: true } => ("notSent", 8),
                 "refused" or "off" or "undeliverable" => ("refused", 1),
                 "unconfirmed" or "discarded" => ("unconfirmed", 2),
@@ -480,7 +480,7 @@ public static class SendCommands
                         error.WriteLine($"send: unconfirmed; do not resend; {response.Code}");
                         return response with { Outcome = "unconfirmed" };
                     }
-                    // VM5 P0 (Dec 30, 2026): a receiver's inbox-busy (its inbox took nothing; the host vouches nothingSent) is retried like busy.
+                    // #10725 (Dec 30, 2026): a receiver's inbox-busy (its inbox took nothing; the host vouches nothingSent) is retried like busy.
                     // It used to come back pending and read queued (exit 6, never resend), and mail to a backpressured inbox was lost for hours.
                     var vouchedBusy = response is { Outcome: "refused", NothingSent: true } && (response.Code == LiteCodes.Busy || LiteDeliver.IsInboxBusy(response.Code));
                     if (!vouchedBusy || !retryBusy || replyTo is not null) { return response; }

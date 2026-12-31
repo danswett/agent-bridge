@@ -115,7 +115,7 @@ public partial class AgentLiteSenderTests
         Assert.Equal(expects ? 2 : 1, calls);
     }
 
-    // VM5 P0 (Dec 30, 2026): an inbox-busy took nothing, so it is a vouched refusal; an older receiver answers it pending, which read queued.
+    // #10725 (Dec 30, 2026): an inbox-busy took nothing, so it is a vouched refusal; an older receiver answers it pending, which read queued.
     [Theory]
     [InlineData("refused")]
     [InlineData("pending")]

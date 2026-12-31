@@ -508,11 +508,13 @@ public class LiteReceiverTests
     public async Task The_replay_table_is_bounded_and_a_full_one_refuses_as_busy()
     {
         using var r = new Rig();
-        for (var i = 0; i < ReplayStore.Max; i++) { Assert.Equal(ReplayStore.Result.Added, r.Receiver.Replays.Add("x/" + i, out _)); }
+        // x/0's attempt is still running: it is never pruned (#10727 review); the rest ended.
+        for (var i = 0; i < ReplayStore.Max; i++) { Assert.Equal(ReplayStore.Result.Added, r.Receiver.Replays.Add("x/" + i, out var g)); if (i > 0) { new ReplayStore.Running(r.Receiver.Replays, "x/" + i, g).Dispose(); } }
         Refused(await r.Send(r.Request()), LiteReceiver.Busy);
         Assert.Contains(r.Log, l => l.EndsWith("cause=ReplayFull", StringComparison.Ordinal) && l.Contains(Id("1")));
         r.Time.Advance(TimeSpan.FromSeconds(151));
         Assert.Equal("delivered", (await r.Send(r.Request(id: Id("9")))).Status);
+        Assert.Equal(ReplayStore.Result.Seen, r.Receiver.Replays.Add("x/0", out _));
     }
 
     [Theory]
@@ -631,6 +633,50 @@ public class LiteReceiverTests
         original.SetResult(new LiteDelivery(false, null) { Outcome = LiteKind.Queued, Durable = true });
         Assert.Equal("queued", (await first).Status);
     }
+
+    // #10727 review: a replay meeting backpressure while an attempt runs is unconfirmed; one retry of an id that ended inbox-busy is busy again (Q34).
+    static readonly LiteDelivery Backpressure = LiteDeliver.FromInbox(new(AgentBridge.Protocol.AnswerOutcome.Busy, "backpressure: session"));
+    static (string, bool) Vouch(LiteAck ack) => (ack.Status, LiteDeliver.IsInboxBusy(ack.Code));
+    sealed class InboxScript(Func<int, Task<LiteDelivery>> deliver, Func<int, Task<LiteDelivery>>? query = null) : ILiteDeliver, ILiteReplayQuery
+    {
+        int offers, queries;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => deliver(++offers);
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => (query ?? (_ => Task.FromResult(Backpressure)))(++queries);
+    }
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_retry_30s_after_its_first_attempt_ended_is_busy_again_only_if_that_ended_inbox_busy(bool threw)
+    {
+        using var r = new Rig(custom: new InboxScript(_ => threw ? throw new IOException("part way") : Task.FromResult(Backpressure)));
+        await r.Send(r.Request(id: Id("1")));
+        r.Time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(threw ? ("unconfirmed", false) : ("refused", true), Vouch(await r.Send(r.Request(id: Id("1")))));
+    }
+
+    [Fact]
+    public async Task Only_one_retry_reclaims_an_id_that_ended_inbox_busy()
+    {
+        var reclaiming = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var r = new Rig(custom: new InboxScript(_ => Task.FromResult(Backpressure), n => n == 1 ? reclaiming.Task : Task.FromResult(Backpressure)));
+        var request = r.Request(id: Id("1"));
+        await r.Send(request);
+        var first = r.Send(request);
+        Assert.Equal(("unconfirmed", false), Vouch(await r.Send(request)));
+        reclaiming.SetResult(Backpressure);
+        Assert.Equal(("refused", true), Vouch(await first));
+    }
+
+    [Fact]
+    public async Task A_request_resent_after_the_replay_lifetime_while_its_first_attempt_runs_is_a_replay()
+    {
+        var original = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var r = new Rig(custom: new InboxScript(n => n == 1 ? original.Task : Task.FromResult(Backpressure)));
+        var first = r.Send(r.Request(id: Id("1")));
+        r.Time.Advance(ReplayStore.Lifetime + TimeSpan.FromSeconds(1));
+        Assert.Equal(("unconfirmed", false), Vouch(await r.Send(r.Request(id: Id("1")))));
+        original.SetResult(new LiteDelivery(false, null) { Outcome = LiteKind.Queued, Durable = true });
+        Assert.Equal("queued", (await first).Status);
+    }
+
     [Fact]
     public async Task A_result_that_did_not_type_and_carries_no_code_stays_spent()
     {
