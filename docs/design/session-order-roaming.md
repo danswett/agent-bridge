@@ -172,11 +172,81 @@ pulls newer revisions; only `releaseBatch()` calls the store's visual batch call
 Call `pull()` on reconnect or after the write-budget window to drain coalesced edits.
 Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
 local edits. This adds no adapter, title schema, trust decision or sync activation.
+The Windows port is `src/AgentBridge.App.Core/OrderSync.cs`; the `SessionOrder` sync store it reconciles follows separately.
+
+W4 wires it on Windows as `pwa/js/order-roam-wire.js` does on the PWA. `OrderRoaming` in
+`src/AgentBridge.App.Core/OrderRoaming.cs` follows the app's relay link and Settings' "Sync session
+order across my devices" switch, which is off by default. While the switch is on and the app is
+connected, it pulls the keyring and shows Waiting until a holder wraps the key to this device. It
+then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after the last own edit.
+Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
+or signing out forgets the floors, and the epoch key once the latest keyring pass has proved this device's own
+wrap opens to it (each connection's and each poll's pass proves it afresh); until then the kept key may be the
+account's only copy, so it stays until a later pass proves the wrap. W6 keeps the epoch key across restarts in
+`FileKeyValueStore`, one DPAPI (CurrentUser) file per key under the app's data folder, and gives the
+keyring the device key as its public point and raw ECDH, so a TPM-held key unwraps without leaving
+the TPM. W7 scopes the roamed order to its account: pins, order, groups and memberships are
+stashed per account in the profile's order file, and roaming starts only on the connected account's
+own (empty if new), so signing in to another account never uploads the last one's order. Its order
+comes back when it signs in again. Switching off draws this device's own order again. An order
+saved before W7 is this device's own and is never uploaded. The switch is each account's own choice
+(`SyncOrderAccounts`): it is on only while an account that chose it is connected, and the old global
+setting counts for no account. Known gaps:
+- The app does not start it yet. Activation waits for https://github.com/danswett/agent-bridge/issues/10024, so a key no wrap backs yet is never replaced by another relay's.
+- The relay has no record-change push yet, so `OnChanged` is not wired.
+- The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
+
+`SessionOrder.syncStore()` (S6a) is the store. Only a person's move or pin writes row registers,
+keying unkeyed rows of that list in drawn order (or re-keying it when keys disagree); placements
+and ended-session drops stay local. Pins and an order stored by a build without row seeding
+(main's state has group registers but no row registers) have none, so that state's lists are
+keyed once when roaming starts, at counter 0: they roam, and any register a device wrote beats
+them. The stored `seedRows` flag records that the seeding ran. `write` only stages the merged
+record, and `applyBatch` folds it in and redraws: registered rows take their register's order
+in the slots they hold, and unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+A group delete's lift is a move too. A role adopting a row takes its register (a role row's own
+register keeps precedence) and ends the session's; unadoption keys it again. A full machine list
+ends every row it drops, registered or not; a reload keeps a staged batch owed; and a newer
+staged membership is never expired before its batch draws it. "Newer" means any different
+register, including a same-counter tie the merge broke by value. A move leaves alone a row that a
+staged register moves to the other list. A new or renamed group refuses a control character, as
+a record does (order-records.md §3); a name kept from before stays on this device and is left out
+of the record until renamed. `staged` says a record still waits to draw, so an engine made after
+a reconnect or reload releases it too.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
 refresh, with `shift` motion; instant with reduced motion. Focus stays on its row. Nothing is
 announced.
+
+S6p wires this into the PWA (`pwa/js/order-roam-wire.js`). Settings has one switch, "Sync order,
+pins and groups across your devices", off until switched on; read state does not roam yet, so the
+label leaves it out. While on, the PWA pulls on connect and every 30 s while visible, and pushes
+1 s after the person's own edit (a roamed record never echoes back as a push). A pulled record is
+released only when the list reports itself quiet (`SessionListView.quiet`/`onQuiet`). The second
+line shows the §6 wording, and a relay that names no account is "Not fully synced". Turning the
+switch off or signing out forgets that account's key and floors on this device, offline too: the
+relay account a local account last connected as is kept until it signs out.
+
+The order (rows, pins, groups, memberships and any staged record) and the switch are kept per
+account on a device, so another account signing in here starts from its own, empty if it has
+none, and never draws or uploads the first account's; that account finds its own again when it
+signs back in. The order kept before this, under no account, is adopted once by the first account
+to sign in here and the unscoped copy removed, so no second account can take it. Two windows
+signing in to two accounts at once can both read it first, so each copy is tagged and claimed
+under a Web Lock: only the first claim keeps it, the other window drops it, and nothing roams
+before its claim settles. A claim that could not be kept (its marker or its lock failed) leaves
+the order on this device but out of roaming until a reload claims it. Roaming stays off per account until that person turns it on. A sign-out
+unhooks that account's switch from the other windows' changes, so an account signed in next
+without a reload is not driven by it. Before it awaits anything, signing out closes host routing
+and the fleet's looks and presses at machines (a look or press already under way asks
+nothing more), stops seat reads, hides the signed-in shell, clears the account's screens and starts clearing the saved
+sign-in; only then does it wait on roaming's last relay requests. A reconnect meanwhile redraws
+nothing, restores nothing and starts no roaming, and a later sign-in starts with an empty status
+line. The residual risk is the rare device where an older
+build mixed two accounts' sessions in that order: it can roam only once that person opts in. While
+on, each 30 s pull also runs a keyring pass, so a holder wraps the key to a device that asked
+since, and a start turned off or signed out midway makes no further relay or storage step.
 
 ## 8. Read state (visible behaviour)
 

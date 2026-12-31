@@ -31,10 +31,9 @@ public sealed class LiteSendNoRateCapTests : IDisposable
         return channel;
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("agent.send is Windows-only")]
     public async Task Through_the_local_api_seven_sends_to_one_pair_and_seven_senders_to_one_target_all_reach_the_sender()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var handler = LocalApi.Handler(null!, null!, null!, credentials: store, lite: inner, audit: new AgentAuditLog(root));
         var body = JsonDocument.Parse("""{"machine":"33333333333333333333333333333333","session":"agent_bridge_0123456789abcdef","text":"hi"}""").RootElement;
         var one = Accepted("sess-0");

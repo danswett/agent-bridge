@@ -9,7 +9,16 @@ public sealed partial class LaunchView : UserControl
 {
     LaunchViewModel? viewModel;
 
-    public LaunchView() => InitializeComponent();
+    readonly ShownBindings bindings;
+
+    public LaunchView()
+    {
+        InitializeComponent();
+        bindings = new(() => Bindings.Update(), () => Bindings.StopTracking());
+    }
+
+    // The Launch page chosen in a window on screen (MainWindow.SyncSessionsOnScreen).
+    internal bool Shown { set => bindings.Shown = value; }
 
     public LaunchViewModel ViewModel
     {
@@ -21,7 +30,7 @@ public sealed partial class LaunchView : UserControl
             viewModel.PropertyChanged += OnChanged;
             viewModel.FocusRequested += OnFocusRequested;
             WatchCards();
-            Bindings.Update();
+            bindings.Update();
         }
     }
 
@@ -32,6 +41,9 @@ public sealed partial class LaunchView : UserControl
     {
         if (e.PropertyName == nameof(LaunchViewModel.TrustQuestions)) { WatchCards(); return; }
         if (e.PropertyName != nameof(LaunchViewModel.StatusText) || string.IsNullOrEmpty(viewModel?.StatusText)) { return; }
+        // A launch that failed stops the person and needs them to act: said assertively; progress and success politely (9.1 A6).
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(StatusLine, viewModel.StatusUrgent
+            ? Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Assertive : Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         Announce(StatusLine);
     }
 
@@ -69,6 +81,8 @@ public sealed partial class LaunchView : UserControl
         DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(line)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     public static Brush ProblemBrush() => Ui.ToneBrush(Tone.Bad);
+    public static Style LaunchStyle(bool canLaunch) => Ui.ActionStyle(busy: !canLaunch);
+    public static string LaunchStatus(bool canLaunch) => canLaunch ? "" : "Launching\u2026";
     public static Brush NoteBrush(bool warns) => warns ? Ui.Brush("AbNeedsText") : Ui.Brush("AbText2");
     public static bool Has(string? text) => !string.IsNullOrEmpty(text);
 
@@ -104,7 +118,6 @@ public sealed partial class LaunchView : UserControl
             case "resume": viewModel.Resume = choice; break;
             case "agent": viewModel.Agent = choice; break;
             case "workspace": viewModel.Workspace = choice; break;
-            case "profile": viewModel.Profile = choice; break;
             case "model": viewModel.Model = choice; break;
             case "effort": viewModel.Effort = choice; break;
             case "context": viewModel.Context = choice; break;
@@ -122,7 +135,7 @@ public sealed partial class LaunchView : UserControl
     }
     void OnResend(object sender, RoutedEventArgs e) => viewModel?.Resend();
     void OnOpen(object sender, RoutedEventArgs e) => viewModel?.OpenSession();
-    void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync();
+    void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync(everywhere: true);
     // After the disclosure has opened and drawn its controls: Resume can take focus only once it is shown.
     void OnResumeLink(object sender, RoutedEventArgs e)
     {

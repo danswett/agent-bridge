@@ -5,6 +5,57 @@ using Xunit;
 
 public sealed class ManualUpdateFeedbackTests
 {
+    // #10449: an Updating screen held for minutes by sessions in a turn says how many and until when, instead of looking hung.
+    [Fact]
+    public void The_Updating_screen_says_how_many_sessions_it_waits_for_and_until_when()
+    {
+        UpdateTurnWait? wait = null;
+        var until = new DateTimeOffset(2026, 12, 28, 17, 40, 0, TimeSpan.Zero);
+        var screen = new AppUpdateViewModel(() => null, _ => Task.FromResult<string?>(null), () => "0.2.0", turnWait: () => wait);
+        Assert.DoesNotContain("Waiting", screen.UpdatingBody, StringComparison.Ordinal);
+        wait = new(1, until);
+        Assert.StartsWith($"Waiting up to {until.ToLocalTime():t} for 1 session to finish a turn. ", screen.UpdatingBody, StringComparison.Ordinal);
+        wait = new(3, until);
+        Assert.StartsWith($"Waiting up to {until.ToLocalTime():t} for 3 sessions to finish a turn. ", screen.UpdatingBody, StringComparison.Ordinal);
+    }
+
+    // #10469: the line changes under the Updating screen as turns finish; a screen reader hears each wait, only while the screen is up.
+    [Fact]
+    public void The_Updating_screen_announces_each_turn_wait_only_while_it_is_up()
+    {
+        UpdateTurnWait? wait = new(2, new DateTimeOffset(2026, 12, 28, 17, 40, 0, TimeSpan.Zero));
+        string? updating = null;
+        var screen = new AppUpdateViewModel(() => null, _ => Task.FromResult<string?>(null), () => updating, turnWait: () => wait);
+        Assert.Equal("", screen.UpdatingAnnouncement);
+        updating = "0.2.0";
+        Assert.Equal(screen.UpdatingBody, screen.UpdatingAnnouncement);
+        wait = wait with { Busy = 1 };
+        Assert.Equal(screen.UpdatingBody, screen.UpdatingAnnouncement);
+        Assert.Contains("for 1 session", screen.UpdatingAnnouncement, StringComparison.Ordinal);
+    }
+
+    // #10575 Q35 P2: a wait that clears under the Updating screen is said too (the line it leaves), never left silent; a screen opened
+    // with no wait still says nothing beyond its heading, and a new screen starts afresh.
+    [Fact]
+    public void The_Updating_screen_announces_a_turn_wait_clearing()
+    {
+        UpdateTurnWait? wait = null;
+        string? updating = "0.2.0";
+        var screen = new AppUpdateViewModel(() => null, _ => Task.FromResult<string?>(null), () => updating, turnWait: () => wait);
+        Assert.Equal("", screen.UpdatingAnnouncement);
+        wait = new(1, new DateTimeOffset(2026, 12, 28, 17, 40, 0, TimeSpan.Zero));
+        Assert.Contains("for 1 session", screen.UpdatingAnnouncement, StringComparison.Ordinal);
+
+        wait = null;
+        Assert.Equal(screen.UpdatingBody, screen.UpdatingAnnouncement);
+        Assert.DoesNotContain("Waiting", screen.UpdatingAnnouncement, StringComparison.Ordinal);
+
+        updating = null;
+        Assert.Equal("", screen.UpdatingAnnouncement);
+        updating = "0.3.0";
+        Assert.Equal("", screen.UpdatingAnnouncement);
+    }
+
     [Theory]
     [InlineData(false, false, AutoUpdater.NotInstalled, "unavailable")]
     [InlineData(true, false, "no update has been downloaded yet", "not-downloaded")]

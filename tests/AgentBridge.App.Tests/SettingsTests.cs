@@ -103,6 +103,28 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
     Task Connected() => Wait.UntilAsync(() => settings.HostRunning && connection.Status is not null, "the connection");
 
+    // #759 W7: the order-sync switch is the connected account's choice; none connected sets nothing, and the old global one is no one's.
+    [Fact]
+    public void The_order_sync_switch_is_the_connected_accounts_choice()
+    {
+        var roaming = new OrderRoaming(new SessionOrder(null), new FakeTimeProvider(Make.T0), () => true, () => { });
+        settings.FollowRoaming(roaming);
+        settings.PreferencesChanged += () => roaming.SetOptedIn(settings.SyncOrderAccounts);
+        settings.SyncOrder = true;
+        Assert.Equal((false, false, true), (settings.SyncOrder, settings.CanSyncOrder, prefs.SyncOrderAccounts is null));
+        var relay = new RelayAccountRecords(() => null);
+        roaming.Connected(relay, null, "A");
+        settings.SyncOrder = true;
+        Assert.Equal((true, true, true), (settings.SyncOrder, roaming.Enabled, prefs.SyncOrderAccounts!.SequenceEqual(["A"])));
+        roaming.Connected(relay, null, "B");
+        Assert.Equal((false, false, true), (settings.SyncOrder, roaming.Enabled, settings.CanSyncOrder));
+        roaming.Connected(relay, null, "A");
+        Assert.Equal((true, true), (settings.SyncOrder, roaming.Enabled));
+        var old = Path.Combine(app, "old-prefs.json");
+        File.WriteAllText(old, """{"syncOrder":true,"toasts":false}""");
+        Assert.Equal((true, false), (AppPreferences.Load(old).SyncOrderAccounts is null, AppPreferences.Load(old).Toasts));
+    }
+
     [Theory]
     [InlineData("", "Agent title", "Agent title")]
     [InlineData(" \t", "Agent title", "Agent title")]
@@ -205,6 +227,36 @@ public sealed partial class SettingsTests : IAsyncLifetime
         settings.VerificationWorkspace = Assert.Single(settings.VerificationWorkspaces);
         settings.VerificationProfile = settings.VerificationProfiles.Single(p => p.Value == "work");
         return settings.CaptureVerificationSelection();
+    }
+
+    // B2 (#7697): Load choices shares the host's launch.options cache with the Launch page: asked again only once a notice names a change.
+    [Fact]
+    public async Task Verification_choices_come_from_the_hosts_kept_answer_while_it_announces_its_changes()
+    {
+        host.Capabilities.Add(LaunchProtocol.Notice);
+        host.On(LaunchProtocol.Options, _ => VerificationOptions());
+        await Connected();
+        await host.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => connection.Can(LaunchProtocol.Notice), "the notices");
+        // A connect-time gap or reconnect can overtake the first answer, which then rightly asks again; count from a fresh one.
+        for (var tries = 0; tries < 50; tries++)
+        {
+            await settings.LoadVerificationChoicesAsync();
+            if (connection.LaunchOptionsCache.Fresh(true)) break;
+            await Task.Delay(100);
+        }
+        Assert.True(connection.LaunchOptionsCache.Fresh(true), "a fresh launch.options answer");
+        var asked = OptionsAsked();
+        await settings.LoadVerificationChoicesAsync();
+        Assert.Equal(asked, OptionsAsked());
+        Assert.Single(settings.VerificationAgents);
+
+        await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 2 });
+        await Wait.UntilAsync(() => !connection.LaunchOptionsCache.Fresh(true), "the notice");
+        await settings.LoadVerificationChoicesAsync();
+        Assert.True(OptionsAsked() > asked, "the notice should make Load choices ask again");
+
+        int OptionsAsked() => host.Received.Count(r => r.Op == LaunchProtocol.Options);
     }
 
     [Fact]
@@ -3074,6 +3126,23 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Null(settings.Error);
         Assert.True(updater.Applied);
         Assert.True(stoppedFirst);
+    }
+
+    // #9043 Q2: Settings' Install is a person's press, so its stop asks to go over a turn past the person's wait;
+    // the host still never installs over a keeper running past it (#10128).
+    [Fact]
+    public async Task Settings_install_is_a_persons_press_that_goes_over_turns_past_the_persons_wait()
+    {
+        await Connected();
+
+        await settings.CheckForUpdatesAsync();
+        await settings.InstallUpdateAsync();
+
+        Assert.True(updater.Applied);
+        var stop = Assert.Single(host.Sent(HostOps.Stop));
+        Assert.True(stop.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True);
+        Assert.Equal(HostStopRequest.PersonTurnWait,
+            TimeSpan.Parse(stop.GetProperty("turnWait").GetString()!, System.Globalization.CultureInfo.InvariantCulture));
     }
 
     [Fact]

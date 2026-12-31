@@ -39,6 +39,20 @@ public static class KeeperProcesses
         finally { Marshal.FreeHGlobal(block); }
     }
 
+    // Whether this keeper is proven gone (true), proven running (false), or cannot be told (null: not opened for another reason, or not read).
+    // A headless resume (ruling A) is admitted only on true: a keeper this host cannot read is never taken for ended.
+    public static bool? Exited(KeeperProcess keeper)
+    {
+        using var process = OpenProcess(ProcessQueryLimitedInformation | Synchronize, false, (uint)keeper.Pid);
+        if (process.IsInvalid) { return Marshal.GetLastPInvokeError() == InvalidParameter ? true : null; }
+        return WaitForSingleObject(process, 0) switch
+        {
+            0 => true,
+            WaitTimeout => StartedAt(process) is { } at ? at != keeper.StartedAt : null,
+            _ => null,
+        };
+    }
+
     // The keeper a stored identity names, if that very process is still running; null when it has exited or its pid now names another.
     public static KeeperHandle? Open(KeeperProcess keeper)
     {

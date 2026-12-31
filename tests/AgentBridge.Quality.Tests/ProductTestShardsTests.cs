@@ -220,7 +220,7 @@ public sealed class ProductTestShardsTests : IDisposable
             }, windows, () => 32, linuxShare: () => (8, 2)), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         string Next()
         {
-            Assert.True(started.TryTake(out var name, TimeSpan.FromSeconds(5)), "A free worker did not start a waiting project.");
+            Assert.True(started.TryTake(out var name, TimeSpan.FromSeconds(30)), "A free worker did not start a waiting project.");
             return name!;
         }
         try

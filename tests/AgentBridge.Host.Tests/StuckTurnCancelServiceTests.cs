@@ -17,13 +17,13 @@ public sealed class StuckTurnCancelServiceTests
         public readonly FakeTimeProvider Time = new(Start);
         public Session Row = Make(SessionStatus.Idle);
         public KeeperTurn? Turn = new("t1", Start, 2, 0, Epoch);
-        public bool Owned = true, Enabled = true;
+        public bool Owned = true, Enabled = true, Read = true;
         public AnswerOutcome Answer = AnswerOutcome.Queued;
         public readonly List<(string Session, Guid Key, string Turn, Guid Epoch, Origin Origin)> Cancels = [];
         public readonly List<string> Logs = [];
         public readonly StuckTurnCancelService Service;
 
-        public Rig() => Service = new(() => [Row], _ => Owned, (_, _) => Turn, () => Enabled, (s, k, t, e, o) =>
+        public Rig() => Service = new(() => [(Row, Read)], _ => Owned, (_, _) => Turn, () => Enabled, (s, k, t, e, o) =>
         {
             Cancels.Add((s, k, t, e, o));
             return new ReplyResult(Answer);
@@ -56,6 +56,22 @@ public sealed class StuckTurnCancelServiceTests
     }
 
     [Fact]
+    public void A_session_whose_transcript_read_failed_is_never_cancelled_and_its_hold_starts_once_the_read_succeeds()
+    {
+        // #10267 Q33: a failed replay keeps the last good build, so its Idle is not evidence the turn is stuck.
+        var rig = new Rig { Read = false };
+        rig.After(TimeSpan.Zero);
+        rig.After(TimeSpan.FromHours(1));
+        Assert.Empty(rig.Cancels);
+        rig.Read = true;
+        rig.After(TimeSpan.FromMinutes(1));
+        rig.After(StuckTurnCancelService.Hold - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Cancels);
+        rig.After(TimeSpan.FromSeconds(1));
+        Assert.Single(rig.Cancels);
+    }
+
+    [Fact]
     public void Running_work_or_a_question_restarts_the_hold_and_a_looping_agent_is_never_cancelled()
     {
         var rig = new Rig();
@@ -64,6 +80,9 @@ public sealed class StuckTurnCancelServiceTests
         for (var i = 0; i < 30; i++) { rig.After(TimeSpan.FromMinutes(1)); }
         // A shell aged out of Activity.Background (past 4 h) may still run: still not quiet.
         rig.Row = Make(SessionStatus.Idle) with { BackgroundUnaged = new() { Shells = 1 } };
+        for (var i = 0; i < 11; i++) { rig.After(TimeSpan.FromMinutes(1)); }
+        // #10267 Q35: Copilot can end the main turn while a sync task agent still runs (no background count): still not quiet.
+        rig.Row = Make(SessionStatus.Idle) with { Subagents = [new() { Id = "a1", Kind = SubagentKind.Task, Status = SubagentStatus.Working }] };
         for (var i = 0; i < 11; i++) { rig.After(TimeSpan.FromMinutes(1)); }
         rig.Row = Make(SessionStatus.Working) with { StatusSince = Start };
         rig.After(TimeSpan.FromMinutes(1));

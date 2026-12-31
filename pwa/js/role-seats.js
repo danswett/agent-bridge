@@ -55,6 +55,7 @@ export class SeatReader {
   #timer = null;
   #last = -Infinity;
   #generation = 0;
+  #stopped = false;
 
   constructor({ read, apply, fail = () => {}, settleMs = 1000, gapMs = 30_000, timers = globalThis, now = () => Date.now() }) {
     this.#read = read;
@@ -70,10 +71,18 @@ export class SeatReader {
 
   later() { this.#at(Math.max(this.#settleMs, this.#last + this.#gapMs - this.#now()), false); }
 
+  // Signed out (#8195 review): the relay stays up for roaming, so nothing is read or applied after this.
+  stop() {
+    this.#stopped = true;
+    this.#generation++;
+    this.#timers.clearTimeout(this.#timer);
+    this.#timer = null;
+  }
+
   // replace: whether this read takes the place of one due already (soon() settles a burst of
   // changes); later() never puts off a read that is due.
   #at(ms, replace) {
-    if (this.#timer !== null && !replace) { return; }
+    if (this.#stopped || (this.#timer !== null && !replace)) { return; }
     this.#timers.clearTimeout(this.#timer);
     this.#timer = this.#timers.setTimeout(() => { this.#timer = null; this.#run(); }, ms);
   }

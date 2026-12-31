@@ -151,6 +151,8 @@ Direct escalation re-fences the recorded lead pair, never just its session UUID.
 A replacement activation is not that lead: successor routing must resolve
 `launch.leadRoleId` through the current verified role binding and seat-routing
 rules, without rewriting historical launch attribution or inheriting grants.
+A seat launch with no explicit `replaces` records that seat's verified holder
+at launch time as `replaces`; no verified holder, or the launcher itself, records nothing.
 
 ### Health, assignment, model and usage
 
@@ -243,7 +245,8 @@ across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
 The host-local mint/persist store exists:
-`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
+`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and a start within
+`SessionProcess.StartSlack` (#8927); the row's `startedAt` is the stored start.
 The host-local durable error store exists too: `DurableSessionErrors.cs` beside
 it keys `{kind,category,code,since}` and revision by `activationId`; only Clear clears.
 The publisher fills both and publishes them under `rosterDurableErrorV1` (roster.md "Durable errors"), dark in production.

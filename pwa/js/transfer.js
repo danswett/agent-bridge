@@ -11,7 +11,7 @@
 import { utf8 } from './bytes.js';
 import { toBase64url } from './blobs.js';
 import { deviceIdOf } from './identity.js';
-import { trustAction } from './launch.js';
+import { BYPASS, trustAction } from './launch.js';
 import { nowArgs } from './update.js';
 
 export const TRANSFER = Object.freeze({
@@ -78,6 +78,12 @@ export function signTransfer({ session, to, ...rest }) {
 // it (docs/protocol/v1-launch.md, "Folder trust").
 export function signTrust({ question, choice, ...rest }) {
   return signCommand({ ...rest, action: trustAction(choice), session: question });
+}
+
+// #1008: the person's yes to Claude's Bypass Permissions warning, for one launch: its request is the launch's own, and so is
+// target.session, with target.shown the digest of the words shown (BYPASS.shown).
+export function signBypass({ request, ...rest }) {
+  return signCommand({ ...rest, action: BYPASS.action, session: request, shown: BYPASS.shown, request });
 }
 
 // The confirmation of an approval with escaped characters (#803, docs/protocol/v1-sessions.md,
