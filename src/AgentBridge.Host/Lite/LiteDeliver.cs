@@ -164,15 +164,18 @@ public sealed class LiteDeliver(
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
         DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true);
 
+    bool ILiteReplayQuery.Admits(VerifiedEnvelope envelope) => InboxTarget(envelope.Body.Target.Session ?? "") is not null;
+    string? InboxTarget(string target) => InputOwnership is { } owners && InboxReply is not null
+        ? owners.InboxOwns(target) ? target : FromNodeId(target) is { } named && owners.InboxOwns(named) ? named : null
+        : null;
+
     async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false, object? token = null)
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
         // Unset (production today), nothing here is read and every path below is unchanged. Set, ownership is authoritative: a session the
         // gate names never falls to a typed path, whether discovery lists it now or the sender used its node id.
-        var inboxTarget = InputOwnership is { } owners && InboxReply is not null
-            ? owners.InboxOwns(target) ? target : FromNodeId(target) is { } named && owners.InboxOwns(named) ? named : null
-            : null;
+        var inboxTarget = InboxTarget(target);
         if (query && inboxTarget is null && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
         string? preview = null;

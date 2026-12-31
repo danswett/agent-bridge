@@ -514,7 +514,7 @@ public class LiteReceiverTests
         Assert.Contains(r.Log, l => l.EndsWith("cause=ReplayFull", StringComparison.Ordinal) && l.Contains(Id("1")));
         r.Time.Advance(TimeSpan.FromSeconds(151));
         Assert.Equal("delivered", (await r.Send(r.Request(id: Id("9")))).Status);
-        Assert.Equal(ReplayStore.Result.Seen, r.Receiver.Replays.Add("x/0", out _));
+        Assert.Equal(ReplayStore.Result.Held, r.Receiver.Replays.Add("x/0", out _));
     }
 
     [Theory]
@@ -639,9 +639,65 @@ public class LiteReceiverTests
     static (string, bool) Vouch(LiteAck ack) => (ack.Status, LiteDeliver.IsInboxBusy(ack.Code));
     sealed class InboxScript(Func<int, Task<LiteDelivery>> deliver, Func<int, Task<LiteDelivery>>? query = null) : ILiteDeliver, ILiteReplayQuery
     {
-        int offers, queries;
-        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => deliver(++offers);
-        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => (query ?? (_ => Task.FromResult(Backpressure)))(++queries);
+        public int Offers, Queries;
+        public bool Admits(VerifiedEnvelope envelope) => true;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => deliver(++Offers);
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => (query ?? (_ => Task.FromResult(Backpressure)))(++Queries);
+    }
+    static readonly LiteDelivery Taken = new(false, null) { Outcome = LiteKind.Queued, Durable = true };
+
+    // #10727 review (Q35): one admission lease per id. While A holds it, B never re-drives admission, so A's busy stays true and R is admitted once.
+    [Fact]
+    public async Task A_replay_during_an_attempt_and_a_retry_after_it_ended_busy_admit_the_id_once()
+    {
+        var a = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inbox = new InboxScript(_ => a.Task, _ => Task.FromResult(Taken));
+        using var r = new Rig(custom: inbox);
+        var first = r.Send(r.Request(id: Id("1")));
+        var b = r.Send(r.Request(id: Id("1")));
+        Assert.True(b.IsCompleted);
+        Assert.Equal(("unconfirmed", false), Vouch(await b));
+        a.SetResult(Backpressure);
+        Assert.Equal(("refused", true), Vouch(await first));
+        Assert.Equal("queued", (await r.Send(r.Request(id: Id("1")))).Status);
+        Assert.Equal((1, 1), (inbox.Offers, inbox.Queries));
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Past_the_lifetime_a_live_id_resent_by_another_body_or_principal_is_refused_and_never_runs(bool otherPrincipal)
+    {
+        var a = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inbox = new InboxScript(_ => a.Task);
+        using var r = new Rig(custom: inbox);
+        var first = r.Send(r.Request(id: Id("1")));
+        r.Time.Advance(ReplayStore.Lifetime + TimeSpan.FromSeconds(1));
+        Refused(await r.Send(otherPrincipal ? r.Request(id: Id("1"), session: "agent-c") : r.Request("other", id: Id("1"))), LiteReceiver.Replay);
+        a.SetResult(Taken);
+        Assert.Equal("queued", (await first).Status);
+        Assert.Equal((1, 0), (inbox.Offers, inbox.Queries));
+    }
+
+    // Q34 P3: a reclaim that throws may have admitted R, so the next retry is no longer a reclaim and never vouches busy.
+    [Fact]
+    public async Task After_a_reclaim_throws_the_next_retry_is_unconfirmed_never_inbox_busy()
+    {
+        using var r = new Rig(custom: new InboxScript(_ => Task.FromResult(Backpressure), n => n == 1 ? throw new IOException("part way") : Task.FromResult(Backpressure)));
+        await r.Send(r.Request(id: Id("1")));
+        Refused(await r.Send(r.Request(id: Id("1"))), LiteReceiver.DeliveryFailed);
+        Assert.Equal(("unconfirmed", false), Vouch(await r.Send(r.Request(id: Id("1")))));
+    }
+
+    [Fact]
+    public async Task A_receipt_reads_in_flight_while_a_retry_of_an_id_that_ended_busy_runs()
+    {
+        var retry = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var r = new Rig(custom: new InboxScript(_ => Task.FromResult(Backpressure), _ => retry.Task));
+        await r.Send(r.Request(id: Id("1")));
+        var running = r.Send(r.Request(id: Id("1")));
+        Receipt(await r.Send(r.Probe()), "in-flight", Id("1"));
+        retry.SetResult(Taken);
+        Assert.Equal("queued", (await running).Status);
+        Receipt(await r.Send(r.Probe()), "queued", Id("1"));
     }
     [Theory, InlineData(false), InlineData(true)]
     public async Task A_retry_30s_after_its_first_attempt_ended_is_busy_again_only_if_that_ended_inbox_busy(bool threw)
@@ -908,28 +964,22 @@ public class LiteReceiverTests
         if (replay) { Assert.Equal("pending", (await r.Send(request)).Status); }
         var pending = r.Receiver.ReceiveAsync(r.Channel, request, cancel.Token);
         r.Time.Advance(ReplayStore.Lifetime + TimeSpan.FromSeconds(1));
-        var current = r.Send(r.Request(text: "replacement", session: session));
         try
         {
+            // #10727 review: the live attempt keeps its id past the lifetime, so the reuse is refused and never runs.
+            Refused(await r.Send(r.Request(text: "replacement", session: session)), LiteReceiver.Replay);
             Assert.False(pending.IsCompleted);
-            Assert.False(current.IsCompleted);
-            Receipt(await r.Send(r.Probe(session: session)), "in-flight", Id("1"));
+            var live = await r.Send(r.Probe(session: session));
+            if (session == "agent-a1") { Receipt(live, replay ? "pending" : "in-flight", Id("1")); } else { Assert.Equal("unknown", live.Status); }
             if (outcome == "cancelled") { cancel.Cancel(); older.SetCanceled(cancel.Token); }
             else if (outcome == "failed") { older.SetException(new InvalidOperationException("boom")); }
             else { older.SetResult(outcome == "delivered" ? new LiteDelivery(true, null) : new LiteDelivery(false, null) { Outcome = LiteKind.Pending }); }
             if (outcome == "cancelled") { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending); }
             else { await pending; }
-            Receipt(await r.Send(r.Probe(session: session)), "in-flight", Id("1"));
-            if (session != "agent-a1") { Assert.Equal("unknown", (await r.Send(r.Probe())).Status); }
         }
-        finally
-        {
-            older.TrySetResult(new LiteDelivery(true, null));
-            replacement.SetResult(new LiteDelivery(false, "busy") { Outcome = LiteKind.Refused });
-            await current;
-        }
-        Refused(await current, "busy");
-        Receipt(await r.Send(r.Probe(session: session)), "refused:busy", Id("1"));
+        finally { older.TrySetResult(new LiteDelivery(true, null)); }
+        Assert.Equal("unknown", (await r.Send(r.Probe(session: session))).Status);
+        Assert.Equal("unknown", (await r.Send(r.Probe())).Status);
     }
 
     [Theory]

@@ -149,14 +149,16 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         var reclaimed = seen == ReplayStore.Result.Reclaimed;
         switch (seen)
         {
-            case ReplayStore.Result.Seen or ReplayStore.Result.Reclaimed:
-                if (query is null) { if (reclaimed) { new ReplayStore.Running(Replays, key, generation).Dispose(); } return Stopped(Refuse(Replay, body.Request)); }
+            // #10727 review: another attempt holds this id's lease and may still admit it, so this one never re-drives it, overwrites it or vouches.
+            case ReplayStore.Result.Held when query?.Admits(verified) == true: return Stopped(new LiteAck("unconfirmed", Replay, body.Request, mode.KillEpoch, ReplyTo: replyTo));
+            case ReplayStore.Result.Seen or ReplayStore.Result.Reclaimed or ReplayStore.Result.Held:
+                if (query is null) { if (seen != ReplayStore.Result.Held) { new ReplayStore.Running(Replays, key, generation).Dispose(); } return Stopped(Refuse(Replay, body.Request)); }
                 replay = true; break;
             // Another sender or other text reusing an id is not a replay: refuse it before any query, so it can never answer for or advance the first receipt.
             case ReplayStore.Result.Conflict: return Stopped(Refuse(Replay, body.Request));
             case ReplayStore.Result.Full: return Stopped(Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull));
         }
-        using var running = !replay || reclaimed ? new ReplayStore.Running(Replays, key, generation) : null;
+        using var running = seen == ReplayStore.Result.Held ? null : new ReplayStore.Running(Replays, key, generation);
         long rateToken = 0;
         // Before reading durable history, a refusal (rate, or a reply marker used before a restart) cannot certify that an earlier attempt never typed.
         if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { Replays.Record(key, generation, "unconfirmed", Rate); return Stopped(Refuse(Rate, body.Request)); }
@@ -168,10 +170,9 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             result = replay ? await query!.QueryAsync(verified, text, files, ct) : await deliver.DeliverAsync(verified, text, files, ct);
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
-        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
-        // #10727 review: an attempt still running may admit this id after a replay meets inbox backpressure, so that replay is never inbox-busy
-        // (vouched nothingSent, resent under a new id): unconfirmed. A first attempt, or a retry that reclaimed one ended busy, is busy.
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay || reclaimed) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
+        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay || reclaimed) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
+        // #10727 review: a lease holder replaying an id not ended inbox-busy may have had it taken, so backpressure is unconfirmed, never vouched busy.
         if (replay && !reclaimed && LiteDeliver.IsInboxBusy(result.Code))
         { return Stopped(new LiteAck("unconfirmed", result.Code![LiteDeliver.InboxBusy.Length..], body.Request, mode.KillEpoch, ReplyTo: replyTo)); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
@@ -208,8 +209,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 // At most Max ids; only expired ones are dropped, so a full table refuses rather than forgets.
 public sealed class ReplayStore(TimeProvider time)
 {
-    // Reclaimed (#10727 review): Seen, but ended refused inbox-busy (nothing taken), so this one caller runs it again; any other ending stays Seen.
-    public enum Result { Added, Seen, Conflict, Full, Reclaimed }
+    // #10727 review: Added, Seen and Reclaimed (Seen, ended inbox-busy, so busy may be vouched again) take the id's one lease; Held: another has it.
+    public enum Result { Added, Seen, Conflict, Full, Reclaimed, Held }
     public const int Max = 4096;
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(150);
 
@@ -228,11 +229,11 @@ public sealed class ReplayStore(TimeProvider time)
         lock (gate)
         {
             var now = time.GetUtcNow();
-            if (ids.TryGetValue(key, out var seen) && (seen.Until > now || seen.Live && Same(seen)))
+            if (ids.TryGetValue(key, out var seen) && (seen.Until > now || seen.Live))
             {
                 generation = seen.Generation;
-                if (!Same(seen) || seen.Live || seen.Outcome.State != "refused" || !LiteDeliver.IsInboxBusy(seen.Outcome.Code)) { return Same(seen) ? Result.Seen : Result.Conflict; }
-                ids[key] = seen with { Live = true }; return Result.Reclaimed;
+                if (!Same(seen) || seen.Live) { return Same(seen) ? Result.Held : Result.Conflict; }
+                ids[key] = seen with { Live = true }; return seen.Outcome.State == "refused" && LiteDeliver.IsInboxBusy(seen.Outcome.Code) ? Result.Reclaimed : Result.Seen;
             }
             if (ids.Count >= Max)
             {
@@ -256,10 +257,10 @@ public sealed class ReplayStore(TimeProvider time)
     // An attempt running this id (a first one, or a reclaim): disposing it, however it ends, lets a retry reclaim the id and an expired one be pruned.
     public sealed class Running(ReplayStore store, string key, long generation) : IDisposable { public void Dispose() { lock (store.gate) { if (store.ids.TryGetValue(key, out var e) && e.Generation == generation) { store.ids[key] = e with { Live = false }; } } } }
 
-    // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.
+    // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal. Leased again, a refusal reads in-flight (#10727 review).
     public Outcome? Peek(string key, string principal = "")
     {
-        lock (gate) { return ids.TryGetValue(key, out var e) && e.Until > time.GetUtcNow() && string.Equals(e.Principal, principal, StringComparison.Ordinal) ? e.Outcome : null; }
+        lock (gate) { return ids.TryGetValue(key, out var e) && (e.Until > time.GetUtcNow() || e.Live) && string.Equals(e.Principal, principal, StringComparison.Ordinal) ? e.Live && e.Outcome.State == "refused" ? e.Outcome with { State = "in-flight", Code = null } : e.Outcome : null; }
     }
 }
 
