@@ -265,8 +265,10 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.Equal("[crash] 0.1.13795 · 2026-12-15 05:09Z · COMException 0x88000FA8", issue.Title);
         Assert.StartsWith($"<!-- slipgates-feedback-group:unclassified-{BundleHash(Record(crash))} -->\n", issue.Body);
         foreach (var part in new[] { "the app crashed", "`0.1.13795`", "2026-12-15 00:39:03Z", "2026-12-15 05:09:12Z", "`System.Runtime.InteropServices.COMException`",
-            "`0x88000FA8` (LAYOUT_CYCLE)", "**Unclean exits in a row:** 2", "**Note:** none" })
+            "`0x88000FA8` (LAYOUT_CYCLE)", "**Unclean exits of this version on this profile:** 2", "**Note:** none" })
         { Assert.Contains(part, issue.Body); }
+        // #6741: the count is every unclean exit of the version on that profile, not a streak.
+        Assert.DoesNotContain("in a row", issue.Body);
         Assert.Equal(3, api.Comments.Count);
     }
 

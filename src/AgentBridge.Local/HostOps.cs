@@ -111,7 +111,8 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // An unattended auto-update gets a shorter wait (#2866): without one it needed every headless session
     // idle at one instant, which a busy host never was (one VM, Dec 20: refused on 6 tries, a different session in a turn each time).
     public static readonly TimeSpan AutoTurnWait = TimeSpan.FromMinutes(3);
-    // OverTurns (Q2, #9043): a person's press goes on past TurnWait (owner, Dec 18); without it the stop is refused as above.
+    // OverTurns (Q2, #9043): a person's press goes on past TurnWait (owner, Dec 18); without it the stop is refused as above, until an
+    // unattended one has refused for turns for an hour (#10714).
     public static TimeSpan? TurnWaitFor(TimeSpan? asked) =>
         asked is { } wait && wait > TimeSpan.Zero ? (wait < PersonTurnWait ? wait : PersonTurnWait) : null;
 

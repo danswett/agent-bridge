@@ -102,6 +102,10 @@ public partial class AgentLiteSenderTests
     [InlineData("delivered", false)]
     [InlineData("refused", true)]
     [InlineData("refused-rate", false)]
+    // #10727 review (2): an inbox-busy took nothing (the sender is told nothingSent and retries), so it pins no outbox item; an older
+    // receiver says it pending.
+    [InlineData("refused-inbox-busy", false)]
+    [InlineData("pending-inbox-busy", false)]
     [InlineData("off", false)]
     [InlineData("queued", true)]
     [InlineData("queued-durable", false)]
@@ -130,6 +134,8 @@ public partial class AgentLiteSenderTests
                 "refused" => Task.FromResult(new LiteAck("refused", "busy", id, 0)),
                 "refused-rate" => Task.FromResult(new LiteAck("refused", LiteReceiver.Rate, id, 0)),
                 "off" => Task.FromResult(new LiteAck("refused", LiteReceiver.Off, "", 0)),
+                "refused-inbox-busy" => Task.FromResult(new LiteAck("refused", LiteDeliver.InboxBusy + "backpressure: session", id, 0)),
+                "pending-inbox-busy" => Task.FromResult(new LiteAck("pending", LiteDeliver.InboxBusy + "backpressure: session", id, 0)),
                 _ => Task.FromResult(new LiteAck(answer, null, id, 0)),
             };
         };
@@ -137,7 +143,7 @@ public partial class AgentLiteSenderTests
         var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
 
         Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
-        Assert.Equal(answer switch { "offline" => LiteKind.Pending, "other-request" or "lost" => LiteKind.Unconfirmed, "queued-durable" => LiteKind.Queued, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
+        Assert.Equal(answer switch { "offline" => LiteKind.Pending, "other-request" or "lost" => LiteKind.Unconfirmed, "queued-durable" => LiteKind.Queued, "refused-rate" or "off" or "refused-inbox-busy" or "pending-inbox-busy" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
     }
 
     // The receiver's hub writes the ack with ProtocolJson.Options; RelayChannelDelivery reads it with the defaults.

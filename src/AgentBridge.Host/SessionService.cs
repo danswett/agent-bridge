@@ -489,12 +489,17 @@ public sealed class SessionService
                 var who = NotAPerson(channel);
                 var link = $"{bypass}|{who}";
                 int? since = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("ifVersion", out var held) && held.ValueKind == JsonValueKind.Number
-                    && held.TryGetInt32(out var v) && Volatile.Read(ref sent.Value) == new OptionsSent(v, link) ? v : null;
+                    && held.TryGetInt32(out var v) && sent.Value == new OptionsSent(v, link) ? v : null;
                 var options = since is { } ifVersion ? await launcher.OptionsSinceAsync(ifVersion) : await launcher.OptionsAsync();
                 if (options is null) { return new LaunchOptionsUnchanged { Version = since!.Value }; }
-                if (options.Version is { } version) { Volatile.Write(ref sent.Value, new OptionsSent(version, link)); }
                 options = options with { Bypass = bypass ? true : null };
-                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q, who))] };
+                options = options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q, who))] };
+                if (options.Version is not { } version) { return options; }
+                // #10595: the relay sends each reply after its handler returns, so whole answers on one link may go out in either order. The
+                // version is remembered once its answer is sent, and not at all if whole answers overlapped: the next ask is answered whole.
+                if (channel is not SecureChannel) { sent.Sent(new(version, link), shaped: false); return options; }
+                sent.Shaping();
+                return new ChannelReply(options, _ => { sent.Sent(new(version, link), shaped: true); return Task.CompletedTask; });
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
             // Host to host, through the relay only: another machine of the account asking for a
@@ -588,10 +593,49 @@ public sealed class SessionService
         var limit = request.Limit ?? HistoryLimits.DefaultTurns;
         // A headless session's page is its keeper's, redacted for another reader as any other's is (#8316 review).
         var headless = HeadlessHistory is { } keeper ? await source.KeptHistoryAsync(request.Id, () => keeper(request.Id, request.Before, limit)) : null;
+        if (headless is not null && request.Before is null) { headless = Live(headless, source.GetUnbudgeted(request.Id)?.Activity); }
         var result = headless ?? await source.HistoryAsync(request.Id, request.Before, limit);
         // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
         if (headless is null && request.Replies == true && request.Before is null && source.ServesReplies) { result = source.WithReplies(request.Id, result); }
         return person() || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
+    }
+
+    // A headless session's turns are named by its keeper, not as activity.turn names the latest (#10386): the newest page's last
+    // turn, when its prompt is activity's (its line endings and ends aside, or the start of it where either was cut to its limit),
+    // says the id activity gives it, so a client holds it once. None does when a turn on the page already has that id. Activity's
+    // prompt is the start of the keeper's only when the host cut it: a whole one is not a longer prompt it begins (Q35, #10719).
+    // Activity's whole words can outgrow the page the keeper fitted: it then holds as many of its newest turns as fit (#10719 review).
+    internal static HistoryResult Live(HistoryResult page, Activity? activity)
+    {
+        if (page.Turns is not { Count: > 0 } turns || Named(turns, activity) is not { } named || ReferenceEquals(named, turns)) { return page; }
+        var fit = HistoryBudget.FitsInPage([.. named.Reverse()]);
+        // A reply cut to fit its turn makes the page partial, as the keeper's own cuts do (Q35, #10719).
+        page = page with { Partial = page.Partial == true || named.Any(t => t.Truncated == true) ? true : null };
+        return fit == named.Count ? page with { Turns = named }
+            : page with { Turns = [.. named.Skip(named.Count - fit)], Before = named[^fit].Id, Start = null };
+    }
+
+    static IReadOnlyList<HistoryTurn> Named(IReadOnlyList<HistoryTurn> turns, Activity? activity)
+    {
+        static string Plain(string text) => text.ReplaceLineEndings("\n").Trim();
+        if (activity is not { Turn: { } live, UserMessage: { } said } || turns[^1].Prompt is not { } prompt || turns.Any(t => t.Id == live)) { return turns; }
+        var (kept, now) = (Plain(prompt.Text), Plain(said));
+        var same = kept == now || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
+            || (activity.UserMessageCut && Plain(Limits.KeepStart(prompt.Text, Limits.UserMessage)!) == now);
+        if (!(kept.Length > 0 && same)) { return turns; }
+        var named = turns[^1] with { LiveId = live };
+        // Its replies, numbered by place, are activity's in order (Q35, #10719): each named as activity names it, so a client holds each
+        // reply once, and the latest with activity's whole words, which the keeper may have only begun. Not when the keeper dropped any.
+        // Replies the keeper joins into one have one unnamed place (SessionState.Replied): that one keeps the keeper's name (Q35, #10719).
+        if (activity.ReplyIds is { } ids && activity.ResponseTurn == live && named.PartsMore is null or 0
+            && named.Parts.Count(p => p.Kind == HistoryPartKind.Response) <= ids.Count)
+        {
+            // As the card's main voice: the main agent's own words when the host skimmed them; a reply it lacks whole is not the live one finished.
+            var (n, (whole, cut)) = (0, activity.Source?.Response is null && activity.Response is not null ? (activity.Response, activity.ResponseTruncated) : (activity.Own?.Response, activity.Own?.ResponseTruncated));
+            named = HistoryBudget.Fit(named with { Parts = [.. named.Parts.Select(p => p.Kind != HistoryPartKind.Response || ids[n++] is not { } id ? p
+                : id != activity.ResponseId ? p with { Id = id } : whole is not null && cut != true ? p with { Id = id, Text = whole, Truncated = null } : p)] });
+        }
+        return [.. turns.Take(turns.Count - 1), named];
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
@@ -1296,8 +1340,30 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     // the machine, through the relay; never this machine's pipe, which agents and the MCP server
     // reach. So a card never offers buttons that would only be refused.
     // #7697 H2: the launch.options version each link was last sent, with the presence reading it was shaped by (null: none yet).
-    readonly System.Runtime.CompilerServices.ConditionalWeakTable<IProtocolChannel, System.Runtime.CompilerServices.StrongBox<OptionsSent?>> optionsSent = [];
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<IProtocolChannel, OptionsLink> optionsSent = [];
     sealed record OptionsSent(int Version, string Link);
+
+    // #10595: a whole answer being shaped clears what the link was sent; once sent it is remembered, unless another overlapped it. A reply
+    // that is never sent never ends its shaping, so its link is answered whole from then on.
+    sealed class OptionsLink
+    {
+        readonly Lock gate = new();
+        OptionsSent? value;
+        int shaping;
+        bool overlapped;
+        public OptionsSent? Value { get { lock (gate) { return value; } } }
+        public void Shaping() { lock (gate) { value = null; overlapped |= shaping++ > 0; } }
+        public void Sent(OptionsSent sent, bool shaped)
+        {
+            lock (gate)
+            {
+                if (!shaped) { value = sent; return; }
+                if (--shaping > 0) { return; }
+                if (!overlapped) { value = sent; }
+                overlapped = false;
+            }
+        }
+    }
 
     // Why the relay says this link's device is not a person's now; read once per answer, so what is sent is what is remembered.
     string? NotAPerson(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers ? answers.NotAPerson(secure.PeerId) : null;

@@ -83,6 +83,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     protected void TurnStarts()
     {
         S.TurnId = RecordId;
+        S.ReplyIds = null;
         S.TurnStartedAt = S.TurnId is null ? null : _lineAt;
     }
 

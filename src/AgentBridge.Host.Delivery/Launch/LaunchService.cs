@@ -870,8 +870,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
 
-    // Sent but not advertised (#10056 review): a resumable store's change and an input no event marks move the options with no notice.
-    public bool Notices => false;
+    // #7697 H3: advertised now that a resumable store's change is told (H1) and a client asks with ifVersion when its Launch page opens
+    // (H2), which finds what no event marks (#10056 review).
+    public bool Notices => true;
 
     public void Watched(int count)
     {

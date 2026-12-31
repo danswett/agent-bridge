@@ -259,9 +259,9 @@ internal sealed partial class DeliveryLaneScheduler
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
                 // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated; #9085 S3c: so does one never rung (its target
                 // refuses a doorbell). A ring still in flight is neither: queued mail names no width refusal until it is sighted or closes unsighted (Q12,
-                // #8822); expired mail keeps it. A refusal seen after a ring was submitted names no "no doorbell" either while that ring is pending.
+                // #8822); expired mail keeps it. A refusal seen after a ring was submitted names no "no doorbell" either: not while it is pending, nor once sighted.
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked"
-                    : mailed == DeliveryOfferState.Queued && !journal.Rings(target).Any(r => r.Pending) && TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses
+                    : mailed == DeliveryOfferState.Queued && !mail.Rung && !journal.Rings(target).Any(r => r.Pending) && TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses
                     : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow"
                     : mailed == DeliveryOfferState.Queued ? UnrungReceipt(target) : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
@@ -307,7 +307,7 @@ internal sealed partial class DeliveryLaneScheduler
             if (journal.HandedToInbox(request)) { latest = "Handed to the session's inbox."; }
             var refusal = state == DeliveryOfferState.Queued ? TargetRefusal?.Invoke(target) : null;
             // A query may see the refusal before dispatch does: the first sighting starts it, and a queued query that sees input accepted ends it.
-            if (refusal is not null) { refusedSince.TryAdd(target, time.GetUtcNow()); refusedUnprobed.Add(target); }
+            if (refusal is not null) { refusedSince.TryAdd(target, time.GetUtcNow()); }
             else if (state == DeliveryOfferState.Queued && TargetRefusal is not null) { refusedSince.Remove(target); }
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 refusal is not null ? "held: " + refusal :
@@ -370,7 +370,7 @@ internal sealed partial class DeliveryLaneScheduler
         lanes.Urgent.RemoveAll(i => i.Header.Id == id);
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
         oversize.Remove(id);
-        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); refusedSince.Remove(session); refusedUnprobed.Remove(session); if (!Parks(session)) { boxHeld.Remove(session); } }
+        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); refusedSince.Remove(session); if (!Parks(session)) { boxHeld.Remove(session); } }
     }
 
     // Damage or a held UUID refuses admission: the item leaves the lane unwritten, nothing latches, and Query (even after a repair) says mailbox-damaged.
@@ -500,7 +500,7 @@ internal sealed partial class DeliveryLaneScheduler
                         lanes.Urgent.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         // A drained lane ends any parked episode, as RemoveItem does (#6335 review).
-                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); refusedSince.Remove(session); refusedUnprobed.Remove(session); if (!Parks(session)) { boxHeld.Remove(session); } }
+                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); refusedSince.Remove(session); if (!Parks(session)) { boxHeld.Remove(session); } }
                     }
                     NoteReadiness(session, (null, null), ready: true);
                     return LaneResult.Waiting;
@@ -513,11 +513,11 @@ internal sealed partial class DeliveryLaneScheduler
                 // Mailbox-default PR2: agent and system mail waits for its probe (ProbeReady types it) and through the probe's window.
                 if (Probing(session) is not null || Unfiled(session)) { return LaneResult.Waiting; }
                 // #9085: the host never types into a session it may not (elevated); the queue waits, and status says why.
-                if (TargetRefusal?.Invoke(session) is not null) { refusedSince.TryAdd(session, time.GetUtcNow()); refusedUnprobed.Add(session); return LaneResult.Waiting; }
+                if (TargetRefusal?.Invoke(session) is not null) { refusedSince.TryAdd(session, time.GetUtcNow()); return LaneResult.Waiting; }
                 refusedSince.Remove(session);
                 var box = screen(session);
                 agent = Adapter(session);
-                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent", head.Sender == DeliveryClass.Owner);
                 NoteReadiness(session, box, selected is not null);
                 if (selected is not { } key)
                 { return LaneResult.Waiting; }
@@ -567,7 +567,7 @@ internal sealed partial class DeliveryLaneScheduler
                     // After handoff ReplyService owns the fresh, complete composer and Enter fence.
                     Adapter(session) == agent &&
                     (handedOff.Count > 0 ||
-                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
+                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent", item.Sender == DeliveryClass.Owner) == submit);
             }
         }
         bool OwnerWaiting()
@@ -612,7 +612,9 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
-                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
+                // #6805: an owner on an agent that can enqueue has its key chosen after the paste (Enter idle, Ctrl+Q if a turn started).
+                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab) &&
+                    !(item.Sender == DeliveryClass.Owner && QueueSubmitPolicy.CanEnqueue(agent, DeliveryTerminalKind.Unknown, owner: true)),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
                 StillCurrent = Current, RefreshStillCurrent = RefreshScreen is { } refresh ? () => refresh(session) : null, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
