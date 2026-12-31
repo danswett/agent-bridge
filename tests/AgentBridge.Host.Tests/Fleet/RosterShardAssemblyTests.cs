@@ -183,6 +183,20 @@ public sealed class RosterShardAssemblyTests
         Assert.All(machine.Sessions, s => Assert.NotNull(s.Metadata));
     }
 
+    // #9118 review: shard rows read metadata as ReadSession does, so a group the host does not know keeps the machine.
+    [Fact]
+    public void A_shard_row_with_a_group_the_host_does_not_know_keeps_the_machine_and_drops_the_group()
+    {
+        var shared = AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Shared;
+        var row = JsonNode.Parse(AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Record(shared.Insert(shared.Length - 1, AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Future), "builder-7")
+            .GetProperty("sessions")[0].GetRawText())!;
+        row["id"] = $"{1:x16}";
+        row["node"] = $"agent_bridge_{1:x16}";
+        var machine = Read(Pages([($"session-{1:x64}", row.ToJsonString()), ("launch", """{"v":1}""")], pages: 1));
+        Assert.False(machine.Truncated);
+        Assert.Equal(shared, Assert.Single(machine.Sessions).Metadata!.Value.GetRawText());
+    }
+
     // #9117 review: shard rows are parsed from the relay's bytes, not re-encoded, so their metadata is budgeted on those bytes.
     [Fact]
     public void A_shard_row_whose_metadata_is_over_budget_only_as_sent_refuses_its_machine()

@@ -11,6 +11,7 @@ public sealed class KeeperServeTests
     readonly List<string> steps = [];
     readonly Channel<string> events = Channel.CreateUnbounded<string>();
     readonly TaskCompletionSource<int> exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     int drains;
 
     sealed class Owner(List<string> steps, Action? disposing = null) : IDisposable
@@ -44,7 +45,7 @@ public sealed class KeeperServeTests
         s => { steps.Add($"drain {s}"); return drainable ? wrap(Drain()) : null; },
         events.Reader,
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
-        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween);
+        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween, closed.Task);
 
     Func<CancellationToken, Task<bool>>? endIfBetween;
 
@@ -87,6 +88,21 @@ public sealed class KeeperServeTests
         await events.Writer.WriteAsync(KeeperServe.End);
 
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains("end", steps);
+        Assert.Equal("dispose", steps[^1]);
+    }
+
+    // #8600: the ACP transport closed under a live runtime (the adapter is dead, so a held prompt would wait forever): the keeper ends the
+    // runtime and exits with its own code, so the host resumes the session with a fresh keeper.
+    [Fact]
+    public async Task A_closed_transport_ends_the_runtime_and_the_keeper()
+    {
+        start = ct => Task.Delay(Timeout.Infinite, ct);
+        var serving = Serve();
+        Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("start"); } }, TimeSpan.FromSeconds(10)));
+        closed.TrySetResult();
+
+        Assert.Equal(KeeperServe.TransportClosed, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Contains("end", steps);
         Assert.Equal("dispose", steps[^1]);
     }
@@ -227,6 +243,125 @@ public sealed class KeeperServeTests
             new(4, "fault:something-else", null, null, null, null),
             new(5, "recovered", null, null, null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
         Assert.Equal(["acp-prompt-failed", "acp-prompt-stalled", null], raised);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // #8493: a silent turn (TurnSettle) raises acp-turn-silent, cleared by its next activity or its end, each only on change. One slot per
+    // session: a prompt fault outranks it, and its recovery shows the silence still held.
+    [Fact]
+    public async Task A_silent_turn_is_raised_below_a_prompt_fault_and_cleared_by_activity_or_the_turns_end()
+    {
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(2, "fault:turn-silent", null, "t1", null, null),
+            new(3, "turn-heard", null, "t1", null, null),
+            new(4, "turn-heard", null, "t1", null, null),
+            new(5, "fault:turn-silent", null, "t1", null, null),
+            new(6, "fault:prompt-stalled", null, null, null, null),
+            new(7, "turn-heard", null, "t1", null, null),
+            new(8, "fault:turn-silent", null, "t1", null, null),
+            new(9, "recovered", null, null, null, null),
+            new(10, "turn-end:end_turn", null, "t1", null, null),
+            new(11, "turn-end:end_turn", null, "t2", null, null),
+            new(12, "fault:turn-silent", null, "t3", null, null),
+            new(13, "prompt-error", null, "t3", null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
+        Assert.Equal(["acp-turn-silent", null, "acp-turn-silent", "acp-prompt-stalled", "acp-turn-silent", null, "acp-turn-silent", null], raised);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // #8493 S2b: requests of the open turn that could not be shown (the snapshot's Unshown, re-read on request-unopened, request-closed, the
+    // turn's end and the adapter going down) raise claude-request-unshown while above zero, below a prompt fault and a silent turn in the one slot, and clear at zero.
+    [Fact]
+    public async Task Unshown_requests_are_raised_below_a_silent_turn_and_cleared_at_zero_or_the_turns_end()
+    {
+        var counts = new Queue<int>([1, 2, 2, 1, 0, 1, 0]);
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(2, "request-unopened:too-large", null, "t1", Guid.NewGuid(), null),
+            new(3, "request-unopened:malformed", null, "t1", Guid.NewGuid(), null),
+            new(4, "fault:turn-silent", null, "t1", null, null),
+            new(5, "request-closed", null, "t1", Guid.NewGuid(), null),
+            new(6, "turn-heard", null, "t1", null, null),
+            new(7, "request-closed", null, "t1", Guid.NewGuid(), null),
+            new(8, "fault:prompt-failed", null, null, null, null),
+            new(9, "recovered", null, null, null, null),
+            new(10, "request-closed", null, "t1", Guid.NewGuid(), null),
+            new(11, "request-unopened:too-large", null, "t1", Guid.NewGuid(), null),
+            new(12, "turn-end:end_turn", null, "t1", null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
+        Assert.Equal(["claude-request-unshown", "acp-turn-silent", "claude-request-unshown", "acp-prompt-failed", "claude-request-unshown", null, "claude-request-unshown", null], raised);
+        Assert.Empty(counts);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // The adapter going down (unknown) zeroes the snapshot's Unshown, so it is re-read and the attention clears rather than outliving the stream.
+    [Fact]
+    public async Task An_adapter_going_down_re_reads_the_unshown_count_and_clears_it()
+    {
+        var counts = new Queue<int>([1, 0]);
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "request-unopened:too-large", null, "t1", Guid.NewGuid(), null),
+            new(2, "unknown", null, null, null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
+        Assert.Equal(["claude-request-unshown", null], raised);
+        Assert.Empty(counts);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // #9963 review: a retry that makes an unopened request answerable removes it and emits only question, so question re-reads the count
+    // and the attention clears at zero rather than staying raised.
+    [Fact]
+    public async Task A_request_opened_as_a_question_on_retry_re_reads_the_unshown_count_and_clears_it()
+    {
+        var counts = new Queue<int>([1, 0]);
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "request-unopened:too-large", null, "t1", Guid.NewGuid(), null),
+            new(2, "question", null, "t1", Guid.NewGuid(), null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
+        Assert.Equal(["claude-request-unshown", null], raised);
+        Assert.Empty(counts);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // Only on change: a keeper started again, or a re-read giving the count already shown, sends nothing.
+    [Fact]
+    public async Task A_restart_or_a_re_read_with_an_unchanged_unshown_count_sends_nothing()
+    {
+        var counts = new Queue<int>([0, 0, 1, 1, 1]);
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "request-closed", null, "t1", Guid.NewGuid(), null),
+            new(2, "turn-end:end_turn", null, "t1", null, null),
+            new(3, "request-unopened:too-large", null, "t2", Guid.NewGuid(), null),
+            new(4, "request-closed", null, "t2", Guid.NewGuid(), null),
+            new(5, "request-unopened:malformed", null, "t2", Guid.NewGuid(), null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
+        Assert.Equal(["claude-request-unshown"], raised);
+        Assert.Empty(counts);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    [Fact]
+    public async Task A_silent_turn_and_its_activity_are_logged_under_fixed_codes()
+    {
+        var lines = new List<string>();
+        await KeeperServe.LogFaultsAsync(Events(
+            new(1, "fault:turn-silent", null, "t1", null, null),
+            new(2, "turn-heard", null, "t1", null, null)), lines.Add, default, _ => [(1, "frame")]);
+        Assert.Equal(["keeper: acp-turn-silent: the turn has shown no runtime activity (t1)", "keeper: acp-trace: frame",
+            "keeper: acp-turn-heard: the turn shows runtime activity again (t1)"], lines);
 
         static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
         { foreach (var e in all) { await Task.Yield(); yield return e; } }

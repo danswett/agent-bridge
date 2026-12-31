@@ -458,6 +458,17 @@ internal sealed class OutcomeMemory<T>(TimeProvider time, TimeSpan rememberFor, 
         }
     }
 
+    // Forgets a settled outcome its owner's next Once must not be answered with (stale says so), so that Once runs again; a request
+    // still running, or another owner's, is kept.
+    public void Retire(Guid key, object owner, Func<T, bool> stale)
+    {
+        lock (gate)
+        {
+            if (requests.TryGetValue((key, null), out var entry) && entry.Settled is not null && Equals(entry.Owner, owner)
+                && entry.Outcome.Task.IsCompletedSuccessfully && stale(entry.Outcome.Task.Result)) { requests.Remove((key, null)); }
+        }
+    }
+
     // For a request with no stages to report (a stop, a launch).
     public Task<T> Once(Guid key, Func<Task<T>> deliver, Action<T> settled, object? owner = null,
         Func<Task<T>>? foreign = null, Func<T, T>? repeated = null) =>

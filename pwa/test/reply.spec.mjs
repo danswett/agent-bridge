@@ -153,6 +153,42 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
+  test('keys typed past three quarters of the limit show its size, and Send still sends (#2736)', async ({ page }) => {
+    await openDemo(page, '&attach=0');
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('a'.repeat(12287));
+    await expect(reply.locator('.bytes')).toHaveText('');
+    await input.pressSequentially('bc');
+    await expect(reply.locator('.bytes')).toHaveText('12.0 KiB of 16 KiB');
+    await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(reply.getByRole('button', { name: 'Send' })).toBeEnabled();
+    await input.press('Backspace');
+    await input.press('Backspace');
+    await expect(reply.locator('.bytes')).toHaveText('');
+  });
+
+  test('keys typed in an over-long draft leave its notice and invalid mark unwritten until they change (#2736)', async ({ page }) => {
+    await openDemo(page, '&attach=0');
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('界'.repeat(5462));
+    await expect(input).toHaveAttribute('aria-invalid', 'true');
+    await input.evaluate((t) => {
+      window.__writes = [];
+      const record = (ms) => { for (const m of ms) { window.__writes.push(m.attributeName ?? m.type); } };
+      new MutationObserver(record).observe(t, { attributes: true, attributeFilter: ['aria-invalid'] });
+      new MutationObserver(record).observe(t.form.querySelector('.bytes'), { attributes: true, attributeFilter: ['class'], childList: true, characterData: true, subtree: true });
+    });
+    await input.press('End');
+    await input.pressSequentially('aa');
+    // A line break shows the hint and leaves the size notice's words as they were.
+    await input.press('Shift+Enter');
+    await expect(reply.locator('.bytes')).toHaveText('Too long: 16.0 KiB of 16 KiB');
+    await expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(await page.evaluate(() => window.__writes)).toEqual([]);
+  });
+
   for (const event of ['visibilitychange', 'pagehide']) {
     test(`${event} blurs the composer without losing its draft or refocusing on return`, async ({ page }) => {
       await openDemo(page);
@@ -248,8 +284,8 @@ test.describe('on a phone', () => {
     await box(page, IDLE).getByRole('textbox', { name: 'Reply' }).fill('x');
     const sizes = await box(page, IDLE).evaluate((f) => [...f.querySelectorAll('button:not([hidden]), textarea')]
       .map((e) => ({ what: e.className || e.tagName, h: e.getBoundingClientRect().height })));
-    // The box, Send and Attach.
-    expect(sizes.length).toBe(3);
+    // The box, Attach, Urgent (#10325) and Send.
+    expect(sizes.length).toBe(4);
     for (const s of sizes) { expect(s.h, s.what).toBeGreaterThanOrEqual(44); }
   });
 });
@@ -667,7 +703,7 @@ test('a machine that does not take replies shows no reply box', async ({ page })
 // Normal or urgent (#6850): a reply waits for the running turn unless marked urgent, and the
 // choice is off again after every send. A machine that can't queue says so, never silently.
 test.describe('normal or urgent', () => {
-  const urgent = (page) => box(page, IDLE).getByRole('checkbox', { name: 'Urgent' });
+  const urgent = (page) => box(page, IDLE).getByRole('button', { name: 'Urgent' });
   const note = (page) => box(page, IDLE).locator('.reply-urgent-note');
   const queues = (page) => page.evaluate(() => window.agentBridgeDemo.host.capabilities.push('sessions.reply.queue'));
   async function send(page, text) {
@@ -680,16 +716,27 @@ test.describe('normal or urgent', () => {
   test('a reply queues by default; urgent steers, and the choice is off after each send', async ({ page }) => {
     await openDemo(page);
     await queues(page);
-    await expect(urgent(page)).not.toBeChecked();
+    await expect(urgent(page)).toHaveAttribute('aria-pressed', 'false');
     await send(page, 'normal');
     await expect(note(page)).toBeHidden();
-    await urgent(page).check();
+    await urgent(page).click();
     await send(page, 'urgent');
-    await expect(urgent(page)).not.toBeChecked();
+    await expect(urgent(page)).toHaveAttribute('aria-pressed', 'false');
     await expect(note(page)).toHaveText('Sent as urgent');
     await send(page, 'normal again');
     await expect(note(page)).toBeHidden();
     expect((await log(page)).map((r) => [r.text, r.mode])).toEqual([['normal', 'queue'], ['urgent', 'steer'], ['normal again', 'queue']]);
+  });
+
+  // The chip's label follows the text size like the rest of the app (ui.md 4.4): 13/18 at Default.
+  test('the Urgent chip scales with Larger text', async ({ page }) => {
+    await openDemo(page);
+    const size = () => urgent(page).evaluate((el) => [parseFloat(getComputedStyle(el).fontSize), parseFloat(getComputedStyle(el).lineHeight)]);
+    expect(await size()).toEqual([13, 18]);
+    await page.evaluate(() => { document.documentElement.dataset.textSize = 'larger'; });
+    const [font, line] = await size();
+    expect(font).toBeCloseTo(13 * 1.15, 1);
+    expect(line).toBeCloseTo(18 * 1.15, 1);
   });
 
   test('a machine that cannot queue says the reply went as urgent', async ({ page }) => {
@@ -699,13 +746,65 @@ test.describe('normal or urgent', () => {
     expect((await log(page)).map((r) => r.mode)).toEqual(['queue']);
   });
 
+  // The mode is part of what goes, so the size check counts it: a draft that fits only without
+  // it is refused here, not sent to be refused by the host.
+  test('a draft is checked with its mode, so one that fits only without it is refused', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    const data = { id: IDLE, request: '00000000-0000-4000-8000-000000000000', text: 'x' };
+    const fixed = Buffer.byteLength(JSON.stringify({ id: 1, op: 'session.reply', data }));
+    const text = 'x' + '\u0001'.repeat(Math.floor((48 * 1024 - fixed) / 6));
+    expect(Buffer.byteLength(JSON.stringify({ id: 1, op: 'session.reply', data: { ...data, text } }))).toBeLessThanOrEqual(48 * 1024);
+    const reply = box(page, IDLE);
+    await reply.getByRole('textbox', { name: 'Reply' }).fill(text);
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply.getByRole('alert')).toHaveText('The reply is too large to send.');
+    expect(await log(page)).toEqual([]);
+  });
+
+  // Q12: the box is rebuilt when its machine stops and resumes taking replies; the note comes back from the entry.
+  test('the note survives the reply box being rebuilt', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    await urgent(page).click();
+    await send(page, 'urgent');
+    await expect(note(page)).toHaveText('Sent as urgent');
+    const taking = (on) => page.evaluate((v) => {
+      const h = window.agentBridgeDemo.host;
+      h.capabilities = v ? [...h.capabilities, 'sessions.reply'] : h.capabilities.filter((x) => x !== 'sessions.reply');
+      h.disconnect();
+    }, on);
+    await taking(false);
+    await expect(box(page, IDLE)).toHaveCount(0);
+    await taking(true);
+    await expect(box(page, IDLE)).toHaveCount(1);
+    await expect(note(page)).toHaveText('Sent as urgent');
+  });
+  // The note is a polite live region: drawn again unchanged, it must not be rewritten, or it is said again.
+  test('the note is not rewritten when the box is drawn again unchanged', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    await urgent(page).click();
+    await send(page, 'urgent');
+    await expect(note(page)).toHaveText('Sent as urgent');
+    const changes = await note(page).evaluate((el) => {
+      const o = new MutationObserver(() => {});
+      o.observe(el, { childList: true, characterData: true, subtree: true });
+      el.closest('form').querySelector('textarea').dispatchEvent(new CompositionEvent('compositionend'));
+      const n = o.takeRecords().length;
+      o.disconnect();
+      return n;
+    });
+    expect(changes).toBe(0);
+    await expect(note(page)).toHaveText('Sent as urgent');
+  });
   // An agent that queued the reply itself (stage queued, no mode) says it is queued, never urgent.
   for (const marked of [false, true]) {
     test(`a reply the agent queued says so, not urgent (urgent ${marked})`, async ({ page }) => {
       await openDemo(page);
       await queues(page);
       await script(page, { outcome: 'delivered', stage: 'queued' });
-      if (marked) { await urgent(page).check(); }
+      if (marked) { await urgent(page).click(); }
       await send(page, 'later');
       await expect(note(page)).toHaveText('Queued for after the current turn');
     });
@@ -716,7 +815,7 @@ test.describe('normal or urgent', () => {
   test('the sent message row is marked urgent or normal', async ({ page }) => {
     await openDemo(page);
     await queues(page);
-    await urgent(page).check();
+    await urgent(page).click();
     await send(page, 'urgent');
     await expect(card(page, IDLE).locator('.user-message')).toContainText('urgent');
     await expect(mark(page)).toHaveText('Urgent');

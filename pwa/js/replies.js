@@ -17,6 +17,13 @@ export const ReplyLimits = Object.freeze({
   message: 48 * 1024,
 });
 
+// A draft's UTF-8 bytes, or null when its length alone shows it under `from` bytes: no UTF-16
+// unit takes more than three (a lone surrogate goes as U+FFFD). So a keystroke encodes the
+// whole draft only once it could be near the limit (#2736).
+export function draftBytes(text, from) {
+  return text.length * 3 < from ? null : utf8Bytes(text);
+}
+
 // Null when the reply can be sent; otherwise why not, worded as the host words it. `data`
 // is the session.reply request data ({ id, request, text, attachments? }).
 export function checkReply(data) {

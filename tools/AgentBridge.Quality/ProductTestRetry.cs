@@ -64,9 +64,10 @@ internal static class ProductTestRetry
                 rows.All(row => projects.ContainsKey(row.Assembly)), "Missing complete TRX for an expected project, or unexpected assembly.");
             var failed = rows.Where(row => Same(row.Outcome, "Failed")).ToArray();
             Require(failed.Length > 0, "Command failed without failed test cases; refusing recovery.");
-            Require(failed.All(test => rows.Count(row => Same(row.Assembly, test.Assembly) &&
-                Same(row.FullyQualifiedName, test.FullyQualifiedName) && Same(row.Name, test.Name)) == 1),
-                "A failed case has an ambiguous filter identity; refusing a broader retry.");
+            // xUnit truncates long theory arguments ("···"), so data rows of one method can share a name (#10591). The retry runs the
+            // whole method anyway; it must then show as many rows with that name as the first run did, and every one must pass.
+            static bool Identical(ProductTrxCase a, ProductTrxCase b) => Same(a.Assembly, b.Assembly) &&
+                a.FullyQualifiedName == b.FullyQualifiedName && a.Name == b.Name;
             Require(!failed.Any(row => row.FullyQualifiedName.Split('.').Reverse().Skip(1).First() is
                 "TypedDeliveryContractTests" or "TypedDeliveryContractGuardTests"), "A never-retried contract test failed; the job stays red.");
             var summary = env("GITHUB_STEP_SUMMARY");
@@ -99,8 +100,8 @@ internal static class ProductTestRetry
                 if (retry.Exit != 0) { Watchdog(directory, retry.Output, output); retryExit = 1; continue; }
                 var retried = ProductTrx.Read(directory).ToArray();
                 if (retried.Any(row => !Same(row.Assembly, group.Key) || !methods.Contains(row.FullyQualifiedName, StringComparer.Ordinal) ||
-                    !Same(row.Outcome, "Passed")) || group.Any(test => retried.Count(row => Same(row.Assembly, test.Assembly) &&
-                        row.FullyQualifiedName == test.FullyQualifiedName && row.Name == test.Name) != 1)) retryExit = 1;
+                    !Same(row.Outcome, "Passed")) || group.Any(test => retried.Count(row => Identical(row, test)) !=
+                        rows.Count(row => Identical(row, test)))) retryExit = 1;
             }
             Ledger(retryExit == 0 ? "**Retry passed; original failed TRX retained.**" : "**Retry failed; job remains failed.**");
             if (known is not null)

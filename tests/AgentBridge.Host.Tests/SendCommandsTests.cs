@@ -85,6 +85,40 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain("has never read", error.ToString()); // #8562 review: a reader that read, then disconnected, is unproven too
     }
 
+    // #9085 S3b-2: after its result a send asks, with no session, for the caller's own unread mail (bound by ancestry on the host)
+    // and prints that line on stderr; a refusal or failure prints nothing, and stdout and the exit never change.
+    [Theory]
+    [InlineData("text", true)]
+    [InlineData("empty", false)]
+    [InlineData("refused", false)]
+    [InlineData("throws", false)]
+    public async Task Cli_prints_the_callers_own_unread_line_on_stderr_after_the_result_and_is_silent_otherwise(string unread, bool printed)
+    {
+        const string line = "[ab:inbox r=0 n=1 seq=m4-m4 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m4]";
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var asked = 0;
+        Assert.Equal(6, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(InboxReadOps.Unread, op);
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("queued", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry"), unread: () =>
+        {
+            asked++;
+            Assert.Single(output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+            return unread switch
+            {
+                "text" => Task.FromResult(JsonSerializer.SerializeToElement(new { text = line })),
+                "empty" => Task.FromResult(JsonSerializer.SerializeToElement(new { text = "" })),
+                "refused" => Task.FromResult(JsonSerializer.SerializeToElement(new { refused = "ancestry-ambiguous" })),
+                _ => throw new IOException("fixture"),
+            };
+        }));
+        Assert.Equal(1, asked);
+        Assert.Equal("queued", SingleReply(output).GetProperty("outcome").GetString());
+        Assert.Equal(printed ? line + Environment.NewLine : "", error.ToString());
+    }
+
     [Theory]
     [InlineData("delivered", "acknowledged", 0)]
     [InlineData("refused", "refused", 1)]
@@ -490,6 +524,80 @@ public sealed class SendCommandsTests
         Assert.Contains(refusal["refused: ".Length..], error.ToString());
     }
 
+    // --role-id names the seat directly: every look asks fleet.find for that seat ID, and the send carries that seat only.
+    [Theory]
+    [InlineData("same", 0, null)]
+    [InlineData("reheld", 1, "targetChanged")]
+    [InlineData("vacated", 1, "targetChanged")]
+    [InlineData("otherSeat", 1, "noRoleHolder")]
+    [InlineData("noHolder", 1, "noRoleHolder")]
+    public async Task A_role_id_send_goes_to_that_seats_holder_only(string race, int exit, string? code)
+    {
+        var sends = 0;
+        var finds = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--role-id", RoleSeat, "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal(RoleSeat, json.GetProperty("roleId").GetString());
+                Assert.False(json.TryGetProperty("role", out _) || json.TryGetProperty("sessionId", out _));
+                if (race == "noHolder") { throw new HostErrorException($"refused: fleet.find roleId {RoleSeat} has no holder"); }
+                if (race == "otherSeat") { return Task.FromResult(Found(sessionId: FullId)); }
+                if (++finds == 1 || race == "same") { return Task.FromResult(Seated(Found(sessionId: FullId), 3)); }
+                return race == "reheld" ? Task.FromResult(Seated(Found(sessionId: FullId), 4))
+                    : throw new HostErrorException($"refused: fleet.find roleId {RoleSeat} has no holder");
+            }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            sends++;
+            Assert.Equal((RoleSeat, 3, FullId), (json.GetProperty("roleId").GetString(), json.GetProperty("epoch").GetInt32(), json.GetProperty("sessionId").GetString()));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal(race == "same" ? 1 : 0, sends);
+        if (code is not null) { Assert.Equal(code, SingleReply(output).GetProperty("code").GetString()); }
+    }
+
+    // --role-class with --subject: every look asks fleet.find for the class and the typed subject (custody first, else the
+    // least-loaded seat), and the send carries the seat it answered; a host that names no seat, or cannot read custody, refuses.
+    [Theory]
+    [InlineData("same", 0, null)]
+    [InlineData("reheld", 1, "targetChanged")]
+    [InlineData("noSeat", 1, "noRoleHolder")]
+    [InlineData("noHolder", 1, "noRoleHolder")]
+    [InlineData("unreadable", 1, "unavailable")]
+    [InlineData("unreadableAgain", 1, "unavailable")]
+    public async Task A_role_class_send_goes_to_the_subjects_seat_holder_only(string race, int exit, string? code)
+    {
+        var sends = 0;
+        var finds = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--role-class", "builder", "--subject", "pr:github:danswett/agent-bridge:6866", "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal(("builder", 6866), (json.GetProperty("roleClass").GetString(), json.GetProperty("subject").GetProperty("number").GetInt32()));
+                Assert.False(json.TryGetProperty("role", out _) || json.TryGetProperty("roleId", out _) || json.TryGetProperty("sessionId", out _));
+                if (race == "noHolder") { throw new HostErrorException("refused: fleet.find roleClass builder: the subject's seat has no holder now; held, never routed elsewhere"); }
+                if (race == "unreadable") { throw new HostErrorException("refused: fleet.find roleClass builder: seats unavailable"); }
+                // Only the fresh re-check cannot read custody: that is unavailable too, never a changed target.
+                if (race == "unreadableAgain" && ++finds == 2) { throw new HostErrorException("refused: fleet.find roleClass builder: custody unavailable"); }
+                if (race == "unreadableAgain") { return Task.FromResult(Seated(Found(sessionId: FullId), 3)); }
+                if (race == "noSeat") { return Task.FromResult(Found(sessionId: FullId)); }
+                return Task.FromResult(Seated(Found(sessionId: FullId), ++finds == 1 || race == "same" ? 3 : 4));
+            }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            sends++;
+            Assert.Equal((RoleSeat, 3, FullId), (json.GetProperty("roleId").GetString(), json.GetProperty("epoch").GetInt32(), json.GetProperty("sessionId").GetString()));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal(race == "same" ? 1 : 0, sends);
+        if (code is not null) { Assert.Equal(code, SingleReply(output).GetProperty("code").GetString()); }
+    }
+
     [Fact]
     public async Task A_display_label_rename_alone_is_not_a_target_change()
     {
@@ -761,6 +869,18 @@ public sealed class SendCommandsTests
     [InlineData("--role", "chief", "--session-id", "0123456789abcdef", "--text", "hello")]
     [InlineData("--role", "chief", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--text", "hello")]
     [InlineData("--role", "not a role", "--text", "hello")]
+    [InlineData("--role-id", "0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-1f60-8a7b-9c8d7e6f5a4b", "--text", "hello")]
+    [InlineData("--role-id", "chief", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", "--role", "chief", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", "--session-id", "0123456789abcdef", "--text", "hello")]
+    [InlineData("--role-class", "builder", "--text", "hello")]
+    [InlineData("--subject", "pr:github:x/y:1", "--text", "hello")]
+    [InlineData("--role-class", "Not a class", "--subject", "pr:github:x/y:1", "--text", "hello")]
+    [InlineData("--role-class", "builder", "--subject", "pr:github:x/y", "--text", "hello")]
+    [InlineData("--role-class", "builder", "--subject", "pr:github:x/y:1", "--role", "chief", "--text", "hello")]
+    [InlineData("--role-class", "builder", "--subject", "pr:github:x/y:1", "--role-id", "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", "--text", "hello")]
+    [InlineData("--role-class", "builder", "--subject", "pr:github:x/y:1", "--session-id", "0123456789abcdef", "--text", "hello")]
     public async Task Conflicting_or_invalid_selectors_and_sources_never_connect(params string[] options)
     {
         using var output = new StringWriter();
@@ -1762,17 +1882,51 @@ public sealed class SendCommandsTests
     }
 
     [Fact]
-    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_with_the_refused_exit()
+    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_with_the_not_sent_exit()
     {
         var run = await Busy(Enumerable.Repeat(Vouched, 4).ToArray());
-        Assert.Equal(1, run.Exit);
+        Assert.Equal(8, run.Exit);
         Assert.Equal(4, run.Sends.Count);
         Assert.Equal(new[] { 30, 90, 180 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
-        Assert.Equal("refused", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("notSent", run.Reply.GetProperty("outcome").GetString());
         Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
         Assert.Contains("busyExhausted", run.Error);
     }
 
+    // #10725 (Dec 30, 12:15-17:55 PT): a full inbox answered pending "inbox-busy: ..." having taken nothing, the CLI printed it as
+    // queued (exit 6, never resend), and the mail was lost. Now the sending host vouches it refused with nothingSent: retried like busy.
+    static readonly (string, string?, bool?) InboxBusy = ("refused", "inbox-busy: backpressure: session", true);
+
+    [Fact]
+    public async Task A_vouched_inbox_busy_is_retried_like_busy_and_never_reported_queued()
+    {
+        var run = await Busy(InboxBusy, InboxBusy, ("queued", "inbox:queued", null));
+        Assert.Equal(6, run.Exit);
+        Assert.Equal(3, run.Sends.Count);
+        Assert.Equal(new[] { 30, 90 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
+        Assert.Equal("queued", run.Reply.GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task Four_vouched_inbox_busies_end_not_sent_with_exit_8()
+    {
+        var run = await Busy(Enumerable.Repeat(InboxBusy, 4).ToArray());
+        Assert.Equal(8, run.Exit);
+        Assert.Equal(4, run.Sends.Count);
+        Assert.Equal("notSent", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
+        Assert.Contains("backpressure: session", run.Error);
+    }
+
+    // Unvouched, a refusal may follow typed keys: never retried (#6036).
+    [Fact]
+    public async Task An_unvouched_inbox_busy_refusal_is_not_retried()
+    {
+        var run = await Busy(("refused", "inbox-busy: backpressure: session", null));
+        Assert.Equal(1, run.Exit);
+        Assert.Single(run.Sends);
+        Assert.Empty(run.Delays);
+    }
     [Theory]
     [InlineData("lookupUnavailable", false)]
     [InlineData("registryIncomplete", false)]

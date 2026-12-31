@@ -10,7 +10,10 @@ namespace AgentBridge.Host;
 // HostCli: this host's own program beside it, run by a person outside any agent session, as
 // `agent-bridge-host migrate` and `rollback` are. It may restart the host, which they must to
 // hand the hook spool over and back (docs/migration.md), and nothing else the app may.
-public enum CallerKind { App, Agent, Other, HostCli }
+// UpdateObserver: this installation's own root launcher (root\agent-bridge-hostw.exe beside Update.exe), outside any agent
+// session, which runs only its update modes (no-restart-update-architecture.md section 5 step 3). It may ask this host for
+// host.restart for a switch, bound to the installation's pending transaction (SwitchBaseline), and nothing else.
+public enum CallerKind { App, Agent, Other, HostCli, UpdateObserver }
 
 // Who a local connection is, for what it may do: the Agent Bridge app, something running
 // inside an agent session, or anything else of the same user. Description says which, for a
@@ -35,7 +38,8 @@ public interface ICallerGuard
 // knows to be an agent's (KnownProcess, matched by id and start time so a reused id does not
 // count) or is an agent CLI by name (AgentAncestry). It is the app when, failing that, its
 // ancestry was read in full and its own executable is AppExecutable beside this host, which is
-// how the app ships (docs/app-windows.md). Anything else is Other: a person's script, say, which
+// how the app ships (docs/app-windows.md), or, in an installation, that of a folder the slot
+// pointer names (IsAppImage). Anything else is Other: a person's script, say, which
 // may still read and answer as before, but not manage the host. So is one whose ancestry could
 // not be read in full: an agent may sit above what was read (fails closed).
 //
@@ -46,7 +50,7 @@ public interface ICallerGuard
 // mistake, through the obvious door: the agent-ha-bridge incident, not an attacker.
 public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string? appImage, IReadOnlyList<string>? agentNames = null, TimeProvider? time = null,
     Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null,
-    Func<string?>? activeApp = null, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null) : ICallerGuard
+    Func<IReadOnlyList<string>?>? namedApps = null, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null, string? observerImage = null) : ICallerGuard
 {
     // The desktop shell (GetShellWindow's process), for callers that require it (desktopShell).
     public static PeerProcess? DesktopShell()
@@ -81,10 +85,16 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     ProcessAncestry Ancestry(IProtocolChannel channel) =>
         ancestryOf?.Invoke(channel) ?? (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
 
-    // The app beside this host, or the app of the installation's active slot: after a slot switch the host runs on
-    // from the payload it started in while the app starts from the new slot (#8338).
-    bool IsAppImage(string? image) => image is not null && (Same(image, appImage) || (activeApp?.Invoke() is { } active && Same(image, active)));
+    // In an installation, only the apps of the folders it names (SlotLayout.NamedEntries, #8254): after a slot switch the
+    // host runs on from the payload it started in while the app starts from the new slot (#8338), and a folder nothing
+    // names is no app's, even the one beside this host. Outside one (namedApps absent or null), the app beside this host.
+    bool IsAppImage(string? image) => image is not null
+        && (namedApps?.Invoke() is { } named ? named.Any(app => Same(image, app)) : Same(image, appImage));
 
+    // Always case-insensitive, as Windows paths are, wherever the host runs. Named entries are spelled from the
+    // installation root's final path, the spelling a caller's image is reported in. Only GetFullPath on the caller's side:
+    // an app started through an 8.3 (short-name) spelling is reported in that spelling and does not match. Not expected in
+    // normal use, where the launcher starts the app by its long name.
     static bool Same(string image, string? app) => app is not null
         && string.Equals(Path.GetFullPath(image), Path.GetFullPath(app), StringComparison.OrdinalIgnoreCase);
 
@@ -126,6 +136,11 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
             { return new Caller(CallerKind.Other, "host command line was not started directly from the desktop"); }
             if (desktopShell is null && NoPerson(chain) is { } why) { return new Caller(CallerKind.Other, $"host command line with no person present ({why})"); }
             return new Caller(CallerKind.HostCli, $"agent-bridge-host's command line (pid {self.Id})");
+        }
+        if (observerImage is not null && self.Image is { } observer && Path.IsPathFullyQualified(observer)
+            && string.Equals(Path.GetFullPath(observer), Path.GetFullPath(observerImage), StringComparison.OrdinalIgnoreCase))
+        {
+            return new Caller(CallerKind.UpdateObserver, $"this installation's update observer (pid {self.Id})");
         }
         return new Caller(CallerKind.Other, $"{(AgentAncestry.FileName(self.Image) is { Length: > 0 } file ? file : "a process")} (pid {self.Id}), which is not the {Product.App} beside this host");
     }
