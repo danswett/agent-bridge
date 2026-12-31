@@ -212,6 +212,7 @@ public sealed class RegistryRoleMetadataTests
     // (#4974 R6a, which validates what it built), and the shard-row check (validity only, the value discarded) touch it, and no
     // host, relay or protocol code reads the parsed value, so no claim can authorize, route or seat anything (#4969).
     // RosterMetadataSignature (#8996) uses only group and member names, to strip metadata from a signed base.
+    // The fleet publisher only builds the launch and assignment groups (#4972) and may call nothing else.
     [Fact]
     public void No_metadata_claim_reaches_an_authorization_or_routing_decision()
     {
@@ -220,11 +221,24 @@ public sealed class RegistryRoleMetadataTests
         string[] projects = ["AgentBridge.Host", "AgentBridge.Host.Core", "AgentBridge.Relay", "AgentBridge.Protocol", "AgentBridge.Roster"];
         var files = projects.SelectMany(p => Directory.EnumerateFiles(Path.Combine(root.FullName, "src", p), "*.cs", SearchOption.AllDirectories))
             .Select(f => (Name: Path.GetFileName(f), Text: File.ReadAllText(f))).ToArray();
-        Assert.Equal(["FleetList.cs", "RelayFleetRoster.Shards.cs", "RosterFieldCatalog.cs", "RosterMachineMetadata.cs", "RosterMetadataSignature.cs", "RosterRoleMetadata.cs"],
+        Assert.Equal(["FleetList.cs", "FleetPublisher.cs", "RelayFleetRoster.Shards.cs", "RosterFieldCatalog.cs", "RosterMachineMetadata.cs", "RosterMetadataSignature.cs", "RosterRoleMetadata.cs"],
             files.Where(f => f.Text.Contains("RosterRoleMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
+        Assert.All(System.Text.RegularExpressions.Regex.Matches(files.Single(f => f.Name == "FleetPublisher.cs").Text, @"RosterRoleMetadata\.?\w*"),
+            m => Assert.Equal("RosterRoleMetadata.Session", m.Value));
         Assert.Equal(["FleetList.cs", "FleetMachineMetadata.cs", "RosterFields.cs", "RosterMachineMetadata.cs", "RosterMetadataSignature.cs"],
             files.Where(f => f.Text.Contains("RosterMachineMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
+    }
+
+    // #10104 review: with neither group a row builds nothing, so the dark path allocates nothing per row.
+    [Fact]
+    public void Neither_group_builds_no_envelope()
+    {
+        Assert.Null(RosterRoleMetadata.Session(null, null, "2026-12-01T09:00:00Z"));
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var none = RosterRoleMetadata.Session(null, null, "2026-12-01T09:00:00Z");
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Null(none);
     }
 
     // A known name describes the record's own name, so it needs one; lifecycle is a launcher's claim only.

@@ -5,7 +5,7 @@ let nextSheet = 0;
 // Content scrolls; footer stays pinned. An alert can omit Cancel and focus its safe footer action.
 // The caller owns its content and actions, and closes the sheet after a successful choice.
 export function openSheet({ title, content = null, footer = null, kind = 'sheet', anchor = null,
-  cancelLabel = 'Cancel', initialFocus = null, onClose = null } = {}) {
+  cancelLabel = 'Cancel', initialFocus = null, onClose = null, describedBy = null } = {}) {
   if (!['sheet', 'menu', 'form', 'alert'].includes(kind)) { throw new TypeError(`Unknown sheet kind: ${kind}`); }
   const id = `sg-sheet-${++nextSheet}`;
   const back = document.activeElement;
@@ -14,7 +14,7 @@ export function openSheet({ title, content = null, footer = null, kind = 'sheet'
   const updateBodyFocus = () => { body.tabIndex = body.scrollHeight > body.clientHeight ? 0 : -1; };
   const dialog = h('dialog', {
     class: 'sg-sheet', tabindex: '-1', role: kind === 'alert' ? 'alertdialog' : 'dialog',
-    'aria-modal': 'true', 'aria-labelledby': id, dataset: { kind, anchored: String(!!anchor) },
+    'aria-modal': 'true', 'aria-labelledby': id, 'aria-describedby': describedBy, dataset: { kind, anchored: String(!!anchor) },
   },
   h('header', { class: 'sg-sheet-head' }, h('h2', { id }, title), cancel),
   body,
