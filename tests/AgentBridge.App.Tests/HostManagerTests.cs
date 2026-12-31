@@ -1537,6 +1537,26 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    // #10585 (Q34): a Stop a switch recovery set aside and never settled (LauncherFiles.Stopped counts it) is over once a
+    // person presses Start, as the marker is.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Starting_clears_a_stop_left_set_aside_by_a_switch_recovery()
+    {
+        manager.SetStartAtSignIn(true);
+        host.StopsWhenAsked();
+        host.Start();
+        tasks.OnRun = () => host.Start();
+
+        await manager.StopAsync();
+        var aside = $"{StopMarker}.0123.clearing";
+        File.Move(StopMarker, aside);
+        await manager.StartAsync();
+
+        Assert.False(File.Exists(aside));
+        Assert.True(await manager.IsRunningAsync());
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_start_through_the_task_that_brings_no_host_up_is_still_reported_and_not_run_again()
