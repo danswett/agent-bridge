@@ -1148,7 +1148,10 @@ controls consume that same contract; this extraction does not disable or remove 
     "Updating to version *v*" (a heading, which takes keyboard focus so a screen reader reads it,
     and a polite live region should focus not be had) and "*Product*
     closes for a moment and opens again by itself. Your agents keep running.", with no buttons,
-    on the page's layer (the window colour in high contrast). The rail and the pages under it are
+    on the page's layer (the window colour in high contrast). While the host's stop waits for
+    headless sessions to finish a turn (host.status `updateTurnWait`, #10449), the line starts
+    "Waiting up to *h:mm* for *N* sessions to finish a turn.", so a wait of minutes does not
+    read as a hang. The rail and the pages under it are
     collapsed meanwhile, out of reach of the pointer, Tab and a screen reader, and search is
     disabled; should the install not go ahead, they come back and focus returns where it was.
     It adds no wait. A window hidden in the tray stays hidden, so an update from another
@@ -1201,7 +1204,9 @@ controls consume that same contract; this extraction does not disable or remove 
     files, not only DLLs and executables. A scan timeout names Restart Manager and its deadline, never
     claiming a confirmed holder. Quit and each scan's deadline stop it between Restart Manager
     calls, so it neither bisects further nor names a file (unknown); a call already in flight
-    finishes on its own thread holding the scan, so scans never overlap. The first start after an
+    finishes on its own thread, but the deadline gives the scan lock back, so the next scan can
+    start while that native call is still finishing (#2866). A scan waits for one in progress only
+    until its own deadline, then reports unknown. The first start after an
     update that did not take names holders within the same two-minute budget.
     Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
@@ -1277,9 +1282,12 @@ controls consume that same contract; this extraction does not disable or remove 
     ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
     version until their next start. The host's unattended update stop still waits for busy headless keepers;
     a person's press waits only up to its bound, then stops over them (#9043, inbox-contract.md §7.6).
-    Either way nothing is installed until every keeper running from the installation has exited
+    After a stop that went ahead, the new host says once, in its log and to the account's devices,
+    what became of each keeper (#8396).
+    Either way nothing is installed until every keeper running from anywhere under the installation root
+    (`current\` or any slot, since Velopack's apply ends every process under it, #10398) has exited
     (keepers left on a runtime copy don't hold the package and don't block): one still running
-    past the app's keeper wait refuses the install whatever the trigger (#10128).
+    past the app's keeper wait refuses the install whatever the trigger (#10128), and so does a root that can't be read.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes

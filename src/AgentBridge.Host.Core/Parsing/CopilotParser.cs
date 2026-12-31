@@ -249,7 +249,8 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                     var reasoning = Text.NonBlank(Json.Str(data, "reasoningText"));
                     var content = MainText(data);
                     if (reasoning is not null) { S.OwnReasoning = Limits.KeepEnd(reasoning, Limits.Reasoning).Text; }
-                    if (content is not null) { (S.OwnResponse, S.OwnResponseCut) = Limits.KeepEnd(content, Limits.Response); S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); }
+                    if (content is not null) { (S.OwnResponse, S.OwnResponseCut) = Limits.KeepEnd(content, Limits.Response); S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); S.Replied(); }
+                    S.ToolsSince |= Asked(data);
                     if (reasoning is not null || content is not null) { S.OwnAt = Json.Time(e, "timestamp"); }
                     break;
                 }
@@ -401,6 +402,8 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
         switch (Json.Str(e, "type"))
         {
             case "subagent.started":
+                // One with no identity at all cannot be followed: a running agent may be lost, so the read is no evidence.
+                if (agentId is null && Json.Str(data, "toolCallId") is not { Length: > 0 }) { MarkMalformed(); break; }
                 work.AgentStarted(Json.Str(data, "toolCallId"), agentId, at, Json.Str(data, "executionMode") == "background", Info(data));
                 break;
             case "subagent.completed":
@@ -560,7 +563,8 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                         var content = MainText(data);
                         S.MainSaid(content, Text.NonBlank(Json.Str(data, "reasoningText")), at);
                         if (content is not null && !TurnErrorNotice(data)) { PublishMainText(content); }
-                        if (content is not null) { S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); }
+                        if (content is not null) { S.ResponseTurn = S.TurnId is null ? null : _replyTurn ?? S.TurnId; S.ResponseId = ReplyId(data); S.Replied(); }
+                        S.ToolsSince |= Asked(data);
                     }
                     // The CLI's notice of the error that ended the turn is written after it, and
                     // starts nothing: read as a reply, it set the session working again for good.
@@ -633,7 +637,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                 {
                     var id = Json.Str(data, "toolCallId");
                     var name = Json.Str(data, "toolName");
-                    if (id is null || name is null) { break; }
+                    if (id is null || name is null) { MarkMalformed(); break; }
                     var arguments = Json.Get(data, "arguments");
                     var agent = sub ? Json.Str(e, "agentId") : null;
                     S.Tools.Start(id, name, ToolSummary.From(arguments), Now(at), agent);

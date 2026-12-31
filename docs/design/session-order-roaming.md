@@ -174,6 +174,42 @@ Wire/union overflow and conflicting tombstone-day metadata fail closed without d
 local edits. This adds no adapter, title schema, trust decision or sync activation.
 The Windows port is `src/AgentBridge.App.Core/OrderSync.cs`; the `SessionOrder` sync store it reconciles follows separately.
 
+W4 wires it on Windows as `pwa/js/order-roam-wire.js` does on the PWA. `OrderRoaming` in
+`src/AgentBridge.App.Core/OrderRoaming.cs` follows the app's relay link and Settings' "Sync session
+order across my devices" switch, which is off by default. While the switch is on and the app is
+connected, it pulls the keyring and shows Waiting until a holder wraps the key to this device. It
+then pulls the `order/p1` record on connect and every 30 s, and pushes 1 s after the last own edit.
+Anything that arrives is drawn only when `MainViewModel`'s list holds end. Turning the switch off
+or signing out forgets the floors, and the epoch key once the latest keyring pass has proved this device's own
+wrap opens to it (each connection's and each poll's pass proves it afresh); until then the kept key may be the
+account's only copy, so it stays until a later pass proves the wrap. W6 keeps the epoch key across restarts in
+`FileKeyValueStore`, one DPAPI (CurrentUser) file per key under the app's data folder, and gives the
+keyring the device key as its public point and raw ECDH, so a TPM-held key unwraps without leaving
+the TPM. W7 scopes the roamed order to its account: pins, order, groups and memberships are
+stashed per account in the profile's order file, and roaming starts only on the connected account's
+own (empty if new), so signing in to another account never uploads the last one's order. Its order
+comes back when it signs in again. Switching off draws this device's own order again. An order
+saved before W7 is this device's own and is never uploaded. The switch is each account's own choice
+(`SyncOrderAccounts`): it is on only while an account that chose it is connected, and the old global
+setting counts for no account. Known gaps:
+- The app does not start it yet. Activation waits for https://github.com/danswett/agent-bridge/issues/10024, so a key no wrap backs yet is never replaced by another relay's.
+- The relay has no record-change push yet, so `OnChanged` is not wired.
+- The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
+
+`SessionOrder.syncStore()` (S6a) is the store. Only a person's move or pin writes row registers,
+keying unkeyed rows of that list in drawn order (or re-keying it when keys disagree); placements
+and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
+it in and redraws: registered rows take their register's order in the slots they hold, and
+unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+A group delete's lift is a move too. A role adopting a row takes its register (a role row's own
+register keeps precedence) and ends the session's; unadoption keys it again. A full machine list
+ends every row it drops, registered or not; a reload keeps a staged batch owed; and a newer
+staged membership is never expired before its batch draws it. "Newer" means any different
+register, including a same-counter tie the merge broke by value. A move leaves alone a row that a
+staged register moves to the other list. A new or renamed group refuses a control character, as
+a record does (order-records.md §3); a name kept from before stays on this device and is left out
+of the record until renamed.
+
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
 refresh, with `shift` motion; instant with reduced motion. Focus stays on its row. Nothing is

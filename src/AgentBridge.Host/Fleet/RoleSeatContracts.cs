@@ -23,7 +23,12 @@ public static class RoleSeatId
 }
 
 public sealed record SeatClaim(string? Error, string RoleId, int Epoch);
-public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch);
+public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch)
+{
+    // The holder a role lookup trusts (fleet.find role, send --role, a seat launch's replaces): a read without error, an active
+    // binding's session id, at an epoch the store issued. Anything else is no holder.
+    public string? Verified => Error is null && HolderSessionId is { } id && FleetSessionMatch.IsId(id) && Epoch >= 1 ? id : null;
+}
 // One seat as the relay shows it; HolderSessionId only for an active binding (a pending holder's ID is never a target).
 public sealed record SeatView(string RoleId, string RoleClass, string State, string Binding, string? HolderSessionId);
 public sealed record SeatList(string? Error, IReadOnlyList<SeatView> Seats);
@@ -34,6 +39,11 @@ public sealed record SeatList(string? Error, IReadOnlyList<SeatView> Seats);
 // Current: whether that same connection is still the one attached, so a caller can refuse once it has been replaced.
 public sealed record CustodyHolder(string? Error, string Outcome, string? RoleId, string? HolderSessionId, int Epoch, long Revision, string? Account = null,
     Func<bool>? Current = null);
+
+// A class's seats at one store read (#6866): Open is the seat's state, HolderSessionId only an active binding's, and a load count
+// the relay did not give is null (unknown), never zero.
+public sealed record ClassSeat(string RoleId, bool Open, string? HolderSessionId, int Epoch, int? AssignedSubjects, int? QueuedMessages);
+public sealed record ClassSeats(string? Error, IReadOnlyList<ClassSeat> Seats);
 
 // What the launch hook and send/find --role (LANE-NATIVE) use; the host's RoleSeatClient (#6866 step 4b) implements it.
 public interface IRoleSeatClient
@@ -50,4 +60,7 @@ public interface IRoleSeatClient
     // The custody of `subject` (a relay subject object) in roleClass, and that seat's holder; a client that cannot read custody says so.
     Task<CustodyHolder> ResolveCustodyAsync(string roleClass, JsonElement subject, CancellationToken ct = default) =>
         Task.FromResult(new CustodyHolder("unavailable", "unknown", null, null, 0, 0));
+
+    // Every seat of roleClass with its load, at one store view; a client that cannot read them says so.
+    Task<ClassSeats> ReadClassAsync(string roleClass, CancellationToken ct = default) => Task.FromResult(new ClassSeats("unavailable", []));
 }

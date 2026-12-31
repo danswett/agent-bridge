@@ -116,6 +116,33 @@ public partial class AgentLiteSenderTests
         Assert.Equal(0, r.Link.Opened);
     }
 
+    // #6894 P2c: the host's review-sweeper caller sends through the real sender and its production liveness check, signed as its own
+    // agent principal; a copy of it (all a pipe or relay caller could present) is not live and signs nothing.
+    [Fact]
+    public async Task The_host_review_sweeper_sends_as_itself_and_a_copy_of_it_is_refused_before_signing()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "host-caller-send-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var r = new Rig();
+            Receiving(r);
+            var credentials = new AgentCredentials(folder, Self);
+            var host = credentials.HostCaller(ReviewClaimHostActions.Principal);
+            AgentLiteSender Sender() => new(r.Mode, r.Link, credentials.IsLive, () => { r.Signed++; return r.Signer; }, OwnStatic, null,
+                TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+
+            Assert.Equal(LiteKind.Delivered, (await Sender().SendAsync(host, new LiteSendInput(Other, "agent-b2", "A reader is needed."), default)).Kind);
+            Assert.Equal(("agent", ReviewClaimHostActions.Principal), (r.Deliver.Envelope!.Body.Principal.Kind, r.Deliver.Envelope.Body.Principal.Session));
+            var (signed, opened) = (r.Signed, r.Link.Opened);
+
+            var copy = await Sender().SendAsync(host with { }, new LiteSendInput(Other, "agent-b2", "A reader is needed."), default);
+            Assert.Equal((LiteKind.Refused, AgentLiteSender.NoCredential), (copy.Kind, copy.Code));
+            Assert.Equal((signed, opened), (r.Signed, r.Link.Opened));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // #4435: the time of the FIRST request travels beside the envelope (whose signed lifetime is two minutes), so a busy retry minutes
     // later still says when the order was first asked for. Unsigned, so the receiver believes it only within a day before issuedAt.
     [Fact]
@@ -200,6 +227,30 @@ public partial class AgentLiteSenderTests
     }
 
     // Answers as the real receiver does, so the sealed envelope is checked end to end rather than assumed.
+    // #10507: the compaction-cap alert sends as this host's own caller, host:compaction-cap. It must sign with the live
+    // instance and reach the other host as that principal, and an equal copy (what a pipe or relay caller could present) signs nothing.
+    [Fact]
+    public async Task The_hosts_own_caller_signs_and_arrives_as_its_host_principal_but_a_copy_of_it_signs_nothing()
+    {
+        using var r = new Rig();
+        Receiving(r);
+        var folder = Directory.CreateTempSubdirectory("hostcaller-").FullName;
+        try
+        {
+            var credentials = new AgentCredentials(folder, Self);
+            var host = credentials.HostCaller("host:compaction-cap", AgentBridge.Protocol.AgentProtocol.ScopeReadReply);
+            var sender = new AgentLiteSender(r.Mode, r.Link, credentials.IsLive, () => { r.Signed++; return r.Signer; }, OwnStatic, null,
+                TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+
+            var sent = await sender.SendAsync(host, new LiteSendInput(Other, "agent-b2", "cap"), default);
+
+            Assert.Equal(LiteKind.Delivered, sent.Kind);
+            Assert.Equal(("agent", "host:compaction-cap", Self), (r.Deliver.Envelope!.Body.Principal.Kind, r.Deliver.Envelope.Body.Principal.SenderId, r.Deliver.Envelope.Body.Principal.Machine));
+            var copy = await sender.SendAsync(host with { }, new LiteSendInput(Other, "agent-b2", "cap"), default);
+            Assert.Equal((LiteKind.Refused, AgentLiteSender.NoCredential, 1), (copy.Kind, copy.Code, r.Signed));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
     static void Receiving(Rig r, LiteDelivery? result = null, string? target = null)
     {
         r.Deliver = new Deliver(result ?? new LiteDelivery(true, null));

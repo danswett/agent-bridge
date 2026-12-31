@@ -19,7 +19,7 @@ internal sealed record DeliveryDeferral(string Reason, DateTimeOffset Since);
 internal sealed partial class DeliveryLaneScheduler
 {
     readonly record struct Authority(DeliverySender Sender, Func<bool> Current, Func<bool> Revoked,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal);
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal, Func<bool>? Trust = null);
     // Sticky revocation shared by the lane and mailbox readers on other threads: once any probe sees revoked it stays
     // revoked, so a racing probe that saw none cannot clear it (a plain `x |= f()` reads x before f() and can).
     sealed class RevocationLatch(Func<bool>? probe)
@@ -59,11 +59,40 @@ internal sealed partial class DeliveryLaneScheduler
     internal bool Files(DeliveryQueueItem? durable, DeliverySender sender, DeliveryPriorityRequest? priority) =>
         durable is { Owner: null } && (sender.Owner || priority?.Priority != "urgent") && Mailbox?.Route(durable) == MessageRoute.Mailbox;
 
+    // r-l: an agent's urgent mail to an inbox-owned session is decided exactly as Offer decides an agent's priority (reason, the receiver's
+    // capability and its hourly quota), before the inbox append, and a retry gets the first decision again. Not accepted is refused; a
+    // demotion is normal mail. A retry's urgent grant must still be current (GrantLapsed): one revoked or expired since is a recorded demotion.
+    internal PriorityDecision DecideInboxPriority(Guid request, string target, DeliverySender sender, string body, DeliveryPriorityRequest priority, GrantAudience? receiver)
+    {
+        lock (sync)
+        {
+            LatchJournalUncertainty();
+            if (uncertain) { throw new InvalidOperationException($"Target {target}: delivery journal uncertain."); }
+            try
+            {
+                var now = time.GetUtcNow();
+                var decision = Decide();
+                if (decision.Accepted) { priorities.RecordInboxCustody(request, target, sender, now); }
+                return decision;
+
+                PriorityDecision Decide()
+                {
+                    if (priorities.PriorityDecided(request, target, sender, body, receiver) is not { } decided)
+                    { return priorities.DecidePriority(request, target, sender, body, priority, receiver, now, _ => true); }
+                    if (decided.Priority != "urgent" || priorities.PriorityCurrent(request, target, sender, receiver, now)) { return decided; }
+                    priorities.RecordDemotion(request, target, sender, "grant-lapsed", now);
+                    return new(true, "normal", "grant-lapsed");
+                }
+            }
+            finally { LatchJournalUncertainty(); }
+        }
+    }
+
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
         AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null,
-        Func<bool>? admissionCurrent = null)
+        Func<bool>? admissionCurrent = null, Func<bool>? trust = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -180,7 +209,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (chosen.Route == MessageRoute.Mailbox) { mailing?.Invoke(); }
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
-                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission);
+                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission, trusted: trust);
                     if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!, mailbox: true); } }
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
@@ -190,7 +219,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (!QueueStore.Save(durable)) { return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable"); }
                 recoverable.Add(request);
             }
-            fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
+            fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal, trust);
             Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic,
                 ownerNormal: sender.Owner && priority is { Priority: "normal" });
             if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
@@ -228,9 +257,11 @@ internal sealed partial class DeliveryLaneScheduler
             DeliveryOfferStatus Mailed(MailboxSenderOutcome mail)
             {
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
-                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated. A ring still in flight is
-                // neither: queued mail names no width refusal until it is sighted or closes unsighted (Q12, #8822); expired mail keeps it.
+                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated; #9085 S3c: so does one never rung (its target
+                // refuses a doorbell). A ring still in flight is neither: queued mail names no width refusal until it is sighted or closes unsighted (Q12,
+                // #8822); expired mail keeps it. A refusal seen after a ring was submitted names no "no doorbell" either: not while it is pending, nor once sighted.
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked"
+                    : mailed == DeliveryOfferState.Queued && !mail.Rung && !journal.Rings(target).Any(r => r.Pending) && TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses
                     : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow"
                     : mailed == DeliveryOfferState.Queued ? UnrungReceipt(target) : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
@@ -486,7 +517,7 @@ internal sealed partial class DeliveryLaneScheduler
                 refusedSince.Remove(session);
                 var box = screen(session);
                 agent = Adapter(session);
-                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent", head.Sender == DeliveryClass.Owner);
                 NoteReadiness(session, box, selected is not null);
                 if (selected is not { } key)
                 { return LaneResult.Waiting; }
@@ -536,7 +567,7 @@ internal sealed partial class DeliveryLaneScheduler
                     // After handoff ReplyService owns the fresh, complete composer and Enter fence.
                     Adapter(session) == agent &&
                     (handedOff.Count > 0 ||
-                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
+                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent", item.Sender == DeliveryClass.Owner) == submit);
             }
         }
         bool OwnerWaiting()
@@ -581,7 +612,9 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
-                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
+                // #6805: an owner on an agent that can enqueue has its key chosen after the paste (Enter idle, Ctrl+Q if a turn started).
+                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab) &&
+                    !(item.Sender == DeliveryClass.Owner && QueueSubmitPolicy.CanEnqueue(agent, DeliveryTerminalKind.Unknown, owner: true)),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
                 StillCurrent = Current, RefreshStillCurrent = RefreshScreen is { } refresh ? () => refresh(session) : null, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,

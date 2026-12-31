@@ -1495,6 +1495,26 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == Id);
     }
 
+    // #7697: a change is reported with the session its path is of, so the launch service can pass over a live session's writes.
+    [Fact]
+    public void A_store_change_names_the_session_its_path_is_of()
+    {
+        const string Id = "0000000a-0000-4000-8000-000000000000";
+        using var store = new ResumableStore(Path.Combine(root, "c"), Path.Combine(root, "cl"), Path.Combine(root, "cx"));
+        var touched = new List<string?>();
+        store.Touched = touched.Add;
+
+        store.Changed("copilot", Path.Combine(root, "c", "session-state", Id, "events.jsonl"));
+        store.Changed("claude", Path.Combine(root, "cl", "projects", "-repo", Id + ".jsonl"));
+        store.Changed("claude", Path.Combine(root, "cl", "projects", "-repo", Id, "subagents", "a.jsonl"));
+        store.Changed("codex", Path.Combine(root, "cx", "sessions", "2026", "12", "28", $"rollout-2026-12-28T10-00-00-{Id}.jsonl"));
+        store.Changed("codex", Path.Combine(root, "cx", "session_index.jsonl"));
+        store.Changed("claude", Path.Combine(root, "cl", "projects", "-repo"));
+        store.Forget();
+
+        Assert.Equal([Id, Id, Id, Id, null, null, null, null, null], touched);
+    }
+
     // #7698: each agent's store is read once and kept until its files change, however long that is, and every asker meanwhile shares the one read.
     static string StoredSession(string copilot, int n, string summary)
     {

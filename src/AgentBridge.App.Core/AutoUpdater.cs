@@ -341,6 +341,7 @@ public sealed class AutoUpdater
         {
             lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
             if (host.State != LinkState.Connecting) { Interlocked.Increment(ref linkLeftConnecting); }
+            if (TurnWait != shownTurnWait) { shownTurnWait = TurnWait; TurnWaitChanged?.Invoke(); }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -460,6 +461,13 @@ public sealed class AutoUpdater
     public string? Updating => installing ? updatingIn : null;
     string? updatingIn;
     string? fileWait;
+
+    // While the install's host stop waits for headless sessions to finish their turn (#10449), as the host reports it: what the
+    // Updating screen says instead of looking hung. Null otherwise, and from an older host. Not StateChanged: UpdateReporter
+    // reports on each of those.
+    public UpdateTurnWait? TurnWait => installing && host.State == LinkState.Connected ? host.Status?.UpdateTurnWait : null;
+    public event Action? TurnWaitChanged;
+    UpdateTurnWait? shownTurnWait;
 
     // The release downloaded and waiting for the person (the banner's and Settings'
     // Restart to update), or null while there is none, it is being installed, or the updater no
@@ -649,7 +657,9 @@ public sealed class AutoUpdater
             && deliveryHeldFor == Held && now - deliveryHeldSince >= DeliveryHoldAtMost)
         {
             var held = $"{DeliveryHold}{deliveryHoldDetail} on all {deliveryHeldCount} tries since {deliveryHeldSince.ToLocalTime():t}";
-            return InTurnNames(Bytes(NeedsYouPrefix(now)) + Bytes(held) + Bytes("; ")) is { } names ? $"{held}; {names}" : held;
+            // #9044: the way past it, a person's press (#9043), is said in full; the names shorten around it, never it.
+            return InTurnNames(Bytes(NeedsYouPrefix(now)) + Bytes(held) + Bytes("; ") + Bytes("; " + PausesAndInstalls)) is { } names
+                ? $"{held}; {names}; {PausesAndInstalls}" : held;
         }
         if (updater.InstalledVersion is null || Held is null || foundAt is null || now - WaitFrom(now) < WaitAtMost) { return null; }
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
@@ -668,6 +678,9 @@ public sealed class AutoUpdater
     }
 
     public const string WaitsForRestart = "it is downloaded and waits for Restart to update on this machine";
+    // A press suspends only keepers that run from this installation; one in a turn elsewhere keeps running and registers
+    // again with the new host (inbox-contract §7.6), so "pauses them" would over-promise.
+    public const string PausesAndInstalls = "Restart to update on this machine installs, pausing those that run from this installation; the others keep running";
     public const string DownloadFailing = "its download keeps failing, and is tried again in the background";
 
     // "Needs you: the update to X has waited since T because Y", or null (NeedsYouWhy). A reminder

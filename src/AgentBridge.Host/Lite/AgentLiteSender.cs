@@ -193,9 +193,11 @@ public sealed partial class AgentLiteSender(
     async Task<(IReadOnlyList<LiteFile>? Files, LiteOutcome? Refused)> StageAsync(AgentCredential caller, LiteSendInput input, string request, string peerId,
         string account, Func<bool> open, CancellationToken ct)
     {
-        LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true };
-        var blobs = Blobs!;
         var sealedNow = new List<(LiteFile File, BlobRef Blob)>();
+        // Once read, every refusal names the files with their sizes and sha256 for the audit (#8435), though none was sent.
+        IReadOnlyList<LiteFile>? read = null;
+        LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true, Files = read };
+        var blobs = Blobs!;
         // #8433: this host's own deadline, from the start: hashing, sealing and the target's fetch all end by it, within the caller's wait.
         var deadline = time.GetUtcNow() + StageFor;
         using var expiry = new CancellationTokenSource(StageFor, time);
@@ -204,6 +206,7 @@ public sealed partial class AgentLiteSender(
         try
         {
             var hashed = await LiteAttachments.HashAsync(LiteAttachments.Peer(link.Self, caller.Session), input.Files, blobs.MaxBytes, token, request, fileKey).ConfigureAwait(false);
+            read = [.. hashed.Select(h => h.Item1)];
             foreach (var (file, path) in hashed) { sealedNow.Add((file, await blobs.PutAsync(peerId, path, file.Sha256, token).ConfigureAwait(false))); }
         }
         catch (ArgumentException e) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {e.Message}")); }
@@ -377,6 +380,8 @@ public sealed partial class AgentLiteSender(
             return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null) with { At = ack.At?.ToUniversalTime() },
+                // #10725 (Dec 30, 2026): an inbox-busy refusal took nothing (no row, no keys), so it is vouched; an older receiver answers it pending.
+                "refused" or "pending" when LiteDeliver.IsInboxBusy(ack.Code) => Refusal(ack.Code!) with { NothingSent = true },
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),

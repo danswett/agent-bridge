@@ -98,6 +98,20 @@ public sealed class QuestionView : StackPanel
             Children.Add(new TextBlock { Text = note, Style = Muted(), TextWrapping = TextWrapping.Wrap });
         }
         Children.Add(new MarkdownView { Approval = vm.Approval, Markdown = vm.Message });
+        // The call Approve once lets run, drawn as written (P9a): Approve names exactly this text.
+        if (vm.Input is { } input)
+        {
+            var label = new TextBlock { Text = "It runs:", Style = Muted(), TextWrapping = TextWrapping.Wrap };
+            AutomationId(label, "QuestionInputLabel");
+            Children.Add(label);
+            foreach (var note in vm.InputNotes)
+            {
+                Children.Add(new TextBlock { Text = note, Style = Muted(), TextWrapping = TextWrapping.Wrap });
+            }
+            var block = new MarkdownView { Approval = true, Markdown = input };
+            AutomationId(block, "QuestionInput");
+            Children.Add(block);
+        }
 
         if (!vm.Answerable)
         {
@@ -186,6 +200,14 @@ public sealed class QuestionView : StackPanel
         var problem = new TextBlock { Foreground = Ui.Brush("AbDangerText"), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         var inner = new StackPanel { Spacing = 4 };
         inner.Children.Add(command);
+        // The Input Approve names (inputShown), in the scrolled text read to the end (#8516 review).
+        foreach (var part in vm.EscapedSheetInput)
+        {
+            if (!part.Call) { inner.Children.Add(new TextBlock { Text = part.Text, Style = Muted(), TextWrapping = TextWrapping.Wrap }); continue; }
+            var call = new MarkdownView { Approval = true, Markdown = part.Text };
+            AutomationId(call, "EscapedInput");
+            inner.Children.Add(call);
+        }
         inner.Children.Add(confirm);
         inner.Children.Add(problem);
         var scroll = new ScrollViewer { Content = inner, MaxHeight = 360, IsTabStop = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };

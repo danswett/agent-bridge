@@ -4,7 +4,8 @@ namespace AgentBridge.Host;
 
 // Older is what a client that predates the mailbox sees (design section 3): read maps to delivered,
 // expired, purged and accountChanged to deliveryDropped, targetEnded to its existing targetEnded.
-internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At, bool Unrung = false);
+// Rung: a ring the agent sighted covers it (#9951 r5094148286), so a later refusal names no "no doorbell".
+internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At, bool Unrung = false, bool Rung = false);
 
 public sealed partial class DeliveryJournal
 {
@@ -31,7 +32,7 @@ public sealed partial class DeliveryJournal
             };
             if (mapped is not { } m) { return null; }
             var (outcome, older) = m;
-            return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt, Unrung(e));
+            return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt, Unrung(e), Rung(target, DateTimeOffset.MinValue, DateTimeOffset.MaxValue, e.M));
         }
     }
 

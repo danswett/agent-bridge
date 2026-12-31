@@ -549,49 +549,27 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("", again.ModelNote);
     }
 
-    // #7711 L7e (Q6): the Profile picked is remembered on the machine for that agent, the offered id only; another machine's and
-    // another agent's are never used, and one no longer offered falls back with its note and is never sent.
+    // #7720 (ui.md 6.15 rule 6): a profile is not an account. Profile has no control on the form, and a Profile an earlier app
+    // remembered is neither offered nor sent, so the session gets the default the machine shows (the Dec 13 P0 was a silent switch).
     [Fact]
-    public async Task Launch_remembers_the_profile_picked_for_each_agent_on_a_machine_and_nothing_else_about_it()
+    public async Task A_profile_an_earlier_app_remembered_is_never_sent_and_is_dropped_when_the_agent_is_remembered_again()
     {
         options = options with
         {
-            Agents =
-            [
-                new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Profiles = ["work", "home"], Defaults = new LaunchTuning { Profile = "home" } },
-                new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Profiles = ["home"] },
-            ],
+            Agents = [new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Profiles = ["work", "home"], Models = ["m1", "m2"], Defaults = new LaunchTuning { Profile = "home" } }],
         };
         await launch.RefreshAsync();
-        var prefs = new AppPreferences
-        {
-            LaunchChoices = new Dictionary<string, LaunchMemory> { ["elsewhere"] = new() { Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Profile: "work") } } },
-        };
-        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
-        var first = Page();
-        await Wait.UntilAsync(() => first.ShowForm, "the choices");
-        Assert.Equal("home", first.Profile!.Value);
-        ui.Post(() => { first.Profile = Pick(first.Profiles, "work"); first.Agent = Pick(first.Agents, "claude"); });
-        Assert.Equal("", first.Profile!.Value); // Claude starts from its own default, not Copilot's pick
-        Assert.Equal(new LaunchAgentMemory(Profile: "work"), prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"]);
-        var stored = JsonSerializer.Serialize(prefs.LaunchChoices[Machine.LocalKey]);
-        Assert.DoesNotContain("credit", stored, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("token", stored, StringComparison.OrdinalIgnoreCase);
+        var earlier = JsonSerializer.Deserialize<LaunchMemory>("""{"Agent":"copilot","Agents":{"copilot":{"Profile":"work"}}}""")!;
+        var prefs = new AppPreferences { LaunchChoices = new Dictionary<string, LaunchMemory> { [Machine.LocalKey] = earlier } };
+        var page = TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        await Wait.UntilAsync(() => page.ShowForm, "the choices");
+        Assert.Null(page.Settings().Profile);
 
-        var again = Page();
-        await Wait.UntilAsync(() => again.ShowForm, "the choices again");
-        ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
-        Assert.Equal(("work", ""), (again.Profile!.Value, again.ProfileNote));
-
-        options = options with { Agents = [options.Agents[0] with { Profiles = ["home"] }, options.Agents[1]] };
-        await launch.RefreshAsync();
-        var gone = Page();
-        await Wait.UntilAsync(() => gone.ShowForm, "the choices without it");
-        Assert.Equal("home", gone.Profile!.Value);
-        Assert.Equal("work is no longer offered on Test PC. Using the default.", gone.ProfileNote);
-        Assert.Equal("home", gone.Settings().Profile);
-        ui.Post(() => gone.Profile = Pick(gone.Profiles, ""));
-        Assert.Equal("", gone.ProfileNote);
+        ui.Post(() => { page.Model = Pick(page.Models, "m2"); page.Launch(); });
+        await Wait.UntilAsync(() => page.State == "started", "started");
+        var sent = Assert.Single(Sent());
+        Assert.False(sent.TryGetProperty("profile", out var p) && p.ValueKind != JsonValueKind.Null, $"sent a profile: {sent}");
+        Assert.DoesNotContain("Profile", JsonSerializer.Serialize(prefs.LaunchChoices![Machine.LocalKey]), StringComparison.Ordinal);
     }
 
     // A remembered value no longer offered falls back to the default, says so once at its control, and is never sent.
@@ -851,6 +829,8 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "refused", "refused");
         Assert.Equal((expected, Tone.Warn, current), (launch.StatusText, launch.StatusTone, launch.ShowOpen));
+        // #10338 review: a refusal is said assertively (ui.md 9.1), though its tone stays a warning.
+        Assert.True(launch.StatusUrgent);
     }
 
     // #8484 review: the refusal means the Resume list was stale, so the choices reload and the session drops off it.
@@ -1238,12 +1218,13 @@ public sealed class LaunchTests : IAsyncLifetime
         launch.Launch();
 
         Assert.Equal("waiting", launch.State);
+        Assert.False(launch.StatusUrgent);
         Assert.StartsWith("Waiting for the connection", launch.StatusText);
         ui.Release();
     }
 
     [Fact]
-    public async Task A_profile_and_context_go_as_picked_and_start_again_from_defaults_for_another_agent()
+    public async Task Context_goes_as_picked_and_starts_again_from_defaults_for_another_agent_and_no_profile_is_sent_even_when_offered()
     {
         options = options with
         {
@@ -1254,23 +1235,22 @@ public sealed class LaunchTests : IAsyncLifetime
             ],
         };
         await launch.RefreshAsync();
-        Assert.True(launch.ShowProfile && launch.ShowContext);
-        Assert.Equal("home", launch.Profile!.Value);
+        Assert.True(launch.ShowContext);
 
-        ui.Post(() => { launch.Profile = Pick(launch.Profiles, "work"); launch.Context = Pick(launch.Contexts, "1m"); });
-        // Another agent: no profiles, its own contexts from its default; and back, from Copilot's defaults.
+        ui.Post(() => launch.Context = Pick(launch.Contexts, "1m"));
+        // Another agent: its own contexts from its default; and back, from Copilot's defaults.
         ui.Post(() => launch.Agent = Pick(launch.Agents, "claude"));
-        Assert.False(launch.ShowProfile);
         Assert.Equal("", launch.Context!.Value);
-        Assert.Null(launch.Settings().Profile);
         ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
-        Assert.Equal(("home", ""), (launch.Profile!.Value, launch.Context!.Value));
+        Assert.Equal("", launch.Context!.Value);
+        Assert.DoesNotContain("Profile", launch.MoreSummary, StringComparison.Ordinal);
 
-        ui.Post(() => { launch.Profile = Pick(launch.Profiles, "work"); launch.Context = Pick(launch.Contexts, "200k"); launch.Launch(); });
+        ui.Post(() => { launch.Context = Pick(launch.Contexts, "200k"); launch.Launch(); });
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         var sent = Assert.Single(Sent());
-        Assert.Equal(("copilot", "work", "200k"), (sent.GetProperty("agent").GetString(), sent.GetProperty("profile").GetString(), sent.GetProperty("context").GetString()));
+        Assert.Equal(("copilot", "200k"), (sent.GetProperty("agent").GetString(), sent.GetProperty("context").GetString()));
+        Assert.False(sent.TryGetProperty("profile", out var p) && p.ValueKind != JsonValueKind.Null, $"sent a profile: {sent}");
     }
 
     [Fact]
@@ -1844,6 +1824,9 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "failed", "the failure shown");
         Assert.StartsWith("Build server returned an error: ", launch.StatusText);
         Assert.Contains("The launch may have started", launch.StatusText);
+        // A host error asks the person to check the machine: said assertively, though its tone stays a warning.
+        Assert.Equal(Tone.Warn, launch.StatusTone);
+        Assert.True(launch.StatusUrgent);
         await Wait.UntilAsync(() => launch.CanLaunch, "another launch to be possible");
         remoteUi.Release();
     }
@@ -1961,6 +1944,172 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.Resumes.Count(r => r.Value.StartsWith('@')) == 2, "the laptop's sessions offered");
         Assert.Equal(["Newer \u00b7 on Laptop", "Older \u00b7 on Laptop"], launch.Resumes.Where(r => r.Value.StartsWith('@')).Select(r => r.Label));
         Assert.Equal(opened, link.OpenedTo(LaptopId));
+        Assert.False(launch.ShowSourcesIncomplete);
+    }
+
+    [Fact]
+    public async Task A_machine_that_does_not_answer_is_named_as_missing_and_a_session_picked_on_it_stays_picked()
+    {
+        var fail = false;
+        laptopHost.On(LaunchProtocol.Options, _ => fail ? throw new InvalidOperationException("the catalog could not be read") : LaptopOptions());
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value == $"@{LaptopId}/{Brought}"));
+        fail = true;
+
+        await launch.RefreshAsync();
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
+        Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
+    }
+
+    // Copilot review (#8837): a machine whose kept link is still coming up is not named as not answering, and a session picked on
+    // it stays picked; it is asked again once its link changes.
+    [Fact]
+    public async Task A_machine_whose_link_is_still_connecting_is_not_named_and_a_session_picked_on_it_stays_picked()
+    {
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value == $"@{LaptopId}/{Brought}"));
+
+        lock (link.Failing) { link.Failing.Add(LaptopId); }
+        link.Drop(LaptopId);
+        await Wait.UntilAsync(() => main.MachineOf(LaptopId)?.Host.State == LinkState.Connecting, "the laptop's link coming up again");
+        await Wait.UntilAsync(() => TestUi.Read(() => launch.SourcesSettled), "the sources asked with the laptop connecting");
+
+        Assert.False(launch.ShowSourcesIncomplete);
+        Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
+    }
+
+    // Copilot review (#8837): what the link is doing is read when the ask fails, not before it: a machine whose link drops and starts
+    // coming up again while it is asked over a short channel is pending, not missing.
+    [Fact]
+    public async Task A_link_that_starts_coming_up_while_its_machine_is_asked_is_pending_not_named()
+    {
+        await LaptopOnlineAsync();
+        link.Keyless.Add(LaptopId);
+        var drop = false;
+        link.Through = (id, ch) => id == LaptopId ? new DisposedOn(ch, Ops.Hello, () => drop, _ =>
+        {
+            if (drop) { return; }
+            drop = true;
+            lock (link.Failing) { link.Failing.Add(LaptopId); }
+            link.Drop(LaptopId);
+        }, until: () => Wait.UntilAsync(() => main.MachineOf(LaptopId)?.Host.State == LinkState.Connecting, "the laptop's link coming up again")) : ch;
+        var laptop = main.MachineOf(LaptopId)!;
+
+        var got = await Transfers.FromCachesAsync(main.Fleet!, [(LaptopId, laptop)], TimeSpan.FromSeconds(10), TimeProvider.System);
+
+        Assert.True(drop);
+        Assert.Empty(got.Missing);
+        Assert.Equal([(LaptopId, laptop.Name)], got.Pending);
+    }
+
+    // Copilot review (#8837): a read that fails in a way the host never answered (its channel disposed under it) is a machine that failed too.
+    [Fact]
+    public async Task A_machine_whose_channel_is_disposed_under_the_read_is_named_as_missing()
+    {
+        var fail = false;
+        link.Through = (id, ch) => id == LaptopId ? new DisposedOn(ch, LaunchProtocol.Options, () => fail) : ch;
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        fail = true;
+
+        await launch.RefreshAsync();
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
+    }
+
+    sealed class DisposedOn(IClientChannel inner, string op, Func<bool> fail, Action<CancellationToken>? asked = null, Func<Task>? until = null) : IClientChannel
+    {
+        public string PeerId => inner.PeerId;
+        public string PeerName => inner.PeerName;
+        public string PeerKind => inner.PeerKind;
+        public bool IsOpen => inner.IsOpen;
+        public Task Closed => inner.Closed;
+        public Exception? CloseReason => inner.CloseReason;
+        public ChannelReader<ChannelEvent> Events => inner.Events;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => inner.SendEventAsync(name, data, ct);
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
+            Asked(name, ct) && fail() ? Disposed<(JsonElement, long)>() : inner.RequestOrderedAsync(name, data, timeout, ct, progress);
+        public Task<JsonElement> RequestAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
+            Asked(name, ct) && fail() ? Disposed<JsonElement>() : inner.RequestAsync(name, data, timeout, ct, progress);
+        bool Asked(string name, CancellationToken ct) { if (name != op) { return false; } asked?.Invoke(ct); return true; }
+        async Task<T> Disposed<T>() { if (until is not null) { await until(); } throw new ObjectDisposedException("channel"); }
+    }
+
+    // Eng R7b, #7708: a machine that does not answer in time counts as one that failed, so the page says so rather than waiting on it.
+    [Fact]
+    public async Task A_machine_that_does_not_answer_by_the_deadline_is_named_as_missing()
+    {
+        var hold = Hold();
+        await LaptopOnlineAsync();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > 0 && fleet.Loopback()!.Host.LaunchOptionsCache.Options is not null, "the laptop asked, this machine answered");
+        Assert.False(launch.ShowSourcesIncomplete);
+
+        clock.Advance(LaunchViewModel.SourcesDeadline);
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
+        hold.SetResult();
+    }
+
+    // Copilot review (#8837): a read that misses the deadline is cancelled, not left running to pile up behind later refreshes.
+    [Fact]
+    public async Task A_read_that_misses_the_deadline_is_cancelled()
+    {
+        var hold = Hold();
+        // The latest read: an ask made before this machine's own link was up ends (the held answer comes after FakeHost.Patience) and is asked again.
+        var reads = new System.Collections.Concurrent.ConcurrentQueue<CancellationToken>();
+        link.Through = (id, ch) => id == LaptopId ? new DisposedOn(ch, LaunchProtocol.Options, () => false, reads.Enqueue) : ch;
+        await LaptopOnlineAsync();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => !reads.IsEmpty && fleet.Loopback()!.Host.LaunchOptionsCache.Options is not null, "the laptop asked, this machine answered");
+        var ct = reads.Last();
+        Assert.False(ct.IsCancellationRequested);
+
+        clock.Advance(LaunchViewModel.SourcesDeadline);
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.True(ct.IsCancellationRequested);
+        hold.SetResult();
+    }
+    // QL Q16, #7708: a link with no key to sign for, or one without TRANSFER.serve, is asked over a short channel under the same
+    // deadline, as the PWA does (transferSourcesOf); one that cannot answer there is named, never left out quietly.
+    [Fact]
+    public async Task A_machine_whose_link_has_no_key_is_asked_over_a_short_channel_and_named_when_that_cannot_answer()
+    {
+        await LaptopOnlineAsync();
+        link.Keyless.Add(LaptopId);
+        var opened = link.OpenedTo(LaptopId);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
+        Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
+        Assert.True(link.OpenedTo(LaptopId) > opened);
     }
 
     [Fact]
@@ -1977,6 +2126,45 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
 
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        Assert.False(launch.ShowSourcesIncomplete);
+    }
+
+    [Fact]
+    public async Task A_machine_offline_is_named_as_not_listed()
+    {
+        await LaptopOnlineAsync();
+        link.Always.Remove((LaptopId, "Laptop"));
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        await Wait.UntilAsync(() => main.MachineOf(LaptopId)?.Offline == true, "the laptop offline");
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count >= 2 && launch.ShowForm, "the machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines.Single(x => x.Value == "remote-id"));
+
+        await Wait.UntilAsync(() => launch.SourcesIncompleteText.Contains("Laptop"), "the laptop named");
+    }
+
+    // Copilot review (#8837): a machine on the relay's offline roster with no connection kept (gone Fleet.OfflineKeep) is named, and a
+    // session picked on it stays picked rather than becoming "New session" without it having answered.
+    [Fact]
+    public async Task A_machine_let_go_from_the_offline_roster_is_named_and_a_session_picked_on_it_stays_picked()
+    {
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "the machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines.Single(x => x.Value == "remote-id"));
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value == $"@{LaptopId}/{Brought}"));
+
+        link.Known = [new AgentBridge.Transport.KnownMachine(LaptopId, "Laptop", "host", Make.T0)];
+        link.Always.Remove((LaptopId, "Laptop"));
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        clock.Advance(Fleet.OfflineKeep);
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        await Wait.UntilAsync(() => main.MachineOf(LaptopId) is null, "the laptop's connection let go");
+
+        await Wait.UntilAsync(() => launch.SourcesIncompleteText.Contains("Laptop"), "the laptop named");
+        Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
     }
 
     // Copilot review (#8837): what has answered is offered while a slower machine is still being asked.
@@ -1999,6 +2187,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
 
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith("@") && r.Label.StartsWith("Here \u00b7 on ")), "this machine's session offered");
+        Assert.False(launch.ShowSourcesIncomplete);
         hold.SetResult();
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered too");
     }
@@ -2508,7 +2697,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
-        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && launch.SourcesIncompleteText.Contains(main.Local.Name), "the other machine's choices, this one named");
         await Task.Delay(300);
         var asked = localHost.Sent(LaunchProtocol.Options).Count;
 

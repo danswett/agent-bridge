@@ -908,6 +908,81 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
   });
 
+  // #1008: Claude's Bypass Permissions warning, word for word, answered here before the launch where the machine takes this device's yes.
+  const withClaude = (page, bypass) => page.evaluate((b) => {
+    const h = window.agentBridgeDemo.host;
+    const claude = { id: 'claude', label: 'Claude', kind: 'claude', models: [], efforts: [], contexts: [], profiles: null, defaults: {}, attachments: false, needsPrompt: false };
+    h.launchOptions = { ...h.launchOptions, agents: [...h.launchOptions.agents, claude], ...(b ? { bypass: true } : {}) };
+  }, bypass);
+  const bypassSheet = (page) => page.getByRole('alertdialog', { name: "Claude's Bypass Permissions warning" });
+
+  test("Claude with Allow all shows its Bypass Permissions warning first, and only Yes, I accept sends the launch with that yes", async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, true);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await field(page, 'prompt').fill('Tidy the docs.');
+    await launchButton(page).tap();
+    await expect(bypassSheet(page).locator('.bypass-warning')).toHaveText(/^WARNING: Claude Code running in Bypass Permissions mode\s+In Bypass Permissions mode,[\s\S]+running in Bypass Permissions mode\.$/);
+    // #9519 Q35: the alert's description is the warning itself, so a screen reader reads it with the title.
+    await expect(bypassSheet(page)).toHaveAccessibleDescription(/^WARNING: Claude Code running in Bypass Permissions mode\s+In Bypass Permissions mode,[\s\S]+running in Bypass Permissions mode\.$/);
+    await expect(bypassSheet(page).getByRole('button', { name: 'No, exit' })).toBeFocused();
+    await bypassSheet(page).getByRole('button', { name: 'No, exit' }).tap();
+    await expect(status(page)).toHaveText("Not launched: Claude's Bypass Permissions warning was not accepted.");
+    expect(await log(page)).toEqual([]);
+
+    await launchButton(page).tap();
+    await bypassSheet(page).getByRole('button', { name: 'Yes, I accept' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'claude', permissions: 'allowAll', prompt: 'Tidy the docs.' });
+    const body = JSON.parse(Buffer.from(sent.bypass.body, 'base64url').toString('utf8'));
+    expect(body).toMatchObject({ action: 'launch.bypass:accept', request: sent.request, target: { session: sent.request, shown: 'f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11' } });
+  });
+
+  test('a presence update for the same machine while the warning is open does not drop the accepted launch', async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, true);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await launchButton(page).tap();
+    await expect(bypassSheet(page)).toHaveCount(1);
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await bypassSheet(page).getByRole('button', { name: 'Yes, I accept' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'claude', permissions: 'allowAll' });
+    expect(sent.bypass).toBeTruthy();
+  });
+
+  test("a machine that would not take this device's yes shows no warning, and sends none", async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, false);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    await expect(bypassSheet(page)).toHaveCount(0);
+    expect((await log(page)).map((l) => 'bypass' in l)).toEqual([false]);
+  });
+
+  for (const [agent, permissions] of [['claude', 'ask'], ['copilot', 'allowAll']]) {
+    test(`${agent} with ${permissions} shows no warning even where the machine would take the yes`, async ({ page }) => {
+      await openDemo(page);
+      await withClaude(page, true);
+      await openPanel(page);
+      await field(page, 'agent').selectOption(agent);
+      await field(page, 'permissions').selectOption(permissions);
+      await launchButton(page).tap();
+      await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+      await expect(bypassSheet(page)).toHaveCount(0);
+      expect((await log(page)).map((l) => 'bypass' in l)).toEqual([false]);
+    });
+  }
+
   test('a machine with no approved folder says to approve one at it, never here', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, workspaces: [], resumable: [] }; });
@@ -2161,30 +2236,46 @@ test.describe('the cached choices', () => {
     await expect(launchButton(page)).toBeDisabled();
   });
 
-  // #7707: a host that announces changes is not asked each time the page opens.
+  // #7707: a host that announces changes is asked in full only when it names a change; #7697 H2: opening the page asks only whether
+  // its answer changed (PATH, git, folders and profiles change with no notice).
   test.describe('from a host that announces changes', () => {
     const asks = (page) => page.evaluate(() => window.agentBridgeDemo.calls.filter((c) => c === 'launch.options').length);
+    const unchanged = (page) => page.evaluate(() => window.agentBridgeDemo.host.unchangedAnswers);
     const add = (page) => page.evaluate(() => {
       const h = window.agentBridgeDemo.host;
       h.changeLaunchOptions({ workspaces: [...h.launchOptions.workspaces, { label: 'fresh', path: 'C:\\fresh' }] });
     });
     const offered = (page) => field(page, 'workspace').locator('option', { hasText: 'fresh' });
 
-    test('opening Launch again asks nothing, and shows no age, until the machine says its choices changed', async ({ page }) => {
+    test('opening Launch again asks only whether its choices changed, and shows no age, until the machine says they did', async ({ page }) => {
       await openDemo(page, '&notice=1');
       await settled(page);
-      const before = await asks(page);
+      const [before, same] = [await asks(page), await unchanged(page)];
       await openPanel(page);
       await go(page, 'settings');
       await openPanel(page);
-      expect(await asks(page)).toBe(before);
+      await expect.poll(() => unchanged(page)).toBe(same + 2);
+      expect(await asks(page)).toBe(before + 2);
       await expect(age(page)).toBeHidden();
 
       await go(page, 'settings');
       await add(page);
       await openPanel(page);
       await expect(offered(page)).toHaveCount(1);
-      expect(await asks(page)).toBe(before + 1);
+      expect(await asks(page)).toBe(before + 3);
+      expect(await unchanged(page)).toBe(same + 2);
+    });
+
+    // Copilot r5094629316: only opening asks again; a machine picked while Launch shows draws its held choices, as #7710 does.
+    test('picking a machine while Launch shows draws its current choices without asking it again', async ({ page }) => {
+      await openDemo(page, '&notice=1');
+      await settled(page);
+      await openPanel(page);
+      await expect.poll(() => unchanged(page)).toBeGreaterThan(0);
+      const before = await asks(page);
+      await page.evaluate(() => { const d = window.agentBridgeDemo; d.launchPanel.setTarget(null); d.launchPanel.setTarget(d.target()); });
+      await expect(field(page, 'workspace')).toBeVisible();
+      expect(await asks(page)).toBe(before);
     });
 
     test('a change announced while Launch shows is asked for at once', async ({ page }) => {

@@ -75,7 +75,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public bool Command;
         // Marked: the keeper's written mark was taken before a steer, so its prompt fallback is not asked again. Steered: injected into a turn.
         // IdleSettled: its turn was ended by its own idle (SettleAsync), not by the prompt response, so its runtime-ingested receipt is final.
-        public bool Marked, Steered, IdleSettled;
+        // SteerConfirmed (#10374): the turn it was steered into ran on to its own end, so it reads steer-settled; else steer-unconfirmed.
+        public bool Marked, Steered, IdleSettled, SteerConfirmed;
         public bool Keeper; // the keeper's own prompt (a schedule re-armed), never a receipt's: never steered, marked or withdrawn
         public Func<string>? Late; // a keeper prompt's text, made when it is sent (#9337)
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -85,20 +86,31 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // The prompt's sender for the transcript: absent for the person, else the agent or another, never shown as the owner's words.
         public UserMessageFrom? From;
         public long HeldAt;
+        // Admission order: the cap evicts the oldest settled identity (a Dictionary reuses freed slots, so its order is not admission order).
+        public long Admitted;
         // The caller's token: a steer not taken goes back to the FIFO only if it was not cancelled meanwhile, and its withdrawal is re-armed.
         public CancellationToken Cancel;
     }
     // Claimed: its end is being taken, by the prompt response or by its idle (SettleAsync), never both. Idles: its idles and model-turn starts seen.
-    // Ending: its last top-level model event was its assistant.idle, so SettleAsync may end it at any moment.
+    // Done: cancelled at its end. Quiet: how long it has gone without runtime activity (any session/update or session event for our session),
+    // summed over the silent checks (Checked: when the last one ran). Silent: it has faulted turn-silent, until its next activity. Running: its
+    // tool calls not yet completed or failed. Answered: its prompt's answer came malformed, so it ends at its next idle whatever it showed.
+    // Ending: its last top-level model event was its assistant.idle, so SettleAsync may end it at any moment. Kept: a real idle read before
+    // any turn content (its aborted flag and the generation it was read in), for a malformed answer to settle on unless a model turn followed.
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
     {
-        public readonly CancellationTokenSource Stall = new(), Done = new(); public bool Acted, Claimed, Ending; public int Idles; public readonly List<Op> Steered = [];
-        // #8493, under gate: whether it is faulted turn-silent, silence summed so far, the last check, and its tool calls still running.
-        public bool Silent; public TimeSpan Quiet; public DateTimeOffset Checked; public readonly HashSet<string> Running = [];
+        public (bool Aborted, int Idles)? Kept;
+        public readonly CancellationTokenSource Stall = new(), Done = new();
+        public bool Acted, Claimed, Ending, Silent, Answered;
+        public int Idles;
+        public TimeSpan Quiet;
+        public DateTimeOffset Checked;
+        public readonly HashSet<string> Running = [];
+        public readonly List<Op> Steered = [];
     }
     // An open session/request_permission or elicitation/create: the agent's request id, to answer it, its tool call (for resolution
     // evidence), the turn it was asked in (closed at that turn's end) and what is shown. A form's Question has Fields; a permission's has Options.
-    sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
+    sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question, JsonElement? Form = null);
     // What the turn's tool calls said of themselves (title, kind), so an id-only permission request still shows what it would allow.
     readonly Dictionary<string, (string? Title, string? Kind, string? Turn)> tools = [];
     // Questions answered or closed in the live turn: a replayed request never reopens one. Scoped to the turn (cleared at its end, so a
@@ -119,6 +131,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     int holdPrompts; // responses that must reach the agent before any next prompt (a claimed answer's, a cancel's, a finished turn's) are being written
     string? cancelling; // the turn being cancelled: permission requests for it are answered "cancelled", never opened
     readonly Dictionary<Guid, Op> ops = [];
+    long admitted; // under gate: the last admission's order
     readonly List<Op> held = [];
     readonly Dictionary<string, string> ended = []; // turn id -> stopReason
     readonly Dictionary<string, AdapterResult> cancels = [];
@@ -168,6 +181,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
     bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
     bool? earlyIdle; // under gate: `writing`'s top-level assistant.idle after its early content (its aborted flag), applied once the write completes
+    bool? keptIdle; // under gate: `writing`'s top-level assistant.idle with no early content, kept on its turn once the write completes
     bool steering; // under gate: a steer is out (marked, written or awaiting its answer); no other is chosen until it settles
     int failures; // prompt errors since the last turn that ended normally
     object? backoff; // the backoff holding `retrying`, so only it, or a withdraw of its prompt, releases it
@@ -183,7 +197,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count)
         : runtime is { } r ? (r.Id, r.Since, held.Count) : null; } } }
     // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
-    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch)
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch, Fault: t.Silent ? TurnSettle.TurnSilent : null)
         : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch) : null; } } }
     // Whether our own turn is past its assistant.idle and may settle at any moment: a steer must not target it (#8143's stale:turn guard).
     internal bool Ending { get { lock (gate) { return current?.Ending == true; } } }
@@ -565,13 +579,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (lost || sessionId is null) { return Done(Outcome.Refused, lost ? "acp:transport-closed" : "acp:not-negotiated"); }
-            // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
-            if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
+            // At the cap the oldest settled identity makes room (one that just settled may not be reconciled yet); unsettled work is never
+            // evicted, so new work is refused without effect instead.
+            if (ops.Count >= capacity && ops.Values.Where(o => o.Now.Settled).MinBy(o => o.Admitted) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
             { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person,
-              From = envelope.Origin.Kind switch { OriginKind.Person => null, OriginKind.Agent => UserMessageFrom.Agent, _ => UserMessageFrom.Other }, HeldAt = clock.GetTimestamp(), Cancel = ct, Command = command };
+              From = envelope.Origin.Kind switch { OriginKind.Person => null, OriginKind.Agent => UserMessageFrom.Agent, _ => UserMessageFrom.Other }, HeldAt = clock.GetTimestamp(), Admitted = ++admitted, Cancel = ct, Command = command };
             if (op.Urgent && Steerable(op) && CanSteer(out var running) && Due(op) <= TimeSpan.Zero)
             {
                 Steer(op, running);
@@ -814,7 +829,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                         ?? (envelope.Origin.Kind != OriginKind.Person ? Done(Outcome.Refused, "answer-requires-person")
                         : envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!) ? Done(Outcome.Stale, "stale:question", RejectedStale)
                         : asked.Turn != Live ? Done(Outcome.Stale, "stale:turn", RejectedStale)
-                        : asked.Question.Fields is { } fields ? (content = FormContent(choice, fields)) is null ? Done(Outcome.Refused, "answer:not-the-forms-fields") : null
+                        : asked.Form is { } form ? (content = FormContent(choice, form)) is null ? Done(Outcome.Refused, "answer:not-the-forms-fields") : null
                         : (selected = Offered(choice, asked.Question.Options)) is null ? Done(Outcome.Refused, "answer:not-an-offered-option")
                         : answers.Count >= capacity && !answers.Any(a => a.Value.Result.IsCompleted) ? Done(Outcome.Refused, "backpressure:adapter-capacity")
                         : null);
@@ -870,7 +885,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (writing is not null || current is not null || runtime is not null || steering || holdPrompts > 0 || quiesced || closing || lost || retrying || held.Count == 0) { return; }
             // A prompt going again after an error answer keeps its turn id: its admission, receipt and any cancel all name that one.
-            (writing, early, earlyIdle) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false, null);
+            (writing, early, earlyIdle, keptIdle) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false, null, null);
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;
             held.RemoveAt(0);
             (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Late is { } late ? new(late(), []) : turn.Op.Prompt!, sessionId!, null);
@@ -903,6 +918,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             ArmSteer();
             // Its idle read while the write was completing (#8442): the turn settles as it would have had the idle come after.
             if (earlyIdle is { } idled) { earlyIdle = null; Idled(turn, idled); }
+            else if (keptIdle is { } kept) { (keptIdle, turn.Kept) = (null, (kept, turn.Idles)); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
         _ = Watch(turn);
@@ -913,7 +929,22 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         try { stop = (await response).GetProperty("stopReason").GetString() ?? throw new KeyNotFoundException(); }
         catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { if (Claim(turn)) { await Failed(turn, body, e.Code); } return; }
         // No definitive turn end: the op reconciles and `current` stays set, so one-prompt-per-turn keeps dispatch blocked until exit or close.
-        catch (Exception e) when (e is IOException or AcpException or KeyNotFoundException or InvalidOperationException) { if (Claim(turn)) { Lose(turn); turn.End.TrySetResult(null); } return; }
+        catch (IOException) { if (Claim(turn)) { Lose(turn); turn.End.TrySetResult(null); } return; }
+        // A malformed answer (#8353) proves nothing: the op reconciles, and `current` stays set. No idle is made up for it (Q19 on #8461):
+        // the turn settles only at the runtime's own idle, which then counts whatever the turn showed; until then its questions stay open
+        // and held work stays held.
+        catch (Exception e) when (e is AcpException or KeyNotFoundException or InvalidOperationException)
+        {
+            lock (gate)
+            {
+                if (turn.Claimed) { return; }
+                Lose(turn);
+                turn.Answered = true;
+                // A real idle read before this answer was handled is the turn's idle, unless a later model turn started (HWVaw on #8461).
+                if (turn.Kept is (var aborted, var at) && at == turn.Idles) { Idled(turn, aborted); }
+            }
+            return;
+        }
         if (Take(turn, stop) is not { } orphaned) { return; }
         await Finish(turn, stop, orphaned);
         _ = PumpAsync();
@@ -979,9 +1010,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // The prompt response is correlated turn evidence; "cancelled" (and an idle that settled the turn without it) ends the turn without
             // proving the input was processed, and an error proves nothing beyond what was seen.
             if (stop is "error") { turn.Op.Now.Settled = true; }
+            // A malformed answer's turn settled before any turn content keeps its state: nothing proves the runtime took the input.
+            else if (turn.Op.IdleSettled && turn.Op.Now.State < RuntimeIngested) { turn.Op.Now.Settled = true; }
             else if (stop is not null) { turn.Op.Now = turn.Op.Now with { State = stop is "cancelled" or IdleUnanswered ? RuntimeIngested : Processed, Settled = true }; }
             if (stop is not null) { ended[turn.Id] = stop; }
-            foreach (var steered in turn.Steered) { steered.Now.Settled = true; }
+            foreach (var steered in turn.Steered) { (steered.Now.Settled, steered.SteerConfirmed) = (true, stop is not (null or "cancelled" or "error")); }
             if (current == turn) { current = null; }
             turn.Stall.Cancel();
             turn.Done.Cancel();
@@ -1099,8 +1132,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // An answer operation is known by its one written attempt: admitted, then answer-resolved once its correlated evidence is seen; its NativeId is
     // the answered one, so the keeper journal matches it to the admission it recorded.
     public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(ops.TryGetValue(operationId, out var op)
-        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? Host.InboxHost.SteerSettled
-            : op.IdleSettled && op.Now is { Settled: true, State: RuntimeIngested } ? Receipt.IdleSettled : null, State: op.Now.State)
+        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? op.SteerConfirmed ? Host.InboxHost.SteerSettled : Receipt.SteerUnconfirmed
+            : op.Now is { Settled: true, State: RuntimeIngested or ProviderAdmitted } && !op.Steered
+                ? op.IdleSettled && op.Now.State is RuntimeIngested ? Receipt.IdleSettled : Receipt.TurnSettled : null, State: op.Now.State)
         : answers.TryGetValue(operationId, out var a) && a.Result is { IsCompletedSuccessfully: true, Result: { Outcome: Outcome.Answered } answered }
             ? new AdapterResult(Outcome.Evidence, answered.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
         : new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")); } }
@@ -1123,7 +1157,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
-            if (method == "session/update" && Text(p, "sessionId") is { } heardOf && heardOf == sessionId && current is { } heard) { Heard(heard); }
+            if (method == "session/update" && Text(p, "sessionId") == sessionId && current is { } heard) { Heard(heard); }
             if (method == "session/update" && Text(update, "sessionUpdate") == "config_option_update" && Text(p, "sessionId") is { } of
                 && update.TryGetProperty("configOptions", out var options) && options.ValueKind == JsonValueKind.Array)
             {
@@ -1161,10 +1195,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (!tools.ContainsKey(tool) && tools.Count >= capacity) { tools.Remove(tools.Keys.First()); }
                 tools[tool] = (Text(update, "title") ?? known.Title, Text(update, "kind") ?? known.Kind, toolTurn);
                 // Our turn waits on a tool call until it says completed or failed (a long synchronous tool streams nothing meanwhile).
-                if (current is { } waiting && waiting.Id == toolTurn)
+                // A status-less tool_call_update leaves it as it was; one read while the prompt write completes is that turn's.
+                if ((current ?? writing) is { } waiting && waiting.Id == toolTurn)
                 {
-                    if (Text(update, "status") is "completed" or "failed") { waiting.Running.Remove(tool); }
-                    else if (waiting.Running.Count < capacity) { waiting.Running.Add(tool); }
+                    var status = Text(update, "status");
+                    if (status is "completed" or "failed") { waiting.Running.Remove(tool); }
+                    else if ((status is "pending" or "in_progress" || status is null && Text(update, "sessionUpdate") == "tool_call")
+                        && waiting.Running.Count < capacity) { waiting.Running.Add(tool); }
                 }
             }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") == "tool_call_update"
@@ -1242,6 +1279,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void OnSessionEvent(JsonElement p)
     {
         if (p.ValueKind != JsonValueKind.Object) { return; }
+        // A subagent's events are activity for our turn (Heard), never its end.
         var data = p.TryGetProperty("data", out var d) ? d : default;
         var sub = p.TryGetProperty("agentId", out _);
         var malformed = false;
@@ -1278,14 +1316,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         if (malformed) { Log?.Invoke(UsageMalformed); }
         Paused?.Invoke(Text(p, "type"));
-        if (sub) { return; }
         Asked[] orphaned;
         ScheduleNotice? notice;
         lock (gate)
         {
             // Before the turn checks: a schedule is the session's whatever turn is running. Load's replay comes before sessionId is set, so
             // a replayed history never records a schedule again.
-            notice = sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
+            notice = sub || sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
             // #8303 HIAAC: a schedule made shows the prompt ran, so an error answering it never sends it again (that would make it twice).
             if (notice is { Fired: false } && (current ?? writing) is { } at) { at.Acted = true; }
             // A runtime turn's prompt comes only as this notification, before its turn_start (inbox-contract §11.1, #9600 review).
@@ -1295,16 +1332,18 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost || applied) { return; }
+            // Our prompt's own turn while its write completes: its start and idle were applied in the first hold (Ours).
             if (writing is not null) { return; }
-            if (current is { } mine) { Settling(mine, Text(p, "type"), data); return; }
+            if (current is { } mine) { if (!sub) { Settling(mine, Text(p, "type"), data); } return; }
+            if (sub) { return; }
             switch (Text(p, "type"))
             {
                 case "assistant.turn_start" when runtime is null: Run(); return;
                 case "assistant.idle" when runtime is { } r:
-                    foreach (var steered in r.Steered) { steered.Now.Settled = true; }
+                    var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
+                    foreach (var steered in r.Steered) { (steered.Now.Settled, steered.SteerConfirmed) = (true, !aborted); }
                     orphaned = EndUnderGate(r.Id);
                     Transcript?.End(sessionId);
-                    var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
                     Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
                     runtime = null;
                     break;
@@ -1320,8 +1359,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // Our prompt's own turn while its write completes: its idle is kept for when the write has (#8442).
         if (writing is not null)
         {
-            if (type == "assistant.turn_start") { earlyIdle = null; }
+            if (type == "assistant.turn_start") { earlyIdle = keptIdle = null; }
             else if (type == "assistant.idle" && early) { earlyIdle = Aborted(data); }
+            else if (type == "assistant.idle") { keptIdle = Aborted(data); }
             return true;
         }
         if (current is not { } mine) { return false; }
@@ -1346,7 +1386,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Settling(Turn turn, string? type, JsonElement data)
     {
         if (type == "assistant.turn_start") { turn.Idles++; turn.Ending = false; return; }
-        if (type != "assistant.idle" || turn.Op.Now.State < RuntimeIngested) { return; }
+        if (type != "assistant.idle") { return; }
+        if (turn.Op.Now.State < RuntimeIngested && !turn.Answered) { turn.Kept = (Aborted(data), turn.Idles); return; }
         Idled(turn, Aborted(data));
     }
     static bool Aborted(JsonElement data) => data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
@@ -1360,12 +1401,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     async Task SettleAsync(Turn turn, int idle, bool aborted)
     {
-        try { await after(IdleSettleAfter, turn.Stall.Token); } catch (OperationCanceledException) { return; }
+        try { await after(IdleSettleAfter, turn.Done.Token); } catch (OperationCanceledException) { return; }
         var stop = aborted ? "cancelled" : IdleUnanswered;
         Asked[] orphaned;
         lock (gate)
         {
-            if (current != turn || turn.Idles != idle || turn.Claimed) { return; }
+            if (current != turn || turn.Idles != idle || turn.Claimed || lost) { return; }
             turn.Claimed = turn.Op.IdleSettled = true;
             orphaned = TearDown(turn, stop);
         }
@@ -1456,8 +1497,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return;
         }
         var (message, toolCall) = (Text(p, "message"), Text(p, "toolCallId"));
-        var schema = p.TryGetProperty("requestedSchema", out var rs) && rs.ValueKind == JsonValueKind.Object && rs.TryGetProperty("properties", out var props)
-            && props.ValueKind == JsonValueKind.Object ? props.EnumerateObject().Select(x => x.Name).ToArray() : [];
+        var form = FormSchema(p);
+        var schema = form is { } f ? f.GetProperty("properties").EnumerateObject().Select(x => x.Name).ToArray() : [];
         lock (gate)
         {
             if (lost) { return; }
@@ -1480,7 +1521,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 _ = Close(id, form: true).ContinueWith(_ => { }, TaskScheduler.Default);
                 return;
             }
-            questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema));
+            questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema), form);
             Emit("question", current ?? writing, null, qid, turnId: turn);
         }
     }
@@ -1507,17 +1548,58 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var kind = decision switch { "approve" => "allow_once", "deny" => "reject_once", _ => null };
         return kind is null ? null : options.FirstOrDefault(o => o.Kind == kind)?.Id;
     }
-    // A form answer's content: a JSON object naming only the form's own fields (any of them; the agent checks it against its schema). Null otherwise.
-    static JsonElement? FormContent(string payload, IReadOnlyList<string> fields)
+    // N6 (#8288 row 6): the RFD's restricted schema (https://agentclientprotocol.com/rfds/elicitation): an object with one or more flat fields,
+    // each a string (free, or one of enum/oneOf), number, integer, boolean, or an array choosing among items' enum/anyOf, and required naming
+    // only its fields. Anything else (a nested object, an unknown or "_" type) has no known control, so the form is not shown. Null then.
+    static JsonElement? FormSchema(JsonElement p) =>
+        p.TryGetProperty("requestedSchema", out var rs) && Text(rs, "type") == "object" && rs.TryGetProperty("properties", out var props)
+        && props.ValueKind == JsonValueKind.Object && props.EnumerateObject().Any() && props.EnumerateObject().All(x => Field(x.Value))
+        && (!rs.TryGetProperty("required", out var req) || req.ValueKind == JsonValueKind.Array
+            && req.EnumerateArray().All(r => r.ValueKind == JsonValueKind.String && props.TryGetProperty(r.GetString()!, out _)))
+            ? rs.Clone() : null;
+    static bool Field(JsonElement f) => Text(f, "type") switch
+    {
+        "string" => Choices(f) is not { Count: 0 },
+        "number" or "integer" or "boolean" => true,
+        "array" => f.TryGetProperty("items", out var items) && Choices(items) is { Count: > 0 },
+        _ => false,
+    };
+    // A field's offered values: enum's strings, or oneOf/anyOf's string consts; null when it offers none (free text), empty when malformed.
+    static HashSet<string>? Choices(JsonElement f)
+    {
+        if (f.ValueKind != JsonValueKind.Object) { return []; }
+        var (list, key) = f.TryGetProperty("enum", out var e) ? (e, (string?)null) : f.TryGetProperty("oneOf", out var o) ? (o, "const")
+            : f.TryGetProperty("anyOf", out var a) ? (a, "const") : (default, null);
+        if (list.ValueKind == JsonValueKind.Undefined) { return null; }
+        if (list.ValueKind != JsonValueKind.Array) { return []; }
+        var values = list.EnumerateArray().Select(v => key is null ? v : v.ValueKind == JsonValueKind.Object && v.TryGetProperty(key, out var c) ? c : default)
+            .ToList();
+        return values.Count > 0 && values.All(v => v.ValueKind == JsonValueKind.String) ? values.Select(v => v.GetString()!).ToHashSet(StringComparer.Ordinal) : [];
+    }
+    // A form answer's content: a JSON object naming only the form's own fields, every required one, each value fitting its field. Null otherwise.
+    static JsonElement? FormContent(string payload, JsonElement form)
     {
         try
         {
             using var doc = JsonDocument.Parse(payload);
-            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().All(x => fields.Contains(x.Name))
-                ? doc.RootElement.Clone() : null;
+            var (answer, props) = (doc.RootElement, form.GetProperty("properties"));
+            return answer.ValueKind == JsonValueKind.Object
+                && answer.EnumerateObject().All(x => props.TryGetProperty(x.Name, out var f) && Fits(f, x.Value))
+                && (!form.TryGetProperty("required", out var req) || req.EnumerateArray().All(r => answer.TryGetProperty(r.GetString()!, out _)))
+                ? answer.Clone() : null;
         }
         catch (JsonException) { return null; }
     }
+    static bool Fits(JsonElement f, JsonElement v) => Text(f, "type") switch
+    {
+        "string" => v.ValueKind == JsonValueKind.String && (Choices(f) is not { } offered || offered.Contains(v.GetString()!)),
+        "number" => v.ValueKind == JsonValueKind.Number,
+        "integer" => v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out _),
+        "boolean" => v.ValueKind is JsonValueKind.True or JsonValueKind.False,
+        "array" => v.ValueKind == JsonValueKind.Array && Choices(f.GetProperty("items")) is { } offered
+            && v.EnumerateArray().All(x => x.ValueKind == JsonValueKind.String && offered.Contains(x.GetString()!)),
+        _ => false,
+    };
     // A question closed without an answer: a permission is "cancelled" (its tool does not run), a form is "cancel".
     Task Close(JsonElement id, bool form) => form
         ? acp.RespondAsync(id, new AcpElicitationResult("cancel"), AcpJson.Default.AcpElicitationResult, CancellationToken.None)
@@ -1543,7 +1625,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (current != turn || lost) { return; }
                 var now = Clock();
                 (turn.Quiet, turn.Checked) = (turn.Quiet + TurnSettle.Step(turn.Checked, now), now);
-                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { turn.Quiet = TimeSpan.Zero; }
+                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { Heard(turn); }
                 if (!turn.Silent && TurnSettle.Silent(turn.Quiet, held.Count)) { turn.Silent = true; Emit("fault:" + TurnSettle.TurnSilent, turn, null); }
             }
         }
