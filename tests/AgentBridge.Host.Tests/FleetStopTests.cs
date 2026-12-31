@@ -1041,13 +1041,15 @@ public sealed partial class FleetStopTests : IDisposable
     [Fact]
     public async Task A_replay_is_refused_once_the_grant_has_expired()
     {
-        grant = grant with { Id = Guid.NewGuid(), ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(4) };
+        grant = grant with { Id = Guid.NewGuid() };
         Assert.True(store.Issue(grant).Usable);
         Own();
         var request = Guid.NewGuid();
         Assert.Equal("ended", (await End(request: request)).Outcome);
         var calls = injector.Calls;
-        await Task.Delay(TimeSpan.FromSeconds(5));
+        // FleetStopCommands reads the wall clock, so the grant expires in the store rather than by a short real-time window (#10735).
+        Assert.True(store.Transaction(state => (GrantStore.Next(state with { Grants = state.Grants.Select(g => g.Id == grant.Id
+            ? g with { ExpiresAt = new[] { DateTimeOffset.UtcNow, g.NotBefore.AddTicks(1) }.Max() } : g).ToArray() }, grant.Id, "grant.update"), new(GrantStoreProblem.None)), allowNew: false).Usable);
         var expired = await End(request: request);
         Assert.Equal(("refused", "grant-expired", calls), (expired.Outcome, expired.Reason, injector.Calls));
     }
