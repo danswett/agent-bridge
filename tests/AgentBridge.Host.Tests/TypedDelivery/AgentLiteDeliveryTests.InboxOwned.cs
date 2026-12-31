@@ -180,8 +180,10 @@ public sealed partial class AgentLiteDeliveryTests
             InboxReply = (_, _, _) => Task.FromResult(new ReplyResult(says, "backpressure: session")),
         };
         int Alarms() => f.Log.Count(l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
+        var replay = (ILiteReplayQuery)deliver;
 
-        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        // #10732 (B2): a replay re-drives the inbox, so its refusal starts the stall; its Queued (maybe a dedup) never clears it.
+        await replay.QueryAsync(Envelope("hello"), "hello", default);
         f.Clock.Advance(TimeSpan.FromMinutes(14));
         deliver.CheckStalls();
         Assert.Equal(0, Alarms());
@@ -197,9 +199,15 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Contains("backpressure: session", alarm);
 
         says = AnswerOutcome.Queued;
+        await replay.QueryAsync(Envelope("hello"), "hello", [], default);
+        Assert.DoesNotContain(f.Log, l => l.Contains("inbox stall cleared", StringComparison.Ordinal));
         await deliver.DeliverAsync(Envelope("hello"), "hello", default);
         await deliver.DeliverAsync(Envelope("hello"), "hello", default);
         Assert.Single(f.Log, l => l.Contains("inbox stall cleared", StringComparison.Ordinal));
+        // A held replay asked the inbox nothing: its busy never starts a stall.
+        await replay.QueryAsync(Envelope("hello"), "hello", [], default, held: true);
+        f.Clock.Advance(TimeSpan.FromMinutes(16));
+        deliver.CheckStalls();
         Assert.Equal(1, Alarms());
     }
 
