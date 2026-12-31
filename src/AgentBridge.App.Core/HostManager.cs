@@ -937,7 +937,8 @@ public sealed partial class HostManager
         public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused;
         // A person's press (#8864): headless turns under way get this long to finish before the host refuses the stop.
         public TimeSpan? TurnWait;
-        // Only a person's press goes on past it (Q2, #9043); an unattended install's wait (AutoTurnWait) refuses past it.
+        // Only a person's press goes on past it (Q2, #9043); an unattended install's wait (AutoTurnWait) refuses past it until the host has
+        // refused it for turns for an hour (#10714).
         public bool OverTurns;
         public Func<string, Task>? BeforeStop;
         // Every same-account profile that joined (#6497), each with the host generation held, and

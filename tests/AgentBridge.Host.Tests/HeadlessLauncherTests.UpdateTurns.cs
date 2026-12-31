@@ -173,6 +173,29 @@ public sealed partial class HeadlessLauncherTests
         Assert.Contains(logged, l => l.Contains(between.Session[..8], StringComparison.Ordinal) && l.Contains("between turns", StringComparison.Ordinal));
     }
 
+    // #10714 (F3, owner, Dec 30): an unattended update refused for turns on every try for OverTurnsAfter goes over them, naming the session
+    // that held it. Tries further apart than CarryHolds are a new run: a refusal long before counts for nothing.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_unattended_update_refused_for_turns_for_an_hour_goes_over_them_naming_the_session()
+    {
+        var now = DateTimeOffset.UtcNow - TimeSpan.FromHours(2);
+        var headless = Open(clock: () => now);
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+
+        now = DateTimeOffset.UtcNow;
+        for (var tried = TimeSpan.Zero; tried < HeadlessLauncher.OverTurnsAfter; tried += TimeSpan.FromMinutes(5), now += TimeSpan.FromMinutes(5))
+        {
+            await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        }
+        var over = await headless.HoldTurnsAsync(TimeSpan.Zero);
+
+        Assert.NotNull(await headless.SuspendForUpdateAsync(over));
+        Assert.True(Store()!.Launch(working.Key)!.Suspended);
+        Assert.Contains(logged, l => l.StartsWith("stopping for the update over turns", StringComparison.Ordinal) && l.Contains(working.Session[..8], StringComparison.Ordinal));
+    }
+
     // #10374 review: mail the dispatcher parks for good stays queued; the keeper it was given back for counts as reading only MaxHeld, so it
     // does not refuse every later unattended update.
     [Fact]
