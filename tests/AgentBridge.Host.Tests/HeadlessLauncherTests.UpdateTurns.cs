@@ -122,10 +122,9 @@ public sealed partial class HeadlessLauncherTests
     // #10714 (F2, Eng R8): a host could not update for hours: a session whose keeper said it was between turns kept receipts its runtime took
     // and never settled, so it counted as in a turn forever. Unmoved for StaleTurn with its keeper between turns, that is no turn: it is held
     // as an idle one is, its receipts left exactly as they are. One whose keeper has said nothing is still waited for.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_session_between_turns_with_only_stale_receipts_in_flight_does_not_hold_an_update()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var now = DateTimeOffset.UtcNow;
         var headless = Open(clock: () => now);
         headless.InPackage = _ => true;
