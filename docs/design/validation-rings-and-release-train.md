@@ -427,6 +427,41 @@ timing for now, not its design. With the variable unset, nothing changes.
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 
+### 3.11 The PWA and the relay ship on their own gates, not the train (owner P1 #10355)
+
+The owner's ruling: relay and PWA releases do not wait for native releases. The installed PWA must get a merged PWA fix
+without a desktop release. Each artifact has its own gate, and none of them waits for the train:
+
+| Artifact | Workflow | Gate (all on the same main commit) | After publish |
+|---|---|---|---|
+| PWA (Pages) | `pages.yml` | `quality/pages-jobs.json`: the full PWA Playwright suite (pwa-ui chromium 1-3 and webkit 1-6, as FULL runs them), pwa-e2e, and product (ubuntu-latest) 1-4; from the push run or that commit's FULL run. The PWA unit tests run in `light-pwa`, which Pages does not wait for, because a push that touches nothing under the ring skips it (open follow-up) | live `config.js`/`sw.js` hash check; rollback in `ops/runbooks/pwa.md` |
+| Relay | `relay.yml` | `relay-tests`: the relay's full tests (all of `AgentBridge.Transport.Tests`, unfiltered) before build; then the image scan | staging RelaySmoke, then production smoke with auto-rollback |
+| Native (App, Host) | the train (§3.2) | push and FULL green on one first-parent commit | §3.4 halt policy |
+
+Neither `pages.yml` nor `relay.yml` reads a release, a tag or the train's state. A PWA fix reaches phones once its
+commit's Pages gate is green, about ten minutes after that (the five-minute check, then the hash check). A red Pages
+gate blocks it, as the jump-latest red did on Dec 26. The fix is to the red, not a bypass: the gate is the full suite
+because a lighter gate (light-pwa) would have shipped that regression.
+
+**A newer PWA with an older host.** The PWA ships ahead of the hosts, so it must keep working with the last released
+host:
+
+- **Protocol version.** The host's hello carries `protocol`. The PWA accepts protocol 1 with `sessions.read`; any
+  other hello shows that machine as `unsupported` (`pwa/js/host-session.js`), not a crash. A breaking wire change
+  bumps the protocol and needs a train, and hosts updated, before the PWA that requires it ships.
+- **Feature checks, not version checks.** New behavior is keyed on a hello capability (for example `sessions.patch`,
+  without which the PWA re-reads whole snapshots). It is never keyed on the host's version string. A PWA change that
+  needs a new host capability must fall back when the capability is absent.
+- **A pinned released-host test.** `pwa/test/unit/host-session.test.mjs` holds the hello of the last released host
+  (v0.1.19349: protocol 1, with `sessions.patch`; without `sessions.attach.direct`, which a host offers only on a local
+  channel, never to a remote PWA) and proves the PWA connects and lists sessions with it. When a train
+  ships a new protocol or drops a capability, the train's PR updates the pin. The pin runs in the PWA unit tests
+  (`light-pwa`), which is not yet a required job: neither merge nor Pages waits for it today. Adding it to
+  `quality/pages-jobs.json` so a broken pin cannot ship is #10357.
+
+The relay ships behind its own tests, the image scan, the staging RelaySmoke and the production smoke with
+auto-rollback; a relay change that breaks released hosts or PWAs is caught there, not by the native train.
+
 ## 4. Keeping main green and merging fast
 
 - **The merge rule waits only on R0.** `main_green.jobs` (`quality/merge-rule.yml:132-146`) lose `app (win-arm64)`

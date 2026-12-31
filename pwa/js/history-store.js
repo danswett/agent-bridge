@@ -68,13 +68,29 @@ function skipped(counted, session) {
   if (!counted || !Number.isSafeInteger(n)) { return false; }
   return n - (session.status === 'idle' ? 1 : 0) > counted.turnCount + (counted.idle ? 0 : 1);
 }
-const adopt = (page, held) => ({
-  ...page, ...(held.live ? { live: held.live } : {}),
-  // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words.
-  parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? page.parts
-    : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(p.live && page.parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), page.parts),
-  ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
-});
+// A page naming as its keeper does the replies an earlier page named as activity did (its turn no longer activity's) keeps each name, by
+// its place among the turn's replies; with none in the live one's place, the live words go with its name (#10719 review, Q35 R2).
+function keeperNamed(page, held) {
+  const named = held.parts.filter((p) => p.kind === 'response' && p.at).map((p) => p.id);
+  if (!page.wireId || page.activityNamed || !named.length) { return { parts: page.parts, live: held.live }; }
+  let k = 0;
+  const parts = page.parts.map((p) => (p.kind === 'response' && k < named.length ? { ...p, id: named[k++] } : p));
+  if (!named.includes(held.live?.responseId) || parts.some((p) => p.id === held.live.responseId)) { return { parts, live: held.live }; }
+  const { responseId, ...live } = held.live;
+  return { parts, live };
+}
+const adopt = (page, held) => {
+  const { parts, live } = keeperNamed(page, held);
+  return {
+    ...page, ...(live ? { live } : {}),
+    // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words. On a turn its keeper names
+    // (#10386), a whole page holds every stored reply, named as activity names them once activity's (Q35, #10719): those held go. A cut
+    // one keeps the held turn's live replies, which a page of it lags (Q35 R2).
+    parts: (page.truncated || held.truncated || page.partsMore || held.partsMore) && !page.wireId ? parts
+      : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(page.wireId && p.at) && !(p.live && parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), parts),
+    ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
+  };
+};
 
 export class HistoryStore {
   #entries = new Map();

@@ -65,6 +65,35 @@ public sealed class RoleSeatClientTests
         Assert.Equal("stale", (await foreign.ClaimAsync(Role, "builder", Session, Activation)).Error);
     }
 
+    // #8628 D9/D14: a restarted host recovers only its own binding. Held: renewed at its epoch. Cleared by a kill (lifted since):
+    // gone, never claimed afresh. Quiesced for a handoff: reported so its exit stays watched, and its end is still the stop proof.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_recovery_renews_only_its_own_binding_and_never_reclaims_a_seat_a_kill_cleared()
+    {
+        await using var relay = await TestRelay.StartWithSeatsAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "desk", "host");
+        await using var phone = await relay.ConnectAsync(token, "phone-1", "phone");
+        await Publish(host);
+        using (var before = new RoleSeatClient()) { before.Attach(host.Relay); Assert.Null((await before.ClaimAsync(Role, "builder", Session, Activation)).Error); }
+        using var client = new RoleSeatClient();
+        client.Attach(host.Relay);
+        var renewed = await client.RecoverAsync(Role, "builder", Session, Activation);
+        Assert.Equal(((string?)null, 1), (renewed.Error, renewed.Epoch));
+
+        static JsonValueKind Ok(JsonElement reply) => reply.GetProperty("error").ValueKind;
+        Assert.Equal(JsonValueKind.Null, Ok(await host.Relay.SeatRequestAsync(id => new { t = "seat-kill", id, killEpoch = 1L })));
+        Assert.Equal(JsonValueKind.Null, Ok(await phone.Relay.SeatRequestAsync(id => new { t = "seat-unkill", id })));
+        Assert.Equal("gone", (await client.RecoverAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Null((await client.ReadAsync(Role)).HolderSessionId);
+
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Equal(JsonValueKind.Null, Ok(await phone.Relay.SeatRequestAsync(id => new { t = "seat-quiesce", id, roleId = RoleSeatId.For(Role) })));
+        Assert.Equal("quiesced", (await client.RecoverAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Null(await client.EndAsync(Role, Session, Activation));
+    }
+
     // #6865 slice 4b: custody first. An assigned subject resolves to its seat's holder now, a released one is a proven no-match,
     // and a relay without seats (or custody) answers unavailable, through custody-result replies matched like seat-result.
     [Fact]
@@ -86,6 +115,11 @@ public sealed class RoleSeatClientTests
         Assert.Equal(("custody-result", JsonValueKind.Null), (assigned.GetProperty("t").GetString(), assigned.GetProperty("error").ValueKind));
         var held = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(pr));
         Assert.Equal(((string?)null, "assigned", claim.RoleId, (string?)Session, 1, 1L), (held.Error, held.Outcome, held.RoleId, held.HolderSessionId, held.Epoch, held.Revision));
+        // #6866: the class's seats with their load, as the least-loaded fallback reads them; queuedMessages is not counted yet.
+        var inClass = await client.ReadClassAsync("builder");
+        Assert.Null(inClass.Error);
+        Assert.Equal(new ClassSeat(claim.RoleId!, true, Session, 1, 1, null), Assert.Single(inClass.Seats));
+        using (var detached = new RoleSeatClient()) { Assert.Equal("unavailable", (await detached.ReadClassAsync("builder")).Error); }
 
         Assert.Equal(JsonValueKind.Null, (await host.Relay.SeatRequestAsync(id => new { t = "custody-release", id, roleClass = "builder", subject = pr, roleId = claim.RoleId, epoch = claim.Epoch, holderSessionId = Session, activationId = Activation, revision = 1L })).GetProperty("error").ValueKind);
         var released = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(pr));
@@ -121,7 +155,7 @@ public sealed class RoleSeatClientTests
 
         Assert.Equal(account is null ? ("unavailable", "unknown", (string?)null, (string?)null) : (null, outcome, outcome == "assigned" ? Session : null, account),
             (held.Error, held.Outcome, held.HolderSessionId, held.Account));
-        if (outcome == "assigned" && account is not null)
+        if (account is not null)
         {
             // Still the connection it was read on, until another (even for the same account) is attached.
             Assert.True(held.Current!());
@@ -143,14 +177,22 @@ public sealed class RoleSeatClientTests
         public Task? HoldRenew;
         // Held once: the next seat-read waits for it (keeping its caller's role gate taken).
         public Task? HoldRead;
-        public bool RenewUnanswered;
+        public bool RenewUnanswered, ClaimUnanswered;
+        // seat-read shows the holder's binding pending (quiescing), as after a lapse.
+        public bool Pending;
         public int RenewsDone;
+        // A seat the relay has no row for: its own read is bad-request; the whole list (null: unreadable) leaves it out.
+        public string[]? Listed = ["other-role"];
+        public bool Absent;
+        // Awaited before answering each request, by type.
+        public Func<string, Task>? Before;
 
         public async Task<JsonElement?> Send(Func<long, object> message, CancellationToken ct)
         {
             var m = JsonSerializer.SerializeToElement(message(1));
             var t = m.GetProperty("t").GetString()!;
             Sent.Add(t);
+            if (Before is { } before) { await before(t); }
             if (t == "seat-renew")
             {
                 if (HoldRenew is { } hold) { await hold; }
@@ -163,10 +205,17 @@ public sealed class RoleSeatClientTests
             if (t == "seat-end" && EndReply is { } raw) { return JsonDocument.Parse(raw).RootElement; }
             if (t == "seat-claim" && ClaimError is { } refused) { return JsonSerializer.SerializeToElement(new { error = refused }); }
             var role = m.TryGetProperty("roleId", out var r) ? r.GetString()! : "";
+            if (t == "seat-read" && Absent && role.Length > 0) { return JsonSerializer.SerializeToElement(new { error = "bad-request" }); }
+            if (t == "seat-read" && Absent)
+            {
+                return Listed is { } listed ? JsonSerializer.SerializeToElement(new { error = (string?)null, seats = listed.Select(id => new { roleId = id }) })
+                    : JsonSerializer.SerializeToElement(new { error = "unavailable" });
+            }
             var epoch = Epochs.GetValueOrDefault(role);
-            if (t == "seat-claim") { Epochs[role] = ++epoch; Holders[role] = (m.GetProperty("holderSessionId").GetString()!, m.GetProperty("activationId").GetString()!); }
+            if (t == "seat-claim") { Pending = false; Epochs[role] = ++epoch; Holders[role] = (m.GetProperty("holderSessionId").GetString()!, m.GetProperty("activationId").GetString()!); }
+            if (t == "seat-claim" && ClaimUnanswered) { ClaimUnanswered = false; return null; }
             if (t == "seat-read" && Holders.TryGetValue(role, out var h))
-            { return JsonSerializer.SerializeToElement(new { error = (string?)null, seat = new { holderEpoch = epoch, binding = new { state = "active", holderSessionId = h.Session, activationId = h.Activation } } }); }
+            { return JsonSerializer.SerializeToElement(new { error = (string?)null, seat = new { holderEpoch = epoch, binding = new { state = Pending ? "quiescing" : "active", holderSessionId = h.Session, activationId = h.Activation } } }); }
             if (t == "seat-end")
             {
                 var ended = Ends.Count > 0 ? Ends.Dequeue() : null;
@@ -209,6 +258,54 @@ public sealed class RoleSeatClientTests
         reply = new { error = (string?)null, seats = new[] { new { roleId = "r1" } } };
         var unreadable = await client.ReadAllAsync();
         Assert.Equal(("unavailable", 0), (unreadable.Error, unreadable.Seats.Count));
+    }
+
+    // r5092206176 (#9246): a claim whose reply was lost may have committed. The launch hook's retry adopts it, or claims at the
+    // epoch the lost claim named, but never retakes a seat a kill vacated (and an unkill reopened) meanwhile; a deliberate claim may.
+    [Theory]
+    [InlineData("committed", null)]
+    [InlineData("committed-then-killed", "stale")]
+    [InlineData("not-committed", null)]
+    public async Task A_retry_after_a_lost_claim_reply_never_retakes_a_seat_a_kill_cleared(string mode, string? retried)
+    {
+        var (_, relay, client) = Fake();
+        using var _c = client;
+        var roleId = RoleSeatId.For(Role);
+        if (mode == "not-committed") { relay.ClaimError = "unavailable"; } else { relay.ClaimUnanswered = true; }
+        Assert.Equal("unavailable", (await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.ClaimError = null;
+        if (mode == "committed-then-killed") { relay.Holders.Remove(roleId); relay.Epochs[roleId]++; }
+
+        var retry = await client.ClaimAsync(Role, "builder", Session, Activation, retry: true);
+
+        Assert.Equal(retried, retry.Error);
+        Assert.Equal(mode != "committed-then-killed", relay.Holders.ContainsKey(roleId));
+        if (mode == "committed-then-killed") { Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error); }
+    }
+
+    [Fact] // #10630 (#9246): a refused automatic retry keeps the fence, so a late commit that a kill then cleared is never retaken.
+    public async Task A_refused_retry_keeps_the_fence_of_a_claim_that_may_still_commit()
+    {
+        var (_, relay, client) = Fake(); using var _c = client;
+        var roleId = RoleSeatId.For(Role);
+        relay.ClaimError = "unavailable";
+        Assert.Equal("unavailable", (await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.ClaimError = "not-allowed";
+        Assert.Equal("not-allowed", (await client.ClaimAsync(Role, "builder", Session, Activation, retry: true)).Error);
+        relay.ClaimError = null;
+        relay.Epochs[roleId] = 2; // the first claim committed late (epoch 1); a kill and an unkill then cleared the seat
+        Assert.Equal("stale", (await client.ClaimAsync(Role, "builder", Session, Activation, retry: true)).Error);
+        Assert.False(relay.Holders.ContainsKey(roleId));
+    }
+
+    [Fact] // r5092387865: the relay's binding decides the end, so its stop proof goes though an older activation is held.
+    public async Task An_end_after_a_lost_claim_reply_ends_the_relays_binding_though_an_older_activation_is_held()
+    {
+        var (_, relay, client) = Fake(); using var _c = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.ClaimUnanswered = true;
+        Assert.Equal("unavailable", (await client.ClaimAsync(Role, "builder", Session, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")).Error);
+        Assert.Equal((null, true), (await client.EndAsync(Role, Session, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"), relay.Sent.Contains("seat-end")));
     }
 
     static (FakeTimeProvider Time, FakeRelay Relay, RoleSeatClient Client) Fake()
@@ -268,6 +365,40 @@ public sealed class RoleSeatClientTests
         Assert.Equal("stale", await client.EndAsync(Role, Session));
     }
 
+    // #8224 read: an end for a seat the relay has no row for (never opened, or deleted) settles as stale once the whole list,
+    // read cleanly, confirms it absent; an unreadable list, or a list that still names it, keeps the refusal so the end is resent.
+    [Theory]
+    [InlineData("absent", "stale")]
+    [InlineData("unreadable", "bad-request")]
+    [InlineData("listed", "bad-request")]
+    public async Task An_end_for_a_seat_the_relay_has_no_row_for_settles_only_once_confirmed_absent(string list, string expected)
+    {
+        var (_, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.Absent = true;
+        relay.Listed = list switch { "absent" => ["other-role"], "listed" => [RoleSeatId.For(Role)], _ => null };
+        Assert.Equal(expected, await client.EndAsync(Role, Session, Activation));
+        Assert.Empty(relay.EndEpochs);
+    }
+
+    // #8224 read: an end bound to one activation leaves the same session's binding under another (a resume that claimed afresh)
+    // alone, sending no seat-end and keeping its renewal; the matching activation ends it.
+    [Fact]
+    public async Task An_end_for_an_older_activation_leaves_the_resumed_binding_alone()
+    {
+        var (_, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Equal("stale", await client.EndAsync(Role, Session, "dddddddd-dddd-4ddd-8ddd-dddddddddddd"));
+        Assert.Empty(relay.EndEpochs);
+        var renewals = relay.Sent.Count(t => t == "seat-renew");
+        await client.RenewAllAsync();
+        Assert.Equal(renewals + 1, relay.Sent.Count(t => t == "seat-renew"));
+        Assert.Null(await client.EndAsync(Role, Session, Activation));
+        Assert.Single(relay.EndEpochs);
+    }
+
     // Self-review: once a session's end was asked for, a late renewal refusal never takes its seat back.
     [Fact]
     public async Task An_ended_session_is_never_taken_back_by_a_late_renewal_refusal()
@@ -311,6 +442,60 @@ public sealed class RoleSeatClientTests
         await renewing;
         Assert.Null(await ending);
         Assert.Equal(claims, Claims());
+    }
+
+    // #9246: a stale renewal takes back only this session's own binding, held or pending after a lapse; a seat a person or a kill
+    // vacated, or another session took, is never claimed afresh.
+    [Theory]
+    [InlineData("pending", 1)]
+    [InlineData("vacated", 0)]
+    [InlineData("taken", 0)]
+    public async Task A_stale_renewal_takes_back_only_its_own_binding(string seat, int claims)
+    {
+        var (_, relay, client) = Fake();
+        using var _client = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        var role = RoleSeatId.For(Role);
+        if (seat == "pending") { relay.Pending = true; }
+        else if (seat == "vacated") { relay.Holders.Remove(role); relay.Epochs[role]++; }
+        else { relay.Holders[role] = ("other-session", Activation); relay.Epochs[role]++; }
+        relay.Renewals.Enqueue("stale");
+        int Claims() => relay.Sent.Count(t => t == "seat-claim");
+        var before = Claims();
+        await client.RenewAllAsync();
+        Assert.Equal(claims, Claims() - before);
+        Assert.Equal(seat == "pending" ? null : "stale", await client.EndAsync(Role, Session));
+    }
+
+    // #8224 review: an older activation's exit retry that runs after a renewal dropped the newer activation's binding, but before
+    // its take-back, is stale and must not stop that take-back.
+    [Fact]
+    public async Task An_older_activations_end_never_stops_the_take_back_of_a_newer_one()
+    {
+        var (_, relay, client) = Fake();
+        using var _client = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        var block = new TaskCompletionSource();
+        var once = 0;
+        relay.Before = t => t == "seat-read" && Interlocked.Exchange(ref once, 1) == 0 ? block.Task : Task.CompletedTask;
+        var release = new TaskCompletionSource();
+        relay.HoldRenew = release.Task;
+        relay.Renewals.Enqueue("stale");
+        var renewing = client.RenewAllAsync();
+        // Holds the role gate on its read, so the older exit queues ahead of the take-back.
+        var blocker = client.EndAsync(Role, "another-session");
+        var oldExit = client.EndAsync(Role, Session, "activation-older");
+        release.SetResult();
+        await relay.Settle(1);
+        await Task.Delay(50);
+        int Opens() => relay.Sent.Count(t => t == "seat-open");
+        var opens = Opens();
+        block.SetResult();
+        Assert.Equal("stale", await blocker);
+        Assert.Equal("stale", await oldExit);
+        await renewing;
+        Assert.Equal(opens + 1, Opens());
+        Assert.DoesNotContain("seat-end", relay.Sent);
     }
 
     // Re-review: an end ends the relay's own record of the session's binding, not this host's memory of it, which a take-back whose

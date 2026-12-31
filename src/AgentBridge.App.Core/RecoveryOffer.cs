@@ -7,6 +7,8 @@ public sealed class RecoveryOffer(PreviousRun? previous, Func<FeedbackAvailabili
 {
     PreviousRun? pending = previous is { Unclean: true } ? previous : null;
 
+    public bool Pending => pending is not null;
+
     public PreviousRun? Take(bool isForeground, bool dialogReady)
     {
         if (pending is null || !isForeground || !dialogReady

@@ -54,7 +54,8 @@ internal interface ILiteReplayQuery
 {
     Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
     // With the files the message named (LiteAttachments); a query that takes none refuses them.
-    Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
+    // #10727 review: held (another attempt has the id's lease), it never admits to an inbox. A lane query never admits or re-delivers it at all.
+    Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct, bool held = false) =>
         files.Count == 0 ? QueryAsync(envelope, text, ct) : Task.FromResult(new LiteDelivery(false, LiteAttachments.Unsupported));
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".

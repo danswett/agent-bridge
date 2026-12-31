@@ -258,7 +258,9 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - the silent-revert guard (#4465), a warning-only step of that job;
 - once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
   (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
-  and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
+  and GitHub's compare of main...head), which fails that step with merge-rule's own text and fails
+  quality-gate's `Within the size cap` step; the plan itself goes on, so an over-cap head still gets its product
+  selection and its product tests (#10412), and merge-rule, which judges the size cap itself, still blocks it. And
   `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too).
   A stack layer, a pull request into another pull request's branch, is sized on that branch...head, its own change:
   sized on main...head the whole stack under it counted, the plan failed and none of a layer's shards ran (Dec 18:
@@ -452,13 +454,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `AgentBridge.Protocol` reaches every test project but `transport` and `hooks`. A change to
    `AgentBridge.Relay` reaches `transport`, and through it `app-core` and `host`, because
    App.Tests and Host.Tests reference Transport.Tests, which references Relay (plus the relay's
-   container and staging suites). The graph today, each project with what it references:
+   container and staging suites). A change to `AgentBridge.App.Core` reaches `host` too, since the
+   host reads a pending switch with the observer's own reader (#10556). The graph today, each project with what it references:
 
    ```
    Host.Core     -> Protocol, Hooks          Local     -> Protocol, Transport
    Host.Delivery -> Protocol, Host.Core      Relay     -> Transport
    HomeAssistant -> Host.Core                App.Core  -> Protocol, Local, Host.Core
-   Host          -> Host.Core, Host.Delivery, Transport, Local, HomeAssistant
+   Host          -> Host.Core, Host.Delivery, Transport, Local, HomeAssistant, App.Core
    Transport.Tests -> Transport, Relay, RelaySmoke
    App.Tests     -> App.Core, Transport.Tests      Host.Tests -> Host, Transport.Tests
    ```
@@ -1030,9 +1033,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only** (a run still going counts only when green, above). While that run is re-run,
-     whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
-     until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
+     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **A run
+     still going or cancelled holds too, by what it has already failed (#10436).** It is never evidence (a run still going counts only
+     when green, above), so older evidence decides past it; but when that reads green, each run newer than the evidence that is still
+     going or was cancelled is read, and a required job (`plan` included) whose last real result, in any attempt, failed or was cancelled
+     holds main red and names the job and run. Infra-only failures and waived arm64 jobs hold nothing, as above. So a failed-jobs re-run
+     keeps the hold until the job passes: the re-run is queued or in progress, and the failure it re-runs is still the job's last real
+     result. (Before #10436 the hold was on a finished run only, so re-running a red run, or a run still going with a failed shard, let
+     older green evidence decide and #8248 merged onto a red main.) A finished run's hold ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
      included) succeed, or when a newer run with product evidence is judged instead. Passing a run over never makes it green: an older
      run with product evidence still has to be. A newer passed-over run that
@@ -1136,10 +1144,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      requirement, are resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>`.
    - A pull request can't loosen its own gate (#487, Finding 1): every trigger
      (`pull_request_target`, `status`, completed `workflow_run` of the verdict's inputs, `check_suite`, a
-     30-minute `schedule`, `workflow_dispatch`, a `push` to main) runs main's copy of the workflow, which checks out
+     30-minute `schedule`, `workflow_dispatch`, the `requested` start of CI's push run on main) runs main's copy of the workflow, which checks out
      and builds main and reads the pull request only through the API. Events normally judge their
-     current head; main sweeps (a push to main sweeps at once, rather than waiting ~45 min for
-     main's CI to finish) and recovery judge every open pull request. Writers serialize,
+     current head; main sweeps (main's CI starting sweeps at once, rather than waiting ~45 min for
+     it to finish; this replaced a `push` trigger that never started, #9909) and recovery judge every open pull request. Writers serialize,
      so an older writer cannot overwrite a newer writer's verdict.
      Changing the rule means changing `quality/`, `.github/` or the tool,
      all sensitive, so it takes an independent review and only applies once merged. Reviews reach
@@ -2189,7 +2197,15 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
 
 The native publisher is `dotnet run --project tools/AgentBridge.Quality --
 post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
---receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
+--receipt independent-review=<model>,independent-review-2=<model> --tier FULL|DELTA --clean
+[--from <old-head>] --key-path <pinned-file>`.
+Since #10089, readers never type receipt text: the command writes exactly `<model>: CLEAN FULL <head>`,
+or `<model>: CLEAN DELTA <old-head>..<head>` for a DELTA (which needs `--from`; FULL refuses it).
+There is no free-text `--summary`. Each model must fit its context's arm-check allowlist
+(`independent-review` gpt-, `independent-review-2` claude-sonnet- or claude-opus-), and every
+description is checked against arm-check's own parser before any key or network use; anything
+it would not count as clean is refused. A read with findings is not a receipt: without `--clean`
+the command refuses, and findings go in the PR thread.
 `AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
 network access. It records approved evidence, not review or merge authorization.
 Effects are never retried automatically; a transport failure is unconfirmed.
@@ -2353,6 +2369,10 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+A candidate `arm-check` refuses, other than only as stale (the refresh tells those), is told why (#10089): one bot comment a
+head, its `arm: no` reasons quoted in a fence no reason can close, marked `<!-- merge-step-refusal head=<sha> -->`. A rerun at
+that head leaves a comment that says the same alone and edits one whose reasons changed; when the earlier comments can't be
+read it posts nothing. A comment that fails is a warning, never a failed run (`MergeStepTests`).
 `agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
 the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
 (8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
@@ -2659,6 +2679,31 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   run the Linux shards once as before; `rerun-known-flakes.yml` stays the fallback. Windows legs keep
   their own retry, above. Command: `agent-bridge-quality known-flakes [--repository OWNER/REPO]`
   (writes `known-flakes=` to `GITHUB_OUTPUT`), with `RerunKnownFlakesTests`, `ProductTestRetryTests` and `ProductTestShardsTests`.
+- **CI clusters: a test failing on several armed pull requests, slice C1a (summary only)**
+  ([ci-cluster.yml](../.github/workflows/ci-cluster.yml), CI cluster design, Dec 15). A failed pull_request run of CI
+  wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, and only reads
+  (`contents`, `actions`, `pull-requests`, `checks` and `statuses: read`). The native `ci-cluster` command reads the open pull requests and
+  their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
+  auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
+  tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none). A test failing on 2 or more of
+  those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
+  run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
+  no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
+  incomplete when a read is capped, too large or fails, an artifact holds a TRX withheld as `NotPublished`, or a product shard the run ran (green ones too) left no artifact. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
+  passed it in a run created before the cluster's newest pull request failure whose commit is an ancestor of every
+  clustered pull request's head (the compare API's `ahead` or `identical`, once per commit and head), with no newer
+  non-green result. **UNKNOWN**: anything else, including a newer timeout, error or incomplete run, which is never walked
+  past to an older pass. Every read is bounded: 150 API calls (downloads included), 40 downloads a side, each download's
+  `gh` child killed past 2 minutes with at most 64 KB of its stderr kept, only runs a check's URL names in this
+  repository, an artifact listed or downloaded over
+  25 MB skipped, at most 200 zip entries, 50 MB inflated a TRX entry and 100 MB a run, and only `.trx` entries, streamed
+  through `XmlReader` in memory (no DTDs, nothing extracted). What goes unread is warned about and listed as "coverage
+  incomplete". It writes a table to the job summary (test, class, pull requests, main's evidence run, first seen), one
+  line per cluster, and with `--out FILE` a JSON file; test names and other read text are escaped for markdown and
+  stripped of line breaks, `::`, `##[` and `##vso[`, so they can't start a workflow command. Read failures warn and exit 0. Issues
+  (`ci-cluster`, `fixes-main`, `pr-local`), pull request comments and the one rerun come in later slices. Command:
+  `agent-bridge-quality ci-cluster [--repository OWNER/REPO] [--hours 3] [--out FILE]`, with offline `CiClusterTrxTests`,
+  `CiClusterPrsTests`, `CiClusterMainTests` and `CiClusterTests` (catalog suite `ci-cluster`).
 - **Native Merge rule sweep, wired Dec 15** (#4956, slices 1 to 3 of 3): `merge-rule-sweep.yml` runs it, not the script,
   on its cron and on CI's push run on main finishing (GitHub drops the cron under load). With `--holder-file` (the
   workflow passes one, cached like the ghost file), the Dec 15 rules apply: a judge seen queued for a runner, so holding

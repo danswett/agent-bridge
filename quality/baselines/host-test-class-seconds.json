@@ -23,7 +23,6 @@
   "FleetStopTests": 19,
   "SessionRosterFixtureTests": 16,
   "CopilotPermissionFlowTests": 15,
-  "LaunchHaEnvironmentFlowTests": 15,
   "AuditLifecycleTests": 14,
   "LaunchTrustFlowTests": 14,
   "HostCliProcessTests": 13,

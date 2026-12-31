@@ -43,7 +43,7 @@ public sealed partial class SessionRow : UserControl
     {
         InitializeComponent();
         // A parked row's generated bindings start tracking again as it loads: they stop again.
-        Loaded += (_, _) => { if (parked) { Bindings.StopTracking(); } else { Attach(); } };
+        Loaded += (_, _) => { if (parked || hidden) { Bindings.StopTracking(); } else { Attach(); } };
         Unloaded += (_, _) => { if (!IsLoaded) { Detach(); } };
         ActualThemeChanged += (_, _) => { words = null; ShowWords(); };
     }
@@ -108,7 +108,22 @@ public sealed partial class SessionRow : UserControl
     internal void Unpark()
     {
         parked = false;
-        if (IsLoaded) { Attach(); }
+        if (IsLoaded && !hidden) { Attach(); }
+    }
+
+    // Off screen, the Sessions page or the window (#7700): the row lets go of its session as a
+    // parked one does, and draws it as it is now, settled, once it is on screen again.
+    bool hidden;
+    internal bool Hidden
+    {
+        get => hidden;
+        set
+        {
+            if (hidden == value) { return; }
+            hidden = value;
+            if (value) { Detach(); }
+            else if (!parked && IsLoaded) { Attach(); }
+        }
     }
 
     internal void Park()
@@ -317,6 +332,7 @@ public sealed partial class SessionRow : UserControl
     async void OnNewGroup(object sender, RoutedEventArgs e)
     {
         if (Card is not { Row: { } row } c) { return; }
+        var account = row.OrderAccount;
         var box = new TextBox { PlaceholderText = "Group name", AcceptsReturn = false };
         AutomationProperties.SetName(box, "Group name");
         var note = new TextBlock { TextWrapping = TextWrapping.Wrap };
@@ -328,15 +344,15 @@ public sealed partial class SessionRow : UserControl
         };
         void Validate()
         {
-            var problem = row.NewGroupProblem(box.Text);
+            var problem = row.NewGroupProblem(box.Text, account);
             note.Text = problem ?? "";
             dialog.IsPrimaryButtonEnabled = problem is null;
         }
         box.TextChanged += (_, _) => Validate();
         Validate();
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || row.NewGroupProblem(box.Text) is not null) { return; }
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || row.NewGroupProblem(box.Text, account) is not null) { return; }
         c.WantsRowFocus = true;
-        row.NewGroup(box.Text);
+        row.NewGroup(box.Text, account);
         Say($"Moved to new group {box.Text.Trim()}");
     }
 
