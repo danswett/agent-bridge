@@ -161,26 +161,23 @@ public sealed class LiteDeliver(
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
         DecideAsync(envelope, text, [], envelope.Body.Target.Session ?? "", ct, query: true);
 
-    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
-        DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true);
+    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct, bool held) =>
+        DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true, held: held);
 
-    bool ILiteReplayQuery.Admits(VerifiedEnvelope envelope) => InboxTarget(envelope.Body.Target.Session ?? "") is not null;
-    string? InboxTarget(string target) => InputOwnership is { } owners && InboxReply is not null
-        ? owners.InboxOwns(target) ? target : FromNodeId(target) is { } named && owners.InboxOwns(named) ? named : null
-        : null;
-
-    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false, object? token = null)
+    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false, object? token = null, bool held = false)
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
         // Unset (production today), nothing here is read and every path below is unchanged. Set, ownership is authoritative: a session the
         // gate names never falls to a typed path, whether discovery lists it now or the sender used its node id.
-        var inboxTarget = InboxTarget(target);
+        var inboxTarget = InputOwnership is { } owners && InboxReply is not null
+            ? owners.InboxOwns(target) ? target : FromNodeId(target) is { } named && owners.InboxOwns(named) ? named : null
+            : null;
         if (query && inboxTarget is null && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
         string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(LiteAttachments.Bind(text, files)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
-        if (inboxTarget is not null) { return await InboxAsync(envelope, text, files, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
+        if (inboxTarget is not null) { return held ? new(false, InboxBusy + LiteReceiver.Replay) : await InboxAsync(envelope, text, files, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
         // S3: files go to a typed session directly, as a person's attached reply does (OwnerReplyQueue): the lane journals text only, so
         // they never enter it. The replier claims them under the sender's principal, stages them and mentions each as @path.
         var direct = files.Count > 0;

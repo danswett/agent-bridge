@@ -149,8 +149,6 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         var reclaimed = seen == ReplayStore.Result.Reclaimed;
         switch (seen)
         {
-            // #10727 review: another attempt holds this id's lease and may still admit it, so this one never re-drives it, overwrites it or vouches.
-            case ReplayStore.Result.Held when query?.Admits(verified) == true: return Stopped(new LiteAck("unconfirmed", Replay, body.Request, mode.KillEpoch, ReplyTo: replyTo));
             case ReplayStore.Result.Seen or ReplayStore.Result.Reclaimed or ReplayStore.Result.Held:
                 if (query is null) { if (seen != ReplayStore.Result.Held) { new ReplayStore.Running(Replays, key, generation).Dispose(); } return Stopped(Refuse(Replay, body.Request)); }
                 replay = true; break;
@@ -167,7 +165,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         {
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
             { if (!replay) { Replays.Record(key, generation, "unconfirmed", refused); } return Refuse(refused, body.Request); }
-            result = replay ? await query!.QueryAsync(verified, text, files, ct) : await deliver.DeliverAsync(verified, text, files, ct);
+            result = replay ? await query!.QueryAsync(verified, text, files, ct, seen == ReplayStore.Result.Held) : await deliver.DeliverAsync(verified, text, files, ct);
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay || reclaimed) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }

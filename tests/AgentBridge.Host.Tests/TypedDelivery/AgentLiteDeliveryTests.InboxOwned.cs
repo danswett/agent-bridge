@@ -279,6 +279,17 @@ public sealed partial class AgentLiteDeliveryTests
         NothingTypedOrRead(f, reads);
     }
 
+    // #10727 review (Q35): a replay held off by another attempt's lease never admits, even to a session that moved lane->inbox since.
+    [Fact]
+    public async Task A_held_replay_of_a_session_that_became_inbox_owned_never_admits_it()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask); var routed = new List<(ReplyRequest Mail, string? Peer)>(); var owners = new InboxOwned("someone-else");
+        var query = (ILiteReplayQuery)InboxDeliver(f, routed, owners: owners); owners.Ids.Add(Target);
+        Assert.True(LiteDeliver.IsInboxBusy((await query.QueryAsync(Envelope("hello"), "hello", [], default, held: true)).Code) && routed.Count == 0);
+        await query.QueryAsync(Envelope("hello"), "hello", [], default);
+        Assert.Single(routed);
+    }
+
     [Fact]
     public async Task Ownership_that_moves_to_the_inbox_while_the_typing_slot_is_awaited_stops_the_keys()
     {

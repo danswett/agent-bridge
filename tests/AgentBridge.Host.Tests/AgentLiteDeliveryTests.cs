@@ -1467,14 +1467,13 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task A_lane_replay_query_only_reads_it_never_admits_or_redelivers_an_id()
+    public async Task A_lane_replay_query_never_admits_or_redelivers_an_id()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask); // #10727 review: a lane replay runs without the receiver's lease
         using var r = new LaneRig(f);
         var query = (ILiteReplayQuery)r.Deliver;
         var unknown = Guid.NewGuid().ToString();
         var written = r.Disk.Count;
-        Assert.False(query.Admits(Envelope("hi", unknown)));
         Assert.Equal(LiteKind.Refused, (await query.QueryAsync(Envelope("hi", unknown), "hi", default)).Outcome);
         Assert.Equal(written, r.Disk.Count);
         Assert.Equal(LaneResult.Waiting, await r.Lane.DeliverNextAsync(Target));
