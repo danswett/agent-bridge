@@ -70,13 +70,14 @@ internal static class GateAuditProjection
         "grant.reserve" => "admitted", "grant.update" => "updated", _ => null
     };
 
-    internal static (List<AuditCommands.Row> Rows, bool Complete) Load(string profile, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null)
+    internal static (List<AuditCommands.Row> Rows, bool Complete) Load(string profile, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null,
+        Action<long, DateTimeOffset?>? acknowledged = null)
     {
         profile = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(profile));
         var rows = new List<AuditCommands.Row>();
         var error = new StringWriter();
         var code = AuditCommands.Read(["audit", "--profile", System.IO.Path.GetFileName(profile)],
-            System.IO.Path.GetDirectoryName(profile)!, TextWriter.Null, error, rows.Add, fault, alreadyLocked, boundary, lockTiming);
+            System.IO.Path.GetDirectoryName(profile)!, TextWriter.Null, error, rows.Add, fault, alreadyLocked, boundary, lockTiming, acknowledged: acknowledged);
         return (rows, code == 0 && error.GetStringBuilder().Length == 0);
     }
 
@@ -85,9 +86,11 @@ internal static class GateAuditProjection
         var coverage = false;
         var adopted = false;
         long retained = 0;
+        (long Through, DateTimeOffset? At) acknowledged = (0, null);
         var (rows, complete) = Load(profile, fault => coverage |= fault == "coverage-break",
-            boundary: (floor, unproven) => { retained = floor; adopted = unproven; });
-        return Project(rows, complete && !adopted, run, coverage: coverage || retained > 0, retainedThrough: retained);
+            boundary: (floor, unproven) => { retained = floor; adopted = unproven; }, acknowledged: (through, at) => acknowledged = (through, at));
+        return Project(rows, complete && !adopted, run, coverage: coverage || retained > 0, retainedThrough: retained,
+            acknowledgedThrough: acknowledged.Through);
     }
 
     // The retirement counters over a time window (owner decision, Nov 22): every operation whose first row is at or
@@ -111,27 +114,33 @@ internal static class GateAuditProjection
         var coverage = false;
         var adopted = false;
         long retained = 0;
+        (long Through, DateTimeOffset? At) acknowledged = (0, null);
         var (rows, complete) = Load(profile, fault => coverage |= fault == "coverage-break",
-            boundary: (floor, unproven) => { retained = floor; adopted = unproven; });
+            boundary: (floor, unproven) => { retained = floor; adopted = unproven; }, acknowledged: (through, at) => acknowledged = (through, at));
         // No audit folder, or no durable heads yet, means nothing was trimmed: read the launches head only when it exists.
         var auditFolder = Path.Combine(profile, AgentAuditLog.FolderName);
         var launchesRetained = Directory.Exists(auditFolder) && AgentAuditLog.HasHeads(auditFolder) ? AgentAuditLog.RetainedThrough(auditFolder, launch: true) : 0;
         var trimmedIntoWindow = TrimmedIntoWindow(rows, retained, launchesRetained, since);
-        var report = Project(rows, complete && !adopted, Guid.Empty, coverage: coverage, retainedThrough: retained, since: since);
+        var report = Project(rows, complete && !adopted, Guid.Empty, coverage: coverage, retainedThrough: retained, since: since,
+            acknowledgedThrough: acknowledged.Through, acknowledgedAt: acknowledged.At);
         // Trimmed evidence is missing evidence, not a proven break: INCOMPLETE. A coverage-break fault the heads report stays a FAIL.
         return trimmedIntoWindow ? report with { IncompleteReasons = [.. report.IncompleteReasons, "retention-trimmed-into-window"] } : report;
     }
 
     internal static GateAuditReport Project(IReadOnlyList<AuditCommands.Row> rows, bool complete, Guid run, Guid? onlyOperation = null, bool coverage = false, long retainedThrough = 0,
-        DateTimeOffset? since = null)
+        DateTimeOffset? since = null, long acknowledgedThrough = 0, DateTimeOffset? acknowledgedAt = null)
     {
         var reasons = new HashSet<string>();
         if (run == Guid.Empty && since is null) { reasons.Add("missing-run-context"); }
         if (!complete) { reasons.Add("audit-incomplete"); }
         if (coverage) { reasons.Add("coverage-break"); }
+        // #7041 A3: sequences the person acknowledged as a gap are not a break, but a run or window that crossed it is not whole.
+        var floor = Math.Max(retainedThrough, acknowledgedThrough);
+        if (since is not null ? acknowledgedAt >= since : acknowledgedThrough > 0 && rows.Any(r => r.Gate is { } g && g.Run == run && g.Sequence <= acknowledgedThrough))
+        { reasons.Add("acknowledged-gap"); }
         var sequences = rows.Where(r => r.Gate is not null).Select(r => r.Gate!.Sequence).Order().ToArray();
         if (sequences.Distinct().Count() != sequences.Length
-            || sequences.Where(s => s > retainedThrough).Where((s, i) => s != retainedThrough + i + 1L).Any()) { reasons.Add("sequence-break"); }
+            || sequences.Where(s => s > floor).Where((s, i) => s != floor + i + 1L).Any()) { reasons.Add("sequence-break"); }
         // The window counts launches, approvals and stops only: grant.* rows are not credit, and repeat reserves share an identity.
         var pool = rows.Where(r => r.Gate is { } g && g.Phase != "control" && (since is not null ? !r.Action.StartsWith("grant.", StringComparison.Ordinal) : g.Run == run)
             && (onlyOperation is null || g.Operation == onlyOperation));
