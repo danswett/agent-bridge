@@ -49,4 +49,54 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(second, "target", agent).State);
         Assert.Equal($"unconfirmed: typed-unconfirmed since {recordedAt:O}; typed unknown", f.Scheduler.Query(first, "target", agent).Reason);
     }
+
+    // Owner (Dec 14): a parked send whose box has held text at an idle prompt for ten minutes is a stuck box, logged once and flagged.
+    [Fact]
+    public async Task A_parked_send_behind_a_box_holding_text_for_ten_minutes_flags_a_stuck_box_once()
+    {
+        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "typed unknown") };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new DeliverySender("agent"), "first", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        f.Screen = (true, false);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Clock.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(1));
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Empty(f.Flags);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next()); // the flag goes out at the next pass, outside the lock
+        Assert.Single(f.Logs, l => l.StartsWith("typed stuck: session=target reason=typed-unconfirmed pending=1 ", StringComparison.Ordinal));
+        Assert.Contains("input box stuck", Assert.Single(f.Flags).Text);
+    }
+    // #7294 review: a parked send keeps its stuck stretch through a synthetic ready (a new offer) and its last queued item leaving;
+    // a resume that gets through ends it, so a fresh draft behind the words still queued starts a stretch of its own.
+    [Fact]
+    public async Task A_parked_box_keeps_its_stuck_stretch_until_the_park_itself_ends()
+    {
+        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "typed unknown") };
+        var agent = new DeliverySender("agent");
+        f.Scheduler.Offer(Guid.NewGuid(), "target", agent, "first", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        f.Screen = (true, false);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Clock.Advance(TimeSpan.FromMinutes(9));
+        Assert.True(f.Add("note", priority: "fyi")); // queued lanes were empty: a synthetic ready, no reading
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        int Stuck() => f.Logs.Count(l => l.StartsWith("typed stuck: session=target ", StringComparison.Ordinal));
+        Assert.Equal(1, Stuck());
+        f.Clock.Advance(MessageRetention.NoticeTtl); // the FYI expires; the park still stands
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Clock.Advance(DeliveryLaneScheduler.StuckAfter);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(1, Stuck()); // the same stretch, logged once
+        f.Scheduler.Offer(Guid.NewGuid(), "target", agent, "second", () => true);
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next()); // the park is released
+        f.Screen = (true, false); // a new draft before the queued words go
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Clock.Advance(DeliveryLaneScheduler.StuckAfter);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(2, Stuck());
+    }
 }

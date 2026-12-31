@@ -55,7 +55,7 @@ test('a parked lane stays readable on a phone-width row whatever else the row ho
     const { readSession } = await import('./js/protocol.js');
     const now = new Date().toISOString();
     window.agentBridgeDemo.upsert(readSession({
-      id, title: 'SG Builder Opus LANE-MESSAGING R14 on DSWETT-DEV-VM1', agent: 'copilot', driver: 'agent', activity: {}, updatedAt: now, statusSince: now,
+      id, title: 'SG Builder Opus LANE-MESSAGING R14 on Desktop', agent: 'copilot', driver: 'agent', activity: {}, updatedAt: now, statusSince: now,
       status: 'waiting', question: { id: 'q', kind: 'free', message: 'Continue?', fields: [] }, repository: 'danswett/agent-bridge-with-a-very-long-repository-name',
       queueDeferral: { reason: 'composer-unverified', laneError: 'composer-unverified', pendingCount: 2 },
     }));
@@ -140,6 +140,34 @@ test('a queue figure goes when its machine leaves presence and is shown again on
   await expect(listed.locator('.row-queue')).toBeHidden();
   await page.evaluate(() => window.agentBridgeDemo.host.releaseSnapshot());
   await expect(listed.locator('.row-queue')).toHaveText('2 waiting to be typed, oldest 1m');
+});
+
+// #9769: Details is one of those surfaces. While the snapshot is still confirming its Status value
+// stays without the figure, on a redraw and on the clock's next tick.
+test('Details keeps the queue figure out of Status while the snapshot is still confirming', async ({ page }) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'demo-lane-details';
+  await page.evaluate((id) => {
+    const now = new Date().toISOString();
+    window.agentBridgeDemo.upsert({ id, title: 'Lane details', agent: 'copilot', status: 'idle', activity: {}, updatedAt: now,
+      queueDeferral: { pendingCount: 2, oldestAgeSeconds: 60 } });
+  }, id);
+  await row(page, id).locator('.row-main').click();
+  const status = view(page, id).locator('.facts .fact-status dd');
+  await expect(status).toContainText('2 waiting to be typed');
+  await page.evaluate(() => window.agentBridgeDemo.setOnline(window.agentBridgeDemo.host.machine.id, false));
+  await page.evaluate(() => window.agentBridgeDemo.host.holdSnapshot());
+  await page.evaluate(() => window.agentBridgeDemo.setOnline(window.agentBridgeDemo.host.machine.id, true));
+  await expect(row(page, id)).toHaveAttribute('data-stale', 'confirming');
+  await expect(status).toBeVisible();
+  await expect(status).not.toContainText('waiting to be typed');
+  await page.clock.runFor(61000);
+  await expect(status).not.toContainText('waiting to be typed');
+  await page.evaluate(() => window.agentBridgeDemo.host.releaseSnapshot());
+  await expect(status).toContainText('2 waiting to be typed');
 });
 
 test('a session card shows and clears draft blocking without replacing the question', async ({ page }) => {

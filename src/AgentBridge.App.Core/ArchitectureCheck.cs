@@ -68,6 +68,7 @@ public sealed class StartupNotice<T> where T : class
     Action? after;
 
     public bool Showing { get; private set; }
+    public bool Pending => pending is not null;
 
     public void Offer(T notice) => pending = notice;
 

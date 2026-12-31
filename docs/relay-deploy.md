@@ -720,6 +720,10 @@ Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it need
   With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
   and renew seats. `Relay__RoleSeats__LaunchIndex=true` (off by default) also keeps the launch-request
   index on the same table and advertises `launchIndexV1` ([design](design/roster-launch-request-index.md)).
+  Review records ([design](design/review-records.md)) use their own table, `reviewrecords`, with the
+  same role assignment on it and `Relay__ReviewRecords__Enabled=true`, `Relay__ReviewRecords__TableEndpoint`,
+  `Relay__ReviewRecords__TableName` and `Relay__ReviewRecords__ManagedIdentityClientId`; the relay then advertises
+  `reviewRecordsV1`. Off by default.
 
 Turn it on as for the roster: staging first (the merge applies it through `infra-deploy.yml`, whose what-if shows only the
 table service, the table, the one role assignment and the four variables), then production with a person's approval. The
@@ -790,10 +794,11 @@ in #805's lifecycle store, never in this roster blob's v1 schema:
 - **Probes:** startup and liveness on `/healthz`, readiness on `/readyz`.
 - **Drain:** on SIGTERM the relay marks itself draining (`/readyz` 503, new sockets 503),
   sends every device 1012, and stops within 20 s, inside the 30 s termination grace period.
-- **Reconnects:** every client (host, Windows app, PWA) waits a uniformly random time
+- **Reconnects:** every client (host, Windows app, PWA, Apple apps) waits a uniformly random time
   between 0 and min(30 s, 1 s · 2^n) before retry n, so devices closed together don't retry
-  together (#578). A 1012 gets the same schedule, so the first retry comes at once, within a
-  second (owner, Dec 12: one replica, no drain). `ReconnectBackoff.cs` and `pwa/js/backoff.js`.
+  together (#578, Apple #622). A 1012 gets the same schedule, so the first retry comes at once, within a
+  second (owner, Dec 12: one replica, no drain). `ReconnectBackoff.cs`, `pwa/js/backoff.js` and
+  `ReconnectBackoff.swift` (whose per-host loop keeps its 15 s ceiling).
 - **Limits:** 64 KiB frames (`Wire.MaxFrame`), 4 KiB control messages, 200 frames/s per
   socket, 32 devices per account, 30 pushes/min per account, 60 sign-in calls/min and 120
   new sockets/min per client address, 16 KiB request bodies, 10,000 sockets per replica.

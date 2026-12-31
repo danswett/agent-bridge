@@ -586,7 +586,8 @@ public sealed class ReplyClearTests
             } };
         var result = await h.Replier.ReplyAsync(request);
         Assert.Equal(fail ? AnswerOutcome.Refused : AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(fail ? 0 : 1, h.Replies);
+        // #6805: the person's normal message to a working Copilot goes into its own queue (Ctrl+Q) rather than steering with Enter.
+        Assert.Equal(fail ? [] : [working ? SubmitKey.Queue : SubmitKey.Enter], h.Submits);
         Assert.Equal(fail ? DeliveryState.Enqueued : DeliveryState.Handoff, journal.State(Id, header.Id));
         Assert.DoesNotContain("handoffText", JsonSerializer.Serialize(request, ProtocolJson.Options));
     }

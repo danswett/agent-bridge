@@ -30,7 +30,7 @@ public sealed partial class AgentLiteDeliveryTests
         Action<ReplyRequest>? taken = null, Func<string, string?>? bell = null) =>
         new([gate ?? new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => fence ?? (() => true), () => f.Account)
         {
-            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers, DoorbellFor = bell,
+            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers, DoorbellFor = bell, Receiver = new(new string('a', 32), "profile"),
             InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); taken?.Invoke(mail); return Task.FromResult(new ReplyResult(says, "why")); },
         };
 
@@ -116,7 +116,7 @@ public sealed partial class AgentLiteDeliveryTests
     [Theory]
     [InlineData(AnswerOutcome.Delivered, LiteKind.Delivered)]
     [InlineData(AnswerOutcome.Queued, LiteKind.Queued)]
-    [InlineData(AnswerOutcome.Busy, LiteKind.Pending)]
+    [InlineData(AnswerOutcome.Busy, LiteKind.Refused)]
     [InlineData(AnswerOutcome.Unconfirmed, LiteKind.Unconfirmed)]
     [InlineData(AnswerOutcome.Refused, LiteKind.Refused)]
     public async Task Mail_to_an_inbox_owned_session_is_one_inbox_append_and_never_typed_or_read(AnswerOutcome inboxSays, LiteKind senderHears)
@@ -145,6 +145,62 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(2, routed.Count);
         Assert.Equal((mail.Id, mail.Request, mail.Text, mail.Sender, peer), (routed[1].Mail.Id, routed[1].Mail.Request, routed[1].Mail.Text, routed[1].Mail.Sender, routed[1].Peer));
         NothingTypedOrRead(f, reads);
+    }
+
+    // #10727 review (1): an append whose custody is unknown is unconfirmed (do not resend), never a vouched inbox-busy the sender retries.
+    [Theory]
+    [InlineData("inbox:append-unknown")]
+    [InlineData("inbox:unavailable")]
+    public async Task An_append_with_unknown_custody_is_unconfirmed_never_inbox_busy(string reason)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => () => true, () => f.Account)
+        {
+            Composition = lane, InputOwnership = new InboxOwned(Target), Receiver = new(new string('a', 32), "profile"),
+            InboxReply = (_, _, _) => Task.FromResult(new ReplyResult(AnswerOutcome.Busy, reason)),
+        };
+
+        var result = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        Assert.Equal(LiteKind.Unconfirmed, result.Outcome);
+        Assert.False(LiteDeliver.IsInboxBusy(result.Code));
+    }
+
+    // #10725 (Dec 30, 2026): an inbox stayed at "backpressure: session" for hours, every refusal one quiet log line among many, until
+    // the fleet stalled. A target refusing for StallAlarmAfter is said once as an alarm, and once more when it takes mail again.
+    [Fact]
+    public async Task A_target_refusing_inbox_busy_for_fifteen_minutes_alarms_once_and_clears_when_mail_lands()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var says = AnswerOutcome.Busy;
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => () => true, () => f.Account)
+        {
+            Composition = lane, InputOwnership = new InboxOwned(Target), Receiver = new(new string('a', 32), "profile"),
+            InboxReply = (_, _, _) => Task.FromResult(new ReplyResult(says, "backpressure: session")),
+        };
+        int Alarms() => f.Log.Count(l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
+
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        f.Clock.Advance(TimeSpan.FromMinutes(14));
+        deliver.CheckStalls();
+        Assert.Equal(0, Alarms());
+
+        // #10727 review (P2c): silence after the refusal still alarms, on the host's periodic sweep, and only once.
+        f.Clock.Advance(TimeSpan.FromMinutes(2));
+        deliver.CheckStalls();
+        deliver.CheckStalls();
+        Assert.Equal(1, Alarms());
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        var alarm = Assert.Single(f.Log, l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
+        Assert.Contains(Target, alarm);
+        Assert.Contains("backpressure: session", alarm);
+
+        says = AnswerOutcome.Queued;
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        Assert.Single(f.Log, l => l.Contains("inbox stall cleared", StringComparison.Ordinal));
+        Assert.Equal(1, Alarms());
     }
 
     [Theory]
@@ -221,6 +277,17 @@ public sealed partial class AgentLiteDeliveryTests
 
         Assert.Equal((false, LiteCodes.Busy), (result.Typed, result.Code));
         NothingTypedOrRead(f, reads);
+    }
+
+    // #10727 review (Q35): a replay held off by another attempt's lease never admits, even to a session that moved lane->inbox since.
+    [Fact]
+    public async Task A_held_replay_of_a_session_that_became_inbox_owned_never_admits_it()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask); var routed = new List<(ReplyRequest Mail, string? Peer)>(); var owners = new InboxOwned("someone-else");
+        var query = (ILiteReplayQuery)InboxDeliver(f, routed, owners: owners); owners.Ids.Add(Target);
+        Assert.True(LiteDeliver.IsInboxBusy((await query.QueryAsync(Envelope("hello"), "hello", [], default, held: true)).Code) && routed.Count == 0);
+        await query.QueryAsync(Envelope("hello"), "hello", [], default);
+        Assert.Single(routed);
     }
 
     [Fact]
@@ -302,5 +369,68 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Empty(routed);
         Assert.True(result.Typed);
         Assert.Single(f.Typed);
+    }
+
+    // Steering contract §2: an agent's urgent to an inbox-owned session is granted or not exactly as the typed lane decides it, before the
+    // append. Granted is an urgent append; no capability is normal mail; a missing reason or no lane is refused, as typed; normal stays normal.
+    // A retry is the same append (the inbox knows a retry by everything its sender set), never a second decision.
+    [Theory]
+    [InlineData("granted", true, null)]
+    [InlineData("no-capability", false, null)]
+    [InlineData("missing-reason", null, "priorityRefused")]
+    [InlineData("no-lane", null, "urgent-unavailable")]
+    [InlineData("normal", false, null)]
+    public async Task An_agents_urgent_inbox_mail_is_urgent_only_when_the_typed_lane_would_grant_it(string how, bool? urgent, string? refused)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = how == "no-lane" ? null : Composition(f);
+        if (how == "granted")
+        {
+            Assert.IsType<PriorityCapability>(lane!.ChangePriority("priority.issue", System.Text.Json.JsonSerializer.SerializeToElement(
+                new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }), () => "acct", new(new string('a', 32), "profile"), () => true));
+        }
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = InboxDeliver(f, routed, lane: lane);
+        var envelope = how == "normal" ? Envelope("hi") : Envelope("hi") with
+            { RequestedPriority = "urgent", PriorityReason = how == "missing-reason" ? null : "stop stale work" };
+
+        var result = await deliver.DeliverAsync(envelope, "hi", default);
+        await deliver.DeliverAsync(envelope, "hi", default);
+
+        if (refused is not null)
+        {
+            Assert.Equal((false, refused), (result.Typed, result.Code));
+            Assert.Empty(routed);
+            return;
+        }
+        Assert.Equal(2, routed.Count);
+        Assert.All(routed, r => Assert.Equal(urgent, r.Mail.Urgent));
+        Assert.Empty(f.Typed);
+        // #8104 review: a demotion reports why, as the typed lane's does; nothing else says demoted.
+        if (how == "no-capability") { Assert.StartsWith("Priority demoted to normal: no-capability.", result.Code); }
+        else { Assert.DoesNotContain("demoted", result.Code ?? ""); }
+    }
+
+    // A retry reuses the first decision only while its grant is current: revoked since, the retry is a recorded demotion to normal mail.
+    [Fact]
+    public async Task A_retry_after_the_urgent_grant_is_revoked_is_normal_mail()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var receiver = new AgentBridge.Host.Fleet.Grants.GrantAudience(new string('a', 32), "profile");
+        var cap = Assert.IsType<PriorityCapability>(lane.ChangePriority("priority.issue", System.Text.Json.JsonSerializer.SerializeToElement(
+            new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }), () => "acct", receiver, () => true));
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = InboxDeliver(f, routed, lane: lane);
+        var envelope = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "stop stale work" };
+
+        var granted = await deliver.DeliverAsync(envelope, "hi", default);
+        lane.ChangePriority("priority.revoke", System.Text.Json.JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "acct", receiver, () => true);
+        var lapsed = await deliver.DeliverAsync(envelope, "hi", default);
+        await deliver.DeliverAsync(envelope, "hi", default);
+
+        Assert.Equal([true, false, false], routed.Select(r => r.Mail.Urgent));
+        Assert.DoesNotContain("demoted", granted.Code ?? "");
+        Assert.StartsWith("Priority demoted to normal: grant-lapsed.", lapsed.Code);
     }
 }

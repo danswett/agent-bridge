@@ -1,9 +1,9 @@
 // What Launch remembers on each machine, as the person picks (ui.md 6.15 rule 4, #7711): Workspace, Agent and Permissions for the
-// machine; Model, Effort and Context for the machine and that agent. Kept in this browser's storage by host id, ids and names only:
+// machine; Profile, Model, Effort and Context for the machine and that agent (Profile as the offered id only, #7711 L7e). Kept in this browser's storage by host id, ids and names only:
 // never a credential, a credit figure or a prompt. One machine's choices are never used for another.
 export const MEMORY_KEY = 'agent-bridge.app.launchChoices';
 const MACHINE = ['workspace', 'agent', 'permissions'];
-export const TUNING = ['model', 'effort', 'context'];
+export const TUNING = ['profile', 'model', 'effort', 'context'];
 
 function readAll(storage) {
   try {
@@ -14,7 +14,7 @@ function readAll(storage) {
 
 const text = (v) => typeof v === 'string' ? v : undefined;
 
-// The machine's memory: { workspace, agent, agentLabel, permissions, agents: { [agentId]: { model, effort, context } } }, each
+// The machine's memory: { workspace, agent, agentLabel, permissions, agents: { [agentId]: { profile, model, effort, context } } }, each
 // field a string or absent.
 export function recall(storage, hostId) {
   const m = readAll(storage)[hostId];
