@@ -160,7 +160,7 @@ public static class KeeperCommand
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"),
                         // #9148: the Copilot adapter ends between turns on request (ends: if-between in each report above), decided under its prompt gate.
-                        c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
+                        (judged, c) => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open, judged), open),
                             async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c), closed: closed.Task);
                     if (code == KeeperServe.TransportClosed)
                     {

@@ -118,7 +118,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
 
     async Task Pump(IClientChannel channel, CancellationToken ct)
     {
-        try { await foreach (var e in channel.Events.ReadAllAsync(ct)) { await events.Writer.WriteAsync(e.Name, ct); } }
+        try { await foreach (var e in channel.Events.ReadAllAsync(ct)) { await events.Writer.WriteAsync(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Heard(e.Name, e.Data), ct); } }
         catch (Exception e) when (e is IOException or ObjectDisposedException or ChannelClosedException) { }
     }
 

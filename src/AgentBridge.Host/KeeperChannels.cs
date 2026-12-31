@@ -409,7 +409,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // keeper.end-result. Null when no keeper was reached (as EndAsync's false). No answer in time (a keeper that stops reading holds the send
     // no longer), or the connection closing first, is Unanswered: neither ending nor turn-open is inferred.
     // #10271 Q36: asked only on the connection on, if given; another connection in its place answers as a turn open.
-    public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null)
+    // #10639: judged, the keeper ends only while that turn is still the one open (KeeperEndIfBetween.Judging).
+    public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null, (string Turn, DateTimeOffset Since)? judged = null)
     {
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return null; }
         if (on is not null && !ReferenceEquals(channel, on)) { return new(false, null); }
@@ -419,7 +420,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         {
             using var within = CancellationTokenSource.CreateLinkedTokenSource(ct);
             within.CancelAfter(EndAnswer);
-            try { await channel.SendEventAsync(KeeperEndIfBetween.Event, null, within.Token); }
+            try { await channel.SendEventAsync(KeeperEndIfBetween.Event, judged is { } j ? KeeperEndIfBetween.Judging(j.Turn, j.Since) : null, within.Token); }
             catch (Exception e) when (e is IOException or ObjectDisposedException) { return null; }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
             try { await Task.WhenAny(answer.Task, channel.Closed).WaitAsync(within.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }

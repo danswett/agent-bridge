@@ -21,14 +21,16 @@ public sealed class KeeperChannelsTests
         public Exception? Fails;
         // Set: a keeper that stops reading, whose send never completes until cancelled.
         public bool Stalls;
+        // #10639: what a test's keeper does on hearing an event, with its data (as a keeper answering end-if-between).
+        public Action<string, object?>? Hears;
         public string PeerId => "keeper";
         public string PeerName => "keeper";
         public string PeerKind => "keeper";
         public bool IsOpen => !Closing.Task.IsCompleted;
         public Task Closed => Closing.Task;
-        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Fails is { } e ? Task.FromException<long>(e) : Stalls ? Stall(name, ct) : Send(name);
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Fails is { } e ? Task.FromException<long>(e) : Stalls ? Stall(name, ct) : Send(name, data);
         async Task<long> Stall(string name, CancellationToken ct) { Sent.Add(name); await Task.Delay(Timeout.Infinite, ct); return 0; }
-        Task<long> Send(string name) { Sent.Add(name); return Task.FromResult(0L); }
+        Task<long> Send(string name, object? data) { Sent.Add(name); Hears?.Invoke(name, data); return Task.FromResult(0L); }
     }
 
     KeeperChannels Channels() => new(s => s == Session ? request : null);

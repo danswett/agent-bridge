@@ -421,6 +421,25 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(0, store.CloseTurnByHost(session, since));
     }
 
+    // #10271 review: a host close settles every receipt the turn took in, in one transaction, so it waits for EndWalFor them, not one
+    // transition's ProgressWal: under a WAL cap only the smaller fits, it writes nothing.
+    [Fact]
+    public void A_turn_closed_by_the_host_waits_for_its_whole_wal_reservation()
+    {
+        var session = Guid.NewGuid().ToString("D");
+        using (var first = Store())
+        {
+            var op = Admit(first, E(session));
+            var o = first.Outcome(op)!.Value;
+            Assert.Null(first.Transition(op, o.Revision, o.Receipt.Move(S.RuntimeIngested)));
+            Assert.True(first.Checkpoint());
+        }
+        var limits = StoreLimits.Default with { Wal = InboxStore.ProgressWal + (16 << 10) };
+        using var store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now, limits) : InboxStore.Open(root, "acct", () => now, (key, _) => key, limits);
+        store.ProgressWaitMs = 0;
+        Assert.Throws<StoreBackpressureException>(() => store.CloseTurnByHost(session, now.AddMinutes(-1)));
+    }
+
     // Q8's read of #8532: closing a turn never takes the last revision, which is kept for a terminal move, so Processed stays reachable.
     [Fact]
     public void A_turn_closed_by_the_host_leaves_the_terminal_revision_free()

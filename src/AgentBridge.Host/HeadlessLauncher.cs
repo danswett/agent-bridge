@@ -52,6 +52,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     readonly ConcurrentDictionary<Guid, byte> waking = new();
     // Launches given up (one byte each, for the host's life): a late keeper.session is refused (GivenUp), never committed after the give-up.
     readonly ConcurrentDictionary<Guid, byte> abandoned = new();
+    // Launches suspended for a stuck turn whose keeper may still be running; no other resume takes them until it has exited.
+    readonly ConcurrentDictionary<Guid, byte> recovering = new();
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
 
     sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session)
@@ -259,6 +261,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Registered: true, Session: { } named } ? named : null;
+
+    // The identity of the keeper registered for a session's launch now: a new one after every resume, so a turn is known by its keeper too.
+    public string? KeeperOf(string session) =>
+        Existing() is { } current && current.LaunchOf(session) is { } key ? current.Launch(key)?.Keeper : null;
 
     // What LaunchAsync would refuse a new launch for before spawning anything, read without starting or persisting.
     // A store that cannot be opened or measured is a fixed reason, never a throw: the caller then launches typed.
@@ -822,7 +828,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         foreach (var (key, session) in current.SuspendedLaunches())
         {
             // #8257 review: an adopted row is suspended until its keeper registers; one a launch here still waits on is not recovery's.
-            if (holding.ContainsKey(key) || pending.ContainsKey(key) || !take(key)) { continue; }
+            if (holding.ContainsKey(key) || pending.ContainsKey(key) || recovering.ContainsKey(key) || !take(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -1226,6 +1232,119 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             };
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return (false, false, null); }
+    }
+
+    // How long a keeper asked to end for a stuck turn may take to exit before that is logged (KeeperTurnWatch); it is never ended by its pid.
+    public TimeSpan StuckExit { get; init; } = TimeSpan.FromSeconds(60);
+
+    // KeeperTurnWatch: the keeper still reporting this turn is suspended alone, asked to end and waited out; then what its runtime ingested is
+    // closed by the host. Null, nothing changed, unless it still reports that turn and idle (a fresh reading) agrees; not reached, it is
+    // registered again and failed told why.
+    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null,
+        Action<string>? failed = null, string? turnKeeper = null, DateTimeOffset? turnSince = null, Func<HeadlessSuspended, Task>? resume = null,
+        Func<string?>? readOnly = null)
+    {
+        if (Existing() is not { } current || current.LaunchOf(session) is not { } request
+            || Channels.TurnOf(session, clock())?.Turn is not { } open || open.Turn != turn
+            // #8458 review: the same turn id under another keeper, or begun at another time, is not the turn the watch saw stuck.
+            || turnSince is { } at && open.Since != at || turnKeeper is not null && (KeeperOf(session) ?? "") != turnKeeper
+            || idle?.Invoke(open.Since) == false
+            || current.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } named, Nonce: var was } || named != session) { return null; }
+        var (tag, since) = (request.ToString("D")[..8], open.Since);
+        // Eng R5 (18:53): a launch that could not be resumed is never suspended, so nothing is left for a give-up.
+        if (ReadSpawn(request, session) is null)
+        {
+            log($"launch {tag}: its stuck turn {turn} was left alone: its spawn settings were not kept");
+            failed?.Invoke("its spawn settings were not kept");
+            return null;
+        }
+        // #10414 review: the session's delivery claim is held from the suspension through the resume (as a refresh's, Ha3Ek), so a person's end
+        // meanwhile is busy rather than satisfied by this keeper's exit and then undone by the resume; a session claimed now is tried again.
+        var claim = Guid.NewGuid();
+        if (Gate is { } claims && !claims.TryClaim(session, claim))
+        {
+            failed?.Invoke("its session is busy (a delivery or an end holds it)");
+            return null;
+        }
+        var claimed = Gate is not null;
+        try
+        {
+        // A keeper already asked to end (by a person's end, claimed and released first, or an earlier try whose send may have reached it) is
+        // exiting or unreached: never suspended or resumed here; tried again once it reconnects, and left once it closes.
+        if (!Channels.Live(request))
+        {
+            failed?.Invoke("its keeper was already asked to end");
+            return null;
+        }
+        // #10639: asked to end only that turn (KeeperEndIfBetween.Judging), which a keeper that cannot be asked so would never be.
+        if (!Channels.EndsBetween(request))
+        {
+            failed?.Invoke("its keeper cannot be asked to end only that turn");
+            return null;
+        }
+        if (!current.Suspend(request, keeper, out var suspended)) { return null; }
+        recovering[request] = 0;
+        try
+        {
+            // #10414 review (G5): read-only can begin after the sweep began; then nothing is ended.
+            var why = readOnly?.Invoke() is { } reason ? $"the host serves read-only ({reason})" : null;
+            KeeperEndAnswer? answer = null;
+            if (why is null)
+            {
+                // #10639: the keeper ends only while this turn, by id and start, is still the one open: one that ended, or a turn the runtime
+                // started since, is live work and refused. Nothing is marked ending unless it answers ending, so a try that timed out is retried.
+                try { answer = await Channels.EndIfBetweenAsync(request, ct, judged: (turn, since)); }
+                catch (OperationCanceledException) { }
+                log($"launch {tag}: suspended for its stuck turn {turn}; its keeper {answer switch { null => "was not reached", { Ending: true } => "is ending", { Answered: false } => "did not answer", var a => $"found turn {a.Turn ?? "?"} open" }}");
+            }
+            if (answer is not { Ending: true })
+            {
+                var undone = current.Unsuspend(request, keeper, was, suspended);
+                log($"launch {tag}: {(undone ? "registered to its keeper again" : "its suspension had already changed")}; its stuck turn {turn} is tried again later");
+                failed?.Invoke(why ?? answer switch
+                {
+                    null => "its keeper could not be reached to end it",
+                    { Answered: false } => "its keeper did not answer whether it ended that turn",
+                    var a => $"its keeper has another turn open ({a.Turn ?? "starting"})",
+                });
+                return null;
+            }
+            // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect.
+            // #10414 review: not seen alive is not proof (one that cannot be opened reads so); exited, when wired, else gone, proves it.
+            if (Process(keeper) is { } process && alive is not null)
+            {
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                var told = false;
+                while (!(exited is not null ? exited(process) == true : gone is not null ? gone(process) : !alive(process)))
+                {
+                    if (!told && waited.Elapsed >= StuckExit) { told = true; log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does"); }
+                    // #10414 review: never past RefreshExit holding the claim; left suspended, as a refresh's, until the next host start.
+                    if (waited.Elapsed >= StuckExit + RefreshExit)
+                    {
+                        refreshing[request] = 0;
+                        log($"launch {tag}: its keeper has still not exited; its session resumes at the next host start");
+                        failed?.Invoke("its keeper did not exit after it was asked to end");
+                        return null;
+                    }
+                    await Task.Delay(KeeperCheck, ct);
+                }
+            }
+            // Its keeper gone, the turn is over: only what reached RuntimeIngested is closed; one left keeper:submitting is the journal reconcile's.
+            if (current.CloseTurnByHost(session, since) is > 0 and var closed)
+            {
+                log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (outcome unknown)");
+            }
+            if (ReadSpawn(request, session) is { } kept)
+            {
+                if (resume is not null) { await resume(kept); }
+                return kept;
+            }
+            GiveUpResume(request, session, "its spawn settings were not kept");
+            return null;
+        }
+        finally { recovering.TryRemove(request, out _); }
+        }
+        finally { if (claimed) { Gate!.Release(session, claim); } }
     }
 
     // #8439 part 2: taken by an update's suspension and by a refresh, so one keeper at most is refreshed at a time and never beside an update.
