@@ -109,7 +109,29 @@ public sealed class LiteDeliver(
         }
         finally { if (Guid.TryParseExact(body.Request, "D", out var held)) { directs.TryRemove(KeyValuePair.Create(held, token)); } }
         log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: {(outcome.Typed ? "typed" : outcome.Code ?? outcome.Outcome?.ToString().ToLowerInvariant())}");
+        WatchStall(Clean(target), outcome);
         return outcome;
+    }
+
+    // VM5 P0 (Dec 30, 2026): QL's inbox refused all ordinary mail at "backpressure: session" from 12:05 to 18:15 PT, each refusal
+    // one ordinary log line, and the fleet stalled waiting on mail it never got. A target that keeps refusing inbox-busy with nothing taken
+    // in between is said once as an alarm after StallAlarmAfter, and once more when it takes mail again.
+    internal static readonly TimeSpan StallAlarmAfter = TimeSpan.FromMinutes(15);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset Since, bool Alarmed)> stalls = new(StringComparer.Ordinal);
+
+    void WatchStall(string target, LiteDelivery outcome)
+    {
+        var now = time.GetUtcNow();
+        if (outcome is { Outcome: LiteKind.Refused, Code: { } code } && IsInboxBusy(code))
+        {
+            var stall = stalls.GetOrAdd(target, (now, false));
+            if (stall.Alarmed || now - stall.Since < StallAlarmAfter || !stalls.TryUpdate(target, (stall.Since, true), stall)) { return; }
+            log($"inbox stall alarm: {target} has refused mail ({code}) for {(int)(now - stall.Since).TotalMinutes} min; nothing was taken, so senders must resend once it clears");
+        }
+        else if (outcome.Outcome is LiteKind.Delivered or LiteKind.Queued && stalls.TryRemove(target, out var ended) && ended.Alarmed)
+        {
+            log($"inbox stall cleared: {target} took mail again after {(int)(now - ended.Since).TotalMinutes} min");
+        }
     }
 
     // A receipt probe: the lane's durable history (journal or mailbox row) for this sender's request to this target. Never initializes a
@@ -539,12 +561,14 @@ public sealed class LiteDeliver(
             : delivery with { Code = delivery.Code is { Length: > 0 } code ? $"{demoted} {code}" : demoted };
     }
 
-    // An inbox that is busy answers pending having taken nothing, unlike a lane's pending or the sender's own hold (both keep the body), so
-    // its code says so and a sender that retries can tell them apart (#10507): its reasons are the store's own and vary.
+    // An inbox that is busy refused admission and took nothing (no row, no keys), so its code says so and a sender may vouch nothingSent and
+    // retry it (#10507): its reasons are the store's own and vary. VM5 P0 (Dec 30, 2026): it was answered pending, which senders read as
+    // queued (exit 6, never resend), and mail to a backpressured inbox was lost for hours. An older receiver still answers it pending.
     internal const string InboxBusy = "inbox-busy: ";
-    internal static bool NothingTaken(LiteOutcome sent) => sent is { Kind: LiteKind.Pending, Code: { } code } && code.StartsWith(InboxBusy, StringComparison.Ordinal);
+    internal static bool IsInboxBusy(string? code) => code is not null && code.StartsWith(InboxBusy, StringComparison.Ordinal);
+    internal static bool NothingTaken(LiteOutcome sent) => sent.Kind is LiteKind.Refused or LiteKind.Pending && IsInboxBusy(sent.Code);
 
-    // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.
+    // An inbox outcome as the sender hears it: custody is queued (durable), and only the runtime taking it is delivered; busy took nothing.
     internal static LiteDelivery FromInbox(ReplyResult result) => new(result.Outcome == AnswerOutcome.Delivered,
         result.Outcome == AnswerOutcome.Delivered ? null : result.Outcome == AnswerOutcome.Busy ? InboxBusy + result.Reason : result.Reason)
     {
@@ -552,7 +576,6 @@ public sealed class LiteDeliver(
         {
             AnswerOutcome.Delivered => LiteKind.Delivered,
             AnswerOutcome.Queued => LiteKind.Queued,
-            AnswerOutcome.Busy => LiteKind.Pending,
             AnswerOutcome.Unconfirmed => LiteKind.Unconfirmed,
             _ => LiteKind.Refused,
         },

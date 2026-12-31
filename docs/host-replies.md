@@ -739,6 +739,7 @@ and process exit code are paired, for both `--session-id` and the explicit
 | `queued` | 6 | The host returned `queued` or `pending`; accepted but not confirmed delivered. Do not resend |
 | `refused` | 1 | The host returned `refused`, `off` or `undeliverable`, or validation/authentication failed before sending; inspect `code` |
 | `unconfirmed` | 2 | Delivery is uncertain, including a lost or malformed answer after sending. Do not resend |
+| `notSent` | 8 | A vouched busy (`busy`, or the receiver's `inbox-busy: …`) lasted past every retry; nothing was taken (code `busyExhausted`). Resend later |
 
 These are CLI words only: `agent.send`, MCP, the journal and protocol retain their
 existing outcomes. Request/correlation IDs and public codes are preserved. A
@@ -747,8 +748,13 @@ private discard code and no resend.
 
 All argument refusals now exit 1, including the explicit-machine form that
 previously used 2. A vouched `busy` refusal retains the existing bounded retries
-only when the host proves `nothingSent`; exhausted retries keep code
-`busyExhausted` but now exit 1, not 8. `unconfirmed`, `queued` and unknown or
+(30, 90 and 180 s) only when the host proves `nothingSent`; exhausted retries
+print `notSent` with code `busyExhausted` and exit 8. A receiver inbox that is
+full (`inbox-busy: …`, such as `backpressure: session`) takes nothing, so the
+sending host refuses it with `nothingSent` and the CLI retries it the same way;
+it is never `queued` (VM5 P0, Dec 30, 2026, when it read exit 6 and mail was
+lost). MCP `send_to_agent_session` does not retry: it returns that refusal with
+`nothingSent`. `unconfirmed`, `queued` and unknown or
 lost send results never start another send or fall back to another route.
 Diagnostics go to stderr, not additional stdout receipts.
 

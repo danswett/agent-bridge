@@ -115,6 +115,18 @@ public partial class AgentLiteSenderTests
         Assert.Equal(expects ? 2 : 1, calls);
     }
 
+    // VM5 P0 (Dec 30, 2026): an inbox-busy took nothing, so it is a vouched refusal; an older receiver answers it pending, which read queued.
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("pending")]
+    public async Task A_receiver_inbox_busy_is_a_vouched_refusal_never_pending(string status)
+    {
+        using var r = new Rig();
+        r.Link.Reply = (message, _) => Task.FromResult(new LiteAck(status, "inbox-busy: backpressure: session", RequestOf(message), 0));
+        var sent = await Probing(r).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+        Assert.Equal((LiteKind.Refused, "inbox-busy: backpressure: session", true), (sent.Kind, sent.Code, sent.NothingSent));
+    }
+
     // #9134 review: an acknowledgement without the reply marker leaves a reply send unconfirmed; a receipt carries no marker either,
     // so its record answers unsupported and asks nobody, rather than turning a matching hash into delivered.
     [Fact]

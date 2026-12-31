@@ -116,7 +116,7 @@ public sealed partial class AgentLiteDeliveryTests
     [Theory]
     [InlineData(AnswerOutcome.Delivered, LiteKind.Delivered)]
     [InlineData(AnswerOutcome.Queued, LiteKind.Queued)]
-    [InlineData(AnswerOutcome.Busy, LiteKind.Pending)]
+    [InlineData(AnswerOutcome.Busy, LiteKind.Refused)]
     [InlineData(AnswerOutcome.Unconfirmed, LiteKind.Unconfirmed)]
     [InlineData(AnswerOutcome.Refused, LiteKind.Refused)]
     public async Task Mail_to_an_inbox_owned_session_is_one_inbox_append_and_never_typed_or_read(AnswerOutcome inboxSays, LiteKind senderHears)
@@ -145,6 +145,40 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(2, routed.Count);
         Assert.Equal((mail.Id, mail.Request, mail.Text, mail.Sender, peer), (routed[1].Mail.Id, routed[1].Mail.Request, routed[1].Mail.Text, routed[1].Mail.Sender, routed[1].Peer));
         NothingTypedOrRead(f, reads);
+    }
+
+    // VM5 P0 (Dec 30, 2026): an inbox stayed at "backpressure: session" for hours, every refusal one quiet log line among many, until
+    // the fleet stalled. A target refusing for StallAlarmAfter is said once as an alarm, and once more when it takes mail again.
+    [Fact]
+    public async Task A_target_refusing_inbox_busy_for_fifteen_minutes_alarms_once_and_clears_when_mail_lands()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var says = AnswerOutcome.Busy;
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => () => true, () => f.Account)
+        {
+            Composition = lane, InputOwnership = new InboxOwned(Target), Receiver = new(new string('a', 32), "profile"),
+            InboxReply = (_, _, _) => Task.FromResult(new ReplyResult(says, "backpressure: session")),
+        };
+        int Alarms() => f.Log.Count(l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
+
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        f.Clock.Advance(TimeSpan.FromMinutes(14));
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        Assert.Equal(0, Alarms());
+
+        f.Clock.Advance(TimeSpan.FromMinutes(2));
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        var alarm = Assert.Single(f.Log, l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
+        Assert.Contains(Target, alarm);
+        Assert.Contains("backpressure: session", alarm);
+
+        says = AnswerOutcome.Queued;
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        Assert.Single(f.Log, l => l.Contains("inbox stall cleared", StringComparison.Ordinal));
+        Assert.Equal(1, Alarms());
     }
 
     [Theory]

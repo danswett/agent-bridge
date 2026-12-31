@@ -1882,17 +1882,51 @@ public sealed class SendCommandsTests
     }
 
     [Fact]
-    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_with_the_refused_exit()
+    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_with_the_not_sent_exit()
     {
         var run = await Busy(Enumerable.Repeat(Vouched, 4).ToArray());
-        Assert.Equal(1, run.Exit);
+        Assert.Equal(8, run.Exit);
         Assert.Equal(4, run.Sends.Count);
         Assert.Equal(new[] { 30, 90, 180 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
-        Assert.Equal("refused", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("notSent", run.Reply.GetProperty("outcome").GetString());
         Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
         Assert.Contains("busyExhausted", run.Error);
     }
 
+    // VM5 P0 (Dec 30, 12:15-17:55 PT): a full inbox answered pending "inbox-busy: ..." having taken nothing, the CLI printed it as
+    // queued (exit 6, never resend), and the mail was lost. Now the sending host vouches it refused with nothingSent: retried like busy.
+    static readonly (string, string?, bool?) InboxBusy = ("refused", "inbox-busy: backpressure: session", true);
+
+    [Fact]
+    public async Task A_vouched_inbox_busy_is_retried_like_busy_and_never_reported_queued()
+    {
+        var run = await Busy(InboxBusy, InboxBusy, ("queued", "inbox:queued", null));
+        Assert.Equal(6, run.Exit);
+        Assert.Equal(3, run.Sends.Count);
+        Assert.Equal(new[] { 30, 90 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
+        Assert.Equal("queued", run.Reply.GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task Four_vouched_inbox_busies_end_not_sent_with_exit_8()
+    {
+        var run = await Busy(Enumerable.Repeat(InboxBusy, 4).ToArray());
+        Assert.Equal(8, run.Exit);
+        Assert.Equal(4, run.Sends.Count);
+        Assert.Equal("notSent", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("busyExhausted", run.Reply.GetProperty("code").GetString());
+        Assert.Contains("backpressure: session", run.Error);
+    }
+
+    // Unvouched, a refusal may follow typed keys: never retried (#6036).
+    [Fact]
+    public async Task An_unvouched_inbox_busy_refusal_is_not_retried()
+    {
+        var run = await Busy(("refused", "inbox-busy: backpressure: session", null));
+        Assert.Equal(1, run.Exit);
+        Assert.Single(run.Sends);
+        Assert.Empty(run.Delays);
+    }
     [Theory]
     [InlineData("lookupUnavailable", false)]
     [InlineData("registryIncomplete", false)]
