@@ -182,7 +182,7 @@ public sealed partial class AgentLiteDeliveryTests
         int Alarms() => f.Log.Count(l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
         var replay = (ILiteReplayQuery)deliver;
 
-        // #10732 (B2): a replay re-drives the inbox, so its refusal starts the stall and its landing clears it.
+        // #10732 (B2): a replay re-drives the inbox, so its refusal starts the stall; its Queued (maybe a dedup) never clears it.
         await replay.QueryAsync(Envelope("hello"), "hello", default);
         f.Clock.Advance(TimeSpan.FromMinutes(14));
         deliver.CheckStalls();
@@ -200,6 +200,8 @@ public sealed partial class AgentLiteDeliveryTests
 
         says = AnswerOutcome.Queued;
         await replay.QueryAsync(Envelope("hello"), "hello", [], default);
+        Assert.DoesNotContain(f.Log, l => l.Contains("inbox stall cleared", StringComparison.Ordinal));
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
         await deliver.DeliverAsync(Envelope("hello"), "hello", default);
         Assert.Single(f.Log, l => l.Contains("inbox stall cleared", StringComparison.Ordinal));
         // A held replay asked the inbox nothing: its busy never starts a stall.

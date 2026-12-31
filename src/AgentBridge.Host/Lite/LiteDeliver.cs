@@ -158,13 +158,14 @@ public sealed class LiteDeliver(
     // A lane binding is history: it still answers for the node id it was addressed by.
     static bool NamesNode(string bound, string target) => SessionNodeId.For(bound) == target;
 
-    // #10732 (B2): a replay re-drives the inbox too, so its answer feeds the stall watch; a held one asked nothing, so it is not watched.
+    // #10732 (B2): a replay re-drives the inbox, so its refusal starts the stall watch (a held one has no outcome). Its Queued may be the
+    // inbox's dedup of an old admission, no proof it admits now, so only a fresh send clears a stall.
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => ((ILiteReplayQuery)this).QueryAsync(envelope, text, [], ct);
 
     async Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct, bool held)
     {
         var outcome = await DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true, held: held);
-        if (!held) { WatchStall(Clean(envelope.Body.Target.Session ?? ""), outcome); }
+        if (outcome.Outcome is LiteKind.Refused) { WatchStall(Clean(envelope.Body.Target.Session ?? ""), outcome); }
         return outcome;
     }
 
