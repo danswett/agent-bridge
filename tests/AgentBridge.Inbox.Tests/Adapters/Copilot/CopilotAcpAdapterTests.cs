@@ -2284,6 +2284,26 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(adapter.TryCloseBetweenTurns(out _, (runtime.Turn, runtime.Since)));
     }
 
+    // #10414 r5112425529: a judged end still waits out a steer in flight. Paused in its mark, the steer would be written after the close was
+    // accepted (it rechecks only the turn), leaving its outcome unknown; refused, the recovery tries again once the steer has settled.
+    [Fact]
+    public async Task A_judged_end_is_refused_while_a_steer_is_in_flight()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        await Prompted("first");
+        var (turn, since, _) = adapter.Running!.Value;
+        var (paused, release) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new ManualResetEventSlim());
+        adapter.BeforeWrite = _ => { adapter.BeforeWrite = null; paused.SetResult(); release.Wait(HangGuard); return true; };
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await paused.Task.WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out _, (turn, since)));
+        release.Set();
+        agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+        Assert.True(SpinWait.SpinUntil(() => adapter.TryCloseBetweenTurns(out _, (turn, since)), HangGuard));
+    }
+
     // #9796 review: with no session yet, or after the transport is lost, whether a turn runs is unknown, so the keeper never closes.
     [Fact]
     public async Task End_if_between_refuses_before_the_session_is_known_and_after_the_transport_is_lost()
