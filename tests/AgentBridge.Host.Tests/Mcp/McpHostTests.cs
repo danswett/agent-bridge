@@ -208,6 +208,7 @@ public sealed class McpHostTests : IDisposable
     [Theory]
     [InlineData(true, "pending")]
     [InlineData(true, "refused")]
+    [InlineData(true, "odd")]
     [InlineData(false, "")]
     public async Task Without_a_token_a_host_that_attributes_by_ancestry_is_asked_and_pending_is_asked_again(bool advertised, string first)
     {
@@ -219,10 +220,13 @@ public sealed class McpHostTests : IDisposable
             if (op != AgentProtocol.Hello) { return HelloAnswer(advertised ? ["sessions.read", AgentProtocol.AncestryHelloCapability] : ["sessions.read"]); }
             bodies.Add(data.GetRawText());
             if (hellos++ > 0) { return new { principal = "agent:m/s", scope = AgentProtocol.ScopeReadReplyLaunch }; }
-            return first == "pending" ? new AgentHelloPending(300) : throw new InvalidOperationException("refused: outside-session");
+            return first == "pending" ? new AgentHelloPending(300)
+                : throw new InvalidOperationException(first == "odd" ? @"refused: C:\Users\x\secret path" : "refused: outside-session");
         }, seen);
         await using var host = await OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
         Assert.Null(host.Principal);
+        // #7429: only a fixed code is kept, never the host's text.
+        Assert.Equal(first switch { "pending" => null, "odd" => "refused", _ => advertised ? "outside-session" : "not-offered" }, host.UnattributedReason);
         Assert.Equal(first == "pending" ? TimeSpan.FromMilliseconds(300) : null, host.RetryAttributionAfter);
         Assert.Equal(first == "pending", await host.RetryAttributionAsync());
         Assert.All(bodies, b => Assert.DoesNotContain("token", b, StringComparison.OrdinalIgnoreCase));

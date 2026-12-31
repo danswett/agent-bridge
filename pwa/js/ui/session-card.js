@@ -907,6 +907,7 @@ export class SessionCard {
       canFollow: (revealed) => !this.#s?.question || (!revealed && (!this.#placed || (!this.#touches && !this.#pressing && !this.#hovering))),
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
+      openTools: this.turns.openTools,
       onPosition: (state) => this.#syncLatest(state),
       // Drawn mid-render: placed clear of the answers and the pills under it before the next paint.
       onUnread: (button) => { this.#unread = button; if (button) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); } },

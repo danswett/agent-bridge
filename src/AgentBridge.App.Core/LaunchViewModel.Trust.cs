@@ -401,9 +401,7 @@ public sealed partial class LaunchViewModel
             if (!lb.Host.Can(TrustProtocol.Capability)) { return null; }
             var cache = lb.Host.LaunchOptionsCache;
             if (!force && cache.Fresh(lb.Host.Can(LaunchProtocol.Notice)) && cache.Options is { } held) { return held.Trust ?? []; }
-            var asked = cache.Generation;
-            var o = await lb.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout);
-            cache.Offer(o, asked);
+            var o = await cache.ReadAsync(data => lb.Host.CallAsync(LaunchProtocol.Options, data, OptionsTimeout));
             return o.Trust ?? [];
         }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException)

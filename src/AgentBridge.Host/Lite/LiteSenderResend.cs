@@ -6,7 +6,7 @@ namespace AgentBridge.Host.Lite;
 // may have left is never resent here (it keeps today's unconfirmed rule).
 public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null, TimeProvider? time = null,
     Func<string, string, string, bool>? notify = null,
-    Func<Guid, DateTimeOffset?>? idleSince = null)
+    Func<Guid, DateTimeOffset?>? idleSince = null, Action? reap = null)
 {
     // #6854: longer than a receiver's rate window and its replay memory, so the next round is a fresh offer.
     public static readonly TimeSpan RefusedBackOff = TimeSpan.FromMinutes(3);
@@ -23,6 +23,7 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
         sender.Observe();
+        reap?.Invoke(); // #9847: archive aged items first, once the outbox nears full
         Tell();
         var sent = 0;
         var tried = new List<(LiteCustodyItem Item, LiteOutcome Outcome, bool Overlap)>();
