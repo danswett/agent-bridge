@@ -1959,6 +1959,24 @@ public sealed class MigrationTasksHooksAndSettingsTests : MigrationFixture
     }
 
     [Fact]
+    public async Task A_migrated_hook_pointer_names_the_hosts_pipe_and_one_migrated_before_that_gets_it_when_the_host_starts()
+    {
+        await Migrated();
+        var expected = (AgentBridge.Local.LocalEndpoint.For(_f.Profile).Address, Path.Combine(Path.GetDirectoryName(Path.GetFullPath(_f.HookSource))!, "agent-bridge-host.exe"));
+        Assert.Equal(expected, HookRunner.HostPipe(_f.InstallationHooks));
+
+        // As a migration before #1003 C2 wrote it: the runtime root alone.
+        File.WriteAllBytes(Path.Combine(_f.InstallationHooks, HookRunner.PointerFile), HookRunner.Pointer(_f.Runtime));
+        Assert.Null(HookRunner.HostPipe(_f.InstallationHooks));
+
+        Assert.NotNull(Migrator.RefreshHook(_f.Profile, _f.HookSource));
+
+        Assert.Equal(expected, HookRunner.HostPipe(_f.InstallationHooks));
+        Assert.Equal(_f.Runtime, HookRunner.RuntimeRoot(_f.InstallationHooks).Root);
+        Assert.Null(Migrator.RefreshHook(_f.Profile, _f.HookSource));
+    }
+
+    [Fact]
     public async Task Rolling_back_with_nothing_migrated_says_so()
     {
         var report = await _f.Migrator().RollbackAsync(dryRun: false);

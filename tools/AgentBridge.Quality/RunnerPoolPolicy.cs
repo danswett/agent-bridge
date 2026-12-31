@@ -38,7 +38,7 @@ static class RunnerPoolPolicy
             if: steps.pool-credentials.outputs.available == 'true'
             continue-on-error: true
             timeout-minutes: 1
-            uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+            uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
             with:
               app-id: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY != '' && vars.AB_CI_RUNNER_POOL_APP_ID || '6005029' }}
               private-key: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}

@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -139,9 +140,35 @@ public sealed class McpHostTests : IDisposable
         Assert.Equal("agent:m/s", host.Principal);
     }
 
+    // #7699: a host that signals is registered with once per connection; reads and time do not register again, its signal does.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Against_a_host_that_signals_it_registers_once_and_again_only_when_the_host_asks()
+    {
+        var registers = 0;
+        IProtocolChannel? pipe = null;
+        await using var server = LocalServer.Start(LocalEndpoint.For(root), (ch, op, _) => Task.FromResult<object?>(op switch
+        {
+            "hello" => HelloAnswer("sessions.read", InboxReadOps.SignalCapability),
+            "agent.hello" => new { principal = "agent:m/s", scope = "read" },
+            "inbox.register" => Registered(ch),
+            "inbox.read" => new { page = "p" },
+            _ => throw new InvalidOperationException("refused: not here"),
+        }));
+        object Registered(IProtocolChannel ch) { pipe = ch; Interlocked.Increment(ref registers); return new { registered = true }; }
+        var time = new FakeTimeProvider();
+        await using var host = await McpHost.OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5), time: time);
+        time.Advance(TimeSpan.FromMinutes(10));
+        await host.CallAsync(InboxReadOps.Read);
+        await Task.Delay(100);
+        Assert.Equal(1, registers);
+        await pipe!.SendEventAsync(InboxReadOps.Register);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref registers) == 2, TimeSpan.FromSeconds(5)));
+    }
+
     [Theory]
-    [InlineData(AgentProtocol.ScopeRead, "agent:m/s", true, false)]
-    [InlineData(AgentProtocol.ScopeReadReply, "agent:m/s", true, false)]
+    [InlineData(AgentProtocol.ScopeRead, "agent:m/s", true, true)]
+    [InlineData(AgentProtocol.ScopeReadReply, "agent:m/s", true, true)]
     [InlineData(AgentProtocol.ScopeReadReplyLaunch, "agent:m/s", true, true)]
     [InlineData(AgentProtocol.ScopeNone, "agent:m/s", false, false)]
     [InlineData("read+future", "agent:m/s", false, false)]
@@ -181,6 +208,7 @@ public sealed class McpHostTests : IDisposable
     [Theory]
     [InlineData(true, "pending")]
     [InlineData(true, "refused")]
+    [InlineData(true, "odd")]
     [InlineData(false, "")]
     public async Task Without_a_token_a_host_that_attributes_by_ancestry_is_asked_and_pending_is_asked_again(bool advertised, string first)
     {
@@ -192,10 +220,13 @@ public sealed class McpHostTests : IDisposable
             if (op != AgentProtocol.Hello) { return HelloAnswer(advertised ? ["sessions.read", AgentProtocol.AncestryHelloCapability] : ["sessions.read"]); }
             bodies.Add(data.GetRawText());
             if (hellos++ > 0) { return new { principal = "agent:m/s", scope = AgentProtocol.ScopeReadReplyLaunch }; }
-            return first == "pending" ? new AgentHelloPending(300) : throw new InvalidOperationException("refused: outside-session");
+            return first == "pending" ? new AgentHelloPending(300)
+                : throw new InvalidOperationException(first == "odd" ? @"refused: C:\Users\x\secret path" : "refused: outside-session");
         }, seen);
         await using var host = await OpenAsync(server.Endpoint, null, TimeSpan.FromSeconds(5));
         Assert.Null(host.Principal);
+        // #7429: only a fixed code is kept, never the host's text.
+        Assert.Equal(first switch { "pending" => null, "odd" => "refused", _ => advertised ? "outside-session" : "not-offered" }, host.UnattributedReason);
         Assert.Equal(first == "pending" ? TimeSpan.FromMilliseconds(300) : null, host.RetryAttributionAfter);
         Assert.Equal(first == "pending", await host.RetryAttributionAsync());
         Assert.All(bodies, b => Assert.DoesNotContain("token", b, StringComparison.OrdinalIgnoreCase));
@@ -342,15 +373,15 @@ public sealed class McpHostTests : IDisposable
         hold.SetResult();
     }
 
-    // CurrentUserOnly makes the connection fail unless the pipe's owner is this user, so a pipe another user created under the name is never talked to.
-    // It cannot be exercised without a second user, so the client's construction is the pinned thing.
+    // The client checks the user serving the pipe after the connect, so a pipe another user created under the name is never talked to (#9085).
+    // It cannot be exercised without a second user, so the client's check is the pinned thing.
     [Fact]
-    public void The_pipe_client_opens_with_current_user_only()
+    public void The_pipe_client_checks_the_user_serving_the_pipe()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var client = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Local", "LocalClient.cs"));
-        Assert.Matches(@"new NamedPipeClientStream\([^;]*PipeOptions\.CurrentUserOnly", client);
+        Assert.Contains("PeerPolicy.RefuseServer(WindowsPeers.ServerUser(pipe), WindowsPeers.CurrentUser())", client);
     }
 
     // On Unix a socket another user can write to is not talked to: neither the socket file nor its folder may be writable by group or others.

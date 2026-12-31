@@ -14,7 +14,7 @@ internal sealed record FleetEndBatchInput(int Version, Guid Request, Guid Grant,
 internal sealed record FleetEndBatchReply(Guid Request, IReadOnlyList<AgentBridge.Protocol.FleetEndBatchResult> Results, string? Reason = null);
 
 internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
-    Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>> stop, Func<AgentCredential, Guid, (string? Denied, long Generation)> standing,
+    Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>> stop, Func<AgentCredential, Guid, (string? Denied, long Generation, bool Chief)> standing,
     Func<AgentCredential, string> principal)
 {
     internal const string Op = "fleet.end.batch";
@@ -35,14 +35,14 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
         FleetEndBatchResult Missing(string session) => new(session, "unproved", "unrecorded-result");
         try
         {
-            var (denied, generation) = standing(caller, input.Grant);
+            var (denied, generation, chief) = standing(caller, input.Grant);
             if (denied is not null) { return Refused(denied); }
             var digest = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
             { input, caller.Id, caller.Session, caller.RootPid, caller.RootStartUtc, generation })));
             using (await FleetEndGates.EnterAsync(folder, "end-batch-binding"))
             using (AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch")))
             {
-                var (rows, complete) = GateAuditProjection.Load(folder);
+                var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
                 if (!complete) { return Refused("audit-unavailable"); }
                 var recorded = rows.Where(r => r.Action == Op && r.Request == input.Request.ToString()).ToArray();
                 if (recorded.Length > 0)
@@ -83,7 +83,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 using var slot = await dispatch;
                 if (recording.IsCancellationRequested) { return Missing(session); }
                 FleetStopReceipt receipt;
-                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target, input.ChiefOverride)); }
+                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target, input.ChiefOverride == true || chief ? true : null)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
                     audit.Say("fleet end batch session outcome unproved: single-end failure");
@@ -166,11 +166,15 @@ public sealed partial class FleetStopCommands
             Standing, credentials.PrincipalOf)).HandleAsync(caller, input, readTarget is null ? null
                 : (agent, item) => HandleCoreAsync(new(credentials.PrincipalOf(agent), agent.Chain, "local", agent, null),
                     JsonSerializer.SerializeToElement(item, ProtocolJson.Options), readTarget, ownsLeases: true));
-    (string?, long) Standing(AgentCredential caller, Guid grant)
+    (string?, long, bool) Standing(AgentCredential caller, Guid grant)
     {
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller, grant == Guid.Empty && HostSettings.RestrictionsOff(folder)); }
-        catch (FleetLaunchDenied) { return ("caller", 0); }
+        // #10503: the Chief ends by record at any scope, in a batch as one by one; each item is still checked as a single end.
+        var chief = grant == Guid.Empty && Chief(caller);
+        try { subject = FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller, grant == Guid.Empty && (chief || HostSettings.RestrictionsOff(folder))); }
+        catch (FleetLaunchDenied) { return ("caller", 0, false); }
+        // #10262 (after #10240): by record, only read+reply+launch (or the Chief) may end; refuse before any reservation.
+        if (grant == Guid.Empty && caller.Scope != AgentProtocol.ScopeReadReplyLaunch && !chief) { return ("policy", 0, false); }
         var (denied, generation) = ((string?)null, 0L);
         var result = grant == Guid.Empty ? new GrantStoreResult(GrantStoreProblem.None) : store.Transaction(state =>
         {
@@ -181,9 +185,9 @@ public sealed partial class FleetStopCommands
             generation = found.Grant?.Generation ?? 0;
             return (null, new(GrantStoreProblem.None));
         }, allowNew: false);
-        if (!result.Usable || denied is not null) { return (denied ?? FleetGrantLaunch.StoreReason(result.Problem), 0); }
+        if (!result.Usable || denied is not null) { return (denied ?? FleetGrantLaunch.StoreReason(result.Problem), 0, false); }
         var (settings, problem) = HostSettings.Load(folder);
         return (problem is not null || settings.SectionProblems.Any() ? "policy" : settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null
-            || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null, generation);
+            || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null, generation, chief);
     }
 }
