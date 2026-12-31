@@ -1026,9 +1026,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             else
             {
                 holds.AddRange(held.Take());
-                var (busy, late) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
-                holds.AddRange(late);
-                Holding(late);
+                var late = keepers.Where(k => holds.All(h => h.Request != k.Key)).ToList();
+                var (busy, lateHeld, stale) = current.SuspendIdle([.. late.Select(k => (k.Key, k.Value))], Between(current, late.Select(k => k.Key), clock()), clock() - StaleTurn);
+                Stale(stale);
+                holds.AddRange(lateHeld);
+                Holding(lateHeld);
                 // Q2: a keeper that registered and began a turn after an unattended hold refuses the stop; no turn is cut without a press.
                 if (!held.OverTurns && busy.Count > 0)
                 {
@@ -1410,7 +1412,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                     if (!overTurns)
                     {
                         log($"not stopping for the update: {total} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
-                            + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)");
+                            + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)"
+                            + string.Concat(busy.Select(s => $"; {s[..Math.Min(8, s.Length)]} {InTurn(s)}")));
                         Carry(current, holds);
                         holds = [];
                         throw new TurnsBusyException(total, wait, busy);
@@ -1425,7 +1428,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 holds = Free(current, holds, at);
                 var keepers = Connected(current).Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).ToList();
                 var reading = keepers.Select(k => Reading(current, k.Key, at)).OfType<string>().ToList();
-                var (inTurn, held) = current.SuspendIdle([.. keepers.Where(k => !released.ContainsKey(k.Key)).Select(k => (k.Key, k.Value))]);
+                var idle = keepers.Where(k => !released.ContainsKey(k.Key)).ToList();
+                var (inTurn, held, stale) = current.SuspendIdle([.. idle.Select(k => (k.Key, k.Value))], Between(current, idle.Select(k => k.Key), at), at - StaleTurn);
+                Stale(stale);
                 holds.AddRange(held);
                 Holding(held);
                 busy = [.. inTurn, .. reading];
@@ -1474,6 +1479,23 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // #10374 (B, Eng R8): the longest an update holds a keeper, carried across its tries or not. Past it the keeper is given back to read its
     // mail; an unattended update that never finds every session idle at once held some sessions deaf for hours.
     public static readonly TimeSpan MaxHeld = TimeSpan.FromMinutes(10);
+
+    // #10714 (F2, Eng R8): work in flight none of which has moved for this long, on a session whose keeper says it is between turns, is not
+    // a turn: its runtime took it and never said so (a host, Dec 30: "acp-turn" receipts admitted hours before held every unattended update).
+    public static readonly TimeSpan StaleTurn = TimeSpan.FromMinutes(30);
+
+    // The sessions whose keepers said, on their current connection, that they are between turns and end only between turns (ends: if-between,
+    // #10724 review): such a keeper checks for itself before any end, so a turn it never reported is never cut short.
+    HashSet<string> Between(InboxStore current, IEnumerable<Guid> requests, DateTimeOffset now) =>
+        [.. requests.Where(Channels.EndsBetween).Select(r => current.Launch(r)?.Session).OfType<string>().Where(s => Channels.ReportOf(s, now) is (true, null))];
+    void Stale(IReadOnlyList<string> stale)
+    {
+        foreach (var s in stale)
+        {
+            log($"headless session {s[..Math.Min(8, s.Length)]} held for the update: its keeper is between turns and its work in flight has not moved"
+                + $" for {StaleTurn.TotalMinutes:0} min (left as it is)");
+        }
+    }
 
     // Holds past MaxHeld or woken by a person's message, given back and kept from the next hold until their mail is read; the rest returned.
     List<KeeperHold> Free(InboxStore current, List<KeeperHold> holds, DateTimeOffset now)

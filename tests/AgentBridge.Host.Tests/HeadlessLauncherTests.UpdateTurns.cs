@@ -141,6 +141,38 @@ public sealed partial class HeadlessLauncherTests
         StillTheKeepersClaim(working.Op!.Value);
     }
 
+    // #10714 (F2, Eng R8): a host could not update for hours: a session whose keeper said it was between turns kept receipts its runtime took
+    // and never settled, so it counted as in a turn forever. Unmoved for StaleTurn with its keeper between turns, that is no turn: it is held
+    // as an idle one is, its receipts left exactly as they are. One whose keeper has said nothing is still waited for.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_session_between_turns_with_only_stale_receipts_in_flight_does_not_hold_an_update()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var headless = Open(clock: () => now);
+        headless.InPackage = _ => true;
+        var (between, unheard) = (await Connected(headless, null), await Connected(headless, null));
+        var (left, quiet) = (Turn(between.Session), Turn(unheard.Session));
+        void Idle(bool ends) => headless.Channels.Report(between.Channel, ends
+            ? JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(between.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends))
+            : JsonSerializer.SerializeToElement(new { request = between.Key.ToString("D"), held = 0, urgent = 0 }), now);
+        Idle(ends: true);
+        var before = (Store()!.Outcome(left)!.Value, Store()!.Outcome(quiet)!.Value);
+
+        // Its work moved under StaleTurn ago: still a turn.
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.True(Store()!.Launch(between.Key)!.Registered);
+
+        now = DateTimeOffset.UtcNow + HeadlessLauncher.StaleTurn;
+        // T1 (Eng R8): only a keeper that checks for itself before it ends (ends: if-between on its current connection) is held over that work.
+        Idle(ends: false);
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Idle(ends: true);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        Assert.Equal((true, true), (Store()!.Launch(between.Key)!.Suspended, Store()!.Launch(unheard.Key)!.Registered));
+        Assert.Equal(before, (Store()!.Outcome(left)!.Value, Store()!.Outcome(quiet)!.Value));
+        Assert.Contains(logged, l => l.Contains(between.Session[..8], StringComparison.Ordinal) && l.Contains("between turns", StringComparison.Ordinal));
+    }
+
     // #10374 review: mail the dispatcher parks for good stays queued; the keeper it was given back for counts as reading only MaxHeld, so it
     // does not refuse every later unattended update.
     [Fact]
