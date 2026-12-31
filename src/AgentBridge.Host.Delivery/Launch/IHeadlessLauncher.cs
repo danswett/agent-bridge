@@ -82,6 +82,10 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
     public Func<string?>? StillFresh { get; init; }
+    // A stuck turn's resume that will be tried again (KeeperTurnWatch): a keeper that fails to load the session leaves the launch suspended,
+    // its nonce turned over, and the failure is returned with RetryPrefix instead of being given up.
+    public bool Retry { get; init; }
+    public const string RetryPrefix = "retry: ";
     // A resume's current holder (why another runtime may hold its session), read in the store and at the spawn, last thing before the adopt
     // commits: held, it stays suspended and adopts nothing.
     public Func<string?>? Holder { get; init; }

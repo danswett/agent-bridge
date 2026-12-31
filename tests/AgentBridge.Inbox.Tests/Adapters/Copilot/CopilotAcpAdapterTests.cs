@@ -898,6 +898,8 @@ public sealed class CopilotAcpAdapterTests
         var b = adapter.SendAsync(Urgent("b", OriginKind.Person), default);
         var held = adapter.SendAsync(Env("held"), default);
         Assert.True(await agent.Silent() && !sentA.IsCompleted && !b.IsCompleted);
+        // The turn's silence check (SilentCheck, armed at the prompt's write) waits as long, so the steer's bound is the latest such wait.
+        Assert.Equal(TurnSettle.SilentCheck, CopilotAcpAdapter.SteerAnswerWithin);
         (await clock.Pending(CopilotAcpAdapter.SteerAnswerWithin, latest: true)).SetResult();
         Assert.Equal((Outcome.Unknown, "outcome-unknown:steer-unanswered"), await sentA.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason) : default);
         await Steered("b");
@@ -1158,6 +1160,29 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(payload.IsAlive);
         Assert.False(adapter.SendAsync(Env("third"), default).IsCompleted);
         Assert.Equal(Outcome.Unknown, (await adapter.QueryOutcomeAsync(id, default)).Outcome);
+    }
+    // #10725 follow-up (QL bdfe71af, 75 receipts never settled): at the cap the oldest settled identity makes room, never the one that just
+    // settled. That one's receipt may not have read its end yet, and once forgotten nothing settles it.
+    [Fact]
+    public async Task At_the_cap_the_oldest_settled_identity_is_evicted_not_the_newest()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", capacity: 3);
+        await Ready();
+        async Task<Guid> Run(string text)
+        {
+            var env = Env(text);
+            _ = adapter.SendAsync(env, default);
+            agent.Reply(await Prompted(text), """{"stopReason":"end_turn"}""");
+            // Each op's own turn end (emitted once settled) before the next is admitted: a late one never lets the next evict around it.
+            await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:end_turn" && e.OperationId == env.Fields.OperationId).AsTask().WaitAsync(HangGuard);
+            Assert.Equal(S.Processed, (await adapter.QueryOutcomeAsync(env.Fields.OperationId, default)).State);
+            return env.Fields.OperationId;
+        }
+        var (a, b, _) = (await Run("a"), await Run("b"), await Run("c"));
+        var d = await Run("d"); // evicts a, the oldest
+        await Run("e");         // must evict b, the oldest left, not d
+        Assert.Equal((Outcome.Unknown, Outcome.Unknown), ((await adapter.QueryOutcomeAsync(a, default)).Outcome, (await adapter.QueryOutcomeAsync(b, default)).Outcome));
+        Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(d, default) is var q ? (q.Outcome, q.State) : default);
     }
     [Fact]
     public async Task A_response_without_result_or_error_faults_its_request()
@@ -1488,12 +1513,51 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((q, answer.Fields.OperationId), (resolved.QuestionId!.Value, resolved.OperationId!.Value));
     }
 
+    // N6 (#8288 row 6, Eng m1040): an answer is checked against the form's restricted schema before it is written: every required field, each
+    // value of its field's type, and a choice only among the offered values. Anything else is refused with no effect, so the agent is never
+    // sent content its own schema rejects.
+    [Fact]
+    public async Task A_forms_answer_must_fit_its_schema()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", forms: true);
+        await Working();
+        AskForm("9", """
+            ,"mode":"form","toolCallId":"toolu_9","message":"Set up?","requestedSchema":{"type":"object","properties":{
+            "name":{"type":"string"},"port":{"type":"integer"},"ratio":{"type":"number"},"log":{"type":"boolean"},
+            "drink":{"type":"string","oneOf":[{"const":"tea","title":"Tea"},{"const":"coffee","title":"Coffee"}]},
+            "tags":{"type":"array","items":{"anyOf":[{"const":"a","title":"A"},{"const":"b","title":"B"}]}},
+            "colors":{"type":"array","items":{"type":"string","enum":["red","blue"]}},"when":{"type":"string","format":"_epoch"}},"required":["name"]}
+            """.ReplaceLineEndings(""));
+        var q = await Asked();
+        foreach (var wrong in new[] { """{"port":1}""", """{"name":1}""", """{"name":"x","port":"1"}""", """{"name":"x","port":1.5}""",
+            """{"name":"x","ratio":"2"}""", """{"name":"x","log":"yes"}""", """{"name":"x","drink":"milk"}""", """{"name":"x","tags":"a"}""",
+            """{"name":"x","tags":["c"]}""", """{"name":"x","colors":["red",1]}""", """{"name":null}""" })
+        {
+            var no = await adapter.AnswerAsync(q, Answer(q, wrong), default);
+            Assert.Equal((Outcome.Refused, true), (no.Outcome, no.ProvenNoEffect));
+        }
+        Assert.True(await agent.Silent());
+        var fits = """{"name":"x","port":8080,"ratio":0.5,"log":true,"drink":"tea","tags":["a","b"],"colors":[],"when":"now"}""";
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, fits), default)).Outcome);
+        var content = (await agent.Next()).GetProperty("result").GetProperty("content");
+        Assert.Equal((8080, "tea"), (content.GetProperty("port").GetInt32(), content.GetProperty("drink").GetString()));
+    }
+
     // No form is ever left unanswered: one the host could not name or show is cancelled, a mode not offered is invalid, and one its turn
     // outlived is cancelled when the turn ends.
     [Theory]
     [InlineData("no-tool-call", ""","mode":"form","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}""")]
     [InlineData("no-fields", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{}}""")]
     [InlineData("no-message", ""","mode":"form","toolCallId":"toolu_9","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}""")]
+    // N6 (#8288 row 6): a schema outside the RFD's restricted subset is never shown as a form.
+    [InlineData("schema-not-object", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"array","properties":{"drink":{"type":"string"}}}""")]
+    [InlineData("schema-untyped", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"properties":{"drink":{"type":"string"}}}""")]
+    [InlineData("field-nested", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"object","properties":{}}}}""")]
+    [InlineData("field-unknown-type", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"_cup"}}}""")]
+    [InlineData("field-untyped", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{}}}""")]
+    [InlineData("enum-not-strings", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string","enum":[1,2]}}}""")]
+    [InlineData("array-free-items", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"array","items":{"type":"string"}}}}""")]
+    [InlineData("required-unknown", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}},"required":["food"]}""")]
     [InlineData("url", ""","mode":"url","elicitationId":"e1","url":"https://example.invalid/","message":"Sign in","n":1""")]
     [InlineData("turn-end", null)]
     [InlineData("request-scoped", null)]
@@ -2010,6 +2074,113 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
     }
 
+    // A malformed answer to our prompt proves nothing (the op reconciles) but leaves the turn to its idle, which still settles it (#8353).
+    [Fact]
+    public async Task A_malformed_answer_leaves_the_turn_to_its_idle_which_settles_it()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{first.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(4))[^1]);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        settle.SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(6));
+    }
+
+    // A tool call read while the prompt write completes is that turn's: it still pauses the silent bound once the write has.
+    [Fact]
+    public async Task A_tool_call_read_during_the_prompt_write_pauses_the_silent_bound()
+    {
+        Clocked();
+        await Ready();
+        agent.OnPrompt = () => agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Build","kind":"execute","status":"in_progress"}}}""");
+        await adapter.SendAsync(Env("first"), default);
+        await Prompted("first");
+        Assert.True(await agent.Silent());
+        await Quiet(TurnSettle.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(await Silent());
+    }
+
+    // A prompt fault and the turn's silence are kept apart: neither hides, replaces nor clears the other (Fable P2 on #8461).
+    [Fact]
+    public async Task A_stalled_prompt_and_a_silent_turn_are_both_reported()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("slow"), default);
+        await Prompted("slow");
+        (await clock.Pending(CopilotAcpAdapter.StallAfter)).SetResult();
+        Assert.Equal<string>(["negotiated", "turn-start", "fault:prompt-stalled"], await Events(3));
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal(("prompt-stalled", "turn-silent"), (adapter.Fault, await Silent()));
+        agent.Update("agent_message_chunk");
+        var seen = await Events(7);
+        Assert.Equal(["ingested", "recovered", "turn-heard"], seen[^4..].Order().Where(k => k != "fault:turn-silent"));
+        Assert.Equal((null, null), (adapter.Fault, await Silent()));
+    }
+
+    // A malformed answer with no idle after it proves nothing: the op reconciles, but no idle is made up for it (Q19 P1 on #8461). Its open
+    // question stays open and held work stays held, whatever the wait, until the runtime's own idle settles the turn.
+    [Fact]
+    public async Task A_malformed_answer_with_no_idle_after_it_ends_nothing_until_a_real_idle()
+    {
+        var prompt = await Silenced();
+        AskPermission("7");
+        var q = await Asked();
+        var held = adapter.SendAsync(Env("second"), default);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(5))[^1]);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
+        Assert.NotNull(adapter.Question(q));
+        Runtime("assistant.idle");
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        var closed = await agent.Next();
+        Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // A real idle read with no turn content yet (while the write completes, before the malformed answer, or after it but before it is
+    // handled) is kept, not dropped: once the answer is seen malformed it settles the turn, so held mail never waits for ever (#8461 HWVaw).
+    [Theory, InlineData("writing", false), InlineData("before", false), InlineData("after", false), InlineData("after", true)]
+    public async Task A_real_idle_with_no_turn_content_settles_the_turn_once_its_answer_is_seen_malformed(string when, bool aborted)
+    {
+        Clocked();
+        await Ready();
+        if (when == "writing") { agent.OnPrompt = () => { Runtime("assistant.idle"); agent.Say("""{"jsonrpc":"2.0","method":"_ping"}"""); }; }
+        var first = Env("first");
+        await adapter.SendAsync(first, default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        var held = adapter.SendAsync(Env("second"), default);
+        if (when == "before") { Runtime("assistant.idle"); }
+        agent.Say(malformed);
+        if (when == "after") { Runtime("assistant.idle", aborted ? """{"aborted":true}""" : "{}"); }
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown", "turn-end:" + (aborted ? "cancelled" : "idle-unanswered"), "turn-start"], await Events(5));
+        Assert.Equal(S.ProviderAdmitted, (await adapter.QueryOutcomeAsync(first.Fields.OperationId, default)).State);
+    }
+
+    [Fact]
+    public async Task A_kept_idle_is_superseded_by_a_later_model_turn()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        Runtime("assistant.idle");
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        agent.Say(malformed);
+        Assert.Equal("unknown", (await Events(3))[^1]);
+        Assert.True(await agent.Silent());
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
+    }
+
     // #8288 row 1 (N1c): a loaded session's schedules are re-armed by keeper prompts, which go ahead of held mail and behind each other.
     [Fact]
     public async Task Keeper_prompts_go_ahead_of_held_mail_in_their_own_order()
@@ -2312,6 +2483,18 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(held.IsCompleted);
     }
 
+    [Fact]
+    public async Task A_question_opened_after_the_fault_clears_it()
+    {
+        await Silenced();
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal(TurnSettle.TurnSilent, adapter.TurnReport?.Fault);
+        AskPermission("7");
+        await Asked();
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal<(string?, string?)>((null, null), (await Silent(), adapter.TurnReport?.Fault));
+    }
+
     // A long synchronous tool streams nothing while it runs: the turn is not silent until the tool call says completed or failed.
     [Fact]
     public async Task A_running_tool_call_pauses_the_silent_bound()
@@ -2359,6 +2542,7 @@ public sealed class CopilotAcpAdapterTests
             lock (waits) { waits.Add((delay, done)); }
             return done.Task;
         }
+        public bool Armed(TimeSpan delay) { lock (waits) { return waits.Any(w => w.Delay == delay && !w.Done.Task.IsCompleted); } }
         public int Open { get { lock (waits) { return waits.Count(w => !w.Done.Task.IsCompleted); } } }
         // The nth open wait of that length, or the latest (a turn's silent check is armed first and shares SteerAnswerWithin's length).
         public async Task<TaskCompletionSource> Pending(TimeSpan delay, int nth = 0, bool latest = false)
@@ -2376,7 +2560,7 @@ public sealed class CopilotAcpAdapterTests
     }
     readonly Clock clock = new();
     DateTimeOffset now = DateTimeOffset.UnixEpoch;
-    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait);
+    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait) { Clock = () => now };
     // The CLI's own words for a managed policy it could not apply (1.0.126), never to be logged.
     void Fail(JsonElement prompt, int code = -32603) => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}},"error":{"code":{{{code}}},"message":"Execution failed: GenericFailure, Managed MCP policy could not be applied"}}""");
 
@@ -2918,7 +3102,7 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(live.Id, mine.Id);
             Assert.Equal((AgentBridge.Protocol.TurnKind.User, "mine"), (mine.Kind!.Value, mine.Prompt!.Text));
             Assert.Equal<string>(["Reasoning:think", "Response:hello", "Tool:t1"], mine.Parts.Select(p => $"{p.Kind}:{p.Text ?? p.Id}"));
-            Assert.Equal(("Read file", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Status));
+            Assert.Equal(("read", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Status));
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
 
             // A runtime turn's prompt comes only as its user.message, before its turn_start (#9600 review).

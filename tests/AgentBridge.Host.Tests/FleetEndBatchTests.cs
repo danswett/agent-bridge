@@ -16,6 +16,7 @@ public sealed class FleetEndBatchTests : IDisposable
     readonly string[] ids = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
     string? denied;
     long generation = 1;
+    bool chief;
     string Folder => Path.Combine(fixture.Root, "default");
     static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     FleetEndBatchRequest Request(Guid? request = null) => new(request ?? Guid.NewGuid(), Guid.NewGuid(), ids);
@@ -24,9 +25,20 @@ public sealed class FleetEndBatchTests : IDisposable
         {
             lock (calls) { calls.Add(input); }
             return end?.Invoke(input) ?? Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null));
-        }, (_, _) => (denied, generation), _ => "agent:fixture/caller") { LeaseAttempted = leaseAttempted };
+        }, (_, _) => (denied, generation, chief), _ => "agent:fixture/caller") { LeaseAttempted = leaseAttempted };
     public FleetEndBatchTests() => Directory.CreateDirectory(Folder);
     public void Dispose() => fixture.Dispose();
+
+    // #10511 (r5081108003): a batch admitted for the Chief ends each item only as the Chief's, so a role withdrawn while an item waits
+    // for its lease refuses that item (chief-override) instead of letting it run under the caller's ordinary standing.
+    [Fact]
+    public async Task Every_item_of_a_batch_admitted_for_the_chief_goes_as_the_chiefs()
+    {
+        chief = true;
+        await Open().HandleAsync(caller, new(Guid.NewGuid(), Guid.Empty, ids));
+        Assert.Equal(ids.Length, calls.Count);
+        Assert.All(calls, input => Assert.True(input.ChiefOverride));
+    }
 
     [Theory]
     [InlineData(false)]

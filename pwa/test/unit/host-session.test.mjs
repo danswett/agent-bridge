@@ -1139,3 +1139,37 @@ test("the page's focus (#1190) is told to a machine's channel as it is made, and
   hosts.refreshFocus();
   assert.deepEqual(refreshed, ['a', 'b']);
 });
+
+// #10355: the PWA publishes on its own gate, ahead of the native train, so a newer PWA must
+// keep opening the last released host. This is the remote hello v0.1.19349 sends a person
+// (src/AgentBridge.Protocol/Sessions.cs Capabilities + History.cs at that tag), without
+// sessions.attach.direct, which SessionService offers only on a LocalChannel. When a new
+// native release ships, move the pin forward; never drop a capability the old host sends.
+const RELEASED_HOST_HELLO = Object.freeze({
+  release: 'v0.1.19349',
+  protocol: 1,
+  capabilities: Object.freeze(['load', 'sessions.read', 'sessions.patch', 'sessions.handles', 'hello.changed',
+    'sessions.focus', 'sessions.answer', 'sessions.reply', 'sessions.reply.queue', 'sessions.stop', 'push',
+    'sessions.attach', 'sessions.attach.blob', 'sessions.answer.attach',
+    'sessions.approve', 'sessions.progress', 'sessions.history', 'sessions.history.replies']),
+});
+
+test(`a newer PWA opens the last released host (${RELEASED_HOST_HELLO.release}) and subscribes with patches (#10355)`, async () => {
+  const connection = fakeConnection([{ id: 'a', kind: 'host' }]);
+  const subscribed = [];
+  const hosts = new HostSession({
+    connection, store: new SessionsStore(), storage: null,
+    makeClient: (ch) => {
+      const c = fakeClient(ch);
+      c.hello = async () => ({ protocol: RELEASED_HOST_HELLO.protocol, machine: { name: 'a', instance: 'i1' }, capabilities: [...RELEASED_HOST_HELLO.capabilities] });
+      c.subscribe = async (opts) => { subscribed.push(opts); return { revision: 1, count: 0 }; };
+      return c;
+    },
+  });
+  hosts.select('a');
+  await flush();
+  connection.opens[0].resolve();
+  await flush();
+  assert.equal(hosts.phase, 'open', `the PWA must not mark ${RELEASED_HOST_HELLO.release} unsupported: ${hosts.error ?? ''}`);
+  assert.deepEqual(subscribed, [{ patch: true, instance: 'i1' }]);
+});

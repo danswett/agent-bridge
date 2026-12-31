@@ -344,6 +344,9 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.queue.discard` | `session.queue.action` with `action: "discard"`: drop one queued message ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.window.show` wherever the host wires its delivery lanes, even with lane delivery off; the action is then refused (`the delivery lane is not running`) |
+| `sessions.queue.promote` | `session.queue.action` with `action: "promote"`: move one queued message to the urgent lane ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
+| `sessions.queue.deliver` | `session.queue.action` with `action: "deliver"`: deliver one queued message and every one listed before it now ([Queue actions](#sessionqueueaction)). Offered on the same terms as `sessions.queue.discard` |
 | `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
@@ -417,7 +420,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-`session.queue.action` (`sessions.queue.discard`/`promote`/`deliver`, for the person in the app only) takes `{id, request, action, reason?}` and returns `{outcome: done|gone|refused|failed, reason?}`. `discard` removes one entry. `promote` moves one entry to the urgent lane. `deliver` promotes the named entry and every entry listed before it (the cutoff), in listed order. `done` means promoted, not delivered: delivery follows on the lane as usual. Agents get `refused`. No push updates are offered.
+A person acts on one entry with [`session.queue.action`](#sessionqueueaction) (`discard`, `promote` or `deliver`). No push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.
@@ -934,7 +937,7 @@ permission prompts goes beyond it, at the user's request:
 | Copilot CLI | `ask_user`: free text, or a form of `choice`, `multi`, `boolean`, `text` and `number` fields | `form` | Yes, for a form the host can read on screen; free text, and a form it cannot, is `answerAtMachine` ([host answers](../host-answers.md)). Not with Other words for now: a lone list has `otherUnavailable` (`otherNotSendable`, a temporary exception to #876), since the host cannot yet prove its pinned box empty | Its `human_response.recorded` (or, for free text, its completion) holds the answer typed |
 | Copilot CLI | Permission request for a shell command, path access, a file edit or read, a URL, an MCP tool or a custom tool | `approval` | Yes, with `sessions.approve`: approve once or deny, nothing that grants more | Its `permission.completed` for that request records `approved` (approve), or `denied-interactively-by-user` with no message or `cancelled` followed by the session's abort of the turn (deny) |
 | Copilot CLI | Any other permission request (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read, or any on a host with `permissions.remoteApproval` off | `approval` | No: `answerAtMachine` | |
-| Claude Code | `AskUserQuestion`: one to four questions, each a `choice` or a `multi` of its options | `form` | Yes. Free text only for one question asked by itself, a `choice` or a `multi` (beside its ticks, without a comma; #42), whose field has `allowOther` (up to 64 one-cell characters; #7947); no other field has it, and a `multi` needs at least one option | The `tool_result` for its `tool_use` id records every question's answer as typed |
+| Claude Code | `AskUserQuestion`: one to four questions, each a `choice` or a `multi` of its options | `form` | Yes. Free text in one question asked by itself, or in each question of a form whose questions all have a header, a `choice` or a `multi` (beside its ticks, without a comma; #42), whose field has `allowOther` (up to 64 one-cell characters; #7947); a form with a question without a header has none, and a `multi` needs at least one option | The `tool_result` for its `tool_use` id records every question's answer as typed |
 | Claude Code | Permission prompt (from agent-ha-bridge's hook) | `approval` | No: `answerAtMachine` | |
 | Codex | Approval recorded by its `PermissionRequest` hook (agent-ha-bridge's, or this host's intake) | `approval`: `Allow **<tool>**?` and the whole command in a fence longer than any run of backticks inside it. One whose marker holds only the hook's 300-character preview, or whose command is past 16,384 characters, is `truncated` (#209). Its `id` is `<DecisionId>#<digest>`: the marker's generation and 16 lowercase hex digits of a digest of what is shown (tool, whole command, whether it was cut, the hook's preview line, the message, and whether it is `truncated` or answered at the machine), so a generation Codex lists again with another command is another question (#958) | Yes, unless `truncated`; the host rebuilds the question from the marker as it reads immediately before typing and types nothing unless its id is still the one answered | Never: Codex records nothing that says how an approval was answered, so a typed one is `unconfirmed` |
 | Codex | Approval seen only in the rollout, or one agent-ha-bridge already typed into | `approval` | No: `answerAtMachine` | |
@@ -1160,9 +1163,10 @@ until the delivery path implements it.
 
 **Owner normal and urgent (#6850).** On the host's owner reply lane, `mode: "queue"` is
 the owner's normal priority: the reply never joins the running turn; it takes an agent's
-normal send's path. With `agentMessaging.copilotBusyQueue` off (the default) it waits for
-the session to be idle; with it on, a working Copilot gets it through its native queue
-(Ctrl+Q), which runs it after the turn. `steer`, or `mode` absent, is urgent and joins
+normal send's path. A working Copilot gets it at once through its native queue (Ctrl+Q),
+which runs it after the turn, whatever `agentMessaging.copilotBusyQueue` says (#6805,
+owner Dec 11, 2026); the key is chosen after the paste, so a session that is idle then gets
+Enter. Other agents still wait for the session to be idle. `steer`, or `mode` absent, is urgent and joins
 the running turn, as before. A normal reply offered again under a fresh id (nothing
 typed, or a cut-off paste taken back out) stays normal. The lane's result `mode` is the lane the
 reply was saved in (`queue` or `steer`); a retry or replay with another `mode` reports the
@@ -1697,6 +1701,42 @@ console can be shown or the host does not support it; `failed` means the attempt
 failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
 read as `failed`. This changes no keystroke delivery and launches no new session.
 
+### `session.queue.action`
+
+A person acts on one message waiting in a session's host lane (#4891). Request `data` is
+`{ "id": "<session id>", "request": "<request UUID>", "action": "<action>", "reason": "<why>" }`
+(`QueueActionRequest`). Each action has its own capability: `discard` (`sessions.queue.discard`),
+`promote` (`sessions.queue.promote`) and `deliver` (`sessions.queue.deliver`). `reason` is at most
+200 characters, required and nonblank for `discard`, optional otherwise; the audit row's reason is
+capped at 200 characters including the `<action>: ` prefix, so a reason near the limit is cut short there. Callers are those of
+`session.window.show`: the unscoped local app, or a relay peer with a current `person` pin; an
+agent is always refused.
+
+Two refusals come first and write no audit row: a host that cannot act on queued messages, and a
+session it does not know. Otherwise the host appends an audit row (`principal` `person:local` or `person:<device id>`, `request`,
+`target` the session, `reason` "<action>" or "<action>: <why>", outcome `attempted`) before the
+lane sees the request, and a second row with the result. An `attempted` row that cannot be written
+refuses the action. The result row is written after the action has happened, so failing to write it
+does not change the outcome; an `attempted` row with no result row shows that gap. An entry being handed off now is refused, one no longer waiting is `gone`, and every
+action is refused while the delivery journal is uncertain.
+
+- `discard` drops the entry. The sender's status then reads `Dropped` with code `discarded`, and its
+  lane notice says `reason=discarded by the person`; the person's reason never reaches the sender
+  or the target, and the target's typed drop summary does not count it.
+- `promote` moves the entry to the urgent lane. That does not mean typed next: urgent entries go by
+  sender class (owner, then system, then agent), in arrival order within a class, so an urgent entry
+  of the same class already waiting, or one of a higher class at any time, goes first. It stays urgent
+  across a host restart; an entry already urgent is `done`.
+- `deliver` promotes the named entry and every entry waiting before it, in lane order, skipping any
+  being handed off now. A named entry already urgent is `done` at once, and the entries before it
+  are not promoted. Later arrivals stay queued, though later urgent work of a higher class still
+  goes first, as for `promote`.
+
+`done` for `promote` and `deliver` means promoted, not delivered: delivery follows on the lane as usual.
+
+Result is `{ "outcome", "reason"? }` (`QueueActionResult`): `done`, `gone`, `refused` (nothing
+changed) or `failed` (the action could not be recorded; read the queue again). Unknown outcomes read as `failed`.
+
 ### `session.input.clear`
 
 Clears a Copilot session's input box from afar, for a box a parked doorbell or stray
@@ -1729,7 +1769,7 @@ is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
 `session.window.show`, and on the pipe also the person's own terminal
 (`agent-bridge-host fleet headless <session> [--profile <name>]`; JSON result, exit 0
 converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refuses unless headless launches are on, launching is on
-(`kill-switch`), Home Assistant's reply path is ready when it is on (`reply-path-not-ready`), the session's
+(`kill-switch`), the session's
 folder is known, the account check passes, and the session is idle and ready with nothing
 asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
 as a launch and resumes it headless in the same folder with the same model. Allow all
@@ -1915,7 +1955,7 @@ it for either. The design record, with the open and answered questions, is draft
 | `manage.subscribe` | `{}` | `ManageState`, then a `manage.state` event with the `ManageState` whenever it changes |
 | `manage.restart` | `ManageCommand` | `ManageResult` |
 | `manage.hooks.repair` | `ManageCommand`; its body's `args` is `{ "agent": "copilot" \| "claude" \| "codex" \| "agency" }` | `ManageResult` |
-| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
+| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it), `chiefSession` (a session id to seat as the Chief, or `null` to clear the seat; [#10503](https://github.com/danswett/agent-bridge/issues/10503)) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
 | `manage.stop`, `manage.config.get`, `manage.config.set` | `ManageCommand` | `ManageResult`, always refused `needs-roster` until #55 |
 | `manage.haToken.set` | `ManageHaTokenRequest`: `{ "command", "secret" }` | The same; the request is refused before it is read, so the secret is never parsed |
 
@@ -1947,7 +1987,7 @@ person sets every host in one tap instead of editing each `config.json`, a clien
 `enabled` to `agents.enabled`, `launch` to `agents.launch.enabled`, `endWhenIdle` to
 `agents.endWhenIdle.enabled`, `allowAllLaunch` to `agents.inbound.local.launch.allowAllLaunch` (an absent
 launch grant is made as `{ "workspaces": "approved", "permissions": "ask", "allowAllLaunch": true }`;
-`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), and `rolesSha256` to `fleet.roles`: the whole role catalog
+`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), `chiefSession` to `chief-seat.json` beside `config.json` (the session's launch-recorded process this host seats as the Chief for `agents.chiefRole`, audited `manage.chief.seat` before anything is written; `null` clears it), and `rolesSha256` to `fleet.roles`: the whole role catalog
 travels beside the command as `data.roles`, JSON text of at most 48 KiB, and the signed `rolesSha256` (the SHA-256 of
 its UTF-8 bytes, 64 lowercase hex) binds it to the press. A catalog without the hash, the hash without a catalog, or a
 catalog that is not the one signed is `bad-args`; one that would not load as `fleet.roles` (`agent-bridge-host fleet roles`) is
@@ -2819,8 +2859,8 @@ A woken agent is the same entry working again, never a new one.
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | The agent's tool call id |
-| `name` | string | Tool name, e.g. `powershell`, `edit`, `Bash` |
-| `summary` | string? | One line for display: the tool's `description` argument if it has one, else a short form of its main argument. At most 200 bytes |
+| `name` | string | Tool name, e.g. `powershell`, `edit`, `Bash`. A headless session's call (read over ACP) has no tool name, so it is the call's ACP `kind`, e.g. `execute`, `read`, `edit` |
+| `summary` | string? | One line for display: the tool's `description` argument if it has one, else a short form of its main argument. At most 200 bytes. In history it is never a shell command (#10512); a headless session's call has one only from its `description` argument (#10499) |
 | `status` | `"running"` \| `"done"` \| `"failed"` | |
 | `startedAt` | time | |
 | `endedAt` | time? | |

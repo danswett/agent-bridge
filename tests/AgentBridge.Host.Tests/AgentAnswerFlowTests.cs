@@ -29,7 +29,14 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
     string ledger = "";
     int second = 10;
 
-    static readonly JsonObject Input = Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite", "DuckDB"]), ("Which features?", true, ["Auth", "Billing", "Search"]));
+    // Its own header per question, as a form's review reads the answers back by them (#9124 refuses two alike).
+    static readonly JsonObject Input = Headed(Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite", "DuckDB"]), ("Which features?", true, ["Auth", "Billing", "Search"])), "Database", "Features");
+
+    static JsonObject Headed(JsonObject input, params string[] headers)
+    {
+        for (var i = 0; i < headers.Length; i++) { input["questions"]![i]!["header"] = headers[i]; }
+        return input;
+    }
 
     public async Task InitializeAsync()
     {
@@ -1307,7 +1314,9 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
     {
         public Queue<string?>? Answers;
 
-        public string? Active() => Answers is { Count: > 0 } queue ? queue.Dequeue() : null;
+        public Exception? Throws;
+
+        public string? Active() => Throws is { } e ? throw e : Answers is { Count: > 0 } queue ? queue.Dequeue() : null;
     }
 
     // The fixture's sessions as a host that has just started, or whose discovery is held, sees them:
@@ -1316,6 +1325,8 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
     {
         public bool Hidden;
         public DiscoveryHeld? HeldNow;
+        // The process discovery bound, as it stands until its next pass.
+        public SessionProcess? Bound;
         public long Revision => inner.Revision;
         public event EventHandler<SessionChange>? Changed;
         public void Announce(SessionChangeKind kind, string id) => Changed?.Invoke(this, new SessionChange(kind, id, null, Revision));
@@ -1324,7 +1335,7 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
         public Session? Get(string id) => Hidden ? null : inner.Get(id);
         public Session? GetForDelivery(string id) => Hidden ? null : inner.GetForDelivery(id);
         public SessionFiles? Files(string id) => Hidden ? null : inner.Files(id);
-        public SessionProcess? ProcessOf(string id) => Hidden ? null : inner.ProcessOf(id);
+        public SessionProcess? ProcessOf(string id) => Hidden ? null : Bound ?? inner.ProcessOf(id);
         public DiscoveryHeld? Held => HeldNow;
         public SessionSubscription Subscribe() => inner.Subscribe();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
@@ -1363,18 +1374,39 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
         public InjectionResult Result = new(InjectionStatus.Typed, "ok");
         // The session's screen as the CLI draws it; null for a host that cannot read it.
         public IReadOnlyList<string>? Screen;
+        public ConsoleCodePage? CodePage;
         public int Reads;
+        public Action? OnRead;
 
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
             Reads++;
-            return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "this host cannot read the session's screen" : null));
+            OnRead?.Invoke();
+            return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "this host cannot read the session's screen" : null) { CodePage = CodePage });
         }
+
+        // As the worker types: the plan's Proceed once, then its Final before each send, counting the sends that went.
+        public bool Fenced;
+        public Action<KeyPlan, int>? OnSend;
+        public int Sent;
 
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             Before?.Invoke();
             lock (Plans) { Plans.Add((processId, plan)); }
+            if (Fenced && Result.Status == InjectionStatus.Typed)
+            {
+                if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
+                for (var i = 0; i < plan.Sends.Count; i++)
+                {
+                    if (plan.Final?.Invoke() is { } why)
+                    {
+                        return Task.FromResult(new InjectionResult(i == 0 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, $"stopped before typing: {why}"));
+                    }
+                    Sent++;
+                    OnSend?.Invoke(plan, i);
+                }
+            }
             if (Result.Status == InjectionStatus.Typed) { OnInject?.Invoke(plan); }
             return Task.FromResult(Result);
         }

@@ -22,7 +22,8 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal, suggestFleetName } from '../launch.js';
+import { ASK, ALLOW_ALL, BYPASS, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, asksBypass, checkLaunch, classifyRefusal, suggestFleetName } from '../launch.js';
+import { openSheet } from './sheet.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
@@ -395,17 +396,19 @@ export class LaunchPanel {
   get readOnly() { return this.#target?.readOnly ?? null; }
 
   setOpen(open) {
+    const opening = open && !this.#open;
     this.#open = open;
     this.els.body.hidden = !open;
     // Listed again only while it shows: opening it lists it anyway.
     if (!open) { this.#follow.stop(); this.#cancelJump(); }
     // Every time it opens: a workspace approved, a session ended, or a folder-trust question
     // begun at the machine since. The form is already on screen from the cache; this only
-    // renews it, so nothing waits on it. Not when its host announces changes and has announced
-    // none since the answer shown (#7707): that answer is what it offers now.
+    // renews it, so nothing waits on it. Even when its host announces changes (#7707): PATH, git,
+    // folders and profiles change with no notice, so it is asked whether the answer kept changed,
+    // which an unchanged answer says in a few bytes (#7697 H2). Only when it opens: a machine picked while it shows draws its
+    // current choices without asking (#7710, Copilot r5094629316); the other machines' sessions are asked again either way.
     if (open && this.#target && !this.#loading) {
-      // The other machines' sessions it could bring are theirs to change: those are asked again either way.
-      if (this.#current()) { this.#askRemotes(this.#target); } else { this.refresh({ join: true }); }
+      if (!opening && this.#current()) { this.#askRemotes(this.#target); } else { this.refresh({ join: true }); }
     }
   }
 
@@ -1000,7 +1003,7 @@ export class LaunchPanel {
   #pending(entry) { return launchPending(entry); }
 
   async #press() {
-    const target = this.#target;
+    let target = this.#target;
     if (!target || !this.#options || target.held) { return; }
     if (this.#pending(this.service.get(target.hostId)) || this.#signing) { return; }
     const launch = this.settings();
@@ -1024,6 +1027,34 @@ export class LaunchPanel {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       if (this.#resumeGone) { this.#resumeASession(); }
       return;
+    }
+    // #1008: Claude's own warning, shown whole before the launch where the machine takes this device's yes; signed for this press's request.
+    let request = null;
+    if (asksBypass(this.#options, launch) && target.trust?.signBypass) {
+      const selection = this.#selection;
+      this.#signing = true;
+      this.#lock();
+      try {
+        if (!await confirmBypass(target.machineName)) {
+          this.#local({ text: "Not launched: Claude's Bypass Permissions warning was not accepted.", tone: 'bad' });
+          return;
+        }
+        request = globalThis.crypto.randomUUID();
+        launch.bypass = await target.trust.signBypass(request);
+      } catch (e) {
+        this.#local({ text: `Not launched: couldn't sign the yes for ${target.machineName}: ${sentence(e?.message ?? String(e))}`, tone: 'bad' });
+        return;
+      } finally {
+        this.#signing = false;
+        this.#lock();
+      }
+      // The same machine still picked: a presence update meanwhile replaces its target object, not the choice (#9086).
+      if (this.#selection !== selection) { return; }
+      if (!this.#target || this.#target.held || this.#target.inspectOnly) {
+        this.#local({ text: `Not launched: ${target.machineName} can't take a launch now.`, tone: 'bad' });
+        return;
+      }
+      target = this.#target;
     }
     if (launch.transfer) {
       // Signed once, for this press: a resend carries the same command, which the machine the
@@ -1051,7 +1082,7 @@ export class LaunchPanel {
     this.#localLine = null;
     this.#refusedResume = launch.resume ?? null;
     this.launched(target.hostId);
-    this.service.submit({ hostId: target.hostId, launch });
+    this.service.submit({ hostId: target.hostId, launch, request });
   }
 
 
@@ -1546,4 +1577,18 @@ export class LaunchPanel {
     const off = this.#pending(entry) || this.#signing || !!this.#target?.held;
     if (off) { this.els.launch.setAttribute('aria-disabled', 'true'); } else { this.els.launch.removeAttribute('aria-disabled'); }
   }
+}
+// #1008: Claude's Bypass Permissions warning, word for word, with its own two answers. Resolves true only on Yes, I accept.
+function confirmBypass(machineName) {
+  return new Promise((resolve) => {
+    let yes = false;
+    const no = h('button', { type: 'button', class: 'button secondary', onclick: () => sheet.close() }, 'No, exit');
+    const accept = h('button', { type: 'button', class: 'button primary', onclick: () => { yes = true; sheet.close(); } }, 'Yes, I accept');
+    const content = [
+      h('p', null, `Claude on ${machineName ?? 'the machine'} starts with Allow all, and shows this warning first. Your answer here is its answer there:`),
+      h('p', { class: 'trust-warning bypass-warning', id: 'bypass-warning' }, BYPASS.warning),
+    ];
+    const sheet = openSheet({ title: "Claude's Bypass Permissions warning", kind: 'alert', cancelLabel: null, content, footer: [no, accept], initialFocus: no, describedBy: 'bypass-warning',
+      onClose: () => resolve(yes) });
+  });
 }

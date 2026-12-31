@@ -25,7 +25,8 @@ namespace AgentBridge.Host;
 internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, Func<string?> readOnly, Func<string, CancellationToken, Task<bool>> wake,
     Func<DateTimeOffset> clock, Action<string> log) : IDisposable
 {
-    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed (a refused launch) is let go after HeldFor.
+    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed is let go at once when its
+    // launch is refused (Release), or after HeldFor otherwise.
     // One whose keeper committed its session is kept until the store decides, retried in the background while busy for up to RetryFor.
     internal const int MaxHeld = 128;
     internal static readonly TimeSpan HeldFor = TimeSpan.FromHours(1);
@@ -34,7 +35,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     internal TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(5);
     internal TimeSpan MaxRetryAfter { get; init; } = TimeSpan.FromMinutes(1);
     const int BusyTries = 3;
-    const string Unavailable = "inbox:unavailable";
+    internal const string Unavailable = "inbox:unavailable";
+    internal const string AppendUnknown = "inbox:append-unknown";
     // Where a reply's attachments come from; null on a host that takes none (hello does not offer sessions.attach).
     internal AttachmentStore? Attachments { get; set; }
     // An attachment reply's staged files, by session and request key, for its retries: as many as MaxStaged (the oldest goes first), each for
@@ -134,10 +136,17 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         // Read-only refuses a reply as typed replies are refused; a held first prompt waits for it to lift instead.
         if (readOnly() is { } off) { return new(first ? AnswerOutcome.Busy : AnswerOutcome.Refused, off); }
         if (string.IsNullOrEmpty(owner)) { return new(AnswerOutcome.Busy, Unavailable); }
+        InboxStore? store;
+        try { store = inbox.OrCreate(); }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        { log($"inbox: the store for {request.Id} did not open ({e.GetType().Name})"); return new(AnswerOutcome.Busy, Unavailable); }
+        if (store is null) { return new(AnswerOutcome.Busy, Unavailable); }
         try
         {
-            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
-            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, "inbox:not-owned"); }
+            // Read before the store finds a request it already took (a replay across an ownership flip): unconfirmed, never a busy its sender
+            // vouches nothingSent; only InboxReplies' gate, after that lookup, is a not-owned busy (#10727 review). A held first prompt stays busy
+            // for its own retry; a reply behind it is then first-prompt-pending busy, which is vouched, and rightly: that reply reached no store.
+            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return new(first ? AnswerOutcome.Busy : AnswerOutcome.Unconfirmed, "inbox:not-owned"); }
             // The launch answers Started before its first prompt is appended: a reply that comes first appends that prompt first, so the keeper
             // (draining in admission order) never runs a follow-up before its instructions.
             if (!first && store.LaunchOf(request.Id) is { } launch && held.ContainsKey(launch) &&
@@ -148,11 +157,12 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             return request.Attachments is { Count: > 0 } && !first
                 ? await AttachedAsync(replies, request, peer, ct) : await replies.ReplyAsync(request, peer, ct, files);
         }
-        // A store closed by a sign-out racing it, a locked or unreadable file: no custody is known, so busy and retried.
+        // A store closed by a sign-out racing it, a locked or unreadable file, or a read after the store took it: custody is unknown, so busy for
+        // a retry under the same key (which finds the first), never vouched as nothing taken (#10727 review: a new id would duplicate it).
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
             log($"inbox: an append for {request.Id} did not complete ({e.GetType().Name})");
-            return new(AnswerOutcome.Busy, Unavailable);
+            return new(AnswerOutcome.Busy, AppendUnknown);
         }
     }
 
@@ -357,6 +367,21 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // #8257 review: whether a first prompt is held for the launch now, by the rule Hold prunes by (an unexpired or committed hold), so the
+    // launcher knows a refused attempt took the hold itself and lets it go.
+    public bool IsHeld(Guid launch) => held.TryGetValue(launch, out var first) && (first.Committed is not null || clock() - first.At <= HeldFor);
+
+    // #8257 review: a launch refused after its prompt was held lets the hold go now, rather than counting against the account's room for
+    // HeldFor, and gives its attachments' claim back (#10373 review). A hold its keeper already committed is kept: that prompt is still owed
+    // to the session.
+    public void Release(Guid launch)
+    {
+        if (held.TryGetValue(launch, out var first) && first.Committed is null && held.TryRemove(new(launch, first)))
+        {
+            first.Files?.Store.Release(first.Files.Claim);
+        }
+    }
+
     // After keeper.session commits the session, on each ack (a retry's too). Null when nothing is held for the launch. Busy is retried a few
     // times here, then in the background with backoff (and on the next ack or the session's next reply); any other outcome means the store
     // decided, and the prompt is let go.
@@ -420,7 +445,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     {
         if (!held.TryGetValue(launch, out var first)) { return null; }
         // An agent's launch keeps its authenticated agent origin on the first prompt (the #7218 verdict's follow-up), as its later mail does.
-        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Attachments = first.Files?.Refs,
+        // Urgent whoever launched it: owner mail is urgent (steering contract §4b), and the keeper sweeps urgent before normal, so a normal
+        // first prompt could follow a reply sent after it. No turn runs yet, so nothing is steered.
+        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt, Urgent = true, Attachments = first.Files?.Refs,
             Sender = first.Peer.StartsWith(AgentPeer, StringComparison.Ordinal) ? new DeliverySender(first.Peer[AgentPeer.Length..]) : null };
         var result = await AppendAsync(first.Account, request, first.Peer, ct, first: true, first.Files?.Files);
         if (result.Outcome == AnswerOutcome.Busy) { return result; }

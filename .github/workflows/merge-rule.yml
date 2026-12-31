@@ -302,7 +302,7 @@ jobs:
       - name: Mint the merge-rule App's token
         id: app
         if: always() && !failure()
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.MERGE_RULE_APP_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_RULE_APP_KEY }}
@@ -452,7 +452,7 @@ jobs:
       # Minted after the build, so nothing the build runs holds it. The key is the merge-step environment's.
       - name: Mint the automation App's token
         id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: '6005029'
           private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
@@ -560,7 +560,7 @@ jobs:
         run: dotnet publish tools/AgentBridge.Quality -c Release -r linux-x64 --self-contained --nologo -v q -o "$RUNNER_TEMP/merge-rule-evaluator"
       - name: Mint the merge-rule App's token
         id: poster
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.MERGE_RULE_APP_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_RULE_APP_KEY }}
