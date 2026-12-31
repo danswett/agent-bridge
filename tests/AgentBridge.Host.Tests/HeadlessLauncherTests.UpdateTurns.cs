@@ -78,6 +78,29 @@ public sealed partial class HeadlessLauncherTests
         StillTheKeepersClaim(working.Op!.Value);
     }
 
+    // #10714: a keeper an update holds runs on with its row suspended; its runtime stays its session's for discovery, so a held host's
+    // discovery is not held on "unrecognised" copilot processes at every try.
+    [Fact]
+    public async Task A_held_keepers_runtime_stays_its_sessions_for_discovery()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var at = DateTimeOffset.UtcNow;
+        var runtime = new AgentBridge.Host.Core.Processes.AgentProcess(5001, at, "copilot --acp");
+        var tree = new AgentBridge.Local.ProcessAncestry([new(5001, at, null), new(Keeper.Pid, Keeper.StartedAt, null)], true);
+        var headless = Open(ancestry: id => id == 5001 ? tree : AgentBridge.Local.ProcessAncestry.Unknown);
+        headless.InPackage = _ => true;
+        var idle = await Connected(headless, null);
+        Assert.Equal(idle.Session, headless.SessionsOf([runtime])[5001]);
+
+        using (var hold = await headless.HoldTurnsAsync(TimeSpan.Zero))
+        {
+            Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+            Assert.Equal(idle.Session, headless.SessionsOf([runtime])[5001]);
+        }
+        Assert.True(Store()!.Launch(idle.Key)!.Registered);
+        Assert.Equal(idle.Session, headless.SessionsOf([runtime])[5001]);
+    }
+
     // #10374: mail queued for a session and not yet read.
     Guid Mail(string session)
     {
