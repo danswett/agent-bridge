@@ -80,10 +80,9 @@ public sealed partial class HeadlessLauncherTests
 
     // #10714: a keeper an update holds runs on with its row suspended; its runtime stays its session's for discovery, so a held host's
     // discovery is not held on "unrecognised" copilot processes at every try.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_held_keepers_runtime_stays_its_sessions_for_discovery()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var at = DateTimeOffset.UtcNow;
         var runtime = new AgentBridge.Host.Core.Processes.AgentProcess(5001, at, "copilot --acp");
         var tree = new AgentBridge.Local.ProcessAncestry([new(5001, at, null), new(Keeper.Pid, Keeper.StartedAt, null)], true);
