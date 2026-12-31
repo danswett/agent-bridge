@@ -24,7 +24,7 @@ public sealed partial class DoorParityTests
         {
             ["machine"] = "--machine", ["session_id"] = "--session-id", ["role"] = "--role", ["text"] = "--text", ["priority"] = "--priority",
             ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach", ["request_id"] = "--request-id",
-            ["reply_to"] = "--reply-to", ["role_id"] = "--role-id",
+            ["reply_to"] = "--reply-to", ["role_id"] = "--role-id", ["role_class"] = "--role-class", ["subject"] = "--subject",
         }),
         ["read_send_receipt"] = new("send status", "SendStatusCommands.cs", new() { ["request"] = "--request" }),
         ["launch_agent_session"] = new("fleet", "FleetLaunchCommands.cs", new()
@@ -32,7 +32,7 @@ public sealed partial class DoorParityTests
             ["machine"] = "--target", ["resume"] = "--resume", ["replaces"] = "--replaces", ["name"] = "--name", ["prompt"] = "--prompt",
             ["request"] = "--request", ["agent"] = "--agent", ["workspace"] = "--workspace", ["profile"] = "--launch-profile", ["model"] = "--model",
             ["effort"] = "--effort", ["context"] = "--context", ["role"] = "--role", ["headless"] = "--headless", ["permissions"] = "--permissions",
-            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role",
+            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role", ["brief_role"] = "--brief-role", ["provider"] = "--provider",
         }),
         ["read_launch_result"] = new("launches status", "LaunchStatusCommands.cs", new() { ["machine"] = null, ["request"] = "--request" }),
         ["get_launch_options"] = new("fleet options", "FleetOptionsCommands.cs", new() { ["machine"] = "--target" }),
@@ -53,6 +53,7 @@ public sealed partial class DoorParityTests
         ["resume_agent_session"] = new("fleet resume", "AgentDoorCommands.cs", new() { ["version"] = null, ["request"] = "--request", ["session"] = "--session" }),
         ["wait_for_launch"] = new("launches watch", "AgentDoorCommands.cs", new() { ["request"] = "--request", ["deadline"] = "--deadline" }),
         ["cancel_turn"] = new(null, null, new() { ["session_id"] = null, ["request_id"] = null }),
+        ["read_attribution_status"] = new(null, null, new()),
     };
 
     // CLI verbs an agent may run that have no MCP tool. Person-only verbs (fleet flags, fleet headless, reply, history) are out of scope.
@@ -63,7 +64,8 @@ public sealed partial class DoorParityTests
 
     // Tools with no CLI verb by the owner's ruling, not gaps: turn.cancel is for the app or a live lead, "never a worker, a script or the
     // CLI" (owner decision 2, Dec 16, inbox-contract.md; #9034). A verb here would widen that authority.
-    static readonly HashSet<string> NoCliByDesign = ["cancel_turn"];
+    // read_attribution_status reports the MCP connection's own attribution; each CLI command attributes itself afresh (#7429).
+    static readonly HashSet<string> NoCliByDesign = ["cancel_turn", "read_attribution_status"];
 
     const int Ceiling = 43;
     static readonly HashSet<string> Gaps =

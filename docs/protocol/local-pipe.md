@@ -263,9 +263,22 @@ host also asks *which* process each request comes from, op by op:
 | The caller | How the host tells | May |
 |---|---|---|
 | **Inside an agent session** | The connecting process, or any process it descends from, is a live session's own process (by id and start time, so a reused id does not count), one a launch started, any agent CLI found running (Copilot, Claude, Codex, including under Node or Bun), or an executable named `copilot`, `claude`, `codex` or `agency` | Read: `hello` (offering only `sessions.read` and `usage`), `sessions.list`, `session.get`, `sessions.subscribe`, `usage.*`, `launch.options`, `load.get` (the four figures only, [v1-machine-load.md](v1-machine-load.md#the-local-pipes-load)), `load.read` (a machine's whole load record, [v1-machine-load.md](v1-machine-load.md#loadread-the-users-agents-read_machine_load)), `host.status`, `host.subscribe`, `host.roster.stats`. Everything else is refused: `refused: this connection is from pid 4120, inside the copilot session 1a2b3c4d (pid 3112); …`. That includes `session.history` (`…; reading a session's history is for the person, from the app or a phone`, [v1-history.md](v1-history.md#security-and-authorization)) and `sessions.focus` (`…; telling the host the person is using the app is for the person, from the app or a phone`): a device in use holds back the person's pushes ([v1-sessions.md](v1-sessions.md#while-the-person-uses-a-device-1190)) |
-| **The app** | Not inside an agent session, its whole ancestry read, and its executable is `AgentBridge.exe` (the app) in the host's own folder, which is how the app ships | Everything, `host.manage` included; the script credential ops (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`) only with the confirmation `scripts.confirm` issued on this connection (below) |
+| **The app** | Not inside an agent session, its whole ancestry read, and its executable is, outside an installation, `AgentBridge.exe` (the app) in the host's own folder, which is how the app ships; in an installation, only the app of a folder the installation names ([below](#the-app-in-an-installation-that-uses-slots)), not the one beside the host as such, and none when it names none | Everything, `host.manage` included; the script credential ops (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`) only with the confirmation `scripts.confirm` issued on this connection (below) |
 | **The host's command line** | Not inside an agent session, its whole ancestry read, and its executable is this host's own (`agent-bridge-host`, as `migrate` and `rollback` run it) | What anything else may, `session.launch`, `session.rename`, `session.title`, `agent.adopt`, `agent.revoke`, `scripts.list` (read only; it no longer changes script credentials), and `host.restart`, which a migration and a rollback need to hand the hook spool over and back ([migration.md](../migration.md)). Nothing else the app may |
 | **Anything else of the user's** | Neither, a process that could not be traced, or one whose ancestry could be read only in part (an agent may be above what was read) | The sessions ops as before except `session.rename`, `session.title` and `session.launch`; `load.get` (the four figures only); `load.read`; `host.status`, `host.subscribe` and `host.roster.stats`; not the other management ops (`only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account`) |
+
+#### The app in an installation that uses slots
+
+Both the caller classification above and the reporter exception below take "the app" to be
+`AgentBridge.exe` of any folder the slot pointer names (`SlotLayout.NamedEntries`): its Current
+slot unless a kept verification there does not match it (a Current with no kept verification is
+accepted, and the host logs it), and its Previous slot once verified, so the app of the slot just
+switched away from is still the app. When the pointer is damaged or unreadable, names no usable
+folder, or cannot be read with certainty, it is the app the launcher falls back to,
+`current\AgentBridge.exe` (not a link), and the host logs one line saying why. The exception:
+when Current is refused because its kept verification does not match and no Previous is usable,
+no app is trusted, since the launcher verifies that slot again in full and starts `current\`
+only if that and a repair fail; once the slot is verified again it is trusted.
 
 The `host.agents.fleetRoleLaunch` read exception above also applies to a live
 session read credential; it never permits an agent to change settings.
@@ -276,6 +289,9 @@ or an incomplete parent chain. The pipe's same-user and same-elevation checks st
 apply, and the connecting process's own full executable path must be known and match; an app
 somewhere above another executable does not qualify. This never changes the caller's
 person classification or permits `host.update.depart`, management or Install presses.
+In an installation that uses slots, "the canonical `AgentBridge.exe`" is the app as
+[the app in an installation that uses slots](#the-app-in-an-installation-that-uses-slots) defines it;
+only the ancestry exception here is the reporter's own.
 
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
@@ -343,6 +359,13 @@ ancestry is read only in part, is anything else of the user's; so is the runtime
 and headless keepers run from ([host-launch.md](../host-launch.md)), which gains no app-only op. An agent that starts the program
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
+
+**The switch exception: the installation's update observer may restart it for a switch.** The root
+observer of a no-restart update ([no-restart-update-architecture.md](../design/no-restart-update-architecture.md),
+section 5 step 3) is the installation's own root launcher, `agent-bridge-hostw.exe` beside `Update.exe`. With its whole
+ancestry read and no agent in it, it may call `host.restart` carrying `switch` (`{"transaction","generation"}`), and
+nothing else. The host still leaves only once it has written that switch's baseline, which it writes only for the
+installation's own pending transaction (`update-txn.json`: that id and generation, pending health).
 
 ## Person-set display titles (`session.title`)
 
@@ -517,6 +540,11 @@ holding a lock in another session's folder must not lend the caller that session
 The MCP server (`agent-bridge-host mcp`) with no `AGENT_BRIDGE_TOKEN` sends this hello when the host advertises it. A
 refusal leaves it unattributed as before. On `pending` it serves the unattributed tools, asks again on the same connection
 as told (at most 60 times), and once attributed sends `notifications/tools/list_changed` (it declares `tools.listChanged`).
+It always lists `read_attribution_status` (no arguments, no pipe call; listed even with no host, then alone). Attributed, it
+answers `{ "attributed": true }`; otherwise `{ "attributed": false, "reason": ... }` with one fixed code: `pending`,
+`host-unavailable` (no host connection), a refusal code above (`outside-session`, `ancestry-unreadable`, `ancestry-ambiguous`,
+`revoked`, `store-unavailable`, `audit-unavailable`), `refused` for any other refusal, `not-offered` when the host does not
+advertise the hello, or `unknown`. No message text, path or secret is passed on (#7429; Eng ruling in its issue comment 8080451703).
 
 ### Renewing: `agent.renew`
 
@@ -547,7 +575,7 @@ An authenticated agent or script connection never becomes a person, even after i
 revoked or expires and even if its process later classifies as the app or CLI.
 Agents, untraced callers and partial ancestry cannot authorize either. Adopt requires the host's
 discovered process id and start time, never a caller-supplied process. Scope defaults to `read`;
-the person may pick `read+reply`, never `read+reply+launch`. Host-launched sessions cannot be adopted.
+the person may pick `read+reply` or `read+reply+launch` (#10155: an adopted Chief launches and ends sessions; depth stays 0, and resume and `CaptureLocal` still refuse an adopted caller). Host-launched sessions cannot be adopted.
 The provenance check and adoption use the same captured process, even if discovery changes.
 The profile keeps their registered process ids and exact start times in `launch-provenance.json`,
 independently of credentials, so a surviving process remains ineligible after a host restart,
@@ -697,7 +725,7 @@ code in the message:
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
 | `text` | at most 4096 characters (UTF-16 code units, not bytes); CLI `send` and MCP `send_to_agent_session` send longer text whole as an attached `message.md` instead (below) | `textTooLong` |
-| `roleId`, `epoch` | optional, together (send `--role` or `--role-id`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
+| `roleId`, `epoch` | optional, together (send `--role`, `--role-id` or `--role-class` with `--subject`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
 `refused` with `noSuchMachine`, naming the ID, before signing or opening a channel. Invalid
@@ -902,7 +930,8 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 
 ### `inbox.unread` and the `inbox wait` command (#9085)
 
-No doorbell is typed into an elevated session: the host refuses to type into it. Such a session waits on its own mailbox
+No doorbell is typed into an elevated session: the host refuses to type into it, so it never tries one, and the sender's
+status reads `Mailbox: queued; no doorbell: <the refusal>.` Such a session waits on its own mailbox
 instead. `inbox.unread` takes only `session` and binds it to the caller's ancestry as `inbox.read` does:
 
 ```json
@@ -991,7 +1020,9 @@ completes again:
 { "id": 4, "op": "keeper.attention", "data": { "request": "<launch request id>", "code": "acp-prompt-failed" } }
 ```
 
-`code` is `acp-prompt-failed` or `acp-prompt-stalled`; leaving it out clears the attention. The host takes it only from the keeper that named
+`code` is `acp-prompt-failed`, `acp-prompt-stalled`, `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
+cleared by its next activity or its end; a prompt fault outranks it) or `claude-request-unshown` (#8493: a Claude turn waits on requests
+the adapter could not show as questions, cleared when none remain or the adapter goes down (`unknown`); its attention names the Claude agent and says to cancel the turn; both of the others outrank it); leaving it out clears the attention. The host takes it only from the keeper that named
 the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
 in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
 `{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,
@@ -1110,7 +1141,9 @@ Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT
 server also derives tools from the accepted session principal and scope: `read`, `read+reply`
 and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `list_fleet_sessions`
 and `find_fleet_session`; only `read+reply+launch` additionally exposes `launch_agent_session`,
-`end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`.
+`end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`. Since
+#10155 `end_agent_session`, `resume_agent_session` and `wait_for_launch` are also listed for any
+scope granting `session.launch`; listing is not authorization (an under-scoped end is refused `policy`).
 `find_fleet_session` with `name` (and optionally `machine`, nothing else) is the
 `sessions find --name` lookup: every `fleet.list` page of one snapshot, exact native names,
 live current rows only, answering `found`, `ambiguous` or `notFound`; names never route.
@@ -1199,8 +1232,9 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `restartRequired` | `config.json` differs from what the running host read, or agent setup has been attempted in this host run and may have changed registrations. A partial failure also conservatively requests restart; this is not evidence that setup completed |
 | `log` | Path of the host's log file |
 | `disk` | The profile's disk for fleet launches: `diskLow: ...` under 1 GiB free (the fleet grant and fleet launches are refused), `disk unknown` when free space cannot be read (launches still allowed), absent when fine (#2771). |
-| `senderCustody` | Cross-machine sends held in the sender outbox (#6809): `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine sends are refused` once full. Absent when empty, off Windows, and on older hosts |
+| `senderCustody` | Cross-machine sends held in the sender outbox (#6809): `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine sends are refused` once full, `; nearly full (N/max)` from 75%, and `; N archived (M abandoned)` once aged items are archived (#9847). Absent when empty, off Windows, and on older hosts |
 | `inboxStore` | An inbox store fault for input ownership (#7788): the signed-in account's store cannot open (its ownership is read read-only and inbox delivery is unavailable), or a store cannot be read at all (every console session refuses typing). Absent when every store reads, and on older hosts |
+| `updateTurnWait` | While an update's host stop waits for headless sessions to finish their turn (#10449): `{ busy, until }`, how many are still in one and when the wait ends. Pushed as it starts, as the count changes, and as it ends. The app's Updating screen says it ("Waiting up to h:mm for N sessions to finish a turn") instead of looking hung. Absent otherwise, and on older hosts |
 | `agentsConfig` | What is wrong with `config.json`'s `agents` section (#6840): `agents config has a problem: <each problem, naming its key>; run agent-bridge-host config show`, read afresh for each status. The app shows it on its host line. Absent when the section reads clean, and on older hosts |
 | `readOnly` | Why the host acts on nothing from other devices now (`delivery.readOnly`, or agent-ha-bridge running, G5); absent when it does. The app carries out no install a device asked for while it is set, and checks it again just before stopping the host |
 | `updateAsks` | Presses of Check and Install from the account's other devices waiting for the app (#51): `[{ request, kind: check \| install, by, at, now? }]`, `by` naming the device (`"pwa 1a2b3c4d"`). `now`, on an Install that is an Update now (#1159): `{ release, accept?, until }`, the release the person was shown, what they confirmed it may go over (`UpdateBusy`), and when the press's 15 minutes end. Absent when none. At most 8, each dropped once the app reports it taken or after ten minutes (an Update now's at `until`, if sooner). The pipe itself asks for no update: `update.*` is refused here, for the app included, which updates its own machine from Settings |

@@ -6,8 +6,8 @@ namespace AgentBridge.HostLauncher;
 
 // `agent-bridge-hostw slots on|off|status` (C6, docs/design/update-coordinator.md): Settings' "Install updates beside
 // running sessions" from a terminal. On and off are HostManager's own, so the preconditions are the switch's: the
-// person-only guard (LifecycleGuard), the install lock and no recorded update. Here, not in the host, because the
-// host does not carry App.Core; hostw does. Exit 0 done, 4 refused (as #67's host guard), 2 usage, 1 failed, 3 off
+// person-only guard (LifecycleGuard), the install lock and no recorded update. Here, not in the host, because hostw
+// joins its parent's console, so the terminal gets the exit code. Exit 0 done, 4 refused (as #67's host guard), 2 usage, 1 failed, 3 off
 // but a running host was not restarted onto current (hostw may not restart hosts: it moves at its next restart).
 internal static class SlotsMode
 {

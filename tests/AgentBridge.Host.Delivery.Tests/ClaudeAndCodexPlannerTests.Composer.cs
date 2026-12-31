@@ -139,7 +139,9 @@ public partial class ClaudeAndCodexPlannerTests
         var lines = input.Split('\n');
         string[] rows = ["• Done.", "", "› " + lines[0] + "   ", .. lines.Skip(1).Select(line => "  " + line), "", "  gpt · ~\\p", "  tab to queue"];
         var box = CodexComposer.Find(rows, reserved: words)!;
-        Assert.Equal((holds, begins), (box.HoldsExactly(AgentKind.Codex, words), box.BeginsExactly(AgentKind.Codex, words, words.Length)));
+        // #10593 review (Q37): the readback is proven only with the caret where the first row's words end; with no caret, never.
+        Assert.Equal((holds, begins), (box.HoldsExactly(AgentKind.Codex, words), box.BeginsExactly(AgentKind.Codex, words, words.Length, new ScreenCell(2 + lines[0].Length, 2))));
+        Assert.False(box.BeginsExactly(AgentKind.Codex, words, words.Length, null));
     }
 
     [Theory]

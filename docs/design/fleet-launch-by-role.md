@@ -170,7 +170,27 @@ is one of the options, whose effort and context then apply), effort, context and
 class's, an unknown class or an unavailable catalog refuses `bad-argument` (CLI exit 2, the
 problem on stderr; an MCP tool error) with no host call. A stated effort or context fills a field
 the class leaves unset. The class is not sent: it is not the worker `role` (`launch.workerMcp`),
-not `coordinatorRole`, records no launch role and grants nothing; admission above is unchanged.
+not `coordinatorRole` and grants nothing; admission above is unchanged. Owner S54 (Dec 15)
+supersedes "records no launch role" for the lead classes `quality`, `engineering`, `sre`,
+`product` and `chief`: such a launch on this host (MCP, or CLI without `--target`) sends `seatRole`
+(the class name) and the host claims that role seat once the session registers
+(`RoleSeatLaunchHook`), so a role send reaches it as the current holder. A refused or unavailable
+claim is logged and the session runs unseated; the launch never fails for it. Once claimed, the host watches that
+session's exact process (pid and start time) and, when it ends, sends `seat-end` (resent until the relay confirms), the stop
+proof a successor waits for ([roster-seats-phase1.md](roster-seats-phase1.md#succession)); leaving discovery proves nothing.
+The host records each binding before its first claim attempt (role, session, activation, its own device, epoch once known,
+the process's pid and start time, and the account and relay signed in to) in `role-seats.json` in its profile folder, so a
+claim whose reply was lost when the host stopped is still restored. A claim whose exact process cannot be recorded (no
+process, the file unreadable or full; a record is never evicted for another) is not sent, and the session runs unseated. The
+file survives restarts, not the user's own sessions: Phase 1 runs them as the host's Windows user
+([agent-accounts.md](agent-accounts.md#who-may-change-it)). It drops the record once the end is confirmed or the claim
+refused for good (#8601). At startup it restores each of its own records: a process still running is claimed again under
+its activation (renewed, or a merely lapsed binding retaken), retried until the relay is connected and the session published,
+and its exit watched; one that ended while the host was down is ended. The recorded pid and start time decide, never the
+session's absence, and a probe that cannot tell (access denied) is probed again with the seat left as it is. A claim, retry
+or end runs only while the host is signed in to the record's account and relay. A record of another device, account or
+relay, or a file that cannot be read or holds a record without an exact start time, is never acted on (kept as found), so
+that seat waits for a person's `seat-vacate`.
 `--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
 `brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
 prompt when one is given; together they must fit the prompt limit, or the launch refuses the same

@@ -898,6 +898,8 @@ public sealed class CopilotAcpAdapterTests
         var b = adapter.SendAsync(Urgent("b", OriginKind.Person), default);
         var held = adapter.SendAsync(Env("held"), default);
         Assert.True(await agent.Silent() && !sentA.IsCompleted && !b.IsCompleted);
+        // The turn's silence check (SilentCheck, armed at the prompt's write) waits as long, so the steer's bound is the latest such wait.
+        Assert.Equal(TurnSettle.SilentCheck, CopilotAcpAdapter.SteerAnswerWithin);
         (await clock.Pending(CopilotAcpAdapter.SteerAnswerWithin, latest: true)).SetResult();
         Assert.Equal((Outcome.Unknown, "outcome-unknown:steer-unanswered"), await sentA.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason) : default);
         await Steered("b");
@@ -1022,21 +1024,49 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
     }
     // Q2 #8088 P1: a steered message is settled when its turn ends: still provider-admitted (never claimed ingested), and reported settled.
-    [Fact]
-    public async Task A_steered_message_is_reported_settled_once_its_turn_ends()
+    // #10374 (Eng R8): steer-settled (delivered) only when that turn ran on to its own end; one cancelled, failed or already over when the
+    // steer was taken is steer-unconfirmed, so its sender sends it again.
+    [Theory]
+    [InlineData("end_turn", Receipt.SteerSettled)]
+    [InlineData("cancelled", Receipt.SteerUnconfirmed)]
+    [InlineData("error", Receipt.SteerUnconfirmed)]
+    [InlineData("over", Receipt.SteerUnconfirmed)]
+    public async Task A_steered_message_is_settled_by_how_its_turn_ended(string end, string reason)
     {
         await Ready(meta: Steering);
         await adapter.SendAsync(Env("first"), default);
         var first = await Prompted("first");
         var urgent = Urgent("now", OriginKind.Person);
         var sent = adapter.SendAsync(urgent, default);
+        var steer = await agent.Next();
+        if (end == "over") { agent.Reply(first, """{"stopReason":"end_turn"}"""); await Events(3); }
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        await sent.WaitAsync(HangGuard);
+        if (end != "over") { Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason); }
+        if (end == "error") { Fail(first); } else if (end != "over") { agent.Reply(first, $$"""{"stopReason":"{{end}}"}"""); }
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, reason), await Settled(urgent.Fields.OperationId));
+    }
+    // #10374 (Eng R8): steered into a runtime turn, it is steer-settled when that turn idles and steer-unconfirmed when its idle says aborted.
+    [Theory]
+    [InlineData("{}", Receipt.SteerSettled)]
+    [InlineData("""{"aborted":true}""", Receipt.SteerUnconfirmed)]
+    public async Task A_message_steered_into_a_runtime_turn_is_settled_by_how_its_idle_ended(string idle, string reason)
+    {
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Assert.Equal<string>(["negotiated", "turn-start"], await Events(2));
+        var urgent = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(urgent, default);
         agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
         await sent.WaitAsync(HangGuard);
-        Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason);
-        agent.Reply(first, """{"stopReason":"end_turn"}""");
-        await Events(4);
-        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, AgentBridge.Inbox.Host.InboxHost.SteerSettled),
-            await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
+        Runtime("assistant.idle", idle);
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, reason), await Settled(urgent.Fields.OperationId));
+    }
+    async Task<(Outcome, S?, string?)> Settled(Guid op)
+    {
+        AdapterResult q = default!;
+        Assert.True(SpinWait.SpinUntil(() => (q = adapter.QueryOutcomeAsync(op, default).Result).Reason is not null, HangGuard));
+        return (q.Outcome, q.State, q.Reason);
     }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]
@@ -1091,7 +1121,8 @@ public sealed class CopilotAcpAdapterTests
     public async Task Cancel_sends_session_cancel_and_a_cancelled_stop_stays_cancel_unknown_and_replays()
     {
         await Ready();
-        var turn = (await adapter.SendAsync(Env("long"), default)).NativeId!;
+        var env = Env("long");
+        var turn = (await adapter.SendAsync(env, default)).NativeId!;
         var prompt = await Prompted("long");
         agent.Update("tool_call");
         Assert.Equal((Outcome.Stale, Outcome.Unsupported), ((await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-9", 0, CancelScope.Session, default)).Outcome,
@@ -1105,6 +1136,9 @@ public sealed class CopilotAcpAdapterTests
         Assert.Same(c, await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default));
         Assert.True(await agent.Silent());
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:cancelled"], await Events(4));
+        // #10374: the cancelled turn is over, so its runtime-ingested receipt is final (turn-settled), never a turn that stays open.
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested, Receipt.TurnSettled),
+            await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     (WeakReference, Guid, Task<AdapterResult>) Start(Envelope env) =>
@@ -1126,6 +1160,29 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(payload.IsAlive);
         Assert.False(adapter.SendAsync(Env("third"), default).IsCompleted);
         Assert.Equal(Outcome.Unknown, (await adapter.QueryOutcomeAsync(id, default)).Outcome);
+    }
+    // #10725 follow-up (QL bdfe71af, 75 receipts never settled): at the cap the oldest settled identity makes room, never the one that just
+    // settled. That one's receipt may not have read its end yet, and once forgotten nothing settles it.
+    [Fact]
+    public async Task At_the_cap_the_oldest_settled_identity_is_evicted_not_the_newest()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", capacity: 3);
+        await Ready();
+        async Task<Guid> Run(string text)
+        {
+            var env = Env(text);
+            _ = adapter.SendAsync(env, default);
+            agent.Reply(await Prompted(text), """{"stopReason":"end_turn"}""");
+            // Each op's own turn end (emitted once settled) before the next is admitted: a late one never lets the next evict around it.
+            await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:end_turn" && e.OperationId == env.Fields.OperationId).AsTask().WaitAsync(HangGuard);
+            Assert.Equal(S.Processed, (await adapter.QueryOutcomeAsync(env.Fields.OperationId, default)).State);
+            return env.Fields.OperationId;
+        }
+        var (a, b, _) = (await Run("a"), await Run("b"), await Run("c"));
+        var d = await Run("d"); // evicts a, the oldest
+        await Run("e");         // must evict b, the oldest left, not d
+        Assert.Equal((Outcome.Unknown, Outcome.Unknown), ((await adapter.QueryOutcomeAsync(a, default)).Outcome, (await adapter.QueryOutcomeAsync(b, default)).Outcome));
+        Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(d, default) is var q ? (q.Outcome, q.State) : default);
     }
     [Fact]
     public async Task A_response_without_result_or_error_faults_its_request()
@@ -1421,6 +1478,7 @@ public sealed class CopilotAcpAdapterTests
         await negotiate;
         await adapter.SendAsync(Env("ask me"), default);
         await Prompted("ask me");
+        Assert.Null(adapter.OpenForm);
         AskForm();
         if (!forms)
         {
@@ -1431,6 +1489,8 @@ public sealed class CopilotAcpAdapterTests
         }
         var q = await Asked();
         Assert.Equal(CopilotAcpAdapter.FormQuestionId("sess_1", "toolu_9"), q);
+        // N6b (#8288 row 6): the form open is the session's open question (keeper.turn openQuestion) until it is answered.
+        Assert.Equal(q, adapter.OpenForm);
         var shown = adapter.Question(q)!;
         Assert.Equal(("Tea or coffee?", "form", 0), (shown.Title, shown.Kind, shown.Options.Count));
         Assert.Equal<string>(["drink"], shown.Fields!);
@@ -1447,6 +1507,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((9, "accept", "tea"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("action").GetString(),
             response.GetProperty("result").GetProperty("content").GetProperty("drink").GetString()));
         Assert.Null(adapter.Question(q));
+        Assert.Null(adapter.OpenForm);
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_9","status":"completed"}}}""");
         var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(x => x.Kind == "question-resolved").AsTask().WaitAsync(HangGuard);
         Assert.Equal((q, answer.Fields.OperationId), (resolved.QuestionId!.Value, resolved.OperationId!.Value));
@@ -1715,6 +1776,370 @@ public sealed class CopilotAcpAdapterTests
                 seen.Select(n => $"{n.RuntimeId} {(n.Fired ? "fired" : "made")} {n.Prompt} {n.IntervalMs} {(n.Recurring ? "recurring" : "once")}"));
             Assert.All(seen, n => Assert.Equal(("sess_1", adapter.RuntimeEpoch), (n.Session, n.Epoch)));
         }
+    }
+
+    // #8353 keeper-turn-never-ends (CLI 1.0.129 probe): with background work left running, the CLI holds the prompt's response until session.idle,
+    // which may never come; the prompt's own top-level assistant.idle ends its turn after IdleSettleAfter, and the late response is ignored.
+    async Task<(JsonElement Prompt, Guid Op)> Idled(string text, Action<Func<Task>>? settleRuns = null)
+    {
+        Clocked();
+        if (settleRuns is not null) { adapter.SettleRuns = settleRuns; }
+        await Ready();
+        var env = Env(text);
+        await adapter.SendAsync(env, default);
+        var prompt = await Prompted(text);
+        agent.Update("agent_message_chunk");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "ingested").AsTask().WaitAsync(HangGuard);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Runtime("assistant.idle");
+        return (prompt, env.Fields.OperationId);
+    }
+
+    [Fact]
+    public async Task Our_prompts_idle_ends_its_turn_when_its_response_is_held_for_background_work()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        settle.SetResult();
+        var second = await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"cancelled"}"""); // what the CLI answers the held prompt when the next one goes
+        agent.Reply(second, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start", "turn-end:end_turn"], await Events(6));
+        Assert.Null(adapter.Running);
+        // Settled without its response: nothing proves the input was processed, but the turn is over, so the receipt is final (idle-settled).
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested, Receipt.IdleSettled),
+            await adapter.QueryOutcomeAsync(op, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
+    }
+
+    // #8442: the prompt's whole turn, idle included, can be read before its write completes; that idle still settles the turn.
+    [Fact]
+    public async Task Our_prompts_idle_read_while_its_write_completes_still_ends_its_turn()
+    {
+        Clocked();
+        await Ready();
+        agent.OnPrompt = () =>
+        {
+            agent.Update("agent_message_chunk");
+            Runtime("assistant.turn_start", """{"turnId":"0"}""");
+            Runtime("assistant.idle");
+            agent.Say("""{"jsonrpc":"2.0","method":"_ping"}""");
+        };
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"cancelled"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start"], await Events(5));
+    }
+
+    [Fact]
+    public async Task Another_model_turn_after_our_prompts_idle_keeps_its_turn_open()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        Assert.True(adapter.Ending); // what a steer reads (#8143): this turn may end at any moment
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await Task.Run(async () => { while (adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the new model turn clears it
+        Runtime("assistant.idle");
+        var later = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter, nth: 1); // both seen, in order
+        Assert.True(adapter.Ending);
+        settle.SetResult();
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.True(later.Task.IsCanceled);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    // Q17 #8442: an idle's generation is taken when the idle is read, under the gate, so a settle that starts only after a later model
+    // turn's start is not that turn's idle and does not end it.
+    [Fact]
+    public async Task A_settle_that_starts_after_a_later_model_turn_does_not_end_it()
+    {
+        var runs = new List<Func<Task>>();
+        var (first, _) = await Idled("first", run => { lock (runs) { runs.Add(run); } });
+        var held = adapter.SendAsync(Env("second"), default);
+        await Task.Run(async () => { while (!adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the idle is read
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await Task.Run(async () => { while (adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // then the new model turn
+        Func<Task> settle;
+        lock (runs) { settle = Assert.Single(runs); }
+        _ = Task.Run(settle);
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    // Q25 #9644 P1: a model turn's start read as the idle settles its turn is the runtime's turn, never our ended one's, so held mail waits
+    // for its idle.
+    [Fact]
+    public async Task A_model_turn_starting_as_our_idle_settles_holds_mail_until_its_idle()
+    {
+        var (first, _) = await Idled("first");
+        adapter.Settled = async () =>
+        {
+            Runtime("assistant.turn_start", """{"turnId":"1"}""");
+            agent.Say("""{"jsonrpc":"2.0","method":"_ping"}""");
+            while (agent.Pending > 0) { await Task.Delay(5); } // the start was handled before the ping was read
+        };
+        var held = adapter.SendAsync(Env("second"), default);
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start"], await Events(5));
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Runtime("assistant.idle");
+        await Prompted("second");
+        agent.Reply(first, """{"stopReason":"cancelled"}""");
+    }
+
+    // Q25 #9644 P1 (2): a settle that runs while a model turn's start is between its gate holds never ends our turn under it.
+    [Fact]
+    public async Task A_settle_between_a_model_turns_start_holds_does_not_end_our_turn()
+    {
+        var runs = new List<Func<Task>>();
+        var (first, _) = await Idled("first", run => { lock (runs) { runs.Add(run); } });
+        await Task.Run(async () => { while (!adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the idle is read
+        var held = adapter.SendAsync(Env("second"), default);
+        Func<Task> settle;
+        lock (runs) { settle = Assert.Single(runs); }
+        var paused = new TaskCompletionSource();
+        adapter.Paused = type =>
+        {
+            if (type != "assistant.turn_start") { return; }
+            adapter.Paused = null;
+            var settled = Task.Run(settle);
+            clock.Pending(CopilotAcpAdapter.IdleSettleAfter).WaitAsync(HangGuard).GetAwaiter().GetResult().SetResult();
+            settled.WaitAsync(HangGuard).GetAwaiter().GetResult();
+            paused.SetResult();
+        };
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await paused.Task.WaitAsync(HangGuard);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    // CCR #9644 P1: mail offered while a runtime turn's start is between its gate holds waits for that turn; it is never written as ours.
+    [Fact]
+    public async Task Mail_offered_between_a_runtime_turns_start_holds_waits_for_that_turn()
+    {
+        await Ready();
+        Task<AdapterResult>? held = null;
+        adapter.Paused = type =>
+        {
+            if (type != "assistant.turn_start") { return; }
+            adapter.Paused = null;
+            Volatile.Write(ref held, adapter.SendAsync(Env("mail"), default));
+        };
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref held) is not null, HangGuard));
+        Assert.True(SpinWait.SpinUntil(() => adapter.Running is not null, HangGuard));
+        Assert.True(await agent.Silent() && !held!.IsCompleted);
+        Assert.Equal("acp-run-1", adapter.Running?.Turn);
+        Runtime("assistant.idle");
+        await Prompted("mail");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // #9644 review: a repeated idle supersedes the earlier one in its first gate hold, so the earlier grace expiring between its holds never
+    // ends our turn and releases held mail.
+    [Fact]
+    public async Task A_repeated_idle_between_its_holds_keeps_our_turn_until_its_own_grace()
+    {
+        var runs = new List<Func<Task>>();
+        var (first, _) = await Idled("first", run => { lock (runs) { runs.Add(run); } });
+        await Task.Run(async () => { while (!adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the idle is read
+        var held = adapter.SendAsync(Env("second"), default);
+        Func<Task> settle;
+        lock (runs) { settle = Assert.Single(runs); }
+        var paused = new TaskCompletionSource();
+        adapter.Paused = type =>
+        {
+            if (type != "assistant.idle") { return; }
+            adapter.Paused = null;
+            var settled = Task.Run(settle);
+            clock.Pending(CopilotAcpAdapter.IdleSettleAfter).WaitAsync(HangGuard).GetAwaiter().GetResult().SetResult();
+            settled.WaitAsync(HangGuard).GetAwaiter().GetResult();
+            paused.SetResult();
+        };
+        Runtime("assistant.idle");
+        await paused.Task.WaitAsync(HangGuard);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    // #9644 review: a model turn's start read while our prompt is still writing clears that write's early idle in its first hold, so the write
+    // completing before its last hold never settles our turn on that stale idle.
+    [Fact]
+    public async Task A_model_turn_starting_during_our_write_never_settles_on_its_stale_early_idle()
+    {
+        Clocked();
+        var runs = new List<Func<Task>>();
+        adapter.SettleRuns = run => { lock (runs) { runs.Add(run); } };
+        await Ready();
+        agent.OnPrompt = () =>
+        {
+            agent.Update("agent_message_chunk");
+            Runtime("assistant.turn_start", """{"turnId":"0"}""");
+            Runtime("assistant.idle");
+            Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        };
+        Task<AdapterResult>? held = null;
+        var starts = 0;
+        var paused = new TaskCompletionSource();
+        adapter.Paused = type =>
+        {
+            if (type != "assistant.turn_start" || ++starts < 2) { return; }
+            adapter.Paused = null;
+            Assert.True(SpinWait.SpinUntil(() => adapter.Running is not null, HangGuard)); // the write completes between this start's holds
+            Volatile.Write(ref held, adapter.SendAsync(Env("second"), default));
+            Func<Task>? settle;
+            lock (runs) { settle = runs.FirstOrDefault(); }
+            if (settle is not null)
+            {
+                var settled = Task.Run(settle);
+                clock.Pending(CopilotAcpAdapter.IdleSettleAfter).WaitAsync(HangGuard).GetAwaiter().GetResult().SetResult();
+                settled.WaitAsync(HangGuard).GetAwaiter().GetResult();
+            }
+            paused.SetResult();
+        };
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        await paused.Task.WaitAsync(HangGuard);
+        Assert.True(await agent.Silent() && !Volatile.Read(ref held)!.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    [Fact]
+    public async Task Our_prompts_response_within_the_grace_ends_its_turn_once()
+    {
+        var (first, op) = await Idled("first");
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await settle.Task.ContinueWith(_ => { }).WaitAsync(HangGuard); // cancelled by the turn's end
+        Assert.True(settle.Task.IsCanceled);
+        await adapter.SendAsync(Env("second"), default);
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    // A malformed answer to our prompt proves nothing (the op reconciles) but leaves the turn to its idle, which still settles it (#8353).
+    [Fact]
+    public async Task A_malformed_answer_leaves_the_turn_to_its_idle_which_settles_it()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{first.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(4))[^1]);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        settle.SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(6));
+    }
+
+    // A tool call read while the prompt write completes is that turn's: it still pauses the silent bound once the write has.
+    [Fact]
+    public async Task A_tool_call_read_during_the_prompt_write_pauses_the_silent_bound()
+    {
+        Clocked();
+        await Ready();
+        agent.OnPrompt = () => agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Build","kind":"execute","status":"in_progress"}}}""");
+        await adapter.SendAsync(Env("first"), default);
+        await Prompted("first");
+        Assert.True(await agent.Silent());
+        await Quiet(TurnSettle.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(await Silent());
+    }
+
+    // A prompt fault and the turn's silence are kept apart: neither hides, replaces nor clears the other (Fable P2 on #8461).
+    [Fact]
+    public async Task A_stalled_prompt_and_a_silent_turn_are_both_reported()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("slow"), default);
+        await Prompted("slow");
+        (await clock.Pending(CopilotAcpAdapter.StallAfter)).SetResult();
+        Assert.Equal<string>(["negotiated", "turn-start", "fault:prompt-stalled"], await Events(3));
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal(("prompt-stalled", "turn-silent"), (adapter.Fault, await Silent()));
+        agent.Update("agent_message_chunk");
+        var seen = await Events(7);
+        Assert.Equal(["ingested", "recovered", "turn-heard"], seen[^4..].Order().Where(k => k != "fault:turn-silent"));
+        Assert.Equal((null, null), (adapter.Fault, await Silent()));
+    }
+
+    // A malformed answer with no idle after it proves nothing: the op reconciles, but no idle is made up for it (Q19 P1 on #8461). Its open
+    // question stays open and held work stays held, whatever the wait, until the runtime's own idle settles the turn.
+    [Fact]
+    public async Task A_malformed_answer_with_no_idle_after_it_ends_nothing_until_a_real_idle()
+    {
+        var prompt = await Silenced();
+        AskPermission("7");
+        var q = await Asked();
+        var held = adapter.SendAsync(Env("second"), default);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(5))[^1]);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
+        Assert.NotNull(adapter.Question(q));
+        Runtime("assistant.idle");
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        var closed = await agent.Next();
+        Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // A real idle read with no turn content yet (while the write completes, before the malformed answer, or after it but before it is
+    // handled) is kept, not dropped: once the answer is seen malformed it settles the turn, so held mail never waits for ever (#8461 HWVaw).
+    [Theory, InlineData("writing", false), InlineData("before", false), InlineData("after", false), InlineData("after", true)]
+    public async Task A_real_idle_with_no_turn_content_settles_the_turn_once_its_answer_is_seen_malformed(string when, bool aborted)
+    {
+        Clocked();
+        await Ready();
+        if (when == "writing") { agent.OnPrompt = () => { Runtime("assistant.idle"); agent.Say("""{"jsonrpc":"2.0","method":"_ping"}"""); }; }
+        var first = Env("first");
+        await adapter.SendAsync(first, default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        var held = adapter.SendAsync(Env("second"), default);
+        if (when == "before") { Runtime("assistant.idle"); }
+        agent.Say(malformed);
+        if (when == "after") { Runtime("assistant.idle", aborted ? """{"aborted":true}""" : "{}"); }
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown", "turn-end:" + (aborted ? "cancelled" : "idle-unanswered"), "turn-start"], await Events(5));
+        Assert.Equal(S.ProviderAdmitted, (await adapter.QueryOutcomeAsync(first.Fields.OperationId, default)).State);
+    }
+
+    [Fact]
+    public async Task A_kept_idle_is_superseded_by_a_later_model_turn()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        Runtime("assistant.idle");
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        agent.Say(malformed);
+        Assert.Equal("unknown", (await Events(3))[^1]);
+        Assert.True(await agent.Silent());
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
     }
 
     // #8288 row 1 (N1c): a loaded session's schedules are re-armed by keeper prompts, which go ahead of held mail and behind each other.
@@ -2019,6 +2444,18 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(held.IsCompleted);
     }
 
+    [Fact]
+    public async Task A_question_opened_after_the_fault_clears_it()
+    {
+        await Silenced();
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal(TurnSettle.TurnSilent, adapter.TurnReport?.Fault);
+        AskPermission("7");
+        await Asked();
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal<(string?, string?)>((null, null), (await Silent(), adapter.TurnReport?.Fault));
+    }
+
     // A long synchronous tool streams nothing while it runs: the turn is not silent until the tool call says completed or failed.
     [Fact]
     public async Task A_running_tool_call_pauses_the_silent_bound()
@@ -2066,16 +2503,17 @@ public sealed class CopilotAcpAdapterTests
             lock (waits) { waits.Add((delay, done)); }
             return done.Task;
         }
+        public bool Armed(TimeSpan delay) { lock (waits) { return waits.Any(w => w.Delay == delay && !w.Done.Task.IsCompleted); } }
         public int Open { get { lock (waits) { return waits.Count(w => !w.Done.Task.IsCompleted); } } }
-        // The first open wait of that length, or the latest (a turn's silent check is armed first and shares SteerAnswerWithin's length).
-        public async Task<TaskCompletionSource> Pending(TimeSpan delay, bool latest = false)
+        // The nth open wait of that length, or the latest (a turn's silent check is armed first and shares SteerAnswerWithin's length).
+        public async Task<TaskCompletionSource> Pending(TimeSpan delay, int nth = 0, bool latest = false)
         {
             for (var until = DateTime.UtcNow + HangGuard; DateTime.UtcNow < until; await Task.Delay(5))
             {
                 lock (waits)
                 {
                     var open = waits.Where(w => w.Delay == delay && !w.Done.Task.IsCompleted);
-                    if ((latest ? open.LastOrDefault() : open.FirstOrDefault()) is { Done: { } done }) { return done; }
+                    if ((latest ? open.LastOrDefault() : open.Skip(nth).FirstOrDefault()) is { Done: { } done }) { return done; }
                 }
             }
             throw new TimeoutException($"no {delay} wait");
@@ -2083,7 +2521,7 @@ public sealed class CopilotAcpAdapterTests
     }
     readonly Clock clock = new();
     DateTimeOffset now = DateTimeOffset.UnixEpoch;
-    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait);
+    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait) { Clock = () => now };
     // The CLI's own words for a managed policy it could not apply (1.0.126), never to be logged.
     void Fail(JsonElement prompt, int code = -32603) => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}},"error":{"code":{{{code}}},"message":"Execution failed: GenericFailure, Managed MCP policy could not be applied"}}""");
 
@@ -2253,7 +2691,8 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("next");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", .. content ? ["ingested"] : Array.Empty<string>(), "turn-end:error", "turn-start"], await Events(content ? 5 : 4));
-        Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+        Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted, Receipt.TurnSettled),
+            await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
         Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-error"), await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-1", 0, CancelScope.Session, default) is var c ? (c.Outcome, c.Reason) : default);
     }
     [Fact]
@@ -2624,7 +3063,7 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(live.Id, mine.Id);
             Assert.Equal((AgentBridge.Protocol.TurnKind.User, "mine"), (mine.Kind!.Value, mine.Prompt!.Text));
             Assert.Equal<string>(["Reasoning:think", "Response:hello", "Tool:t1"], mine.Parts.Select(p => $"{p.Kind}:{p.Text ?? p.Id}"));
-            Assert.Equal(("Read file", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Status));
+            Assert.Equal(("read", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Status));
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
 
             // A runtime turn's prompt comes only as its user.message, before its turn_start (#9600 review).
