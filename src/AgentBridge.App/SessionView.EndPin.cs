@@ -417,7 +417,7 @@ public sealed partial class SessionView
         if (panning || scrollbarPointers.Count > 0) { anchorHeld = true; return true; }
         if (ReaderScrolling || keyTarget is not null) { return true; }
         var top = Top(row, scroll);
-        if (anchorHeld) { anchorHeld = false; rowAnchor = (kept.Id, top); anchorAt = scroll.VerticalOffset; return true; }
+        if (anchorHeld || ListHoldsPlace(scroll)) { anchorHeld = false; rowAnchor = (kept.Id, top); anchorAt = scroll.VerticalOffset; return true; }
         var at = new ScrollAnchor(index, kept.Top);
         var correction = widthChanged
             ? at.OffsetFor(scroll.VerticalOffset, top, scroll.ScrollableHeight)
@@ -425,6 +425,12 @@ public sealed partial class SessionView
         if (correction is { } to && Math.Abs(to - scroll.VerticalOffset) >= 0.5) { Anchoring(scroll, to); }
         return true;
     }
+
+    // The reply's first block in view below the stored turns: the list keeps it in place itself as they grow (KeepItemsInView), so a
+    // correction of ours by a stored row moves the view a second time, to a target counted from an offset the list has since moved:
+    // thrown back across the line, and left there (#1756, CI 51926957724 and 51931491281). The row is taken again where it is.
+    bool ListHoldsPlace(ScrollViewer scroll) => ConversationList.ContainerFromIndex(0) is FrameworkElement first
+        && Top(first, scroll) is var at && at >= 0 && at < scroll.ViewportHeight;
 
     // Every gate FollowPinnedEnd and KeepPlace consult, for a hosted failure to name the one that held.
     // A scroll under way, or a correction of ours not yet landed: an anchor on its way, a reply's correction to the end

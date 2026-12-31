@@ -283,6 +283,7 @@ public sealed partial class SessionView
                 {
                     if (!LayoutReady()) { return; }
                     if (!Current()) { return; }
+                    if (ListHoldsPlace(scroll)) { (rowAnchor, anchor, anchorHeld, anchorAt) = ((kept.Id, Top(row, scroll)), null, false, scroll.VerticalOffset); return; }
                     // For a prepend, from where the view is going when an earlier correction is still on its way: this offset is the animation's, and counting from it loses that correction's height.
                     var from = earlierExtent is not null ? ConversationKeep.PrependBaseline(anchoring, scroll.VerticalOffset) : scroll.VerticalOffset;
                     target = Math.Clamp(from + Top(row, scroll) - kept.Top, 0, scroll.ScrollableHeight);
