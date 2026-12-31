@@ -66,6 +66,12 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     volatile string? principal;
     // Set while the host answered a tokenless hello "pending" (its session not discovered yet): when to ask again.
     public TimeSpan? RetryAttributionAfter { get; private set; }
+    // #7429: why the host did not attribute this connection, only ever a fixed code, never the host's own text: "not-offered" (no
+    // token, and the host does not attribute by ancestry), one of HostCodes (local-pipe.md), or "refused" for any other refusal.
+    public string? UnattributedReason { get; private set; }
+    static readonly string[] HostCodes = ["outside-session", "ancestry-unreadable", "ancestry-ambiguous", "revoked", "store-unavailable", "audit-unavailable"];
+    static string Code(McpToolException e) =>
+        e.Message.StartsWith("refused: ", StringComparison.Ordinal) && HostCodes.Contains(e.Message[9..]) ? e.Message[9..] : "refused";
     public bool Has(string capability) => capabilities.Contains(capability);
     public bool IsOpen => channel.IsOpen;
 
@@ -87,6 +93,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
             string? principal = null;
             string? scope = null;
             TimeSpan? retry = null;
+            string? reason = null;
             if (token is not null)
             {
                 (principal, scope, _) = Answer(await Guard("agent.hello", wait, () => channel.CallAsync("agent.hello", new { token }, wait, ct), token));
@@ -96,9 +103,10 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
                 // No token (a session the host did not launch, #7427): the host attributes this process by its ancestry, or says why not.
                 // A refusal leaves the connection unattributed, as it was before the host could attribute at all.
                 try { (principal, scope, retry) = Answer(await Guard("agent.hello", wait, () => channel.CallAsync("agent.hello", new { }, wait, ct), null)); }
-                catch (McpToolException e) when (e.Kind == McpFailure.Refused) { }
+                catch (McpToolException e) when (e.Kind == McpFailure.Refused) { reason = Code(e); }
             }
-            var host = new McpHost(channel, hello, principal, scope, wait, token, time) { RetryAttributionAfter = retry };
+            else { reason = "not-offered"; }
+            var host = new McpHost(channel, hello, principal, scope, wait, token, time) { RetryAttributionAfter = retry, UnattributedReason = reason };
             await host.RegisterAsync(ct);
             return host;
         }
@@ -147,7 +155,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
         if (RetryAttributionAfter is null || Principal is not null || !IsOpen) { return false; }
         (string? Principal, string? Scope, TimeSpan? Retry) answer;
         try { answer = Answer(await Guard("agent.hello", timeout, () => channel.CallAsync("agent.hello", new { }, timeout, ct), null)); }
-        catch (McpToolException e) when (e.Kind == McpFailure.Refused) { RetryAttributionAfter = null; return false; }
+        catch (McpToolException e) when (e.Kind == McpFailure.Refused) { (RetryAttributionAfter, UnattributedReason) = (null, Code(e)); return false; }
         RetryAttributionAfter = answer.Retry;
         if (answer.Principal is null) { return false; }
         capabilities = Effective(Hello, answer.Principal, answer.Scope);

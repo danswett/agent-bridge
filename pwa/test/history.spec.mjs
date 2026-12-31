@@ -157,7 +157,8 @@ test('earlier turns are drawn above the latest exchange, which is drawn once', a
   await expect(v.locator('.history-turn').first()).toContainText('Demo prompt 1');
   await expect(v.getByText('Demo prompt 3')).toHaveCount(0);
   await expect(v.locator('.history-turn textarea')).toHaveCount(0);
-  await expect(v.locator('.history-turn button:not(.msg-time)')).toHaveCount(0);
+  // Read-only: nothing acts on the session; a tool row's toggle only shows or hides its call (#10499).
+  await expect(v.locator('.history-turn button:not(.msg-time):not(.history-tool-toggle)')).toHaveCount(0);
   const scroll = v.locator('.stream-scroll');
   await expect.poll(() => scroll.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(4);
 });

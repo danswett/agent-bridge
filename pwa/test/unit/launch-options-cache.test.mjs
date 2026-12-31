@@ -158,3 +158,19 @@ test('an ask on its way when a change is announced is not joined by the next one
   assert.equal(calls, 1);
   assert.equal(cache.get('a').options.version, 2);
 });
+// #7697 H2: each ask names the version of the answer kept from the channel open now, and an unchanged answer keeps it.
+test('an ask names the version kept from this channel only, and an unchanged answer keeps that answer', async () => {
+  const cache = new LaunchOptionsCache({ now: () => 5 });
+  const named = [];
+  const load = (answer) => async (ifVersion) => { named.push(ifVersion); return answer; };
+  const first = await cache.ask('a', load({ version: 3 }));
+  assert.equal(await cache.ask('a', load({ unchanged: true, version: 3 })), first);
+  assert.deepEqual(cache.get('a'), { options: first, at: 5, error: null, asking: false });
+  // Unchanged for a version it was not asked about answers nothing.
+  await assert.rejects(cache.ask('a', load({ unchanged: true, version: 2 })));
+  assert.equal(cache.get('a').options, first);
+  // A channel opened again: its host stamped nothing on it (and may have restarted), so asked in full.
+  cache.stale('a');
+  await cache.ask('a', load({ version: 1 }));
+  assert.deepEqual(named, [null, 3, 3, null]);
+});

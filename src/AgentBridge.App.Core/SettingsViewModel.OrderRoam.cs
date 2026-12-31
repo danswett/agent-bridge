@@ -17,7 +17,12 @@ public sealed partial class SettingsViewModel
         RoamChanged();
     }
 
-    void RoamChanged() => Raise(nameof(OrderRoamStatus));
+    void RoamChanged()
+    {
+        Raise(nameof(OrderRoamStatus));
+        Raise(nameof(SyncOrder));
+        Raise(nameof(CanSyncOrder));
+    }
 
     public static string OrderRoamText(bool enabled, bool linked, OrderRoamState state, DateTimeOffset? syncedAt, DateTimeOffset now)
     {

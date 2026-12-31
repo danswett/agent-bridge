@@ -6119,17 +6119,33 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         var wait = new UpdateTurnWait(2, time.GetUtcNow().AddMinutes(10));
         var seen = new List<UpdateTurnWait?>();
-        auto.TurnWaitChanged += () => seen.Add(auto.TurnWait);
+        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        auto.TurnWaitChanged += () => { seen.Add(auto.TurnWait); shown.TrySetResult(); };
+        // #10469: no install under way, so a wait in host.status is not the app's to show.
+        await host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = wait });
+        await Wait.UntilAsync(() => connection.Status?.UpdateTurnWait == wait, "the wait in host.status");
+        Assert.Null(auto.TurnWait);
+        Assert.Empty(seen);
+        await host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = null });
+        await Wait.UntilAsync(() => connection.Status?.UpdateTurnWait is null, "the wait gone from host.status");
+        UpdateTurnWait? afterStop = default;
+        (LinkState, UpdateTurnWait?)? atApply = null;
+        updater.OnApply = () => { atApply = (connection.State, connection.Status?.UpdateTurnWait); afterStop = auto.TurnWait; };
         host.StopsWhenAsked(_ =>
         {
             host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = wait }).GetAwaiter().GetResult();
-            SpinWait.SpinUntil(() => seen.Count > 0, TimeSpan.FromSeconds(5));
+            // Named and asserted: the stop is answered only once the app has seen the wait.
+            Assert.True(shown.Task.Wait(TimeSpan.FromSeconds(30)), "the app never raised TurnWaitChanged for the host's wait");
         });
         Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true)));
 
         Assert.True(updater.Applied);
         Assert.Equal(wait, seen[0]);
         Assert.All(seen.Skip(1), Assert.Null);
+        // #10469: still installing, but the host has gone: its last host.status no longer speaks for it.
+        Assert.NotEqual(LinkState.Connected, atApply!.Value.Item1);
+        Assert.Equal(wait, atApply.Value.Item2);
+        Assert.Null(afterStop);
         var screen = AppUpdateViewModel.For(auto);
         Assert.DoesNotContain("Waiting", screen.UpdatingBody, StringComparison.Ordinal);
     }

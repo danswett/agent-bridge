@@ -191,25 +191,55 @@ public sealed class HandoffLocalPathTests : IDisposable
         Assert.Empty(Directory.GetFileSystemEntries(destination));
     }
 
+    // #10645: every probe drive left defined stacks up in the runner's logon session until no letter is free.
+    [Fact]
+    public void A_substituted_drive_is_undefined_on_dispose()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var folder = Directory.CreateDirectory(Path.Combine(home, "probe")).FullName;
+        char letter;
+        using (var drive = Substitute.Folder(folder))
+        {
+            letter = drive.Letter;
+            Assert.Contains(Substitute.Targets(letter), t => t.EndsWith(folder, StringComparison.OrdinalIgnoreCase));
+        }
+
+        Assert.DoesNotContain(Substitute.Targets(letter), t => t.EndsWith(folder, StringComparison.OrdinalIgnoreCase));
+    }
+
     // subst-style drive for a folder, removed on dispose (DefineDosDevice needs no elevation).
     sealed class Substitute : IDisposable
     {
+        const uint RemoveDefinition = 2, ExactMatchOnRemove = 4;
+        readonly string folder;
         public char Letter { get; }
-        Substitute(char letter) => Letter = letter;
+        Substitute(char letter, string folder) => (Letter, this.folder) = (letter, folder);
 
         public static Substitute Folder(string folder)
         {
             for (var letter = 'Z'; letter >= 'H'; letter--)
             {
                 if (Directory.Exists(letter + @":\")) continue;
-                if (DefineDosDeviceW(0, letter + ":", folder)) return new Substitute(letter);
+                if (DefineDosDeviceW(0, letter + ":", folder)) return new Substitute(letter, folder);
             }
             throw new InvalidOperationException("no free drive letter for the substituted-drive probe");
         }
 
-        public void Dispose() => DefineDosDeviceW(2 | 4, Letter + ":", null);
+        // An exact-match remove names the target it defined: with no target it fails (ERROR_INVALID_NAME) and the drive stays.
+        public void Dispose() => DefineDosDeviceW(RemoveDefinition | ExactMatchOnRemove, Letter + ":", folder);
+
+        // The letter's current targets, newest first; none when it is undefined.
+        public static string[] Targets(char letter)
+        {
+            var buffer = new char[1 << 16];
+            var length = QueryDosDeviceW(letter + ":", buffer, buffer.Length);
+            return new string(buffer, 0, (int)length).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool DefineDosDeviceW(uint flags, string deviceName, string? targetPath);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint QueryDosDeviceW(string deviceName, char[] targetPath, int max);
     }
 }

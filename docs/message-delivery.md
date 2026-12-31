@@ -416,10 +416,19 @@ refused reoffer) may follow typed keys, so it keeps the item, as does a lost or
 ambiguous acknowledgement (`unconfirmed`, memory-only `pending`, a `queued` without
 `durable`, such as busy Claude's own queue or an older receiver, a reply for another
 request, a transport failure after the send left), so the text survives a restart.
-Custody never expires by age, including after 24 hours, a restart or an unrelated
+Custody is never deleted by age, including after 24 hours, a restart or an unrelated
 send (#6809). No current sender-custody item opts into disposable-notice expiry.
 Only the explicit release conditions above remove an item; unresolved work and
-unacknowledged outcomes remain held.
+unacknowledged outcomes remain held. Once the outbox reaches 75% (a one-time
+warning per crossing, and `nearly full` in host status), aged items move to
+`lite-outbox-archive` in the profile, never deleted (#9847): a kept item after 24
+hours, an idle one after 7 days. An idle item archived unsent is warn-logged and
+counted as abandoned in host status, and its sender session gets a system notice
+with the message id. An item with an attempt in flight is never archived; an
+abandoned item keeps a `.idle` marker beside it in the archive.
+`agent-bridge-host outbox status [--json] [--profile <name>]` reads this without
+creating a folder or starting a host: held items and bytes against the caps,
+unreadable, archived, abandoned and the oldest held age.
 If custody cannot be written (`custodyUnavailable`) or the outbox is full
 (`custodyFull`, 1024 retained files, 64 MiB of protected retained bytes, or a
 serialized item over 64 KiB), the send
@@ -490,7 +499,7 @@ before its durability flush failed, a later read may recover that recorded resul
 **Nov 21, 2026, 17:05 PT:** the owner re-approved ID-first addressing, per Chief S9 relay to Engineering R6 / brief 313; not yet recorded on main's owner-decisions.md at this edit. This is relayed provenance, not a direct owner quote. Role-ID code remains paused (Nov 19, 17:58 PT); this doc claims no built role routing.
 ## Phase 1 path: owner decisions, Nov 22, 2026, 14:13 and 14:14 PT
 Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). At 14:14 PT the owner directed enabling `laneDelivery` on the fleet once S1-S6 landed through the Quality gates, without S8 acceptance; the decision is permission, not evidence of a live flag setting. Since [#5883](https://github.com/danswett/agent-bridge/issues/5883) a fresh install turns it on.
-- **Flag:** `agentMessaging.laneDelivery`, on when absent since [#6160](https://github.com/danswett/agent-bridge/issues/6160), so fresh and upgraded hosts match; a person's explicit `false` stays off. `serve` still seeds it on, create-only, for a fresh install's default profile (#5883). Read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the enabled pump resolves the journal/scheduler at startup for recovery, or when later enabled discovery/ingress first resolves it.
+- **Flag:** `agentMessaging.laneDelivery`, on when absent since [#6160](https://github.com/danswett/agent-bridge/issues/6160), so fresh and upgraded hosts match; a person's explicit `false` stays off. `serve` still seeds it on, create-only, for a fresh install's default profile (#5883). Read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the enabled pump resolves the journal/scheduler at startup for recovery, off the start's own path so the relay connects without waiting for it (reading every queued payload took 20 to 100 s on a busy machine; the payload files are read once outside the lane's lock first, so offers and the published health wait only for the warm open of a few seconds), or when later enabled discovery/ingress first resolves it.
 - **Slices, all merged:** [S1 flag](https://github.com/danswett/agent-bridge/pull/3735), [S2a composition](https://github.com/danswett/agent-bridge/pull/3737), [S2b screens](https://github.com/danswett/agent-bridge/pull/3738), [S3 dispatch pump](https://github.com/danswett/agent-bridge/pull/3756), [S4 Lite wiring](https://github.com/danswett/agent-bridge/pull/3794), [S5 notices](https://github.com/danswett/agent-bridge/pull/3832), [S6 restart and shutdown](https://github.com/danswett/agent-bridge/pull/3812). Each slice's cap is 400 WHOLE and sensitive (two families through Quality); merged code does not establish a live flag setting.
 - **Agent urgent:** the [owner's urgent addition](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024) supersedes the original Phase 1 exclusion: the CLI/pipe now request urgency against a person-issued capped capability; absent authority demotes to normal.
 - **No S8:** the disposable-VM acceptance slice is dropped. The owner's 14:14 PT direction above authorizes fleet enablement once S1-S6 land through their Quality gates, without another enabling decision. A fresh install turns it on (#5883), and since #6160 an absent key reads on everywhere; an explicit `false` stays off. Load and stress tests still never run on live machines.

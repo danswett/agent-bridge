@@ -780,13 +780,16 @@ hook proves the pipe it reaches is this host, then waits on it (`approval.wait`)
 and the prompt is listed as the session's approval and pushed as any question is. The PWA offers
 Approve or Deny on any held prompt. The Windows app and Home Assistant offer them only when the
 message is drawn as written (no misleading reference, and a shape they draw as is); otherwise, as
-with `Bash: echo hi | cat`, it shows there as answered at the machine. Nothing is typed into
+with a line of the command shaped as a fence (below), it shows there as answered at the machine. Nothing is typed into
 Claude: the hook prints the verdict.
 
 Only an answer from a person's device through the relay settles it. One on this machine's pipe,
-from Home Assistant or from an agent is refused, and the prompt keeps waiting. A prompt whose
-shown message (`tool: command`, tool name and escapes included) is longer than 300 characters, or
-one that changed since it was listed, is answered at the machine. Approve
+from Home Assistant or from an agent is refused, and the prompt keeps waiting. The prompt is listed
+as `Allow **<tool>**?` over the command (or the tool's whole input) in a fenced block, so the
+Windows app and Home Assistant draw it as written and offer the buttons even for `ls | sort` (#9707).
+They still leave it to the machine when a line of the command is shaped as a fence (```` ``` ```` or
+`~~~`). A listing longer than 300 characters (a command of about 280; tool name and escapes count), or a command that changed
+since it was listed, is answered at the machine. Approve
 on a prompt with escapes takes the #803 confirmation. No answer within the wait, or any failure,
 prints nothing, and Claude shows its own prompt at the machine: nothing is ever allowed by default,
 and nothing is remembered. Design: [claude-approval-channel.md](design/claude-approval-channel.md).
