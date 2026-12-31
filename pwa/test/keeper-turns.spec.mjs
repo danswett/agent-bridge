@@ -93,13 +93,20 @@ test('a held keeper turn keeps the replies activity gave its turn before a page 
   await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B1', 'Reply B2');
 });
 
+// The reply a page named as activity does keeps that name on a later page that names it as its keeper does (#10719 review).
 test('once the next turn starts, a page naming it as its keeper does still draws it once', async ({ page }) => {
-  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2')],
-    { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', userMessage: 'Prompt B', response: 'Reply B' });
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2', ['ev-2'])],
+    { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B' });
   await expect(view(page, ID)).toContainText('Reply B');
-  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B'), kept(3, 'Prompt C', 'Reply C', 'live-3')]);
-  await say(page, { turnCount: 3, turn: 'live-3', responseTurn: 'live-3', userMessage: 'Prompt C', response: 'Reply C' });
+  await refresh(page);
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B'), kept(3, 'Prompt C', [], 'live-3')]);
+  await say(page, { turnCount: 2, turn: 'live-3', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt C', response: 'Reply B' });
+  await expect(view(page, ID)).toContainText('Prompt C');
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B', 'Prompt C');
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B'), kept(3, 'Prompt C', 'Reply C', 'live-3', ['ev-3'])]);
+  await say(page, { turnCount: 3, turn: 'live-3', responseTurn: 'live-3', responseId: 'ev-3', userMessage: 'Prompt C', response: 'Reply C' });
   await expect(view(page, ID)).toContainText('Reply C');
-  await page.evaluate(async (ID) => { const d = window.agentBridgeDemo; await d.view.history.open(d.host.machine.id, ID); }, ID);
+  await refresh(page);
   await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B', 'Prompt C', 'Reply C');
 });

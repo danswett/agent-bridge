@@ -181,6 +181,37 @@ public sealed class HeadlessHistoryTests
         Assert.Equal(["r1", "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
     }
 
+    static HistoryTurn Said(string id, string prompt, params string[] replies) => new()
+    {
+        Id = id, Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = prompt },
+        Parts = [.. replies.Select((r, i) => new HistoryPart { Id = $"r{i}", Kind = HistoryPartKind.Response, At = DateTimeOffset.UnixEpoch, Text = r })],
+    };
+
+    // #10719 review: a reply skimmed is the main agent's own; one whose whole words the host lacks is not the live one finished.
+    [Fact]
+    public void The_live_reply_takes_the_main_agents_own_words_and_none_it_lacks()
+    {
+        var activity = new Activity { Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "e2", ReplyIds = ["e2"], Own = new OwnActivity { Response = "whole reply" } };
+        var part = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", "whole")] }, activity).Turns![0].Parts.Single();
+        Assert.Equal(("e2", "whole reply"), (part.Id, part.Text));
+        part = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", "whole")] }, activity with { Own = null }).Turns![0].Parts.Single();
+        Assert.Equal(("r0", "whole"), (part.Id, part.Text));
+    }
+
+    // #10719 review: the live reply's whole words can outgrow the page the keeper fitted; it then holds the newest turns that fit.
+    [Fact]
+    public void A_page_its_live_reply_outgrows_holds_its_newest_turns_that_fit()
+    {
+        var turns = Enumerable.Range(0, 30).Select(i => Said($"o{i}", new string('p', 4000))).Append(Said("k9", "own", "w")).Reverse().ToList();
+        var page = new HistoryResult { Turns = [.. turns.Take(HistoryBudget.FitsInPage(turns)).Reverse()], Before = "o0" };
+        var activity = new Activity { Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "e2", ReplyIds = ["e2"], Response = new string('w', Limits.Response) };
+        var live = SessionService.Live(page, activity);
+        Assert.Equal(new string('w', Limits.Response), live.Turns![^1].Parts.Single().Text);
+        Assert.Equal(live.Turns.Count, HistoryBudget.FitsInPage([.. live.Turns.Reverse()]));
+        Assert.True(live.Turns.Count < page.Turns.Count);
+        Assert.Equal(live.Turns[0].Id, live.Before);
+    }
+
     static void Listed(Fixture fixture, string id, int pid, string said = "own", params string[] replies)
     {
         Fixture.Append(fixture.CopilotSession(id, pid), [Copilot.User(said, 1), .. replies, Copilot.TurnEnd(9)]);
