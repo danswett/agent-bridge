@@ -21,6 +21,10 @@ internal sealed partial class DeliveryLaneScheduler
         { Drop(session, item, "ttl", DeliveryNoticeCause.Expired, notices); }
     }
 
+    // Under sync: when Expire next has a queued item to drop. Null: nothing queued expires.
+    DateTimeOffset? NextExpiry(string session) => sessions.TryGetValue(session, out var lanes)
+        ? lanes.Queueable.Select(i => MessageRetention.Ttl(i.Sender, i.Header.Priority) is { } ttl ? i.Header.At + ttl : (DateTimeOffset?)null).Min() : null;
+
     // The newest offer on a sender's topic takes the first unsent one's place in the queue; every unsent older one drops.
     void Supersede(string session, string id, string topic, DeliverySender sender, AgentPrincipal? principal, List<LaneNotice> notices)
     {
