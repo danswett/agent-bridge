@@ -69,6 +69,7 @@ export class CollapsingFoot {
   #barH = BAR;
   #room = 0;
   #wasFull = null; // while the app is scrolling: whether it was whole
+  #top = null; // the scroll position last seen
   #timers = new Set();
   #shown = {};
 
@@ -109,6 +110,7 @@ export class CollapsingFoot {
     this.#paused = false;
     this.#fading = false;
     this.#wasFull = null;
+    this.#top = null;
     this.#shown = {};
     const v = this.#view;
     v.style.removeProperty('--foot-h');
@@ -132,6 +134,7 @@ export class CollapsingFoot {
 
   #end() {
     const sc = this.#scroller;
+    this.#top = sc.scrollTop;
     return { top: sc.scrollTop, max: sc.scrollHeight - sc.clientHeight };
   }
 
@@ -168,7 +171,13 @@ export class CollapsingFoot {
   // The person scrolled the conversation.
   scroll() {
     if (!this.#on) { return; }
+    const was = this.#top;
     const { top, max } = this.#end();
+    // Not the person: the content grew or shrank under a scroll position that did not move.
+    if (was !== null && Math.abs(top - was) < 1) {
+      resync(this.#fold, toEnd(top, max), max, this.#room);
+      return;
+    }
     const r = this.#fold.scroll({
       top: toEnd(top, max),
       max,

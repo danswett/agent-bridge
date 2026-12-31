@@ -27,7 +27,7 @@ owner's P0 preflight fix, is PR #7179.
 
 | Value | Meaning |
 |---|---|
-| `{ "source": "login" }` | The agent's own stored login (`/login` for Copilot and Agency, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
+| `{ "source": "login" }` | The agent's own stored login (`/login` for Copilot and Agency, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`; Claude: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and the `CLAUDE_CODE_USE_*` provider switches; Codex: `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
 | `{ "source": "token", "name": "<name>" }` | One named token from the machine's token list (below), injected as that agent's variable. `copilot` and `agency` (Agency wraps the Copilot CLI) take this in Phase 1; `claude` and `codex` are login-only (Q3). |
 
 Defaults keep today's behaviour: `copilot` and `agency` use the configured Copilot account (the user-level token,
@@ -44,6 +44,11 @@ lives only in the OS credential store: on Windows a generic credential `AgentBri
 current user. Phase 1 is Windows only; elsewhere a `token` source refuses with a plain reason. Settings never hold
 a value. A value is never logged, put in an argument or reason, shown in the UI, sent to the relay or a phone, or
 written to a file the host owns.
+A token-shaped name (a known token prefix such as `ghp_`, `github_pat_` or `sk-`, or a run of 32+ mixed letters and
+digits) is refused as a name and never repeated; a name reaches a log only through `AgentToken.LogName` (Q35 P1).
+
+**A launch section that cannot be read** (launching is off) has lost its account choice, so a session resumed after an
+update or a keeper refresh, or converted to headless, refuses with a plain reason rather than use the user-level token.
 
 **Per-launch override.** A launch may name `account` (a token name, or `login`) for its agent. Only a name listed
 for that agent is accepted; an unknown one refuses before any worktree or process. The launch form offers the
@@ -93,6 +98,8 @@ account only from the offered names (Phase 1: no grant). Removing a token used a
 2. **Token list and credential store:** config schema (`launch.tokens`, `launch.agents.<id>.account`), the
    Windows credential-store reader and writer, and a host CLI to set or remove a token; Copilot reads its named
    token through it. Migration of the user-level token.
+   Landing in parts: #10114 (schema and per-launch validation), #10115 (launch reads the named token from the
+   store, checks its login and injects it); the CLI and migration follow.
 3. **Per-launch `account`:** protocol field, launch options listing names per agent, validation and refusal codes,
    and the result and status naming the source.
 4. **App Settings:** the agent block's source picker and token management (name, agent, expected login; value

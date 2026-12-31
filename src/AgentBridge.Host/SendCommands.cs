@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role> | --role-id <seat ID>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--attach <path>]... [--profile <name>]";
+    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role> | --role-id <seat ID> | --role-class <class> --subject <subject>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--attach <path>]... [--profile <name>]";
 
     // A send with files to another machine waits while they are sealed into the relay's blob store and the target host fetches them
     // (AgentLiteSender.StageFor, 20 minutes), then for the usual acknowledgement.
@@ -27,7 +27,6 @@ public static class SendCommands
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null,
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, Func<Task<JsonElement>>? unread = null)
     {
-        var byId = args.Contains("--session-id") || args.Contains("--role") || args.Contains("--role-id");
         try
         {
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -49,7 +48,7 @@ public static class SendCommands
                     if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
                     continue;
                 }
-                if (flag is not ("--machine" or "--session" or "--session-id" or "--role" or "--role-id" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile" or "--priority" or "--request-id" or "--reply-to") ||
+                if (flag is not ("--machine" or "--session" or "--session-id" or "--role" or "--role-id" or "--role-class" or "--subject" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile" or "--priority" or "--request-id" or "--reply-to") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
             }
@@ -59,6 +58,9 @@ public static class SendCommands
             var sessionId = values.GetValueOrDefault("--session-id");
             var role = values.GetValueOrDefault("--role");
             var roleId = values.GetValueOrDefault("--role-id");
+            var roleClass = values.GetValueOrDefault("--role-class");
+            var subject = values.GetValueOrDefault("--subject");
+            var byId = sessionId is not null || role is not null || roleId is not null || roleClass is not null || subject is not null;
             var text = values.GetValueOrDefault("--text");
             var textFile = values.GetValueOrDefault("--text-file");
             var reason = values.GetValueOrDefault("--reason");
@@ -72,7 +74,7 @@ public static class SendCommands
             DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (requestId is not null && !AgentLiteSender.ValidRequest(requestId)) { throw new ArgumentException(); }
             if (!Identity.IsValidProfile(profile) || machine is not null && !Wire.IsDeviceId(machine) ||
-                (byId ? !ById(sessionId, role, roleId) || session is not null
+                (byId ? !ById(sessionId, role, roleId, roleClass, subject) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 (text is null) == (textFile is null)) { throw new ArgumentException(); }
             // S12b: --expects-reply needs the fleet.find row the by-id path reads, which names the addressee's full session id.
@@ -95,7 +97,7 @@ public static class SendCommands
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", "")); }
-            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, attach.Count == 0 ? null : attach),
+            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, roleClass, subject, attach.Count == 0 ? null : attach),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, longMessages: Path.Combine(root, LongMessages.Folder));
             var exit = Finish(result.Reply);
             // A test's injected exchange asks only through the `unread` seam, so its pinned op list stays the send's own.
@@ -122,6 +124,8 @@ public static class SendCommands
             {
                 "delivered" => ("acknowledged", 0),
                 "pending" or "queued" => ("queued", 6),
+                // #10725 (Eng, Dec 30, 2026): busy past every retry took nothing; its own exit, so a sender knows to resend later.
+                "refused" when reply is { Code: "busyExhausted", NothingSent: true } => ("notSent", 8),
                 "refused" or "off" or "undeliverable" => ("refused", 1),
                 "unconfirmed" or "discarded" => ("unconfirmed", 2),
                 _ => throw new JsonException(),
@@ -129,6 +133,8 @@ public static class SendCommands
             output.WriteLine(JsonSerializer.Serialize(reply with { Outcome = outcome }, ProtocolJson.Options));
             // #8536: the receiver typed or held it because the target has no proven inbox reader; the exit code is unchanged.
             if (reply.Doorbell == LiteDoorbell.Unproven) { error.WriteLine("send: doorbell off: the target session has no proven inbox reader (it never read its inbox, or its reader disconnected), so this went typed (or is held for a probe)"); }
+            // #9847: a full sender outbox refuses cross-machine sends; say what clears it. The exit code is unchanged.
+            if (reply.Code == LiteSenderOutbox.Full) { error.WriteLine("send: this host's sender outbox is full (see 'agent-bridge-host outbox status'); kept items are archived after a day and idle ones after a week, then sends go again"); }
             return exit;
         }
     }
@@ -158,15 +164,16 @@ public static class SendCommands
 
     internal sealed record Input(string? Machine, string? Session, string? SessionId, string Text,
         string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null, string? Topic = null, Guid? ReplyTo = null,
-        string? Role = null, string? RoleId = null, IReadOnlyList<string>? Attachments = null);
+        string? Role = null, string? RoleId = null, string? RoleClass = null, string? Subject = null, IReadOnlyList<string>? Attachments = null);
 
-    // A by-id send names exactly one of a session ID, a catalog role or a canonical seat ID, whose seat holder fleet.find resolves (#6866, R2).
-    static bool ById(string? sessionId, string? role, string? roleId) =>
-        (sessionId, role, roleId) switch
+    // A by-id send names exactly one of a session ID, a catalog role, a canonical seat ID or a role class with a subject (both together), whose seat holder fleet.find resolves (#6866, R2).
+    static bool ById(string? sessionId, string? role, string? roleId, string? roleClass, string? subject) =>
+        (sessionId, role, roleId, roleClass is null && subject is null) switch
         {
-            (_, null, null) => FleetSessionMatch.IsId(sessionId),
-            (null, _, null) => LaunchProtocol.IsRole(role),
-            (null, null, _) => RoleSeatId.IsCanonical(roleId),
+            (_, null, null, true) => FleetSessionMatch.IsId(sessionId),
+            (null, _, null, true) => LaunchProtocol.IsRole(role),
+            (null, null, _, true) => RoleSeatId.IsCanonical(roleId),
+            (null, null, null, false) => LaunchProtocol.IsRole(roleClass) && subject is not null && SessionsFindCommands.Subject(subject) is not null,
             _ => false,
         };
 
@@ -176,8 +183,8 @@ public static class SendCommands
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
         bool retryBusy = true, string? longMessages = null)
     {
-        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, attachments) = input;
-        var seated = role is not null || roleId is not null;
+        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, roleId, roleClass, subject, attachments) = input;
+        var seated = role is not null || roleId is not null || roleClass is not null;
         var byId = sessionId is not null || seated;
         var sent = false;
         string? redirectedTo = null;
@@ -186,7 +193,7 @@ public static class SendCommands
         {
             DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (machine is not null && !Wire.IsDeviceId(machine) ||
-                (byId ? !ById(sessionId, role, roleId) || session is not null
+                (byId ? !ById(sessionId, role, roleId, roleClass, subject) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 expects && !byId || replyTo == Guid.Empty || requestId is not null && !AgentLiteSender.ValidRequest(requestId) ||
                 string.IsNullOrWhiteSpace(text) || text.Length > (longMessages is null ? LiteAgentSend.MaxText : LongMessages.MaxChars) ||
@@ -241,8 +248,10 @@ public static class SendCommands
                     try { found = await FindAsync(); }
                     catch (HostErrorException e) when (NoHolder(e))
                     {
-                        error.WriteLine($"send: refused; noRoleHolder: {e.Message["refused: ".Length..]}");
-                        return new("refused", "noRoleHolder", "");
+                        // Custody or seat load the host could not read is unavailable, not a seat without a holder.
+                        var code = ClassUnreadable(e) ? "unavailable" : "noRoleHolder";
+                        error.WriteLine($"send: refused; {code}: {e.Message["refused: ".Length..]}");
+                        return new("refused", code, "");
                     }
                     var result = SessionsFindCommands.Text(found, "result");
                     if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified" or "stale")
@@ -263,8 +272,8 @@ public static class SendCommands
                             return new("refused", "badSessionId", "");
                         }
                         (seatId, seatEpoch) = Seat(found);
-                        // A seat named by ID is sent only through that seat: a host that answers another, or none, is refused.
-                        if (roleId is not null && seatId != roleId)
+                        // A seat named by ID, or chosen for a subject, is sent only through that seat: a host that answers another, or none, is refused.
+                        if (roleId is not null ? seatId != roleId : roleClass is not null && seatId is null)
                         {
                             error.WriteLine("send: refused; noRoleHolder: fleet.find answered no holding of that seat; nothing was sent");
                             return new("refused", "noRoleHolder", "");
@@ -315,6 +324,12 @@ public static class SendCommands
                         {
                             JsonElement? again;
                             try { again = await exchange(FleetList.FindOp, Selector(fresh: true)); }
+                            // Custody or seat load the fresh read could not read says nothing about the target either.
+                            catch (HostErrorException e) when (NoHolder(e) && ClassUnreadable(e))
+                            {
+                                error.WriteLine($"send: refused; unavailable on the fresh re-check: {e.Message["refused: ".Length..]}");
+                                return new("refused", "unavailable", "");
+                            }
                             catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
                             // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
                             if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
@@ -390,6 +405,9 @@ public static class SendCommands
                     object Selector(bool fresh) => (role, fresh) switch
                     {
                         _ when roleId is not null => fresh ? (object)new { roleId, machine = pin, fresh = true } : new { roleId, machine = pin, waitMs = FleetList.ClientFindWaitMs },
+                        _ when roleClass is not null => fresh
+                            ? (object)new { roleClass, subject = SessionsFindCommands.Subject(subject!), machine = pin, fresh = true }
+                            : new { roleClass, subject = SessionsFindCommands.Subject(subject!), machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         (null, false) => new { sessionId = Looked(), machine = pin, waitMs = FleetList.ClientFindWaitMs, followSuccessor = true },
                         (null, true) => new { sessionId = Looked(), machine = pin, fresh = true, followSuccessor = true },
                         (_, false) => new { role, machine = pin, waitMs = FleetList.ClientFindWaitMs },
@@ -401,6 +419,9 @@ public static class SendCommands
                         : e.Message.StartsWith("refused: fleet.find sessionId \"", StringComparison.Ordinal) && e.Message.EndsWith("\" is unknown, stale or offline", StringComparison.Ordinal);
 
                     bool NoHolder(HostErrorException e) => seated && e.Message.StartsWith("refused: fleet.find role", StringComparison.Ordinal);
+
+                    bool ClassUnreadable(HostErrorException e) => roleClass is not null
+                        && (e.Message.Contains(": custody ", StringComparison.Ordinal) || e.Message.Contains(": seats ", StringComparison.Ordinal));
 
                     async Task<JsonElement> FindAsync()
                     {
@@ -459,16 +480,19 @@ public static class SendCommands
                         error.WriteLine($"send: unconfirmed; do not resend; {response.Code}");
                         return response with { Outcome = "unconfirmed" };
                     }
-                    if (response is not { Outcome: "refused", Code: LiteCodes.Busy } || !retryBusy || replyTo is not null) { return response; }
+                    // #10725 (Dec 30, 2026): a receiver's inbox-busy (its inbox took nothing; the host vouches nothingSent) is retried like busy.
+                    // It used to come back pending and read queued (exit 6, never resend), and mail to a backpressured inbox was lost for hours.
+                    var vouchedBusy = response is { Outcome: "refused", NothingSent: true } && (response.Code == LiteCodes.Busy || LiteDeliver.IsInboxBusy(response.Code));
+                    if (!vouchedBusy || !retryBusy || replyTo is not null) { return response; }
                     sent = false; // Only the validated nothingSent receipt clears dispatch uncertainty before a retry.
                     if (attempt == BusyRetryDelays.Length)
                     {
-                        error.WriteLine($"send: refused; busyExhausted: the receiver was busy {attempt + 1} times");
+                        error.WriteLine($"send: not sent; busyExhausted: the receiver was busy {attempt + 1} times and took nothing ({response.Code}); resend later");
                         busyExhausted = true;
-                        return response with { Code = "busyExhausted" };
+                        return response with { Outcome = "refused", Code = "busyExhausted", NothingSent = true };
                     }
                     var delay = BusyRetryDelays[attempt];
-                    error.WriteLine($"send: receiver busy; retrying in {delay.TotalSeconds:0} s");
+                    error.WriteLine($"send: receiver busy ({response.Code}); retrying in {delay.TotalSeconds:0} s");
                     await (busyRetryDelay is null ? Task.Delay(delay, ct) : busyRetryDelay(delay));
                     // Minutes may have passed: a by-id retry re-checks the exact execution first, as before the first send.
                     if (recheckTarget is not null && await recheckTarget() is { } changed) { return changed; }

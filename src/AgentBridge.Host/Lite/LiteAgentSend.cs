@@ -153,8 +153,9 @@ public static partial class LiteAgentSend
         }
         AppendTerminal(name, outcome.Files);
         // An older host ignores expectsReply and cannot tell its refusals apart, so the CLI reads any expects-reply refusal
-        // as unconfirmed unless this host vouches that nothing left it. A sender custody refusal (#6399) is vouched on every send.
-        bool? nothingSent = outcome is { Kind: LiteKind.Refused, NothingSent: true } && (expects || LiteSenderOutbox.IsRefusal(outcome.Code)) ? true : null;
+        // as unconfirmed unless this host vouches that nothing left it. A sender custody refusal (#6399) is vouched on every send,
+        // as is a receiver's inbox-busy (#10725, Dec 30, 2026): its inbox took nothing, so the CLI may retry it under the same id.
+        bool? nothingSent = outcome is { Kind: LiteKind.Refused, NothingSent: true } && (expects || LiteSenderOutbox.IsRefusal(outcome.Code) || LiteDeliver.IsInboxBusy(outcome.Code)) ? true : null;
         return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent,
             outcome.Kind == LiteKind.Delivered ? outcome.At?.ToUniversalTime() : null, outcome.ReplyTo, outcome.Kind == LiteKind.Pending ? outcome.RetryAfter : null)
         { Doorbell = outcome.Kind is LiteKind.Delivered or LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed && LiteDoorbell.IsCode(outcome.Doorbell) ? outcome.Doorbell : null };

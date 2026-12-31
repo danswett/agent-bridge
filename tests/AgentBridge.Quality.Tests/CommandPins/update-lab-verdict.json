@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":null,"Text":"update-lab-verdict needs --run.","Usage":[
+  "  update-lab-verdict --run FILE --samples FILE --mode record|gate --out FILE [--limit-ms 5000] [--summary FILE]",
+  "      The update lab's verdict: pass, fail or invalid, from the harness's run record and the",
+  "      outside probe's readings, written to --out and appended to --summary. Exits 1 only for a fail",
+  "      under gate; an invalid run is reported as \"lab not run\" and never fails the job."
+]}
