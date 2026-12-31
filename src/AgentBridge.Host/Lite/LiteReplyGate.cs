@@ -278,16 +278,21 @@ public static class LiteComposition
         };
     }
 
-    internal static bool ProcessEnded(SessionProcess bound)
+    internal static bool ProcessEnded(SessionProcess bound) => ProcessGone(bound) ?? false;
+
+    // Null when the probe cannot tell (access denied, say): neither the exact process running nor a proven exit.
+    internal static bool? ProcessGone(SessionProcess bound)
     {
         try
         {
             using var process = Process.GetProcessById(bound.Id);
             // #8939 design note: only a verified exit (or an absent pid, below) ends the record; a start mismatch is held, not pruned.
-            return process.HasExited;
+            // #8628: a live pid whose start is outside StartSlack (reuse) is unproved, so a seat neither runs on it nor ends.
+            return process.HasExited ? true
+                : bound.StartedAt is { } at && !SessionProcess.SameStart(at.UtcTicks, new DateTimeOffset(process.StartTime.ToUniversalTime()).UtcTicks) ? null : false;
         }
         catch (ArgumentException) { return true; }
-        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
     }
 
     internal static SessionProcess? LiveProcess(ISessionSource source, string id)

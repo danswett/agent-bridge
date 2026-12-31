@@ -1810,6 +1810,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Now:** the tool the main agent is running, as a meta line under its reply (glyph, then the
   tool's name and arguments in mono). Not while the session waits on a question: the card says
   what is happening.
+- **Tool rows** (#10499): in the PWA's earlier turns each call is one line: its status glyph
+  and its description, else its tool name (never its command), cut with an ellipsis. A tap
+  shows its name and its whole description, wrapped; another tap hides them. Each row keeps
+  its choice, by call id, when the turn is drawn again. The Windows app
+  draws no tool rows in the conversation, and its Tools lists already keep one line.
 - **History** (#292). *Proposed: decided by the owner on 2026-11-04, each as recommended
   ([proposals/661-delegate-events.md](proposals/661-delegate-events.md) §3), not yet built
   except as follows: the PWA's card draws the turns before the latest exchange, read-only, above

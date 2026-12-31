@@ -40,7 +40,8 @@ internal static class Text
 
 // The one line a client shows for a tool call: its `description` argument when it has
 // one (Copilot's shell tools and Claude's Bash and Task carry one written for people),
-// else a short form of the argument that says what it acts on.
+// else a short form of the argument that says what it acts on. History never keeps command text:
+// it reads with `command: false`, so a call with only a command, a raw argument or a script-like input has no summary there.
 internal static class ToolSummary
 {
     static readonly string[] MainArguments =
@@ -49,7 +50,7 @@ internal static class ToolSummary
         "prompt", "question", "message", "skill", "agent_id", "shellId", "name", "input",
     ];
 
-    public static string? From(JsonElement? arguments)
+    public static string? From(JsonElement? arguments, bool command = true)
     {
         if (arguments is not { } args) { return null; }
         if (args.ValueKind == JsonValueKind.String)
@@ -64,19 +65,23 @@ internal static class ToolSummary
                 try
                 {
                     using var doc = JsonDocument.Parse(Json.Repaired(System.Text.Encoding.UTF8.GetBytes(raw)));
-                    return From(doc.RootElement);
+                    return From(doc.RootElement, command);
                 }
                 // A backstop: text that still can't be decoded is summarised as text.
                 catch (Exception e) when (e is JsonException or InvalidOperationException) { }
             }
-            return Cut(raw);
+            return command ? Cut(raw) : null;
         }
         if (args.ValueKind != JsonValueKind.Object) { return null; }
         if (CopilotFieldSchema.Shown(args, "description") is { } description && Cut(description) is { } d) { return d; }
+        if (!command && (Json.Get(args, "command") is not null || Json.Get(args, "cmd") is not null)) { return null; }
         foreach (var name in MainArguments)
         {
+            if (!command && name == "input") { continue; }
             if (Json.Get(args, name) is { } value && Cut(Describe(value)) is { } s) { return s; }
         }
+        // A tool's input, or any string it has, can be a script: history keeps neither.
+        if (!command) { return null; }
         foreach (var property in args.EnumerateObject())
         {
             if (property.Value.ValueKind == JsonValueKind.String && Cut(CopilotFieldSchema.Shown(property.Value)) is { } s) { return s; }

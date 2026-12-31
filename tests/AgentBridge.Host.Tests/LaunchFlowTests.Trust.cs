@@ -810,6 +810,39 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.False(again.TryGetProperty("unchanged", out _));
         Assert.True(again.GetProperty("bypass").GetBoolean());
     }
+
+    // #10595: replies go out after their handlers return, so two whole answers on one link can be sent in either order. A link that had
+    // whole answers overlap is sent the whole answer next, whichever went last. r5095917712: with the device's listing unchanged, the
+    // first answer's late stamp would match the ask's version and link, so only the overlap rule keeps it from being answered unchanged.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_ask_after_whole_answers_overlapped_on_its_link_gets_the_whole_answer(bool listedBetween)
+    {
+        ServeTrust(Trusting());
+        var answers = new FolderTrustAnswers(host.Key, trustLauncher);
+        var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers };
+        var (bSent, aSent, asked, wrapped) = (new TaskCompletionSource(), new TaskCompletionSource(), 0, false);
+        host.Hub.Handler = async (c, op, data) =>
+        {
+            var result = await service.HandleAsync(c, op, data);
+            if (result is not ChannelReply r || ++asked > 2) { return result; }
+            wrapped = true;
+            return asked == 1 ? r with { Then = async x => { await bSent.Task; await r.Then(x); aSent.SetResult(); } }
+                : r with { Then = async x => { await r.Then(x); bSent.SetResult(); } };
+        };
+        var ch = await OpenAsync();
+        var version = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("version").GetInt32();
+        if (listedBetween) { answers.Attach(host.Relay); }
+        var second = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Equal(listedBetween, second.TryGetProperty("bypass", out _));
+        Assert.Equal(version, second.GetProperty("version").GetInt32());
+        if (wrapped) { await aSent.Task.WaitAsync(Patience); }
+
+        var again = await RequestAsync(ch, LaunchProtocol.Options, new { ifVersion = version });
+
+        Assert.False(again.TryGetProperty("unchanged", out _));
+    }
     // #1008, Phase 1: with key pins off (restrictions off, the default) a person's device is any device of the account the relay lists as a
     // phone, browser or Windows app; no pin is needed for the offer. Pins on, the same unpinned device is not offered it.
     [Fact]
