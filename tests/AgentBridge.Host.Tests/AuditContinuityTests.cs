@@ -109,12 +109,14 @@ public sealed class AuditContinuityTests : IDisposable
         Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
         var file = Path.Combine(Audit, "agents-2026-11-14.jsonl");
         var written = File.GetLastWriteTimeUtc(file);
+        // Past the file system's coarse timestamp tick (a few ms on Linux), so the edit's change time differs from the proof's.
+        Thread.Sleep(20);
         var changed = File.ReadAllText(file).Replace("\"ended\"", "\"endex\"", StringComparison.Ordinal);
         if (replaced) { File.Delete(file); }
         File.WriteAllText(file, changed);
         File.SetLastWriteTimeUtc(file, written);
-        // Another file in its place parses in full; the same file rewritten in place with its time kept is the full check's to find.
-        if (replaced) { Assert.Equal("coverage-break", AgentAuditLog.Continuity(Profile, false, _ => { })); }
+        // Linux hands the deleted day's inode to its replacement, and an in-place edit keeps the identity: the change time tells.
+        Assert.Equal("coverage-break", AgentAuditLog.Continuity(Profile, false, _ => { }));
         Assert.False(Writer().Verify().Intact);
     }
 

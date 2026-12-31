@@ -174,7 +174,7 @@ internal sealed class JsonlMark
 
     // The file's identity, or null where it cannot be read, which then matches only another
     // that cannot be read either, and the windows decide.
-    internal static string? Identity(SafeFileHandle handle)
+    static string? Identity(SafeFileHandle handle)
     {
         try
         {

@@ -281,7 +281,7 @@ revocable at the machine in one app press.
   scheduled process must use the minting Windows user and read/unprotect the file on each run. Do not
   copy the store, file or token between hosts, export it into session environments, or include it in bundles.
 * **Audit before use.** Presentations and scope refusals append one row by script principal;
-  fleet reads append one attempt even for invalid input or an unavailable registry.
+  fleet reads (`fleet.list`, `fleet.find`) are read-only lookups and append nothing (#10743).
   Invalid sends append one refusal; valid sends retain their existing attempt and terminal
   outcome rows. Separately granted fleet launches audit credential admission/refusal without
   replacing launch-history evidence. None includes token or message text.
