@@ -113,9 +113,10 @@ export function readTurn(raw) {
   if (!t) { return null; }
   const parts = Array.isArray(raw.parts) ? raw.parts.map(readPart).filter(Boolean) : [];
   // A headless session's latest turn, named by its keeper, is held under the id activity names it by (#10386); later
-  // pages, which name it as its keeper does, find it by that wire id and time, as a repeated id's turn is found.
+  // pages, which name it as its keeper does, find it by that wire id and time, as a repeated id's turn is found. Its replies are named
+  // as activity names them (Q35 R2, #10719).
   return typeof raw.liveId === 'string' && raw.liveId && raw.liveId !== t.id
-    ? { ...t, id: raw.liveId, wireId: t.id, parts } : { ...t, parts };
+    ? { ...t, id: raw.liveId, wireId: t.id, activityNamed: true, parts } : { ...t, parts };
 }
 
 // Where the history a host serves begins: { at } the session's first record, { limited } the host

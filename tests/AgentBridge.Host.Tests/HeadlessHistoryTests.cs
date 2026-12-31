@@ -212,6 +212,28 @@ public sealed class HeadlessHistoryTests
         Assert.Equal(live.Turns[0].Id, live.Before);
     }
 
+    // Q35 R2 (#10719): the keeper joins replies with no tool between them into one part, which no reply's id names.
+    [Fact]
+    public async Task Replies_the_keeper_joined_are_not_named_by_place()
+    {
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 102, "own", Copilot.Assistant("one", 2), Copilot.Assistant("two", 3));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var part = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", "one two")] }, source.Get(Headless)!.Activity).Turns![0].Parts.Single();
+        Assert.Equal(("r0", "one two"), (part.Id, part.Text));
+    }
+
+    // Q35 R2 (#10719): a turn the live reply outgrows is cut, and the page says it is partial.
+    [Fact]
+    public void A_turn_its_live_reply_outgrows_makes_the_page_partial()
+    {
+        var activity = new Activity { Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "e3", ReplyIds = ["e1", "e2", "e3"], Response = new string('w', Limits.Response) };
+        var live = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", new string('a', 16000), new string('b', 16000), "w")], Start = new() }, activity);
+        Assert.True(live.Turns![0].Truncated);
+        Assert.True(live.Partial);
+    }
+
     static void Listed(Fixture fixture, string id, int pid, string said = "own", params string[] replies)
     {
         Fixture.Append(fixture.CopilotSession(id, pid), [Copilot.User(said, 1), .. replies, Copilot.TurnEnd(9)]);

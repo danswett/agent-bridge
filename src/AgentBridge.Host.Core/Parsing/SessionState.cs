@@ -33,10 +33,14 @@ internal sealed class SessionState
     // The main agent's replies in TurnId, in order, by ResponseId (null where a reply has none): a keeper names a turn's replies by
     // place, and the host names its page's by these (#10719). Replaced, never changed, so activity built twice is equal.
     public IReadOnlyList<string?>? ReplyIds;
+    // Whether the main agent asked for tools since its latest reply. A keeper joins a reply said straight after another into one part,
+    // which neither id names: the two have one place, unnamed (Q35, #10719).
+    public bool ToolsSince;
     public void Replied()
     {
         if (ResponseTurn is null || ResponseTurn != TurnId || ReplyIds?.Count >= 256 || ResponseId is not null && ReplyIds?.Contains(ResponseId) == true) { return; }
-        ReplyIds = [.. ReplyIds ?? [], ResponseId];
+        ReplyIds = ReplyIds is [.., _] && !ToolsSince ? [.. ReplyIds.SkipLast(1), null] : [.. ReplyIds ?? [], ResponseId];
+        ToolsSince = false;
     }
     // activity.responseRef (#4245): which reply the latest one is, kept when ResponseId is lost.
     public string? ResponseRef;

@@ -609,6 +609,8 @@ public sealed class SessionService
     {
         if (page.Turns is not { Count: > 0 } turns || Named(turns, activity) is not { } named || ReferenceEquals(named, turns)) { return page; }
         var fit = HistoryBudget.FitsInPage([.. named.Reverse()]);
+        // A reply cut to fit its turn makes the page partial, as the keeper's own cuts do (Q35, #10719).
+        page = page with { Partial = page.Partial == true || named.Any(t => t.Truncated == true) ? true : null };
         return fit == named.Count ? page with { Turns = named }
             : page with { Turns = [.. named.Skip(named.Count - fit)], Before = named[^fit].Id, Start = null };
     }
@@ -624,6 +626,7 @@ public sealed class SessionService
         var named = turns[^1] with { LiveId = live };
         // Its replies, numbered by place, are activity's in order (Q35, #10719): each named as activity names it, so a client holds each
         // reply once, and the latest with activity's whole words, which the keeper may have only begun. Not when the keeper dropped any.
+        // Replies the keeper joins into one have one unnamed place (SessionState.Replied): that one keeps the keeper's name (Q35, #10719).
         if (activity.ReplyIds is { } ids && activity.ResponseTurn == live && named.PartsMore is null or 0
             && named.Parts.Count(p => p.Kind == HistoryPartKind.Response) <= ids.Count)
         {

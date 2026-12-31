@@ -110,3 +110,32 @@ test('once the next turn starts, a page naming it as its keeper does still draws
   await refresh(page);
   await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B', 'Prompt C', 'Reply C');
 });
+
+// Q35 R2 (#10719): a page cut short keeps the live replies it does not hold yet.
+test('a held keeper turn keeps its live replies when a page of it is cut short', async ({ page }) => {
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', [])], { turnCount: 1, turn: null, responseTurn: null, userMessage: null, response: null });
+  await expect(view(page, ID)).toContainText('Prompt B');
+  const live = { status: 'running', turnCount: 1, turn: 'live-2', responseTurn: 'live-2', userMessage: 'Prompt B' };
+  await say(page, { ...live, responseId: 'ev-2', response: 'Reply B1' });
+  await say(page, { ...live, responseId: 'ev-3', response: 'Reply B2' });
+  await expect(view(page, ID)).toContainText('Reply B2');
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), { ...kept(2, 'Prompt B', [], 'live-2'), truncated: true }]);
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B1', 'Reply B2');
+});
+
+// Q35 R2 (#10719): every reply a page named as activity does keeps its name, not only the latest.
+test('once the next turn starts, each reply of the last keeps the name activity gave it', async ({ page }) => {
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', ['Reply B1', 'Reply B2'], 'live-2', ['ev-1', 'ev-2'])],
+    { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B2' });
+  await expect(view(page, ID)).toContainText('Reply B2');
+  await refresh(page);
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', ['Reply B1', 'Reply B2']), kept(3, 'Prompt C', [], 'live-3')]);
+  await say(page, { turnCount: 2, turn: 'live-3', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt C', response: 'Reply B2' });
+  await expect(view(page, ID)).toContainText('Prompt C');
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B1', 'Reply B2', 'Prompt C');
+  const ids = await page.evaluate((ID) => window.agentBridgeDemo.view.history.get('demo', ID).turns
+    .find((t) => t.parts.some((p) => p.text === 'Reply B1')).parts.filter((p) => p.kind === 'response').map((p) => p.id), ID);
+  expect(ids).toEqual(['ev-1', 'ev-2']);
+});
