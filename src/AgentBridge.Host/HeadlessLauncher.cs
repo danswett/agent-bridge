@@ -44,8 +44,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // Until its keeper names a session, however long that takes: a commit after the launch stopped waiting still hands over the first prompt.
     readonly ConcurrentDictionary<Guid, Pending> pending = new();
     // #8945 (c): launches a person's update holds now: suspended, but not to be resumed (their hold gives them back, or the update suspends them).
-    // #10374: each with when it was first held, for MaxHeld.
-    readonly ConcurrentDictionary<Guid, DateTimeOffset> holding = new();
+    // #10374: each with when it was first held, for MaxHeld, and the hold, whose keeper discovery reads (#10714).
+    readonly ConcurrentDictionary<Guid, (DateTimeOffset Since, KeeperHold Hold)> holding = new();
     // #10374: keepers an update gave back early (Wake, MaxHeld), each with its session: not held again while that session is Undrained.
     readonly ConcurrentDictionary<Guid, (string Session, DateTimeOffset At)> released = new();
     // #10374: held keepers a person's message asked to wake; the update's wait gives them back at its next check.
@@ -299,8 +299,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         var found = new Dictionary<int, string>();
         try
         {
-            if (Existing()?.NamedKeepers() is not { Count: > 0 } named) { sessionsUnread = false; return found; }
+            // #10714: a keeper an update holds runs on with its row suspended, so its identity is read from the hold.
+            var named = (Existing()?.NamedKeepers() ?? []).Select(n => (n.Keeper, n.Session)).Concat(holding.Values.Select(h => (h.Hold.Keeper, h.Hold.Session)));
             var kept = named.Select(n => (Keeper: Process(n.Keeper), n.Session)).Where(n => n.Keeper is not null).ToList();
+            if (kept.Count == 0) { sessionsUnread = false; return found; }
             foreach (var runtime in runtimes)
             {
                 if (runtime.StartedAt is not { } at) { continue; }
@@ -1482,7 +1484,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
         return [.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()];
     }
-    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding.TryAdd(h.Request, clock()); } }
+    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding.TryAdd(h.Request, (clock(), h)); } }
 
     // #10374 (B, Eng R8): the longest an update holds a keeper, carried across its tries or not. Past it the keeper is given back to read its
     // mail; an unattended update that never finds every session idle at once held some sessions deaf for hours.
@@ -1513,7 +1515,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // Holds past MaxHeld or woken by a person's message, given back and kept from the next hold until their mail is read; the rest returned.
     List<KeeperHold> Free(InboxStore current, List<KeeperHold> holds, DateTimeOffset now)
     {
-        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var since) && now - since >= MaxHeld)).ToList();
+        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var held) && now - held.Since >= MaxHeld)).ToList();
         if (free.Count == 0) { return holds; }
         foreach (var h in free) { released[h.Request] = (h.Session, now); }
         log($"{free.Count} headless session(s) held for the update are given back to read their mail (a person wrote, or held {MaxHeld.TotalMinutes:0.#} min)");
@@ -1554,7 +1556,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         if (holds.Count == 0) { return; }
         var carry = new Carried(current, holds);
         if (Interlocked.Exchange(ref carried, carry) is { } older) { GiveBack(older.Store, older.Holds); }
-        var due = holds.Select(h => holding.TryGetValue(h.Request, out var since) ? since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
+        var due = holds.Select(h => holding.TryGetValue(h.Request, out var held) ? held.Since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
         _ = Task.Delay(due > TimeSpan.Zero ? due : TimeSpan.Zero).ContinueWith(_ =>
         {
             if (Interlocked.CompareExchange(ref carried, null, carry) != carry) { return; }

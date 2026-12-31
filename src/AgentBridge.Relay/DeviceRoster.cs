@@ -349,14 +349,15 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         }
     }
 
-    // Host devices the enforced roster has removed (an add of kind host, revoked); empty outside enforce, null when unreadable.
+    // Host devices the enforced roster has removed (an add of kind host, revoked); empty outside enforce, null when unreadable or not enforce once latched.
     internal async Task<IReadOnlySet<string>?> RemovedHostsAsync(string accountId)
     {
         if (store is null) { return new HashSet<string>(); }
         try
         {
             using var cts = new CancellationTokenSource(o.Roster.StoreTimeout);
-            if (Decode(await store.ReadAsync(NameOf(accountId), cts.Token)) is not { Mode: Enforce } s) { return new HashSet<string>(); }
+            if (Decode(await store.ReadAsync(NameOf(accountId), cts.Token)) is not { Mode: Enforce } s) { return latched.ContainsKey(accountId) ? null : new HashSet<string>(); }
+            latched[accountId] = true;
             var verifier = Replay(accountId, s);
             return Enumerable.Range(0, verifier.Graph.Count).Where(i => verifier.Graph[i].IsAdd && verifier.State.IsRevoked(i)
                 && verifier.Graph[i].Body.Device?.Kind == RosterKinds.Host && verifier.Graph[i].DeviceId is not null)

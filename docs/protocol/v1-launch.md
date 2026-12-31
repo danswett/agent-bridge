@@ -87,8 +87,8 @@ lists, until it does.
 A host with `launch.options.notice` ([#7698](https://github.com/danswett/agent-bridge/issues/7698)) adds `version` (an integer) to the result:
 it increases with each change within one host run, and a host restart may start it again, so a client reads any other value as a change.
 On each change it sends the event `launch.options.changed` `{ "version": <int> }` on the channel that serves `launch.options`, only to one
-whose hello asked for changes (as `hello.changed`); nothing travels on another connection. The host announces the capability from
-[#7697](https://github.com/danswett/agent-bridge/issues/7697)'s last slice (not yet); a client without it keeps asking as below. While any channel watches, the host keeps its last read of agents,
+whose hello asked for changes (as `hello.changed`); nothing travels on another connection. The host announces the capability
+([#7697](https://github.com/danswett/agent-bridge/issues/7697)); a client without it keeps asking as below. While any channel watches, the host keeps its last read of agents,
 workspaces and sessions and answers from it until a change is found, reading again only what changes without notice (busy, folder
 trust, headless, agent launch, Agency's profiles); asks at the same moment share one read. What has no event of its own (an agent put on or taken off
 PATH, git approval, input ownership) the host finds when `launch.options` is next asked, never on a timer: each ask compares what
