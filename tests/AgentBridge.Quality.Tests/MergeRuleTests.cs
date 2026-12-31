@@ -4800,21 +4800,23 @@ public partial class MergeRuleTests
                 }
                 if (token == "fromJSON")
                 {
-                    // Enough of GitHub's fromJSON for a number held in a variable.
+                    // Enough of GitHub's fromJSON for a number, or an array of strings, held in a variable.
                     Assert.Equal("(", tokens[position++]);
                     var json = Assert.IsType<string>(Or());
                     Assert.Equal(")", tokens[position++]);
-                    return int.Parse(json, System.Globalization.CultureInfo.InvariantCulture);
+                    return json.TrimStart().StartsWith('[') ? System.Text.Json.JsonSerializer.Deserialize<string[]>(json)
+                        : int.Parse(json, System.Globalization.CultureInfo.InvariantCulture);
                 }
                 if (token == "contains")
                 {
-                    // GitHub's contains on two strings: a substring, ignoring case.
+                    // GitHub's contains on two strings: a substring, ignoring case; on an array: a member, ignoring case.
                     Assert.Equal("(", tokens[position++]);
                     var search = Or();
                     Assert.Equal(",", tokens[position++]);
                     var item = Or();
                     Assert.Equal(")", tokens[position++]);
-                    return search is string s && item is string i && s.Contains(i, StringComparison.OrdinalIgnoreCase);
+                    return item is string i && (search is string s ? s.Contains(i, StringComparison.OrdinalIgnoreCase)
+                        : search is string[] array && array.Contains(i, StringComparer.OrdinalIgnoreCase));
                 }
                 if (token == "startsWith")
                 {
@@ -4850,7 +4852,7 @@ public partial class MergeRuleTests
 
         }
 
-        static bool Truthy(object? value) => value switch { bool b => b, int n => n != 0, string s => s.Length > 0, _ => false };
+        static bool Truthy(object? value) => value switch { bool b => b, int n => n != 0, string s => s.Length > 0, string[] => true, _ => false };
     }
 
     // The merge-rule GitHub App (docs/merge-rule-app.md).
