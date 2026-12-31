@@ -117,6 +117,32 @@ internal sealed class DeliveryQueueStore
         return [.. items];
     }
 
+    // A host start's cache warm, outside every lane lock: the first open of each payload costs ~10 s per 2,000 files on a busy
+    // machine, and the lane open that follows holds the lane's lock (which health and offers wait on) while it reads them all.
+    // Raw bytes only, never decrypted; opened with ReadWrite|Delete sharing so it never blocks a concurrent save, move or delete,
+    // and a file held exclusively or unreadable is skipped. It runs before PrivateFolder.Ensure, so it reads only a queue Ensure would take
+    // as it is: never through a link (Copilot r5050836777), nor one others can reach. A payload of a size Read refuses is skipped, and no
+    // more than that is read of one growing meanwhile (r5050836804). Returns how many payloads it read.
+    internal static int Prefetch(string profile, Func<bool> stop)
+    {
+        var folder = Path.Combine(profile, "delivery-queue");
+        if (!Directory.Exists(folder) || new DirectoryInfo(folder).Attributes.HasFlag(FileAttributes.ReparsePoint) || !PrivateFolder.IsPrivate(folder)) { return 0; }
+        var (buffer, read) = (new byte[16 * 1024], 0);
+        foreach (var file in Directory.EnumerateFiles(folder, "*.bin"))
+        {
+            if (stop()) { break; }
+            try
+            {
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+                if (stream.Length is < 1 or > MaxItemBytes + 4096) { continue; }
+                for (int left = MaxItemBytes + 4096, n; left > 0 && (n = stream.Read(buffer, 0, Math.Min(buffer.Length, left))) > 0; left -= n) { }
+                read++;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return read;
+    }
+
     // Null when the payload is gone or unreadable: the reader holds that message rather than guessing.
     internal DeliveryQueueItem? TryLoad(Guid request) => TryRead(FileOf(request));
     DeliveryQueueItem? TryRead(string path, Guid? request = null) { try { return Read(path, request); } catch (Exception e) when (Unavailable(e)) { return null; } }

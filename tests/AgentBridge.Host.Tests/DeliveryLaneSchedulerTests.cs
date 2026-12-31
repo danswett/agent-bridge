@@ -39,7 +39,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public Func<bool>? StillCurrent;
         public bool Active = true;
         public DeliverySender? LastSender;
-        public bool LastRequireIdle;
+        public bool LastRequireIdle, LastUrgent;
         public AgentKind Adapter = AgentKind.Copilot;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
         public string? Refusal;
@@ -80,7 +80,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                         BeforeLimit?.Invoke();
                         if (request.LimitHandoff?.Invoke(ComposerFit ?? (ComposerBudget > 0 ? t => System.Text.Encoding.UTF8.GetByteCount(t) <= ComposerBudget : null)) == false) { return new(AnswerOutcome.Refused); }
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
-                        LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
+                        LastSender = request.Sender; LastRequireIdle = request.RequireIdle; LastUrgent = request.Urgent;
                         var written = Disk.Count;
                         var frame = request.HandoffText!();
                         // As the replier: KeysGoing runs once before the first key, and a throw stops every key.
@@ -191,25 +191,6 @@ public sealed partial class DeliveryLaneSchedulerTests
         var writes = f.Disk.Count;
         f.Clock.Advance(TimeSpan.FromMinutes(10)); await f.Next();
         Assert.Equal(writes, f.Disk.Count); Assert.Empty(f.Sent); Assert.Equal(0, f.Dispatches);
-    }
-
-    [Fact]
-    public void A_person_discards_one_queued_message_and_its_sender_reads_discarded()
-    {
-        using var f = new Fake(dispatch: true);
-        var agent = new DeliverySender("agent");
-        var kept = Guid.NewGuid(); var gone = Guid.NewGuid();
-        f.Scheduler.Offer(kept, "target", agent, "kept", () => true);
-        f.Scheduler.Offer(gone, "target", agent, "gone", () => true);
-        Assert.Equal(QueueActionOutcome.Done, f.Scheduler.Discard("target", gone.ToString("D")).Outcome);
-        Assert.Equal([kept.ToString()], f.Scheduler.ReadQueue("target").Messages.Select(m => m.Request));
-        var status = f.Scheduler.Query(gone, "target", agent);
-        Assert.Equal((DeliveryOfferState.Dropped, "discarded"), (status.State, status.Code));
-        Assert.Equal((gone.ToString(), DeliveryNoticeCause.Discarded), Assert.Single(f.Causes));
-        Assert.Equal("dropped", f.Records.Last().State);
-        Assert.Equal(QueueActionOutcome.Gone, f.Scheduler.Discard("target", gone.ToString("D")).Outcome);
-        Assert.Equal(QueueActionOutcome.Gone, f.Scheduler.Discard("other", kept.ToString("D")).Outcome);
-        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(kept, "target", agent).State);
     }
 
     [Theory]

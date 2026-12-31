@@ -40,6 +40,9 @@ public sealed class SessionReaperService : IAsyncDisposable
     Task? loop;
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     DateTimeOffset? due;
+    // #9142: an unavailable reason is logged when it changes, then at most every Safety while it stands, not every pass.
+    string? reported;
+    DateTimeOffset reportedAt;
     int started, disposed;
     // Never more often than the former fixed pass; the bound catches what no event reports (config, git and PR state).
     static readonly TimeSpan Floor = TimeSpan.FromMinutes(1), Safety = TimeSpan.FromMinutes(15);
@@ -52,7 +55,7 @@ public sealed class SessionReaperService : IAsyncDisposable
     internal Func<string, DeliveryBacklog?>? ReadBacklog { get; set; }
     // Episodes already told this host run; the notice journal keeps the same answer across restarts.
     readonly HashSet<Guid> noticed = [];
-    int filed;
+    int filed, unconfirmed;
 
     // A session changed: the next pass runs at the floor rather than waiting for a deadline.
     public void Nudge() => Volatile.Read(ref changed).TrySetResult();
@@ -85,6 +88,7 @@ public sealed class SessionReaperService : IAsyncDisposable
         if (!await gate.WaitAsync(0, ct)) { return null; }
         try
         {
+            filed = unconfirmed = 0;
             var began = clock.GetTimestamp();
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2), clock);
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
@@ -143,10 +147,11 @@ public sealed class SessionReaperService : IAsyncDisposable
                 var fault = e is InvalidDataException && Faults.Contains(e.Message) ? $"{e.GetType().Name}: {e.Message}" : e.GetType().Name;
                 receipt = receipt with { Problem = $"evidence unavailable ({fault}); all sessions kept" };
                 health.Invalidate();
-                log($"session reaper: {receipt.Problem}");
+                Report(receipt.Problem);
                 // Retention needs only the settings: a failed evidence read must not stop pruning, or failed cycles fill the budget.
                 retentionSettings ??= loaded;
             }
+            if (receipt.Problem is null && reported is not null) { reported = null; log("session reaper: evidence available again"); }
             ct.ThrowIfCancellationRequested();
             stop.Token.ThrowIfCancellationRequested();
             try { WriteReceipt(receipt, retentionSettings); }
@@ -155,7 +160,10 @@ public sealed class SessionReaperService : IAsyncDisposable
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
             if (receipt.Stale is { } stale)
-                log(filed > 0 ? $"session reaper stale: intents={stale.Count}; notices filed={filed}" : $"session reaper stale dry-run: intents={stale.Count}; no effects");
+                log(filed > 0 || unconfirmed > 0 ? $"session reaper stale: intents={stale.Count}; notices filed={filed}" + (unconfirmed > 0 ? $"; unconfirmed={unconfirmed}" : "")
+                    : $"session reaper stale dry-run: intents={stale.Count}; no effects");
+            else if (filed > 0 || unconfirmed > 0)
+                log($"session reaper stale: planning incomplete; notices filed={filed}; unconfirmed={unconfirmed}");
             foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
             {
                 try { subscriber(receipt); }
@@ -169,12 +177,19 @@ public sealed class SessionReaperService : IAsyncDisposable
         finally { gate.Release(); }
     }
 
+    void Report(string problem)
+    {
+        var now = clock.GetUtcNow();
+        if (problem == reported && now - reportedAt < Safety) { return; }
+        (reported, reportedAt) = (problem, now);
+        log($"session reaper: {problem}");
+    }
+
     // Proposals only, except that with supervisor actions on a notify-session intent files one system notice per episode.
     // Nothing is probed, marked or ended.
     async Task<SessionReaperReceipt> PlanStaleAsync(SessionReaperReceipt receipt,
         IReadOnlyList<SessionReaperHealthFact>? evidence, bool act, CancellationToken token)
     {
-        filed = 0;
         if (evidence is null || evidence.Select(fact =>
                 Guid.TryParseExact(fact.Identity.Session, "D", out var id) || Guid.TryParseExact(fact.Identity.Session, "N", out id)
                     ? id.ToString("N") : fact.Identity.Session).Distinct(StringComparer.OrdinalIgnoreCase).Count() != evidence.Count)
@@ -211,7 +226,13 @@ public sealed class SessionReaperService : IAsyncDisposable
                         var result = await actions.ExecuteAsync(new(episode, fact.Identity, SupervisorActionKind.NotifySession), token);
                         if (result is { Outcome: SupervisorActionOutcome.Requested, ReceiptWritten: true })
                         { noticed.Add(episode); filed++; reason = "notice filed"; }
-                        else { reason = $"notice {result.Outcome.ToString().ToLowerInvariant()} ({result.Reason})"; }
+                        else
+                        {
+                            // A notice may have been sent without its outcome recorded: never report that as no effects.
+                            if (result.Outcome == SupervisorActionOutcome.Unknown || result is { ReceiptWritten: false, Outcome: not SupervisorActionOutcome.Refused })
+                                unconfirmed++;
+                            reason = $"notice {result.Outcome.ToString().ToLowerInvariant()} ({result.Reason})";
+                        }
                     }
                 }
                 intents.Add(new(fact.Identity.Session, intent.State.ToString(), intent.Revision, intent.EnteredAt, intent.Operation, reason));

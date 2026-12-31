@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
@@ -103,6 +103,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     static List<string> ClaudeIdle(string typed = "") =>
         ["> plan it", "", "● Planned.", "", Rule, typed.Length == 0 ? ">" : "> " + typed, Rule, "  ⏵⏵ auto mode on (shift+tab to cycle)"];
 
+    // An idle box just cleared, drawn with its prompt's space so the console's cursor shows on its first cell.
+    static List<string> ClaudeCleared() => [.. ClaudeIdle().Select(r => r == ">" ? "> " : r)];
+
     static List<string> ClaudePermission() =>
         ["> Create perm.txt", "", "● Write(perm.txt)", "", Rule, " Create file", " perm.txt", " Do you want to create perm.txt?", " > 1. Yes", "   2. Yes, and switch to accept edits (shift+tab)", "   3. No", "", " Esc to cancel · Tab to amend"];
 
@@ -145,6 +148,12 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     }, second++);
 
     static string Typed(KeyPlan plan) => string.Concat(plan.Sends.Select(s => s.Text));
+
+    // #8962 review: a withdrawal's keys, Ctrl+U up to the proved cursor, then Ctrl+E to show nothing is left past it; Codex's
+    // one real Ctrl+U (#8504, SubmitKey.Clear).
+    static bool Withdrawing(KeyPlan plan) => Typed(plan) is "\u0015" or "\u0005" || plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }];
+    void AssertWithdrew() => Assert.Equal(["\u0015", "\u0005"], console.Plans.TakeLast(2).Select(p => Typed(p.Plan)));
+    static bool Clears(KeyPlan plan) => Typed(plan).Contains('\u0015') || plan.Sends.Any(s => s.Submit == SubmitKey.Clear);
 
     // What the agent does only after the reply has looked at it once more, as it was typed into.
     // Real delays and Task.Run raced the reply's 25 ms looks; a timer on the reply's own clock could
@@ -1067,11 +1076,13 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     // #8504: a handoff whose reserved text stops being proven part way takes its own words back out, says which check
     // failed, and hands the lane a resume that offers it again; past MaxWithdrawals in a row the send just stays unconfirmed.
-    // Codex is never pressed (it ignores control characters sent as characters), so only Claude's are taken out.
-    [Fact]
-    public async Task A_stopped_lane_handoff_takes_its_fragment_back_out_names_the_check_and_offers_the_send_again()
+    // Claude takes Ctrl+U typed as a character; Codex ignores that, so its words come out with the real key (SubmitKey.Clear),
+    // and its footer's "? for shortcuts", shown only while nothing at all is typed, proves the box empty without a Ctrl+E look.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_stopped_lane_handoff_takes_its_fragment_back_out_names_the_check_and_offers_the_send_again(string id)
     {
-        const string id = ClaudeId;
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
@@ -1084,7 +1095,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             var typed = "";
             console.OnInject = plan =>
             {
-                if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = Shows(""); return; }
+                if (Withdrawing(plan)) { typed = ""; console.Rows = id == ClaudeId ? ClaudeCleared() : Shows(""); return; }
                 // The box never draws the last words of the first part, so the reserved text is never proven.
                 typed += Typed(plan);
                 console.Rows = Shows(typed[..^10]);
@@ -1092,9 +1103,18 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             var result = await HandOffAsync(service, id, frame);
             Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
             Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
-            Assert.Equal(2, console.Plans.Count);
-            Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
-            Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+            if (id == ClaudeId)
+            {
+                Assert.Equal(3, console.Plans.Count);
+                AssertWithdrew();
+                Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+            }
+            else
+            {
+                Assert.Equal(2, console.Plans.Count);
+                Assert.True(console.Plans[^1].Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]);
+                Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.DoesNotContain(s.Submit, new[] { SubmitKey.Enter, SubmitKey.Queue, SubmitKey.Tab }));
+            }
             Assert.Equal("", typed);
             Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("check=holds", StringComparison.Ordinal)
                 && l.Contains("withdraw cleared", StringComparison.Ordinal));
@@ -1103,10 +1123,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         }
     }
 
-    // #8504 P1: Codex ignores Ctrl+E/Ctrl+U sent as characters, so a stopped Codex handoff presses nothing: its words are
-    // marked, the send is not offered again, and nothing is typed on the end of them.
+    // #8504: a Codex box that ignores the Clear key (it never takes its words out) is pressed at most a bounded number of
+    // times, never with text or Enter, and its words stay marked: the send is not offered again and nothing joins them.
     [Fact]
-    public async Task A_stopped_Codex_lane_handoff_presses_nothing_and_marks_its_fragment()
+    public async Task A_stopped_Codex_lane_handoff_whose_box_ignores_the_clear_key_is_marked_and_never_offered_again()
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
@@ -1117,12 +1137,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var service = Replier();
         var result = await HandOffAsync(service, CodexId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Single(console.Plans);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
+        Assert.True(console.Plans.Count > 1);
+        Assert.All(console.Plans.Skip(1), p => Assert.True(p.Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]));
         Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        var pressed = console.Plans.Count;
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
-        Assert.Single(console.Plans);
+        Assert.Equal(pressed, console.Plans.Count);
     }
 
     // #8504: words in the box that are not the start of the handoff (the owner typed on) are never cleared, and
@@ -1154,30 +1176,38 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     // #8527 P1 (GPT review): a box that holds the handoff's words with its spacing changed (joined, doubled, or after a leading
     // space) is not the host's own typed text, whatever its letters: it is never pressed on, and the send is not offered again.
+    // #8742 P1 (Q17): Codex too, now that its real Clear key is pressed: a space put inside a word is a person's edit.
     [Theory]
-    [InlineData("joined")]
-    [InlineData("double")]
-    [InlineData("leading")]
-    public async Task A_stopped_lane_handoff_leaves_its_words_alone_once_their_spacing_differs(string change)
+    [InlineData(ClaudeId, "joined")]
+    [InlineData(ClaudeId, "double")]
+    [InlineData(ClaudeId, "leading")]
+    [InlineData(ClaudeId, "spaced")]
+    [InlineData(CodexId, "joined")]
+    [InlineData(CodexId, "double")]
+    [InlineData(CodexId, "leading")]
+    [InlineData(CodexId, "spaced")]
+    public async Task A_stopped_lane_handoff_leaves_its_words_alone_once_their_spacing_differs(string id, string change)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        console.Rows = Shows("");
         var frame = "journal envelope q12 harmless words " + new string('x', 110);
         string Changed(string typed) => change switch
         {
             "joined" => typed.Replace("journal envelope", "journalenvelope", StringComparison.Ordinal),
             "double" => typed.Replace("journal envelope", "journal  envelope", StringComparison.Ordinal),
+            "spaced" => typed.Replace("journal envelope", "journal enve lope", StringComparison.Ordinal),
             _ => " " + typed,
         };
         var typed = "";
-        console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(Changed(typed)); };
-        var result = await HandOffAsync(Replier(), ClaudeId, frame);
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = Shows(Changed(typed)); };
+        var result = await HandOffAsync(Replier(), id, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
     }
 
     // #8527 review: once a box held words that were not the handoff's, it is never pressed on again, even when a later look
@@ -1207,14 +1237,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var typed = "";
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); return; }
+            if (Withdrawing(plan)) { typed = ""; console.Rows = ClaudeCleared(); return; }
             typed += Typed(plan);
             console.Rows = ClaudeIdle(typed);
         };
         console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "stopped before typing") : null;
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        AssertWithdrew();
         Assert.Equal("", typed);
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
@@ -1242,9 +1272,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var result = await HandOffAsync(service, ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         console.Result = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
@@ -1258,15 +1288,266 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var injects = 0;
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            if (Withdrawing(plan)) { console.Rows = ClaudeCleared(); return; }
             console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
         };
-        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        AssertWithdrew();
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+    }
+
+    // #8840 (#8527 review): rows are read with the window's padding trimmed, so a space a person typed after the stopped words
+    // reads the same as none. Only the cursor, just past the words and what the host itself typed there, shows the box is its
+    // own; one past that, or none at all, leaves the box alone and marked.
+    [Theory]
+    [InlineData("own-space")]
+    [InlineData("added-space")]
+    [InlineData("no-cursor")]
+    // Copilot review: a person's space after the words, stepped back over with Left, leaves the cursor just past them; or one
+    // typed after the box was read, before the keys. Neither is ever deleted.
+    [InlineData("space-left")]
+    [InlineData("space-before-keys")]
+    public async Task A_stopped_lane_handoff_takes_out_only_a_box_whose_cursor_ends_at_its_words(string mode)
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var shown = mode == "own-space" ? 105 : 104;
+        var injects = 0;
+        console.NoCursor = mode == "no-cursor";
+        console.OnInject = plan =>
+        {
+            // Ctrl+U erases from the line's start to the cursor, Ctrl+E moves it to the input's end: the person's space stays.
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = mode == "space-left" ? (ClaudeIdle(" "), (ScreenCell?)new ScreenCell(2, 5)) : (ClaudeCleared(), null); return;
+                case "\u0005": console.Cursor = null; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : shown)] + (mode is "added-space" or "space-left" ? " " : ""));
+            if (injects == 2 && mode == "space-left") { console.Cursor = new ScreenCell(2 + shown, 5); }
+            if (injects == 2 && mode == "space-before-keys") { console.BeforeInject = () => console.Rows = ClaudeIdle(frame[..shown] + " "); }
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = shown - 100, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        if (mode == "own-space")
+        {
+            AssertWithdrew();
+            Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+            return;
+        }
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        // Ctrl+U goes only as far as the proved cursor (space-left's takes out the host's words before it); the person's space stays.
+        Assert.DoesNotContain(console.Plans, p => mode != "space-left" && Typed(p.Plan).Contains('\u0015'));
+        Assert.True(mode == "no-cursor" || console.Rows[5].Length > 2 && console.Rows[5].EndsWith(' '), console.Rows[5]);
+        console.Result = null;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+    }
+
+    // #8962 review: rows read trimmed, so a person's space after the cursor Ctrl+U stopped at reads as an empty box; Ctrl+E
+    // then moves the cursor past it, which only a known cursor shows. A box whose cursor cannot be read after that look is
+    // never credited as the host's clear: it stays parked, unverified.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stopped_lane_handoff_is_cleared_only_when_the_end_of_line_look_shows_the_cursor_at_the_start(bool unread)
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.NoCursor = unread; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(unread ? "composer-unverified" : ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+    }
+
+    // Copilot review (#8962): a box the stopped handoff left marked can read empty with a person's space past the cursor, so
+    // the next reply believes it empty only once the end-of-line look holds the cursor at its first cell.
+    [Theory]
+    [InlineData("unread")]
+    [InlineData("space")]
+    [InlineData("gone")]
+    public async Task A_marked_box_that_reads_empty_takes_a_reply_only_after_the_end_of_line_look_shows_it_empty(string mode)
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.NoCursor = true; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal("composer-unverified", await result.ResumeHandoff!());
+        var pressed = console.Plans.Count;
+        console.Result = null;
+        console.NoCursor = mode == "unread";
+        console.Cursor = mode == "unread" ? null : new ScreenCell(2, 5);
+        console.OnInject = plan => { if (Typed(plan) == "\u0005") { console.Cursor = new ScreenCell(mode == "space" ? 3 : 2, 5); } };
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        var after = console.Plans.Skip(pressed).Select(p => Typed(p.Plan)).ToList();
+        if (mode == "gone")
+        {
+            Assert.Equal("\u0005", after[0]);
+            Assert.Contains(after, a => a.Contains("the next message"));
+            return;
+        }
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Equal(mode == "unread" ? [] : ["\u0005"], after);
+    }
+
+    // Copilot review (#8962): a fenced reply's end-of-line look on a marked box is held to the request's fence, not just the
+    // target guard, so a request that stops being current while the worker attaches types nothing.
+    [Fact]
+    public async Task A_fenced_reply_types_no_end_of_line_look_on_a_marked_box_once_it_stops_being_current()
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.NoCursor = true; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal("composer-unverified", await result.ResumeHandoff!());
+        var pressed = console.Plans.Count;
+        (console.Result, console.NoCursor, console.Cursor, console.OnInject) = (null, false, new ScreenCell(2, 5), null);
+        var current = true;
+        console.Attached = () => current = false;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message", StillCurrent = () => current }, Peer);
+        Assert.NotEqual(AnswerOutcome.Delivered, next.Outcome);
+        Assert.Empty(console.Plans.Skip(pressed));
+    }
+
+    // Copilot review (#8962): the end-of-line look is remembered across resumes, so a read that fails after it and a resume
+    // that then finds a draft matching the handoff's start never erases that draft: it was typed after the host's words left.
+    [Fact]
+    public async Task A_resume_after_a_failed_read_past_the_end_of_line_look_leaves_a_matching_draft_alone()
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.FailReads = true; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        (console.FailReads, console.Rows, console.Cursor) = (false, ClaudeIdle("journal"), new ScreenCell(9, 5));
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.Equal(["\u0015", "\u0005"], console.Plans.Where(p => Withdrawing(p.Plan)).Select(p => Typed(p.Plan)));
+        Assert.Equal("journal", console.Rows[5][2..].TrimEnd());
+    }
+
+    // Copilot review (#8962): after the end-of-line look the host's words are out, so anything the box shows then was typed
+    // by someone else, even words that match the handoff's start: they are never pressed on.
+    [Fact]
+    public async Task A_draft_matching_the_handoff_typed_during_the_end_of_line_look_is_left_alone()
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": (console.Rows, console.Cursor) = (ClaudeIdle("journal"), new ScreenCell(9, 5)); return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(["\u0015", "\u0005"], console.Plans.Where(p => Withdrawing(p.Plan)).Select(p => Typed(p.Plan)));
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.Equal("journal", console.Rows[5][2..].TrimEnd());
+    }
+
+    // #8742 P1 (Q17): a Codex box is read back only within what its interrupted send wrote, as Claude's is: a person's matching
+    // characters past that count are not the host's, so the real Clear key is never pressed; exactly that count comes out.
+    // #8537 review: nor is a person's trailing non-ASCII space after it, which a Unicode trim would read as padding.
+    // #10593 review (Q40): nor an ASCII one, which the row's padding trim hides; only the console's cursor shows it.
+    [Theory]
+    [InlineData("journal ", false)]
+    [InlineData("journ", true)]
+    [InlineData("journ ", false)]
+    [InlineData("journ\u00A0", false)]
+    [InlineData("journ\u3000", false)]
+    public async Task A_stopped_Codex_lane_handoff_takes_out_only_what_its_interrupted_send_wrote(string shown, bool cleared)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        console.OnInject = plan => console.Rows = Withdrawing(plan) ? CodexIdle() : CodexIdle(shown);
+        console.Result = plan => Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal)
+            && l.Contains(cleared ? "withdraw cleared" : "withdraw foreign-draft", StringComparison.Ordinal));
+        Assert.Equal(cleared, console.Plans.Any(p => Clears(p.Plan)));
+    }
+
+    // #10593 review (Q40): "? for shortcuts" is not probed to hide whenever anything is typed, so a Codex box showing anything
+    // but the placeholder it showed before the handoff (the handoff's words, or a person's) never counts as emptied, whatever
+    // its footer says: the send is not offered again on top of it.
+    [Theory]
+    [InlineData("journ")]
+    [InlineData("hello there")]
+    public async Task A_stopped_Codex_lane_handoff_whose_box_still_shows_words_under_an_empty_footer_is_not_offered_again(string left)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        console.OnInject = plan => console.Rows = Withdrawing(plan) ? [.. CodexIdle(left)[..^1], CodexIdle()[^1]] : CodexIdle("journ");
+        console.Result = plan => Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), CodexId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+        Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
@@ -1280,14 +1561,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var typed = "";
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); if (afterPress) { Fixture.Append(claude, ClaudePrompt(frame[..20])); } return; }
+            if (Withdrawing(plan)) { typed = ""; console.Rows = ClaudeCleared(); if (afterPress) { Fixture.Append(claude, ClaudePrompt(frame[..20])); } return; }
             typed += Typed(plan);
             console.Rows = ClaudeIdle(typed[..^10]);
             if (!afterPress) { Fixture.Append(claude, ClaudePrompt("something else")); }
         };
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        if (!afterPress) { Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015"); }
+        if (!afterPress) { Assert.DoesNotContain(console.Plans, p => Clears(p.Plan)); }
         Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
@@ -1328,7 +1609,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             : null;
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
@@ -1383,8 +1664,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var clears = 0;
         console.OnInject = plan =>
         {
-            if (Typed(plan) != "\u0005\u0015") { console.Rows = ClaudeIdle(Typed(plan)[..^10]); return; }
-            if (++clears == (lastRound ? 16 : 1)) { console.Rows = ClaudeIdle(); console.FailReads = !lastRound; }
+            if (!Withdrawing(plan)) { console.Rows = ClaudeIdle(Typed(plan)[..^10]); return; }
+            if (Clears(plan) && ++clears == (lastRound ? 16 : 1)) { console.Rows = ClaudeCleared(); console.FailReads = !lastRound; }
         };
         var result = await Replier().ReplyAsync(request, Peer);
         console.FailReads = false;
@@ -1398,7 +1679,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     {
         var request = await HandoffAsync();
         var typed = "";
-        console.OnInject = plan => { typed = Typed(plan) == "\u0005\u0015" ? "" : typed + Typed(plan); console.Rows = ClaudeIdle(typed); };
+        console.OnInject = plan => { typed = Withdrawing(plan) ? "" : typed + Typed(plan); console.Rows = Withdrawing(plan) ? ClaudeCleared() : ClaudeIdle(typed); };
         console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "the worker did not start") : null;
         await Replier().ReplyAsync(request, Peer);
         Assert.Contains(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
@@ -1413,7 +1694,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var request = await HandoffAsync();
         console.OnInject = plan => { Fixture.Append(claude, ClaudePrompt(Typed(plan))); console.Rows = ClaudeIdle(Typed(plan)[..^10]); };
         var result = await Replier().ReplyAsync(request, Peer);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
 
@@ -1484,7 +1765,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () => frame }, Peer);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Contains(logged, l => l.Contains("withdraw transcript-advanced", StringComparison.Ordinal));
         Assert.Null(result.ResumeHandoff);
     }
@@ -2049,8 +2330,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             catch (InvalidOperationException) { why = "the final check failed"; }
             if (why is not null) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
+            var cursor = At(rows);
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
-                plan.Sends[0].Checks?.Any(check => !check.Passes(rows, Cursor)) == true)
+                plan.Sends[0].Checks?.Any(check => !check.Passes(rows, cursor)) == true)
             {
                 return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged));
             }
@@ -2067,8 +2349,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (FailReads) { throw new IOException("the console went away"); }
             var rows = Rows;
             AfterRead?.Invoke(rows);
-            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = Cursor });
+            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = At(rows) });
         }
+
+        // The one cursor both a read and the worker's checks at the keys see, as the worker reads it with the rows.
+        ScreenCell? At(List<string> rows) => Cursor ?? (NoCursor ? null : ClaudeCaret(rows) ?? CodexCaret(rows));
 
         // The console cursor the worker reports with the rows; none by default, as a host before #8003.
         public ScreenCell? Cursor;
@@ -2077,5 +2362,22 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         public Action<List<string>>? AfterRead;
 
         public volatile bool FailReads;
+
+        // The console's cursor, as Claude leaves it: just past the last character drawn in a box with words in it, padding included.
+        public volatile bool NoCursor;
+
+        static ScreenCell? ClaudeCaret(List<string> rows)
+        {
+            var bottom = rows.FindLastIndex(IsRule);
+            var top = bottom < 1 ? -1 : rows.FindLastIndex(bottom - 1, IsRule);
+            if (top < 0 || bottom - top < 2 || !rows[top + 1].StartsWith('>') || rows[top + 1].Length < 2) { return null; }
+            // Claude's own hint and placeholder are not typed words: those screens keep the caret unknown, as they were drawn.
+            return rows[top + 1][2..] is "Press up to edit queued messages" or ['T', 'r', 'y', ' ', '"', ..] ? null : new ScreenCell(rows[bottom - 1].Length, bottom - 1);
+            static bool IsRule(string row) => row.Length >= 10 && row.All(c => c == '─');
+        }
+
+        // Codex's, as it draws its own: on the placeholder's first cell, or just past a typed row's last character, padding included.
+        static ScreenCell? CodexCaret(List<string> rows) => rows.FindLastIndex(r => r.StartsWith("› ", StringComparison.Ordinal)) is var at and >= 0
+            ? new ScreenCell(rows[at] == "› Ask Codex to do anything" ? 2 : rows[at].Length, at) : null;
     }
 }
