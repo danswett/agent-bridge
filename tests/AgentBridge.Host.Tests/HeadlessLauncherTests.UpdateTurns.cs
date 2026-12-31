@@ -130,16 +130,21 @@ public sealed partial class HeadlessLauncherTests
         headless.InPackage = _ => true;
         var (between, unheard) = (await Connected(headless, null), await Connected(headless, null));
         var (left, quiet) = (Turn(between.Session), Turn(unheard.Session));
-        headless.Channels.Report(between.Channel, JsonSerializer.SerializeToElement(new { request = between.Key.ToString("D"), held = 0, urgent = 0 }), now);
+        void Idle(bool ends) => headless.Channels.Report(between.Channel, ends
+            ? JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(between.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends))
+            : JsonSerializer.SerializeToElement(new { request = between.Key.ToString("D"), held = 0, urgent = 0 }), now);
+        Idle(ends: true);
         var before = (Store()!.Outcome(left)!.Value, Store()!.Outcome(quiet)!.Value);
 
+        // Its work moved under StaleTurn ago: still a turn.
         Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
         Assert.True(Store()!.Launch(between.Key)!.Registered);
 
         now = DateTimeOffset.UtcNow + HeadlessLauncher.StaleTurn;
         // T1 (Eng R8): only a keeper that checks for itself before it ends (ends: if-between on its current connection) is held over that work.
+        Idle(ends: false);
         Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
-        headless.Channels.Report(between.Channel, JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(between.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), now);
+        Idle(ends: true);
         Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
         Assert.Equal((true, true), (Store()!.Launch(between.Key)!.Suspended, Store()!.Launch(unheard.Key)!.Registered));
         Assert.Equal(before, (Store()!.Outcome(left)!.Value, Store()!.Outcome(quiet)!.Value));
