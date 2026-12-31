@@ -610,7 +610,8 @@ or the session source changes, it sends that pipe an `inbox.register` event once
 binds to the session's live incarnation (checked without logging), at most once for each incarnation; a
 refusal or an acknowledgement re-arms the pipe, so an ambiguity that clears without a new incarnation is
 still signalled. The MCP server registers again only then. A repeat registration while
-that pipe's proof is live is acknowledged without walking ancestry again or logging. Against an older
+that pipe's proof is live is acknowledged without walking ancestry again or logging. It re-arms the pipe
+before checking that proof, so a proof lost while the repeat is acknowledged is still signalled (#9755). Against an older
 host the MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews
 live registrations, and reconciles after a successful same-pipe read. Each acknowledgement that binds
 requires the host to bind that open pipe to the current incarnation again; none of these retries creates
