@@ -134,6 +134,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         machine.ProofOf["0.1.5"] = After(Second, new(true, true, true, RelayConnected: false, ["session 7f3a"]));
         var outcome = Switch(old);
         Assert.Equal(SwitchResult.Switched, outcome.Result);
+        Assert.Equal(SwitchResult.Switched, outcome.Result);
         Assert.Equal("updated to 0.1.5; the relay is not connected yet; not re-attached: session 7f3a", outcome.Said);
         Assert.Equal(X, machine.Record.Current);
     }
@@ -147,6 +148,55 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         var outcome = Switch(old);   // Pump fails the test if the sequence is waiting on anything but the clock
         Assert.Equal(SwitchResult.Returned, outcome.Result);
         Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.Elapsed);
+    }
+
+    [Theory]
+    [InlineData("the ask")]
+    [InlineData("the read")]
+    public void A_host_call_that_never_returns_does_not_hold_the_switch_past_its_deadline(string held)
+    {
+        var old = machine.Run(P, N);
+        using var release = new ManualResetEventSlim();
+        void Hold() { machine.Calls.Hold(); release.Wait(TimeSpan.FromSeconds(30)); }
+        if (held == "the ask") { machine.OnAsk = (_, _) => { Hold(); return Task.CompletedTask; }; }
+        else { machine.ProofOf["0.1.5"] = _ => { Hold(); return Task.FromResult<Proof?>(FakeHostProcesses.Serving); }; }
+        try
+        {
+            // Off the test thread: a switch that makes the call itself would not even hand back its task.
+            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old)));
+            Assert.Equal(HostSwitcher.HandOver, machine.At($"end {old.Pid}"));
+            Assert.Equal(held == "the ask" ? SwitchResult.Switched : SwitchResult.Returned, outcome.Result);
+            if (held == "the read") { Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.At("start 0.1.4")); }
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact]
+    public void A_previous_version_that_exits_as_soon_as_it_is_started_again_is_unfinished_not_returned()
+    {
+        var old = machine.Run(P, N);
+        machine.ExitsAtStart.UnionWith(["0.1.5", "0.1.4"]);
+        var outcome = Switch(old);
+        Assert.Equal(SwitchResult.Unfinished, outcome.Result);
+        Assert.Equal("could not switch to 0.1.5: its host exited before it proved itself. 0.1.4 was started again but exited at once; "
+            + "the next look starts it (failed proof 1 of 3)", outcome.Said);
+        Assert.Empty(machine.AliveNow);
+    }
+
+    [Fact]
+    public void A_host_that_exits_while_its_serving_proof_is_read_has_not_proved_itself()
+    {
+        var old = machine.Run(P, N);
+        machine.ProofOf["0.1.5"] = _ =>
+        {
+            machine.Processes.Single(p => p.Version.Version == "0.1.5").Ended = true;
+            return Task.FromResult<Proof?>(FakeHostProcesses.Serving);
+        };
+        var outcome = Switch(old);
+        Assert.Equal(SwitchResult.Returned, outcome.Result);
+        Assert.StartsWith("could not switch to 0.1.5: its host exited before it proved itself. Still on 0.1.4", outcome.Said);
+        Assert.Equal(N, machine.Record.Current);
+        Assert.Equal("0.1.4", Assert.Single(machine.AliveNow).Version.Version);
     }
 
     [Fact]

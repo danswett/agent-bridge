@@ -45,6 +45,28 @@ sealed class FakeClock : TimeProvider
     }
 }
 
+// Where the switcher's host calls run in the tests: each on a thread of its own, which the switcher's thread waits for, so
+// the call has returned before the switcher awaits it and the sequence goes on, inline, on its own thread. A call the test
+// holds (Hold) stops being waited for: the switcher then awaits it as it would a call that never returns, and Pump moves
+// the clock past it.
+sealed class HostCalls
+{
+    [ThreadStatic] static ManualResetEventSlim? returned;
+    int running;
+    public bool Idle => Volatile.Read(ref running) == 0;
+    // Called by a call the test keeps from returning: the clock goes on without it.
+    public void Hold() => returned?.Set();
+
+    public void Run(Action call)
+    {
+        Interlocked.Increment(ref running);
+        using var done = new ManualResetEventSlim();
+        new Thread(() => { returned = done; try { call(); } finally { if (!done.IsSet) { done.Set(); } } }) { IsBackground = true }.Start();
+        Assert.True(done.Wait(TimeSpan.FromSeconds(30)), "a host call neither returned nor was held");
+        Interlocked.Decrement(ref running);
+    }
+}
+
 // A machine for HostSwitcher: host processes, the record, and one clock for all of it. Nothing here waits on real
 // time or a real process. Every effect is written to Journal with the fake time it happened at.
 sealed class FakeHostProcesses : IHostProcesses
@@ -64,6 +86,7 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public static readonly Proof Serving = new(true, true, true, true, []);
     public readonly FakeClock Time = new();
+    public readonly HostCalls Calls = new();
     public readonly DateTimeOffset Began;
     public readonly List<Running> Processes = [];
     public readonly List<string> Journal = [];
@@ -98,7 +121,7 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
-    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add);
+    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add) { Calls = Calls.Run };
 
     public void PowerBackOn() { crashed = false; CrashAfter = null; }
 
@@ -112,7 +135,7 @@ sealed class FakeHostProcesses : IHostProcesses
         {
             // Checked before firing: a sequence that keeps scheduling retries always has a timer to fire.
             Assert.True(Elapsed - from < TimeSpan.FromMinutes(2), "the sequence is still waiting after two minutes of fake time");
-            if (Time.FireNext()) { idle.Restart(); continue; }
+            if (Calls.Idle && Time.FireNext()) { idle.Restart(); continue; }
             Assert.True(idle.Elapsed < TimeSpan.FromSeconds(10), "the sequence awaits something that no clock ends");
             Thread.Yield();
         }
