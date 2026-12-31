@@ -1482,9 +1482,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // a turn: its runtime took it and never said so (a host, Dec 30: "acp-turn" receipts admitted hours before held every unattended update).
     public static readonly TimeSpan StaleTurn = TimeSpan.FromMinutes(30);
 
-    // The sessions whose keepers said, on their current connection, that they are between turns.
+    // The sessions whose keepers said, on their current connection, that they are between turns and end only between turns (ends: if-between,
+    // #10724 review): such a keeper checks for itself before any end, so a turn it never reported is never cut short.
     HashSet<string> Between(InboxStore current, IEnumerable<Guid> requests, DateTimeOffset now) =>
-        [.. requests.Select(r => current.Launch(r)?.Session).OfType<string>().Where(s => Channels.ReportOf(s, now) is (true, null))];
+        [.. requests.Where(Channels.EndsBetween).Select(r => current.Launch(r)?.Session).OfType<string>().Where(s => Channels.ReportOf(s, now) is (true, null))];
     void Stale(IReadOnlyList<string> stale)
     {
         foreach (var s in stale)

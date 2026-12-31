@@ -137,6 +137,9 @@ public sealed partial class HeadlessLauncherTests
         Assert.True(Store()!.Launch(between.Key)!.Registered);
 
         now = DateTimeOffset.UtcNow + HeadlessLauncher.StaleTurn;
+        // T1 (Eng R8): only a keeper that checks for itself before it ends (ends: if-between on its current connection) is held over that work.
+        Assert.Equal(2, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
+        headless.Channels.Report(between.Channel, JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(between.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), now);
         Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero))).Busy);
         Assert.Equal((true, true), (Store()!.Launch(between.Key)!.Suspended, Store()!.Launch(unheard.Key)!.Registered));
         Assert.Equal(before, (Store()!.Outcome(left)!.Value, Store()!.Outcome(quiet)!.Value));
