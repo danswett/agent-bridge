@@ -14,6 +14,9 @@
     <!-- Reported to clients as hello's machine.hostVersion. -->
     <Version>0.1.0</Version>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- The approval hook trusts this image by path, SID and elevation (docs/design/claude-approval-channel.md,
+         #10181): DOTNET_STARTUP_HOOKS would let an unchanged image run injected code, so the runtime refuses them. -->
+    <StartupHookSupport>false</StartupHookSupport>
   </PropertyGroup>
 
   <ItemGroup>
@@ -33,9 +36,12 @@
     <ProjectReference Include="..\AgentBridge.Roster\AgentBridge.Roster.csproj" />
     <ProjectReference Include="..\AgentBridge.Host.Delivery\AgentBridge.Host.Delivery.csproj" />
     <ProjectReference Include="..\AgentBridge.Local\AgentBridge.Local.csproj" />
+    <!-- U4b: the switch baseline reads the switch transaction with the observer's own reader (UpdateTransaction.Read). -->
+    <ProjectReference Include="..\AgentBridge.App.Core\AgentBridge.App.Core.csproj" />
     <ProjectReference Include="..\AgentBridge.HomeAssistant\AgentBridge.HomeAssistant.csproj" />
     <ProjectReference Include="..\AgentBridge.AgentEnvelope\AgentBridge.AgentEnvelope.csproj" />
     <ProjectReference Include="..\AgentBridge.Inbox\AgentBridge.Inbox.csproj" />
+    <ProjectReference Include="..\AgentBridge.Blueprint\AgentBridge.Blueprint.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.App.Core;
@@ -16,7 +17,7 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
     readonly FakeProcesses processes = new();
     readonly FakeTasks tasks = new();
     readonly Package package = new();
-    readonly List<string> log = [];
+    readonly ConcurrentQueue<string> log = new();
     FakeTimeProvider clock = new(Make.T0);
     // A press from another device is what these follow: a machine set to Restart to update installs nothing by itself.
     AppPreferences prefs = new() { WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
@@ -36,7 +37,7 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
         processes.OnStart = () => throw new IOException("unexpected fake host start");
         manager = new(layout, tasks, processes, _ => throw freshStatusFailure ?? new HostNotRunningException("fake absent host"), "test", "test")
         { Time = clock, Elevated = () => false, OtherProfiles = () => [], PackageHosts = () => [] };
-        connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Add) { Subscribes = false, Time = clock };
+        connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Enqueue) { Subscribes = false, Time = clock };
         connection.Start();
         await connection.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10));
         Create();
@@ -44,7 +45,7 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
 
     void Create() => auto = new(package, connection, manager, () => prefs,
         p => saves.Add(prefs = saveFails && p.UpdateTaken?.Contains(Other) == true ? throw new IOException("fake preferences write failure") : p),
-        log.Add, _ => null, clock, new LockedDispatcher());
+        log.Enqueue, _ => null, clock, new LockedDispatcher());
     Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0, new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
     void Retained(int starts = 0)
     {
@@ -405,7 +406,7 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
         channel.Status = channel.Status with { UpdateAsks = [new(Request, UpdateAskKind.Install, "test", Make.T0), new(Other, UpdateAskKind.Install, "test", Make.T0)] };
         await connection.RefreshStatusAsync();
         saveFails = true;
-        using var reporter = new UpdateReporter(connection, auto, log.Add);
+        using var reporter = new UpdateReporter(connection, auto, log.Enqueue);
         await reporter.ReportAsync();
         Assert.All(channel.Reports, report => Assert.DoesNotContain(Other, report.Taken ?? []));
         Assert.DoesNotContain(Other, prefs.UpdateTaken ?? []);
@@ -492,7 +493,7 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
         Task Apply() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("fake failed apply"), preflight: _ =>
         {
             if (quitting && File.Exists(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker)))
-            { manager.Quit(TimeSpan.FromSeconds(10), log.Add); quitDone.SetResult(); }
+            { manager.Quit(TimeSpan.FromSeconds(10), log.Enqueue); quitDone.SetResult(); }
             return null;
         });
         if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(Apply); await quitDone.Task.WaitAsync(TimeSpan.FromSeconds(10)); }

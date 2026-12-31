@@ -87,6 +87,43 @@ public sealed class RoleSeatRelayTests
         await Wait.UntilAsync(() => HolderEpochAsync(phone).GetAwaiter().GetResult() == 2, "the reconciled revocation");
     }
 
+    // gpt #7288 P1: while a removed host's review fence mirror fails, append and enforce answer unavailable; the retry mirrors again.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_roster_change_whose_review_fence_mirror_failed_is_not_acknowledged()
+    {
+        await using var relay = await Start(seats: true);
+        var (w, phone, host) = await ClaimedAsync(relay, enforce: true);
+        var mirrors = 0;
+        var mirrored = false;
+        relay.App.Services.GetRequiredService<RoleSeatBackend>().Store!.AuthorityChanged =
+            (_, _) => { Interlocked.Increment(ref mirrors); return Task.FromResult(Volatile.Read(ref mirrored)); };
+        w.Remove("rmH", "G", "addH", "addH");
+        var removal = w.Entry("rmH").Canonical();
+        Assert.Equal("unavailable", (await AppendResultAsync(phone.Relay, 11, removal)).GetProperty("error").GetString());
+        await host.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(await phone.Relay.EnforceRosterAsync());
+        Assert.True(Volatile.Read(ref mirrors) >= 2);
+        Volatile.Write(ref mirrored, true);
+        var reply = await AppendResultAsync(phone.Relay, 12, removal);
+        Assert.False(reply.TryGetProperty("error", out _));
+        Assert.Equal("duplicate", reply.GetProperty("results")[0].GetProperty("verdict").GetString());
+        Assert.True(await phone.Relay.EnforceRosterAsync());
+    }
+
+    static async Task<JsonElement> AppendResultAsync(RelayClient client, long id, string entry)
+    {
+        var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void On(JsonElement f) { if (f.TryGetProperty("t", out var t) && t.GetString() == "roster-append-result" && f.GetProperty("id").GetInt64() == id) { reply.TrySetResult(f); } }
+        client.Unhandled += On;
+        try
+        {
+            await (Task)Send.Invoke(client, [new { t = "roster-append", id, entries = new[] { entry } }, CancellationToken.None, null])!;
+            return await reply.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { client.Unhandled -= On; }
+    }
+
     // A host removed while the account was still in observe loses its seat when enforce begins.
     [Fact]
     [Trait("Category", "Network")]
@@ -176,11 +213,11 @@ public sealed class RoleSeatRelayTests
     }
 
     // In enforce, a host's key naming a person kind is refused person operations; and removing a host from the device roster,
-    // even while it is disconnected, vacates its seats at once and advances F ("Host revoked") rather than leaving the binding
+    // even while it is disconnected, takes its seats out of routing at once (pending until the lease expires) and advances F ("Host revoked") rather than leaving the binding
     // to lapse (the test table's store clock is fixed, so only the revocation can vacate it here).
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_host_cannot_act_as_a_person_and_its_removal_vacates_its_seats_at_once()
+    public async Task A_host_cannot_act_as_a_person_and_its_removal_unroutes_its_seats_at_once()
     {
         var w = new World { AccountId = "1" };
         w.Genesis();
@@ -214,6 +251,6 @@ public sealed class RoleSeatRelayTests
         JsonElement seat = default;
         await Wait.UntilAsync(() => (seat = SeatAsync(phone.Relay, new { t = "seat-read", id = 3, roleId = Seat }).GetAwaiter().GetResult().GetProperty("seat"))
             .GetProperty("holderEpoch").GetInt32() == 2, "the revocation's epoch advance");
-        Assert.Equal("noHolder", seat.GetProperty("binding").GetProperty("state").GetString());
+        Assert.Equal("quiescing", seat.GetProperty("binding").GetProperty("state").GetString());
     }
 }

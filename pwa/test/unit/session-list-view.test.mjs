@@ -171,6 +171,59 @@ test('the Fleet card draws CPU and Memory from the bridge load record, and none 
   assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
 });
 
+test('Sessions keeps its order and switch for the account its connection was made for, not one another window signs in to (#8195 review)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  class Inert { watch() {} }
+  class Said { before() {} after() {} }
+  class InertView { said = new Said(); }
+  const storage = new Map();
+  const store = { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) };
+  // Signed in to A here; another window then signs in to B, and the one account store says B.
+  const A = { accountId: '101', login: 'a', token: 'token-A' };
+  const B = { accountId: '202', login: 'b', token: 'token-B' };
+  const Page = vm.runInNewContext(`${pageSource}\nSessionsPage`, {
+    accountStore: { load: () => B }, replyAccount: (a) => String(a?.accountId ?? a?.login ?? ''), SessionOrder,
+    RowMenu: Inert, LoadFeed: Inert, AppBadge: Inert, AnswerService: Inert, TurnClock: Inert, ReplyService: Inert,
+    StopService: Inert, LaunchService: Inert, LaunchOptionsCache: Inert, LaunchPanel: Inert, keepAnswers() {}, whileVisible() {},
+    SessionListView: InertView, NeedsYouLane: Inert, HistoryStore: Inert, h: () => new Said(), watchLane() {},
+  }, { filename: 'sessions-page.js' });
+  const page = new Page({
+    $: (id) => id === 'needs-you' ? new Said() : null,
+    hosts: { route() {}, onChange: () => () => {}, onOpen() {}, sessions: { onChange: () => () => {} } },
+    connection: { account: A }, storage: store,
+  });
+  assert.equal(page.order.account, '101');
+});
+
+test('a page cleared at sign-out draws no machines again while the relay finishes roaming (#8195 review)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  class Inert { watch() {} }
+  class Said { before() {} after() {} remove() {} }
+  class InertView { said = new Said(); stopRecent() {} }
+  let drawn = 0;
+  const Page = vm.runInNewContext(`${pageSource}\nSessionsPage`, {
+    accountStore: { load: () => null }, replyAccount: () => '', SessionOrder,
+    RowMenu: Inert, LoadFeed: Inert, AppBadge: Inert, AnswerService: Inert, TurnClock: Inert, ReplyService: Inert,
+    StopService: Inert, LaunchService: Inert, LaunchOptionsCache: Inert, LaunchPanel: Inert, keepAnswers() {}, whileVisible() {},
+    SessionListView: InertView, NeedsYouLane: Inert, HistoryStore: Inert, h: () => new Said(), watchLane() {},
+    renderMachines: () => { drawn++; return 1; }, renderMachineTabs() {}, rosterCard: () => null, forgetMachineHealth() {},
+  }, { filename: 'sessions-page.js' });
+  const page = new Page({
+    $: (id) => id === 'needs-you' ? new Said() : null,
+    hosts: { route() {}, onChange: () => () => {}, onOpen() {}, sessions: { onChange: () => () => {} }, staleOf: () => null, link: () => null, away: () => [] },
+    connection: { presence: [{ id: 'a' }], registry: { snapshot: () => [] } },
+    storage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  page.$ = () => ({});
+  page.drawMachines();
+  assert.equal(drawn, 1, 'a signed-in page draws its machines');
+  try { page.clear(); } catch { /* only the retirement matters here, not the inert DOM's teardown */ }
+  page.drawMachines();
+  assert.equal(drawn, 1, 'a presence or registry change after sign-out draws nothing');
+});
+
 test('Fleet draws again when a live roster band goes stale with no frame to say so (#8913)', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
@@ -297,4 +350,46 @@ test('the sessions search keeps a session whose id the query names even when its
     view.setFilter(query);
     assert.equal(view.matches('h', session), shown, query);
   }
+});
+
+test('the list says when it is quiet again, so a roamed order waits for the pointer to leave (S6p)', () => {
+  const order = new SessionOrder({ storage: { getItem: () => null, setItem() {} } });
+  const container = new Element();
+  const on = {};
+  container.addEventListener = (event, fn) => { on[event] = fn; };
+  const view = new SessionListView(container, { list: () => [], onChange() {} }, { order, awake: () => true, timers: globalThis });
+  let quieted = 0;
+  view.onQuiet = () => { quieted += 1; };
+  assert.equal(view.quiet, true);
+  on.pointerenter({ pointerType: 'mouse' });
+  assert.equal(view.quiet, false);
+  assert.equal(quieted, 0);
+  on.pointerleave({ pointerType: 'mouse' });
+  assert.equal(view.quiet, true);
+  assert.equal(quieted, 1);
+  on.pointerleave({ pointerType: 'mouse' });
+  assert.equal(quieted, 1, 'only a hold that ends says quiet');
+});
+
+test('closing the row menu says quiet, so an order staged while it was open is drawn without another event', () => {
+  const menus = [];
+  const View = vm.runInNewContext(`${source}\nSessionListView`, {
+    h: () => new Element(), SessionCard: Card, RowMenu: class { open = false; constructor() { menus.push(this); } },
+    SessionOrder, RecentOrder, ReadDwell, matchesSessionId, displayName,
+    whileVisible() {}, document, queueMicrotask, AbortController,
+    flip: (_container, mutate) => mutate(), ease() {}, isPageHidden: () => false,
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (handle) => globalThis.clearTimeout(handle),
+  }, { filename: 'views.js' });
+  const order = new SessionOrder({ storage: { getItem: () => null, setItem() {} } });
+  const view = new View(new Element(), { list: () => [], onChange() {} }, { order, awake: () => true, timers: globalThis });
+  let quieted = 0;
+  view.onQuiet = () => { quieted += 1; };
+  const [menu] = menus;
+  menu.open = true;
+  assert.equal(view.quiet, false);
+  menu.open = false;
+  menu.onClose?.();
+  assert.equal(view.quiet, true);
+  assert.equal(quieted, 1);
 });

@@ -117,6 +117,9 @@ public sealed record HistoryTurn
     public bool? Unreadable { get; init; }
     // A headless session's turn still running, served from its keeper (#8288 row 16): more may follow.
     public bool? Running { get; init; }
+    // A headless session's turn that activity says is the latest, on the newest page: activity.turn, which names it
+    // apart from its keeper (#10386). Absent otherwise.
+    public string? LiveId { get; init; }
 }
 
 // What started a turn. From and Label as activity.userMessageFrom and userMessageLabel (#489):

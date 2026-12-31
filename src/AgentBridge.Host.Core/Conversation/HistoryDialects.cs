@@ -445,7 +445,7 @@ internal sealed class CopilotHistory : HistoryDialect
                         if (name == "ask_user" && arguments is { } asked) { turn.Asked(QuestionMapper.FromCopilotAskUser(id, asked, at, context.Patterns) with { Agent = agent }, at); }
                         break;
                     }
-                    turn.ToolStarted(id, name, ToolSummary.From(arguments), at);
+                    turn.ToolStarted(id, name, ToolSummary.From(arguments, command: false), at);
                     if (name == "ask_user" && arguments is { } ask) { turn.Asked(QuestionMapper.FromCopilotAskUser(id, ask, at, context.Patterns), at); }
                     break;
                 }
@@ -627,7 +627,7 @@ internal sealed class ClaudeHistory : HistoryDialect
                                     var name = Json.Str(block, "name");
                                     if (id is null || name is null) { break; }
                                     var input = Json.Get(block, "input");
-                                    turn.ToolStarted(id, name, ToolSummary.From(input), at);
+                                    turn.ToolStarted(id, name, ToolSummary.From(input, command: false), at);
                                     if (name == "AskUserQuestion" && input is { } i) { turn.Asked(QuestionMapper.FromClaudeAskUserQuestion(id, i, at), at); }
                                     if (name == "SendMessage" && input is { ValueKind: JsonValueKind.Object } sent && Json.Str(sent, "to") is { } to) { context.Messaged(to); }
                                     break;
@@ -698,17 +698,17 @@ internal sealed class CodexHistory : HistoryDialect
                         }
                         break;
                     case "web_search_call" when (Json.Str(p, "id") ?? Json.Str(p, "call_id")) is { } search:
-                        Started(turn, search, "web_search", ToolSummary.From(Json.Obj(p, "action")), at);
+                        Started(turn, search, "web_search", ToolSummary.From(Json.Obj(p, "action"), command: false), at);
                         turn.ToolEnded(search, true, at);
                         break;
                     case "function_call":
-                        Started(turn, Json.Str(p, "call_id"), Json.Str(p, "name") ?? "function", ToolSummary.From(Json.Get(p, "arguments")), at);
+                        Started(turn, Json.Str(p, "call_id"), Json.Str(p, "name") ?? "function", ToolSummary.From(Json.Get(p, "arguments"), command: false), at);
                         break;
                     case "custom_tool_call":
-                        Started(turn, Json.Str(p, "call_id"), Json.Str(p, "name") ?? "tool", ToolSummary.From(Json.Get(p, "input")), at);
+                        Started(turn, Json.Str(p, "call_id"), Json.Str(p, "name") ?? "tool", ToolSummary.From(Json.Get(p, "input"), command: false), at);
                         break;
                     case "local_shell_call":
-                        Started(turn, Json.Str(p, "call_id") ?? Json.Str(p, "id"), "shell", ToolSummary.From(Json.Obj(p, "action")), at);
+                        Started(turn, Json.Str(p, "call_id") ?? Json.Str(p, "id"), "shell", ToolSummary.From(Json.Obj(p, "action"), command: false), at);
                         break;
                     case "function_call_output" or "custom_tool_call_output":
                         turn.ToolEnded(Json.Str(p, "call_id"), true, at);
@@ -739,7 +739,7 @@ internal sealed class CodexHistory : HistoryDialect
                 turn.Abandoned(at);
                 break;
             case "exec_command_begin":
-                Started(turn, Json.Str(p, "call_id"), "shell", ToolSummary.From(p), at);
+                Started(turn, Json.Str(p, "call_id"), "shell", ToolSummary.From(p, command: false), at);
                 break;
             case "exec_command_end":
                 turn.ToolEnded(Json.Str(p, "call_id"), Json.Int(p, "exit_code") is null or 0, at);
@@ -754,7 +754,7 @@ internal sealed class CodexHistory : HistoryDialect
                 {
                     var invocation = Json.Obj(p, "invocation") ?? default;
                     var name = string.Join('.', new[] { Json.Str(invocation, "server"), Json.Str(invocation, "tool") }.Where(x => x is not null));
-                    Started(turn, Json.Str(p, "call_id"), name.Length == 0 ? "mcp" : name, ToolSummary.From(Json.Get(invocation, "arguments")), at);
+                    Started(turn, Json.Str(p, "call_id"), name.Length == 0 ? "mcp" : name, ToolSummary.From(Json.Get(invocation, "arguments"), command: false), at);
                     break;
                 }
             case "mcp_tool_call_end":
@@ -781,7 +781,7 @@ internal sealed class CodexHistory : HistoryDialect
                     case "CommandExecution":
                         {
                             var id = Json.Str(item, "id");
-                            Started(turn, id, "shell", ToolSummary.From(item), at);
+                            Started(turn, id, "shell", ToolSummary.From(item, command: false), at);
                             if (Json.Str(item, "status") is { } status and not "in_progress") { turn.ToolEnded(id, status == "completed" && Json.Int(item, "exit_code") is null or 0, at); }
                             break;
                         }

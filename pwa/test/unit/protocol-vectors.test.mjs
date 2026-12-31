@@ -17,7 +17,7 @@ import {
 import { checkAnswer } from '../../js/answers.js';
 import { checkReply } from '../../js/replies.js';
 import { checkHistoryRequest, readDelegateEvent, readHistoryResult, readPart, readPrompt, readStart, readTurn } from '../../js/history.js';
-import { checkLaunch, readLaunchOptions, readLaunchOptionsChanged, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
+import { checkLaunch, readLaunchOptions, readLaunchOptionsAnswer, readLaunchOptionsChanged, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
 import { acceptOf, nowArgs, readBusy, readUpdateCommandResult, readUpdateState } from '../../js/update.js';
 import { readSignInDevices } from '../../js/signin-devices.js';
 import { readUsage } from '../../js/usage.js';
@@ -184,7 +184,7 @@ const READS = {
   Activity: { read: readActivity },
   Subagent: { read: readSubagent },
   // attention (#800) is read from the PWA's own slice of it on; until then the status beside it is shown.
-  Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation'] },
+  Session: { read: readSession, unread: ['attention', 'transcript_bytes', 'transcript_bytes_unavailable', 'transcript_observation', 'compactionCap'] },
   QueueDeferral: { read: (j) => readSession({ id: SESSION_ID, queueDeferral: j }).queueDeferral },
   MailboxStuck: { read: (j) => readSession({ id: SESSION_ID, mailboxStuck: j }).mailboxStuck },
   DiscoveryHeld: { read: readDiscoveryHeld },
@@ -263,6 +263,7 @@ const READS = {
   // The notice for a partial list is #95 S3's; until then the PWA does not read it.
   LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete'] },
   LaunchOptionsChanged: { read: readLaunchOptionsChanged },
+  LaunchOptionsUnchanged: { read: readLaunchOptionsAnswer },
   LaunchAgent: { read: (j) => readLaunchOptions({ agents: [j] }).agents[0] ?? null },
   LaunchTuning: { read: (j) => readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', defaults: j }] }).agents[0].defaults },
   LaunchWorkspace: { read: (j) => readLaunchOptions({ workspaces: [j] }).workspaces[0] ?? null },
@@ -469,6 +470,8 @@ const NOT_REPLAYED = {
   HealthBand: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
+  QueueActionRequest: 'queue.action discard/promote; the PWA queue view that sends it is deferred (#4891)',
+  QueueActionResult: 'queue.action result; the PWA queue view that reads it is deferred (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
   SubscribeResult: 'the PWA waits for sessions.synced and uses nothing of this result',
   SubscribeSince: 'built only within SubscribeRequest, from what the store holds',
@@ -519,6 +522,7 @@ const NOT_REPLAYED = {
   AgentFailure: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
   AutoRecovery: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
   TranscriptObservation: 'metadata for coordinator census, not displayed by the PWA (#2739)',
+  CompactionCap: 'the host\'s compaction-cap flag (#10391 S1); the PWA does not show it yet, so Session leaves it unread',
   // The PWA shows what a reboot took once Design's spec lands (#780, client slice); until then
   // it ignores machine.restore and reads a restored push as a question (title and body only).
   RestoreNotice: 'the PWA does not read machine.restore yet (#780)',

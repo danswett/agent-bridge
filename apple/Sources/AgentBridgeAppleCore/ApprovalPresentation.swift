@@ -115,7 +115,7 @@ public struct ApprovalPresentation: Sendable {
         return first
     }
 
-    private static func hidden(_ scalar: Unicode.Scalar) -> Bool {
+    static func hidden(_ scalar: Unicode.Scalar) -> Bool {
         if scalar.properties.isDefaultIgnorableCodePoint || scalar.value == 0x2800 {
             return true
         }
