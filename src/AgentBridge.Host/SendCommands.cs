@@ -483,7 +483,8 @@ public static class SendCommands
                     // VM5 P0 (Dec 30, 2026): a receiver's inbox-busy (its inbox took nothing; the host vouches nothingSent) is retried like busy.
                     // It used to come back pending and read queued (exit 6, never resend), and mail to a backpressured inbox was lost for hours.
                     var vouchedBusy = response is { Outcome: "refused", NothingSent: true } && (response.Code == LiteCodes.Busy || LiteDeliver.IsInboxBusy(response.Code));
-                    if (!vouchedBusy || !retryBusy || replyTo is not null) { return response; }
+                    // A reply's plain busy may have consumed its marker; an inbox-busy released it at the receiver (#10727 review), so it retries.
+                    if (!vouchedBusy || !retryBusy || (replyTo is not null && !LiteDeliver.IsInboxBusy(response.Code))) { return response; }
                     sent = false; // Only the validated nothingSent receipt clears dispatch uncertainty before a retry.
                     if (attempt == BusyRetryDelays.Length)
                     {

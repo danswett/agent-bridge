@@ -35,7 +35,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     internal TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(5);
     internal TimeSpan MaxRetryAfter { get; init; } = TimeSpan.FromMinutes(1);
     const int BusyTries = 3;
-    const string Unavailable = "inbox:unavailable";
+    internal const string Unavailable = "inbox:unavailable";
+    internal const string AppendUnknown = "inbox:append-unknown";
     // Where a reply's attachments come from; null on a host that takes none (hello does not offer sessions.attach).
     internal AttachmentStore? Attachments { get; set; }
     // An attachment reply's staged files, by session and request key, for its retries: as many as MaxStaged (the oldest goes first), each for
@@ -135,9 +136,13 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         // Read-only refuses a reply as typed replies are refused; a held first prompt waits for it to lift instead.
         if (readOnly() is { } off) { return new(first ? AnswerOutcome.Busy : AnswerOutcome.Refused, off); }
         if (string.IsNullOrEmpty(owner)) { return new(AnswerOutcome.Busy, Unavailable); }
+        InboxStore? store;
+        try { store = inbox.OrCreate(); }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        { log($"inbox: the store for {request.Id} did not open ({e.GetType().Name})"); return new(AnswerOutcome.Busy, Unavailable); }
+        if (store is null) { return new(AnswerOutcome.Busy, Unavailable); }
         try
         {
-            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
             if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, "inbox:not-owned"); }
             // The launch answers Started before its first prompt is appended: a reply that comes first appends that prompt first, so the keeper
             // (draining in admission order) never runs a follow-up before its instructions.
@@ -149,11 +154,12 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             return request.Attachments is { Count: > 0 } && !first
                 ? await AttachedAsync(replies, request, peer, ct) : await replies.ReplyAsync(request, peer, ct, files);
         }
-        // A store closed by a sign-out racing it, a locked or unreadable file: no custody is known, so busy and retried.
+        // A store closed by a sign-out racing it, a locked or unreadable file, or a read after the store took it: custody is unknown, so busy for
+        // a retry under the same key (which finds the first), never vouched as nothing taken (#10727 review: a new id would duplicate it).
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
             log($"inbox: an append for {request.Id} did not complete ({e.GetType().Name})");
-            return new(AnswerOutcome.Busy, Unavailable);
+            return new(AnswerOutcome.Busy, AppendUnknown);
         }
     }
 

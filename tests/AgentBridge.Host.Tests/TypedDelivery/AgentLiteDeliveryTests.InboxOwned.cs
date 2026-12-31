@@ -147,6 +147,25 @@ public sealed partial class AgentLiteDeliveryTests
         NothingTypedOrRead(f, reads);
     }
 
+    // #10727 review (1): an append whose custody is unknown is unconfirmed (do not resend), never a vouched inbox-busy the sender retries.
+    [Theory]
+    [InlineData("inbox:append-unknown")]
+    [InlineData("inbox:unavailable")]
+    public async Task An_append_with_unknown_custody_is_unconfirmed_never_inbox_busy(string reason)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => () => true, () => f.Account)
+        {
+            Composition = lane, InputOwnership = new InboxOwned(Target), Receiver = new(new string('a', 32), "profile"),
+            InboxReply = (_, _, _) => Task.FromResult(new ReplyResult(AnswerOutcome.Busy, reason)),
+        };
+
+        var result = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        Assert.Equal(LiteKind.Unconfirmed, result.Outcome);
+        Assert.False(LiteDeliver.IsInboxBusy(result.Code));
+    }
+
     // VM5 P0 (Dec 30, 2026): an inbox stayed at "backpressure: session" for hours, every refusal one quiet log line among many, until
     // the fleet stalled. A target refusing for StallAlarmAfter is said once as an alarm, and once more when it takes mail again.
     [Fact]
@@ -164,11 +183,14 @@ public sealed partial class AgentLiteDeliveryTests
 
         await deliver.DeliverAsync(Envelope("hello"), "hello", default);
         f.Clock.Advance(TimeSpan.FromMinutes(14));
-        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        deliver.CheckStalls();
         Assert.Equal(0, Alarms());
 
+        // #10727 review (P2c): silence after the refusal still alarms, on the host's periodic sweep, and only once.
         f.Clock.Advance(TimeSpan.FromMinutes(2));
-        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        deliver.CheckStalls();
+        deliver.CheckStalls();
+        Assert.Equal(1, Alarms());
         await deliver.DeliverAsync(Envelope("hello"), "hello", default);
         var alarm = Assert.Single(f.Log, l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
         Assert.Contains(Target, alarm);

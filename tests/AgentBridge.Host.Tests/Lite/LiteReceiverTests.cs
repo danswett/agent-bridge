@@ -42,10 +42,11 @@ public class LiteReceiverTests
         public readonly LiteReceiver Receiver;
         public readonly List<string> Log = [];
         public LiteChannel Channel = new(Peer, "host", PeerStatic, Self, Account, true);
-        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null, Func<VerifiedEnvelope, Guid, bool, string?>? claimReply = null)
+        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null, Func<VerifiedEnvelope, Guid, bool, string?>? claimReply = null,
+            Action<VerifiedEnvelope, Guid>? releaseReply = null)
         {
             Deliver = new(delivery ?? new LiteDelivery(true, null));
-            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add) { ClaimReply = claimReply };
+            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add) { ClaimReply = claimReply, ReleaseReply = releaseReply };
         }
 
         public byte[] Point { get { var q = Key.ExportParameters(false).Q; return [0x04, .. q.X!, .. q.Y!]; } }
@@ -178,6 +179,34 @@ public class LiteReceiverTests
             Assert.Equal(code, ack.Code);
             Assert.Equal(use is "first" or "full" or "second" or "busy" ? 1 : 0, r.Deliver.Calls);
             if (code is null) { Assert.Equal(marker, ack.ReplyTo); Assert.False(markers.NotSent(marker)); }
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
+
+    sealed class Switch : ILiteDeliver
+    {
+        public LiteDelivery Result = new(true, null);
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(Result);
+    }
+
+    // #10727 review (P2b): a reply the target's inbox refused busy took nothing (its sender is told nothingSent), so the marker is let go and
+    // the retry, under a new request id, is admitted; any other busy keeps it used (above).
+    [Fact]
+    public async Task A_reply_the_inbox_refused_busy_leaves_its_marker_for_the_retry()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-replyto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var markers = new ReplyMarkers(root, () => Account, new FakeTimeProvider(Start));
+            var marker = markers.Expect(AskerCredential, Peer, Answerer);
+            var deliver = new Switch { Result = new LiteDelivery(false, LiteDeliver.InboxBusy + "backpressure: session") { Outcome = LiteKind.Refused } };
+            using var r = new Rig(custom: deliver, claimReply: (reply, correlation, replay) => markers.Claim(correlation, reply, _ => AskerProcess, replay),
+                releaseReply: (reply, correlation) => markers.Release(correlation, reply));
+
+            Refused(await r.Send(ReplyTo(r.Request(session: Answerer, targetSession: HaContract.NodeId(Asker)), marker)), LiteDeliver.InboxBusy + "backpressure: session");
+            deliver.Result = new LiteDelivery(true, null);
+            var ack = await r.Send(ReplyTo(r.Request(id: Id("2"), session: Answerer, targetSession: HaContract.NodeId(Asker)), marker));
+            Assert.Equal(("delivered", (string?)null), (ack.Status, ack.Code));
         }
         finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
     }

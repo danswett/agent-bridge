@@ -1235,6 +1235,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Thumbnails = OperatingSystem.IsWindows() && attachments is { } staged ? new AttachmentThumbnails(staged.StagingRoot, new WicThumbnailCodec(), Log) : null,
         LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteMode, liteDeliver, log: Log)
         { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay),
+            ReleaseReply = (reply, marker) => replyMarkers.Release(marker, reply),
             AuthenticatedActivity = recentFleetActivity.Observe },
         LiteKill = liteKill,
         FleetFlags = fleetFlags,
@@ -1505,7 +1506,7 @@ async Task<int> ServeAsync(HostHandover handover)
     _ = Task.Run(async () =>
     {
         using var every = new PeriodicTimer(AgentBridge.Host.Fleet.RosterStats.LineEvery);
-        try { while (await every.WaitForNextTickAsync(stop.Token)) { Log(AgentBridge.Host.Fleet.RosterStats.Line(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines))); } }
+        try { while (await every.WaitForNextTickAsync(stop.Token)) { Log(AgentBridge.Host.Fleet.RosterStats.Line(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines))); liteDeliver.CheckStalls(); } }
         catch (OperationCanceledException) { }
     });
     hostRoster.Changed += fleetRoster.Refresh;

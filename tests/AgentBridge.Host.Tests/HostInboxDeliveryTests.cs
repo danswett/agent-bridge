@@ -508,6 +508,20 @@ public sealed class HostInboxDeliveryTests : IDisposable
         delivery.Release(Guid.NewGuid()); // nothing held: no effect
     }
 
+    // #10727 review (1): an append that throws part way (here its clock; after Admit, its wake or outcome read) may be in the store, so it is
+    // never the inbox:unavailable a sender is told took nothing and retries under a new id.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task An_append_that_throws_part_way_is_custody_unknown_never_unavailable()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        Assert.Null(inbox.OrCreate()!.SetOwner("s1", InputOwner.Legacy, InputOwner.Inbox));
+        using var delivery = new HostInboxDelivery(inbox, () => account, () => readOnly, (_, _) => Task.FromResult(true),
+            () => throw new InvalidOperationException("clock"), logged.Add);
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:append-unknown"), await delivery.ReplyAsync(Reply(), "phone", default));
+        Assert.Contains(logged, line => line.Contains("did not complete", StringComparison.Ordinal));
+    }
+
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_reply_is_appended_and_wakes_the_keeper_and_signed_out_read_only_or_not_inbox_owned_it_takes_no_custody()
     {

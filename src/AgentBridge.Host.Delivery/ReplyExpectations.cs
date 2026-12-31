@@ -104,6 +104,16 @@ internal sealed class ReplyExpectations : IDisposable
         }
     }
 
+    // #10727 review (P2b): a reply the receiver's inbox refused busy took nothing, so its claim is let go and a retry (a new request) may claim.
+    internal bool Release(Guid correlation, Guid request)
+    {
+        lock (gate)
+        {
+            Ready();
+            if (!entries.TryGetValue(correlation, out var entry) || entry.Claim != request || entry.Delivered.Length != 0) { return false; }
+            Commit(new(entries) { [correlation] = entry with { Claim = null } }); return true;
+        }
+    }
     internal bool? HasOutstanding(string account, string sender, SessionProcess incarnation)
     {
         lock (gate)

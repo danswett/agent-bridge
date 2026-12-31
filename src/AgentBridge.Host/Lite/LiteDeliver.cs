@@ -117,17 +117,25 @@ public sealed class LiteDeliver(
     // one ordinary log line, and the fleet stalled waiting on mail it never got. A target that keeps refusing inbox-busy with nothing taken
     // in between is said once as an alarm after StallAlarmAfter, and once more when it takes mail again.
     internal static readonly TimeSpan StallAlarmAfter = TimeSpan.FromMinutes(15);
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset Since, bool Alarmed)> stalls = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset Since, bool Alarmed, string Code)> stalls = new(StringComparer.Ordinal);
+
+    // Also run on the host's periodic tick (#10727 review), so a target refused once and then left silent still alarms.
+    internal void CheckStalls()
+    {
+        var now = time.GetUtcNow();
+        foreach (var (target, stall) in stalls) { Alarm(target, stall, now); }
+    }
+
+    void Alarm(string target, (DateTimeOffset Since, bool Alarmed, string Code) stall, DateTimeOffset now)
+    {
+        if (stall.Alarmed || now - stall.Since < StallAlarmAfter || !stalls.TryUpdate(target, stall with { Alarmed = true }, stall)) { return; }
+        log($"inbox stall alarm: {target} has refused mail ({stall.Code}) for {(int)(now - stall.Since).TotalMinutes} min; nothing was taken, so senders must resend once it clears");
+    }
 
     void WatchStall(string target, LiteDelivery outcome)
     {
         var now = time.GetUtcNow();
-        if (outcome is { Outcome: LiteKind.Refused, Code: { } code } && IsInboxBusy(code))
-        {
-            var stall = stalls.GetOrAdd(target, (now, false));
-            if (stall.Alarmed || now - stall.Since < StallAlarmAfter || !stalls.TryUpdate(target, (stall.Since, true), stall)) { return; }
-            log($"inbox stall alarm: {target} has refused mail ({code}) for {(int)(now - stall.Since).TotalMinutes} min; nothing was taken, so senders must resend once it clears");
-        }
+        if (outcome is { Outcome: LiteKind.Refused, Code: { } code } && IsInboxBusy(code)) { Alarm(target, stalls.GetOrAdd(target, (now, false, code)), now); }
         else if (outcome.Outcome is LiteKind.Delivered or LiteKind.Queued && stalls.TryRemove(target, out var ended) && ended.Alarmed)
         {
             log($"inbox stall cleared: {target} took mail again after {(int)(now - ended.Since).TotalMinutes} min");
@@ -568,19 +576,23 @@ public sealed class LiteDeliver(
     internal static bool IsInboxBusy(string? code) => code is not null && code.StartsWith(InboxBusy, StringComparison.Ordinal);
     internal static bool NothingTaken(LiteOutcome sent) => sent.Kind is LiteKind.Refused or LiteKind.Pending && IsInboxBusy(sent.Code);
 
-    // An inbox outcome as the sender hears it: custody is queued (durable), and only the runtime taking it is delivered; busy took nothing.
+    // An inbox outcome as the sender hears it: custody is queued (durable), and only the runtime taking it is delivered; busy took nothing,
+    // except an append that failed part way or a store unavailable, whose custody is unknown: unconfirmed, never inbox-busy (#10727 review).
     internal static LiteDelivery FromInbox(ReplyResult result) => new(result.Outcome == AnswerOutcome.Delivered,
-        result.Outcome == AnswerOutcome.Delivered ? null : result.Outcome == AnswerOutcome.Busy ? InboxBusy + result.Reason : result.Reason)
+        result.Outcome == AnswerOutcome.Delivered ? null : result.Outcome == AnswerOutcome.Busy && !Unknown(result) ? InboxBusy + result.Reason : result.Reason)
     {
         Outcome = result.Outcome switch
         {
             AnswerOutcome.Delivered => LiteKind.Delivered,
             AnswerOutcome.Queued => LiteKind.Queued,
             AnswerOutcome.Unconfirmed => LiteKind.Unconfirmed,
+            AnswerOutcome.Busy when Unknown(result) => LiteKind.Unconfirmed,
             _ => LiteKind.Refused,
         },
         Durable = result.Outcome == AnswerOutcome.Queued,
     };
+    // Eng R8: inbox:unavailable is not known to come before custody either (an older host's catch-all said it), so neither is vouched.
+    static bool Unknown(ReplyResult result) => result is { Outcome: AnswerOutcome.Busy, Reason: HostInboxDelivery.AppendUnknown or HostInboxDelivery.Unavailable };
 
     internal static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
         ? $"{status.Reason?.TrimEnd('.')}; deferred: {why.Reason} since {why.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}"
