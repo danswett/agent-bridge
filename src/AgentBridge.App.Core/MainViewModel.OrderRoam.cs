@@ -17,8 +17,8 @@ public sealed partial class MainViewModel
             var made = roaming = new OrderRoaming(Order, Time, () => !Held, () => Rearrange(), then => AfterEvents(then), RoamingKept);
             if (Settings is { } s)
             {
-                made.SetEnabled(s.SyncOrder);
-                s.PreferencesChanged += () => made.SetEnabled(s.SyncOrder);
+                made.SetOptedIn(s.SyncOrderAccounts);
+                s.PreferencesChanged += () => made.SetOptedIn(s.SyncOrderAccounts);
                 s.FollowRoaming(made);
             }
             return made;

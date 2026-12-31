@@ -6,7 +6,7 @@ using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #7698 S2: launch.options carries a version that moves when what it answers moves, and a channel whose hello offered launch is
-// told launch.options.changed, gathered over NoticeDelay. Notice itself is not advertised until every input is evented (S2b).
+// told launch.options.changed, gathered over NoticeDelay. Notice is advertised from #7697 H3.
 public sealed partial class LaunchFlowTests
 {
     static readonly TimeSpan NoticeDelay = TimeSpan.FromSeconds(2);
@@ -173,8 +173,8 @@ public sealed partial class LaunchFlowTests
         var hello = await RequestAsync(ch, Ops.Hello, new { changes = true });
         var offered = hello.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToList();
         Assert.Contains(LaunchProtocol.Capability, offered);
-        // #10056 review: not announced while a resumable store's change or a non-evented input tells no client.
-        Assert.DoesNotContain(LaunchProtocol.Notice, offered);
+        // #7697 H3: announced now a resumable store's change is told (H1) and a page opening asks with ifVersion for what no event marks (H2).
+        Assert.Contains(LaunchProtocol.Notice, offered);
 
         launcher.RemoteFolderTrust = !launcher.RemoteFolderTrust;
         time.Advance(NoticeDelay);

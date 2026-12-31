@@ -44,8 +44,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // Until its keeper names a session, however long that takes: a commit after the launch stopped waiting still hands over the first prompt.
     readonly ConcurrentDictionary<Guid, Pending> pending = new();
     // #8945 (c): launches a person's update holds now: suspended, but not to be resumed (their hold gives them back, or the update suspends them).
-    // #10374: each with when it was first held, for MaxHeld.
-    readonly ConcurrentDictionary<Guid, DateTimeOffset> holding = new();
+    // #10374: each with when it was first held, for MaxHeld, and the hold, whose keeper discovery reads (#10714).
+    readonly ConcurrentDictionary<Guid, (DateTimeOffset Since, KeeperHold Hold)> holding = new();
     // #10374: keepers an update gave back early (Wake, MaxHeld), each with its session: not held again while that session is Undrained.
     readonly ConcurrentDictionary<Guid, (string Session, DateTimeOffset At)> released = new();
     // #10374: held keepers a person's message asked to wake; the update's wait gives them back at its next check.
@@ -147,6 +147,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         this.log = log ?? (_ => { });
         Channels = new(session => Existing()?.LaunchOf(session)) { Log = this.log };
     }
+
+    // N8: the session a launch's keeper named, if any.
+    public string? SessionOf(Guid request) => Existing()?.Launch(request)?.Session;
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
@@ -302,8 +305,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         var found = new Dictionary<int, string>();
         try
         {
-            if (Existing()?.NamedKeepers() is not { Count: > 0 } named) { sessionsUnread = false; return found; }
+            // #10714: a keeper an update holds runs on with its row suspended, so its identity is read from the hold.
+            var named = (Existing()?.NamedKeepers() ?? []).Select(n => (n.Keeper, n.Session)).Concat(holding.Values.Select(h => (h.Hold.Keeper, h.Hold.Session)));
             var kept = named.Select(n => (Keeper: Process(n.Keeper), n.Session)).Where(n => n.Keeper is not null).ToList();
+            if (kept.Count == 0) { sessionsUnread = false; return found; }
             foreach (var runtime in runtimes)
             {
                 if (runtime.StartedAt is not { } at) { continue; }
@@ -1027,9 +1032,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             else
             {
                 holds.AddRange(held.Take());
-                var (busy, late) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
-                holds.AddRange(late);
-                Holding(late);
+                var late = keepers.Where(k => holds.All(h => h.Request != k.Key)).ToList();
+                var (busy, lateHeld, stale) = current.SuspendIdle([.. late.Select(k => (k.Key, k.Value))], Between(current, late.Select(k => k.Key), clock()), clock() - StaleTurn);
+                Stale(stale);
+                holds.AddRange(lateHeld);
+                Holding(lateHeld);
                 // Q2: a keeper that registered and began a turn after an unattended hold refuses the stop; no turn is cut without a press.
                 if (!held.OverTurns && busy.Count > 0)
                 {
@@ -1493,6 +1500,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // ones no retry adopts within CarryHolds are given back. Disposing the hold, or a cancelled wait, gives them back at once.
     public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default, bool overTurns = false)
     {
+        var started = clock();
         var carry = TakeCarried();
         if (Existing() is not { } current)
         {
@@ -1520,14 +1528,24 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 var at = clock();
                 if (total > 0 && at >= until)
                 {
-                    // Q2: only a person's press (overTurns) goes on; an unattended install refuses, its holds kept for the retry.
-                    if (!overTurns)
+                    // Q2: only a person's press (overTurns) goes on; an unattended install refuses, its holds kept for the retry, until its
+                    // tries have refused for OverTurnsAfter (F3): then it goes on as a press does, naming the sessions that held it.
+                    var since = refusing is { } run && started - run.Last <= CarryHolds ? run.Since : started;
+                    var named = string.Concat(busy.Select(s => $"; {s[..Math.Min(8, s.Length)]} {InTurn(s)}"));
+                    if (!overTurns && at - since < OverTurnsAfter)
                     {
                         log($"not stopping for the update: {total} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
-                            + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)");
+                            + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)" + named);
+                        refusing = (since, at);
                         Carry(current, holds);
                         holds = [];
                         throw new TurnsBusyException(total, wait, busy);
+                    }
+                    if (!overTurns)
+                    {
+                        refusing = null;
+                        log($"stopping for the update over turns: its tries have refused for {(at - since).TotalMinutes:0} min, {total} headless session(s) still in a turn" + named);
+                        return new(this, current, holds, overTurns: true);
                     }
                     log($"stopping for the update: {total} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min");
                     return new(this, current, holds, overTurns);
@@ -1539,7 +1557,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 holds = Free(current, holds, at);
                 var keepers = Connected(current).Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).ToList();
                 var reading = keepers.Select(k => Reading(current, k.Key, at)).OfType<string>().ToList();
-                var (inTurn, held) = current.SuspendIdle([.. keepers.Where(k => !released.ContainsKey(k.Key)).Select(k => (k.Key, k.Value))]);
+                var idle = keepers.Where(k => !released.ContainsKey(k.Key)).ToList();
+                var (inTurn, held, stale) = current.SuspendIdle([.. idle.Select(k => (k.Key, k.Value))], Between(current, idle.Select(k => k.Key), at), at - StaleTurn);
+                Stale(stale);
                 holds.AddRange(held);
                 Holding(held);
                 busy = [.. inTurn, .. reading];
@@ -1583,16 +1603,38 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
         return [.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()];
     }
-    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding.TryAdd(h.Request, clock()); } }
+    void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding.TryAdd(h.Request, (clock(), h)); } }
 
     // #10374 (B, Eng R8): the longest an update holds a keeper, carried across its tries or not. Past it the keeper is given back to read its
     // mail; an unattended update that never finds every session idle at once held some sessions deaf for hours.
     public static readonly TimeSpan MaxHeld = TimeSpan.FromMinutes(10);
 
+    // #10714 (F2, Eng R8): work in flight none of which has moved for this long, on a session whose keeper says it is between turns, is not
+    // a turn: its runtime took it and never said so (a host, Dec 30: "acp-turn" receipts admitted hours before held every unattended update).
+    public static readonly TimeSpan StaleTurn = TimeSpan.FromMinutes(30);
+
+    // #10714 (F3, owner, Dec 30): how long an unattended update's tries may refuse for turns before one goes over them. A try that starts
+    // more than CarryHolds after the last refusal begins a new run.
+    public static readonly TimeSpan OverTurnsAfter = TimeSpan.FromHours(1);
+    (DateTimeOffset Since, DateTimeOffset Last)? refusing;
+
+    // The sessions whose keepers said, on their current connection, that they are between turns and end only between turns (ends: if-between,
+    // #10724 review): such a keeper checks for itself before any end, so a turn it never reported is never cut short.
+    HashSet<string> Between(InboxStore current, IEnumerable<Guid> requests, DateTimeOffset now) =>
+        [.. requests.Where(Channels.EndsBetween).Select(r => current.Launch(r)?.Session).OfType<string>().Where(s => Channels.ReportOf(s, now) is (true, null))];
+    void Stale(IReadOnlyList<string> stale)
+    {
+        foreach (var s in stale)
+        {
+            log($"headless session {s[..Math.Min(8, s.Length)]} held for the update: its keeper is between turns and its work in flight has not moved"
+                + $" for {StaleTurn.TotalMinutes:0} min (left as it is)");
+        }
+    }
+
     // Holds past MaxHeld or woken by a person's message, given back and kept from the next hold until their mail is read; the rest returned.
     List<KeeperHold> Free(InboxStore current, List<KeeperHold> holds, DateTimeOffset now)
     {
-        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var since) && now - since >= MaxHeld)).ToList();
+        var free = holds.Where(h => waking.ContainsKey(h.Request) || (holding.TryGetValue(h.Request, out var held) && now - held.Since >= MaxHeld)).ToList();
         if (free.Count == 0) { return holds; }
         foreach (var h in free) { released[h.Request] = (h.Session, now); }
         log($"{free.Count} headless session(s) held for the update are given back to read their mail (a person wrote, or held {MaxHeld.TotalMinutes:0.#} min)");
@@ -1633,7 +1675,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         if (holds.Count == 0) { return; }
         var carry = new Carried(current, holds);
         if (Interlocked.Exchange(ref carried, carry) is { } older) { GiveBack(older.Store, older.Holds); }
-        var due = holds.Select(h => holding.TryGetValue(h.Request, out var since) ? since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
+        var due = holds.Select(h => holding.TryGetValue(h.Request, out var held) ? held.Since + MaxHeld - clock() : CarryHolds).Append(CarryHolds).Min();
         _ = Task.Delay(due > TimeSpan.Zero ? due : TimeSpan.Zero).ContinueWith(_ =>
         {
             if (Interlocked.CompareExchange(ref carried, null, carry) != carry) { return; }

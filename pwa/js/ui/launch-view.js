@@ -396,17 +396,19 @@ export class LaunchPanel {
   get readOnly() { return this.#target?.readOnly ?? null; }
 
   setOpen(open) {
+    const opening = open && !this.#open;
     this.#open = open;
     this.els.body.hidden = !open;
     // Listed again only while it shows: opening it lists it anyway.
     if (!open) { this.#follow.stop(); this.#cancelJump(); }
     // Every time it opens: a workspace approved, a session ended, or a folder-trust question
     // begun at the machine since. The form is already on screen from the cache; this only
-    // renews it, so nothing waits on it. Not when its host announces changes and has announced
-    // none since the answer shown (#7707): that answer is what it offers now.
+    // renews it, so nothing waits on it. Even when its host announces changes (#7707): PATH, git,
+    // folders and profiles change with no notice, so it is asked whether the answer kept changed,
+    // which an unchanged answer says in a few bytes (#7697 H2). Only when it opens: a machine picked while it shows draws its
+    // current choices without asking (#7710, Copilot r5094629316); the other machines' sessions are asked again either way.
     if (open && this.#target && !this.#loading) {
-      // The other machines' sessions it could bring are theirs to change: those are asked again either way.
-      if (this.#current()) { this.#askRemotes(this.#target); } else { this.refresh({ join: true }); }
+      if (!opening && this.#current()) { this.#askRemotes(this.#target); } else { this.refresh({ join: true }); }
     }
   }
 

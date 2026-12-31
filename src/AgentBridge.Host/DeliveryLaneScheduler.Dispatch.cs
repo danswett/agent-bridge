@@ -257,9 +257,11 @@ internal sealed partial class DeliveryLaneScheduler
             DeliveryOfferStatus Mailed(MailboxSenderOutcome mail)
             {
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
-                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated. A ring still in flight is
-                // neither: queued mail names no width refusal until it is sighted or closes unsighted (Q12, #8822); expired mail keeps it.
+                // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated; #9085 S3c: so does one never rung (its target
+                // refuses a doorbell). A ring still in flight is neither: queued mail names no width refusal until it is sighted or closes unsighted (Q12,
+                // #8822); expired mail keeps it. A refusal seen after a ring was submitted names no "no doorbell" either: not while it is pending, nor once sighted.
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked"
+                    : mailed == DeliveryOfferState.Queued && !mail.Rung && !journal.Rings(target).Any(r => r.Pending) && TargetRefusal?.Invoke(target) is { } refuses ? "; no doorbell: " + refuses
                     : mail.Unrung && (mailed != DeliveryOfferState.Queued || !journal.Rings(target).Any(r => r.Pending)) ? "; not rung, console too narrow"
                     : mailed == DeliveryOfferState.Queued ? UnrungReceipt(target) : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
@@ -515,7 +517,7 @@ internal sealed partial class DeliveryLaneScheduler
                 refusedSince.Remove(session);
                 var box = screen(session);
                 agent = Adapter(session);
-                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent", head.Sender == DeliveryClass.Owner);
                 NoteReadiness(session, box, selected is not null);
                 if (selected is not { } key)
                 { return LaneResult.Waiting; }
@@ -565,7 +567,7 @@ internal sealed partial class DeliveryLaneScheduler
                     // After handoff ReplyService owns the fresh, complete composer and Enter fence.
                     Adapter(session) == agent &&
                     (handedOff.Count > 0 ||
-                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
+                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent", item.Sender == DeliveryClass.Owner) == submit);
             }
         }
         bool OwnerWaiting()
@@ -610,7 +612,9 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
-                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
+                // #6805: an owner on an agent that can enqueue has its key chosen after the paste (Enter idle, Ctrl+Q if a turn started).
+                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab) &&
+                    !(item.Sender == DeliveryClass.Owner && QueueSubmitPolicy.CanEnqueue(agent, DeliveryTerminalKind.Unknown, owner: true)),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
                 StillCurrent = Current, RefreshStillCurrent = RefreshScreen is { } refresh ? () => refresh(session) : null, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,

@@ -496,7 +496,7 @@ public sealed class KeeperDrainTests : IDisposable
         var turn = Admit(store, E(b.Session));
         Assert.Null(store.Transition(turn, store.Outcome(turn)!.Value.Revision, store.Outcome(turn)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
 
-        var (busy, held) = store.SuspendIdle([(a.Request, a.Keeper), (b.Request, b.Keeper)]);
+        var (busy, held, _) = store.SuspendIdle([(a.Request, a.Keeper), (b.Request, b.Keeper)]);
         Assert.Equal([b.Session], busy);
         var hold = Assert.Single(held);
         Assert.Equal((a.Request, a.Nonce), (hold.Request, hold.Nonce));

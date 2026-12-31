@@ -1065,7 +1065,8 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
-        var headless = Open(clock: () => now);
+        var reads = 0;
+        var headless = Open(clock: () => { Interlocked.Increment(ref reads); return now; });
         var (idle, busy) = (await Named(headless), await Named(headless));
         var turn = Turn(busy.Session);
         void Move(AgentBridge.Inbox.Contract.ReceiptState to) => this.Move(turn, to);
@@ -1086,6 +1087,10 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         await Until(() => headless.TurnWaiting is not null);
         Assert.Equal((1, now.AddMinutes(3)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
+        // #10469: several checks at the same (busy, until) push nothing more (each check reads the clock at least once).
+        var checks = Volatile.Read(ref reads);
+        await Until(() => Volatile.Read(ref reads) >= checks + 10);
+        Assert.Equal([(1, now.AddMinutes(3))], shown);
         var bound = now.AddMinutes(3);
         now = now.AddMinutes(3);
         var past = await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);

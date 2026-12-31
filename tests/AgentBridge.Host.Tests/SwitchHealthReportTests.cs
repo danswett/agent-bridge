@@ -16,10 +16,14 @@ public sealed class SwitchHealthReportTests : IDisposable
     readonly FakeTimeProvider time = new(Now);
     readonly Armed clock;
     readonly Sessions sessions = new();
-    RelayState relay = RelayState.Connected;
+    // The relay connection the relay accepted, until it ends; null while none is up.
+    static readonly Task Up = new TaskCompletionSource().Task;
+    Task? relay = Up;
     bool pipe = true;
     Func<CancellationToken, Task<bool>>? probe;
     string? unsettled;
+    // Run each time the report looks at the relay, as the world moves on while it waits.
+    Action? whileWaiting;
     // How long the report's work after the budget takes in real time, as under a loaded machine.
     TimeSpan stall;
     string Slot => Path.Combine(root, "slots", "0.2.0-abc");
@@ -53,7 +57,19 @@ public sealed class SwitchHealthReportTests : IDisposable
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
-        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Action? Refreshed;
+        // A pass that cannot start (another holds the source's pass) until its token gives up; the token it was given.
+        public bool PassBlocked;
+        public CancellationToken PassToken;
+        // A pass that started and never ends, deaf to its token.
+        public bool PassHangs;
+        public Task RefreshAsync(CancellationToken cancellationToken = default)
+        {
+            Refreshed?.Invoke();
+            PassToken = cancellationToken;
+            if (PassHangs) { return new TaskCompletionSource().Task; }
+            return PassBlocked ? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken) : Task.CompletedTask;
+        }
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -67,9 +83,10 @@ public sealed class SwitchHealthReportTests : IDisposable
         SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, source ?? sessions, probe ?? (_ => Task.FromResult(pipe)), Relay, () => unsettled, clock, _ => { },
             TimeSpan.FromSeconds(20), CancellationToken.None);
 
-    RelayState Relay()
+    Task? Relay()
     {
         if (time.GetUtcNow() >= Now.AddSeconds(20)) { Thread.Sleep(stall); }
+        whileWaiting?.Invoke();
         return relay;
     }
 
@@ -77,6 +94,9 @@ public sealed class SwitchHealthReportTests : IDisposable
 
     // Drives fake time until the report finishes. It ticks only while the report waits on a timer: work a timer set going
     // (the budget's end) is let finish first, however long it takes, so fake time never runs past the moment it ended.
+    // A pass runs under the budget's timers alone, none of them due soon: that work is given 2s of real time to finish, and only a report
+    // still waiting on them after a quiet spell is moved on, straight to the next one due (a busy runner once failed a
+    // real pass this way).
     async Task<SwitchHealthFiles.Result?> Drive(Task<SwitchHealthFiles.Result?> run)
     {
         for (var i = 0; i < 400 && !run.IsCompleted; i++)
@@ -87,7 +107,14 @@ public sealed class SwitchHealthReportTests : IDisposable
                 Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10), "the report neither finished nor waited on a timer");
                 await Task.Delay(1);
             }
-            if (!run.IsCompleted) { time.Advance(TimeSpan.FromMilliseconds(250)); }
+            if (run.IsCompleted) { break; }
+            var quiet = System.Diagnostics.Stopwatch.StartNew();
+            while (!run.IsCompleted && clock.NextDue - time.GetUtcNow() > TimeSpan.FromMilliseconds(250) && quiet.Elapsed < TimeSpan.FromSeconds(2))
+            {
+                await Task.Delay(5);
+            }
+            var next = clock.NextDue - time.GetUtcNow();
+            if (!run.IsCompleted) { time.Advance(next > TimeSpan.FromMilliseconds(250) ? next : TimeSpan.FromMilliseconds(250)); }
         }
         return await run.WaitAsync(TimeSpan.FromSeconds(10));
     }
@@ -97,6 +124,8 @@ public sealed class SwitchHealthReportTests : IDisposable
     {
         int pending;
         public int Pending => Volatile.Read(ref pending);
+        readonly System.Collections.Concurrent.ConcurrentDictionary<Timer, DateTimeOffset> due = new();
+        public DateTimeOffset NextDue => due.Values.DefaultIfEmpty(DateTimeOffset.MaxValue).Min();
         public override DateTimeOffset GetUtcNow() => fake.GetUtcNow();
         public override long GetTimestamp() => fake.GetTimestamp();
         public override long TimestampFrequency => fake.TimestampFrequency;
@@ -116,15 +145,22 @@ public sealed class SwitchHealthReportTests : IDisposable
             int due;
             bool periodic;
             void Set(bool on) => Interlocked.Add(ref owner.pending, (on ? 1 : 0) - Interlocked.Exchange(ref due, on ? 1 : 0));
-            public void Fired() { if (!periodic) { Set(false); } }
+            public void Fired()
+            {
+                if (periodic) { owner.due[this] = owner.GetUtcNow() + interval; }
+                else { Set(false); owner.due.TryRemove(this, out _); }
+            }
+            TimeSpan interval;
             public bool Change(TimeSpan dueTime, TimeSpan period)
             {
                 periodic = period != Timeout.InfiniteTimeSpan && period != TimeSpan.Zero;
+                interval = period;
                 Set(dueTime != Timeout.InfiniteTimeSpan);
+                if (dueTime != Timeout.InfiniteTimeSpan) { owner.due[this] = owner.GetUtcNow() + dueTime; } else { owner.due.TryRemove(this, out _); }
                 return Inner.Change(dueTime, period);
             }
-            public void Dispose() { Set(false); Inner.Dispose(); }
-            public ValueTask DisposeAsync() { Set(false); return Inner.DisposeAsync(); }
+            public void Dispose() { Set(false); owner.due.TryRemove(this, out _); Inner.Dispose(); }
+            public ValueTask DisposeAsync() { Set(false); owner.due.TryRemove(this, out _); return Inner.DisposeAsync(); }
         }
     }
 
@@ -179,6 +215,54 @@ public sealed class SwitchHealthReportTests : IDisposable
 
         Assert.Empty(Written!.Unresolved);
         Assert.Equal("c1", Assert.Single(Written.Sessions).SessionId);
+    }
+
+    // What the old host had read must still be there: a transcript gone or shorter since the cut lost what the session was
+    // (Q35 on #10559), however cleanly the new host reads what is left.
+    [Theory]
+    [InlineData(false, "session s1: its transcript is gone since the switch")]
+    [InlineData(true, "session s1: its transcript is shorter than at the switch")]
+    public async Task A_session_whose_transcript_shrank_or_vanished_since_the_baseline_is_unresolved(bool shorter, string unresolved)
+    {
+        using var f = new Fixture();
+        var started = DateTimeOffset.Parse("2026-12-09T11:00:00Z");
+        var events = f.CopilotSession("s1", lockPid: 4242, lockWrite: started);
+        Fixture.Append(events, Copilot.User("hello", 1), Copilot.TurnStart(2));
+        f.Processes.Run(AgentKind.Copilot, 4242, startedAt: started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+        File.Delete(events);
+        if (shorter) { Fixture.Append(events, Copilot.User("hello", 1)); }
+        await source.RefreshAsync();
+
+        await Drive(Report(source: source));
+
+        Assert.Equal([unresolved], Written!.Unresolved);
+    }
+
+    // A Claude session whose transcript the old host's search found, and the new host's finds no more, has no path at all now:
+    // that is gone too, not "nothing written yet" (Q34 R2, Q37 on #10560).
+    [Fact]
+    public async Task A_claude_session_whose_transcript_is_no_longer_found_since_the_baseline_is_unresolved()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+        File.WriteAllText(f.ClaudeTranscript("c1"), "");
+        await using (var old = f.Source())
+        {
+            await old.RefreshAsync();
+            Baseline(old);
+        }
+        File.Delete(f.ClaudeTranscript("c1"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: its transcript is gone since the switch"], Written!.Unresolved);
     }
 
     // Only a search that proves there is no transcript means nothing to restore: one that could not look (the projects
@@ -241,6 +325,75 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["session c1: a transcript record was dropped"], Written!.Unresolved);
     }
 
+    // Nor one made before the relay came up: the pass the verdict reads searches after the wait, so a transcript written while
+    // the report waited is read (Q35 R1 DELTA on #10559).
+    [Fact]
+    public async Task A_transcript_written_while_the_report_waited_for_the_relay_is_read()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.Combine(f.ClaudeHome, "projects"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+        relay = null;
+        whileWaiting = () =>
+        {
+            if (relay is not null || time.GetUtcNow() < Now.AddSeconds(2)) { return; }
+            Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+            File.WriteAllText(f.ClaudeTranscript("c1"), "{ not json\n");
+            relay = Up;
+        };
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session c1: a transcript record was dropped"], Written!.Unresolved);
+    }
+
+    // A relay that comes up, drops and comes back is judged once: the report reads a pass searched after the wait, or does
+    // not count the relay accepted, never the pass from before the wait (Q35 R1 DELTA on #10560).
+    [Fact]
+    public async Task A_relay_flapping_after_the_wait_does_not_pass_the_pass_from_before_it()
+    {
+        using var f = new Fixture();
+        f.ClaudeRegistration("c1", 31, null);
+        f.Processes.Run(AgentKind.Claude, 31, "claude", Fixture.T0.AddMinutes(-30));
+        Directory.CreateDirectory(Path.Combine(f.ClaudeHome, "projects"));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Baseline(source);
+        relay = null;
+        var asked = 0;
+        whileWaiting = () =>
+        {
+            if (time.GetUtcNow() < Now.AddSeconds(2)) { return; }
+            if (asked++ == 0)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(f.ClaudeTranscript("c1"))!);
+                File.WriteAllText(f.ClaudeTranscript("c1"), "{ not json\n");
+            }
+            relay = asked == 2 ? null : Up;
+        };
+
+        await Drive(Report(source: source));
+
+        Assert.True(!Written!.RelayAccepted || Written.Unresolved.SequenceEqual(["session c1: a transcript record was dropped"]),
+            $"relay accepted with unresolved [{string.Join("; ", Written.Unresolved)}]");
+    }
+
+    // Up when the report judged it is not enough: a relay that drops before the report is written is not accepted.
+    [Fact]
+    public async Task A_relay_lost_while_the_pipe_is_asked_is_not_accepted()
+    {
+        Baseline();
+        probe = _ => { relay = null; return Task.FromResult(true); };
+
+        await Drive(Report());
+
+        Assert.False(Written!.RelayAccepted);
+    }
+
     // A record of the transcript that could not be parsed is lost, as one dropped for its size is (Q35 on #10559).
     [Fact]
     public async Task A_session_whose_transcript_holds_a_malformed_record_is_unresolved()
@@ -285,7 +438,7 @@ public sealed class SwitchHealthReportTests : IDisposable
     {
         sessions.Live["s1"] = new(4242, Now);
         Baseline();
-        relay = RelayState.Connecting;
+        relay = null;
 
         var run = Report();
         await Task.Delay(50);
@@ -295,6 +448,19 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(run);
         Assert.Equal((false, true), (Written!.RelayAccepted, Written.Restored));
         Assert.True(time.GetUtcNow() >= Now.AddSeconds(20));
+    }
+
+    // The host's relay view stays Connected through a normal close and the backoff after it, until the next attempt.
+    [Fact]
+    public async Task A_relay_connection_that_ended_after_it_was_accepted_is_not_accepted()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        relay = Task.CompletedTask;
+
+        await Drive(Report());
+
+        Assert.Equal((false, true), (Written!.RelayAccepted, Written.Restored));
     }
 
     [Fact]
@@ -308,6 +474,20 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(Report());
 
         Assert.Equal(["discovery held: a discovery pass failed", "session s2: its process is unknown"], Written!.Unresolved);
+    }
+
+    // The startup pass runs before the host sets up its headless sessions, which a resumed keeper's runtime needs to be told apart.
+    [Fact]
+    public async Task A_healthy_headless_switch_is_judged_by_a_pass_begun_after_the_host_set_up_its_sessions()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        sessions.HeldNow = new("headless sessions not set up", [AgentKind.Copilot]);
+        sessions.Refreshed = () => sessions.HeldNow = null;
+
+        await Drive(Report());
+
+        Assert.Empty(Written!.Unresolved);
     }
 
     [Fact]
@@ -416,12 +596,40 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.False(Written!.PipeAnswered);
     }
 
+    // The pass has only the budget: one that cannot start by then (another pass holding the source) is given up, not left
+    // waiting to run after the report, and the report keeps its deadline with no complete pass (Q35 R1 DELTA on #10559).
+    [Fact]
+    public async Task A_pass_that_cannot_start_by_the_budget_is_given_up()
+    {
+        Baseline();
+        sessions.PassBlocked = true;
+
+        await Drive(Report());
+
+        Assert.True(sessions.PassToken.IsCancellationRequested);
+        Assert.Equal(["discovery has no complete pass"], Written!.Unresolved);
+        Assert.InRange(time.GetUtcNow(), Now.AddSeconds(20), Now.AddSeconds(20.25));
+    }
+
+    // Nor does one that started and never ends, whatever it does with its token (Q37 R1 DELTA P3 on #10560).
+    [Fact]
+    public async Task A_pass_that_never_ends_does_not_hold_the_report_past_its_budget()
+    {
+        Baseline();
+        sessions.PassHangs = true;
+
+        await Drive(Report());
+
+        Assert.Equal(["discovery has no complete pass"], Written!.Unresolved);
+        Assert.InRange(time.GetUtcNow(), Now.AddSeconds(20), Now.AddSeconds(20.25));
+    }
+
     // A wait that used the whole budget leaves the probe none: it is not asked, so nothing it has ready can count (Copilot on #10559).
     [Fact]
     public async Task A_budget_spent_waiting_asks_the_pipe_nothing()
     {
         Baseline();
-        relay = RelayState.Connecting;
+        relay = null;
         var asked = false;
         probe = _ => { asked = true; return Task.FromResult(true); };
 
@@ -447,12 +655,12 @@ public sealed class SwitchHealthReportTests : IDisposable
     // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline,
     // however slowly it finishes after it.
     [Theory]
-    [InlineData(RelayState.Connected)]
-    [InlineData(RelayState.Connecting)]
-    public async Task A_probe_still_waiting_at_the_budget_did_not_answer(RelayState state)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_probe_still_waiting_at_the_budget_did_not_answer(bool connected)
     {
         Baseline();
-        relay = state;
+        relay = connected ? Up : null;
         probe = ct => Task.Delay(Timeout.InfiniteTimeSpan, ct).ContinueWith(_ => true, TaskScheduler.Default);
         stall = TimeSpan.FromMilliseconds(100);
 
@@ -503,5 +711,19 @@ public sealed class SwitchHealthReportTests : IDisposable
 
         Assert.Null(await Drive(Report(payload)));
         Assert.Null(Written);
+    }
+
+    // Program's top-level code cannot be run in a test without starting a host, so its wiring is read here.
+    [Fact]
+    public void The_host_reports_once_it_serves_from_its_own_process_and_sessions()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("""
+                    _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, identity.Folder, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
+                        ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => Volatile.Read(ref pinRelay)?.Completion,
+                        () => heldProblem is { } held ? $"the restored boundaries were not held: {held}" : restore.Unsettled, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+            """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
     }
 }

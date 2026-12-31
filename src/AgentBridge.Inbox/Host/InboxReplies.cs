@@ -49,8 +49,13 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         // before the next is admitted, and a long-lived session's replies never fill its live/unacknowledged record slots.
         inbox.AckSettled(request.Id, Verb.Append);
         var (receipt, refused) = inbox.Admit(envelope, owned: true);
-        // The store's own refusals (backpressure, its gate) take no custody and are retried.
-        if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
+        // The store's own refusals (backpressure, its owner gate) take no custody and are retried. Any other refusal, such as sequence-closed
+        // for a replay of a reply delivered and collected, may have been taken: unconfirmed, never busy (#10727 review).
+        if (receipt is null)
+        {
+            return refused is { } r && (r.StartsWith("backpressure:", StringComparison.Ordinal) || r == InboxStore.NotOwned)
+                ? new(AnswerOutcome.Busy, r) : new(AnswerOutcome.Unconfirmed, refused ?? "inbox:refused");
+        }
         // A retry of this key finds the first operation: its later envelope only conflicts. Anything else under a reused key is refused
         // without disclosing the first.
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }

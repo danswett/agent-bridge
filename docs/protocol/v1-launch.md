@@ -30,7 +30,7 @@ how to approve one.
 
 ## `launch.options`
 
-Request `data`: `{}`. Result, what `session.launch` can name on this machine now:
+Request `data`: `{}`, or `{ "ifVersion": <int> }` to ask whether a held answer still stands ([Asking again with a version](#asking-again-with-a-version)). Result, what `session.launch` can name on this machine now:
 
 ```json
 {
@@ -87,24 +87,44 @@ lists, until it does.
 A host with `launch.options.notice` ([#7698](https://github.com/danswett/agent-bridge/issues/7698)) adds `version` (an integer) to the result:
 it increases with each change within one host run, and a host restart may start it again, so a client reads any other value as a change.
 On each change it sends the event `launch.options.changed` `{ "version": <int> }` on the channel that serves `launch.options`, only to one
-whose hello asked for changes (as `hello.changed`); nothing travels on another connection. The host announces the capability once every
-input is followed (not yet: a resumable store's change is not told); a client without it keeps asking as below. While any channel watches, the host keeps its last read of agents,
+whose hello asked for changes (as `hello.changed`); nothing travels on another connection. The host announces the capability
+([#7697](https://github.com/danswett/agent-bridge/issues/7697)); a client without it keeps asking as below. While any channel watches, the host keeps its last read of agents,
 workspaces and sessions and answers from it until a change is found, reading again only what changes without notice (busy, folder
 trust, headless, agent launch, Agency's profiles); asks at the same moment share one read. What has no event of its own (an agent put on or taken off
 PATH, git approval, input ownership) the host finds when `launch.options` is next asked, never on a timer: each ask compares what
 those depend on (where each agent is found, the workspaces configured and whether each folder is there, the resumable sessions found, where git is and when it last
 changed, and the input ownership of the sessions it checked) with the
 kept read and reads in full when any moved. A write to its config.json (workspaces, switches) is read a second after it while any
-channel watches. Such a change is told when it is found. A read that fails or leaves sessions out changes nothing.
+channel watches, and so is a change in an agent's own session store or a hold on its discovery starting or ending (writes by a session
+running here are left alone). Such a change is told when it is found. A read that fails or leaves sessions out changes nothing.
 
 A client keeps the last answer per host and draws from it at once ([#7697](https://github.com/danswett/agent-bridge/issues/7697)). It asks
 again only when that may be out of date: a notice naming another version (at once while it shows the choices, otherwise when it next
 does), its link to the host having dropped since, or a reason of its own to look again (a launch's outcome, a trust answer, a busy
-machine's wait). It never asks on a timer or because other machines came and went. A host without the capability is asked each time the
-Launch page opens, as before, with the last answer drawn meanwhile. The sessions other machines can hand on are read from the
+machine's wait). It also asks once each time the Launch page opens, since some of what it shows has no event (above): with
+`ifVersion` naming the answer it holds when that answer came over the link it has now (after a drop or a gap it asks in full), so an
+answer that still stands costs a few bytes ([below](#asking-again-with-a-version)), and the held answer is drawn while it waits. It
+never asks on a timer or because other machines came and went. A host without the capability
+is asked in the same way. The sessions other machines can hand on are read from the
 answer kept for each one's own link in the same way; only a machine with no usable link of its own is asked over a short channel,
 closed at the deadline ([v1-transfer.md](v1-transfer.md), #7708): on
 the page, this machine's own are labelled by workspace and another's by machine.
+
+### Asking again with a version
+
+A client holding an answer with a `version` may ask `launch.options` with `{ "ifVersion": <that version> }` ([#7697](https://github.com/danswett/agent-bridge/issues/7697)).
+The host answers `{ "unchanged": true, "version": <int> }` only when all of these hold, and the client then keeps the answer it holds:
+
+- `ifVersion` is a whole JSON number, and the version of the last whole answer sent on this same link. A restart numbers versions from
+  1 again, and a new link (or another device's) may hold other content under the same number. Through the relay, an answer counts once
+  it was sent, and when two whole answers to one link are in flight at once neither counts, so the next ask is answered in whole. On
+  this machine's pipe an answer counts when it is made, and overlapping answers are not tracked.
+- What this link is offered beyond the version (whether `bypass` is offered and whether the asker is a person) is what it was offered then.
+- The host's read for this ask moved nothing, and its answer is exactly the one it gave at that version.
+- The answer carries no `trust` question, which is worded for each device.
+
+Anything else gets the whole answer, with its `version`. A value that is not a whole number is ignored. A host without versions
+ignores the field and answers in whole, so a client can send it to any host.
 
 ## `session.launch`
 

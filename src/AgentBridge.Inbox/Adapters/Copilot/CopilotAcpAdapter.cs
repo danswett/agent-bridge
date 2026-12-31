@@ -86,6 +86,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // The prompt's sender for the transcript: absent for the person, else the agent or another, never shown as the owner's words.
         public UserMessageFrom? From;
         public long HeldAt;
+        // Admission order: the cap evicts the oldest settled identity (a Dictionary reuses freed slots, so its order is not admission order).
+        public long Admitted;
         // The caller's token: a steer not taken goes back to the FIFO only if it was not cancelled meanwhile, and its withdrawal is re-armed.
         public CancellationToken Cancel;
     }
@@ -129,6 +131,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     int holdPrompts; // responses that must reach the agent before any next prompt (a claimed answer's, a cancel's, a finished turn's) are being written
     string? cancelling; // the turn being cancelled: permission requests for it are answered "cancelled", never opened
     readonly Dictionary<Guid, Op> ops = [];
+    long admitted; // under gate: the last admission's order
     readonly List<Op> held = [];
     readonly Dictionary<string, string> ended = []; // turn id -> stopReason
     readonly Dictionary<string, AdapterResult> cancels = [];
@@ -578,13 +581,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (lost || sessionId is null) { return Done(Outcome.Refused, lost ? "acp:transport-closed" : "acp:not-negotiated"); }
-            // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
-            if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
+            // At the cap the oldest settled identity makes room (one that just settled may not be reconciled yet); unsettled work is never
+            // evicted, so new work is refused without effect instead.
+            if (ops.Count >= capacity && ops.Values.Where(o => o.Now.Settled).MinBy(o => o.Admitted) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
             { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person,
-              From = envelope.Origin.Kind switch { OriginKind.Person => null, OriginKind.Agent => UserMessageFrom.Agent, _ => UserMessageFrom.Other }, HeldAt = clock.GetTimestamp(), Cancel = ct, Command = command };
+              From = envelope.Origin.Kind switch { OriginKind.Person => null, OriginKind.Agent => UserMessageFrom.Agent, _ => UserMessageFrom.Other }, HeldAt = clock.GetTimestamp(), Admitted = ++admitted, Cancel = ct, Command = command };
             if (op.Urgent && Steerable(op) && CanSteer(out var running) && Due(op) <= TimeSpan.Zero)
             {
                 Steer(op, running);

@@ -388,6 +388,76 @@ public class TranscriptFileSizeTests
         Assert.True(tracker.TranscriptRead);
     }
 
+    // #10017 CCR: a failed replay whose partial parse is shown takes its turn's status too, so a form set aside shows the running turn, not
+    // the last build's Idle.
+    [Fact]
+    public void A_failed_replay_that_parsed_a_form_mid_turn_keeps_that_turn_running()
+    {
+        using var f = new Fixture();
+        const string id = "6f6f6f6f-6f6f-46f6-86f6-6f6f6f6f6f6f";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 7), Copilot.TurnStart(8), Copilot.ToolStart("q1", "ask_user", new { message = "Which?" }, 9));
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        var failed = tracker.Update(discovered);
+        Assert.Equal((SessionStatus.Waiting, "q1"), (failed.Status, failed.Question?.Id));
+        Assert.False(tracker.TranscriptRead);
+        Assert.Equal(SessionStatus.Working, tracker.TurnStatus);
+    }
+
+    // #10017 CCR: a failed replay that stopped after an old form and its turn's end, before the turn now running, is no evidence of an Idle:
+    // the turn stays Working, so a keeper's close does not show the running session Idle.
+    [Fact]
+    public void A_failed_replay_that_stopped_at_an_old_form_keeps_the_running_turn()
+    {
+        using var f = new Fixture();
+        const string id = "6f6f6f6f-6f6f-46f6-86f6-6f6f6f6f6f71";
+        var path = f.CopilotSession(id, 100);
+        string[] prefix = [Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", new { message = "Which?" }, 3), Copilot.TurnEnd(4)];
+        Fixture.Append(path, [.. prefix, Copilot.ToolDone("q1", 5), Copilot.User("next", 6), Copilot.TurnStart(7)]);
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        var built = tracker.Update(discovered);
+        Assert.Equal((SessionStatus.Working, null), (built.Status, built.Question?.Id));
+        File.WriteAllText(path, "");
+        Fixture.Append(path, prefix);
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        var failed = tracker.Update(discovered);
+        Assert.Equal((SessionStatus.Waiting, "q1"), (failed.Status, failed.Question?.Id));
+        Assert.False(tracker.TranscriptRead);
+        Assert.Equal(SessionStatus.Working, tracker.TurnStatus);
+    }
+
+    // #10017 CCR: a failed replay that keeps the last build's form keeps what is beside it, so a keeper's close still lists a delegate's
+    // pending approval.
+    [Fact]
+    public void A_failed_replay_that_keeps_the_last_form_keeps_what_is_beside_it()
+    {
+        using var f = new Fixture();
+        const string id = "6f6f6f6f-6f6f-46f6-86f6-6f6f6f6f6f70";
+        var path = f.CopilotSession(id, 100);
+        string[] start = [Copilot.User("delegate it", 1), Copilot.TurnStart(1), Copilot.Assistant("", 1, tools: ["t1"]),
+            Copilot.ToolStart("t1", "task", new { name = "helper", description = "Help out", mode = "background", prompt = "Do the thing" }, 1),
+            Copilot.SubagentStarted("t1", "a1", 1), Copilot.ToolDone("t1", 1), Copilot.User("Do the thing", 1, "a1"), Copilot.TurnStart(1, "a1"),
+            Copilot.Assistant("Started it.", 2), Copilot.TurnEnd(2), Copilot.User("ask me", 10)];
+        Fixture.Append(path, [.. start, Copilot.ToolStart("own", "ask_user", new { message = "Which?" }, 10),
+            Copilot.ToolStart("c9", "powershell", new { command = "gh pr checks" }, 11, "a1"), Copilot.Permission("r1", "c9", Copilot.Prompts["commands"], 11)]);
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal("own", tracker.Update(discovered).Question?.Id);
+        Assert.Equal("a1", tracker.BesideForm?.Agent);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, start);
+        tracker.Tail!.BeforeReplayEnd = () => throw new IOException("replay failed");
+        Assert.Equal("own", tracker.Update(discovered).Question?.Id);
+        Assert.False(tracker.TranscriptRead);
+        Assert.Equal("a1", tracker.BesideForm?.Agent);
+    }
+
     // #10267 P1 at 5305538e, the hook path: a Claude working hook newer than the transcript, seen while a replay keeps failing, is shown.
     [Fact]
     public void A_working_hook_during_a_failed_replay_is_shown()
