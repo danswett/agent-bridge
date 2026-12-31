@@ -93,7 +93,17 @@ id is not a secret (the roster already shows it) and grants nothing alone: the r
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
 
 **Narrow consoles (#6412).** Submit proves only one composer row, so the pointer plus cursor must
-fit that row. When a fresh read shows it cannot, the host types nothing, returns `doorbell-width`
+fit that row. Since #10113, when a fresh read shows the pointer cannot fit but this compact one can, the compact one rings instead:
+
+```
+[ab:inbox r=<ring> n=<count> run: agent-bridge-host inbox read --session-id <id>]
+```
+
+It has the same tag, count and 16-hex short id, and no range, so its read (no `--through`) serves all unread mail. Its worst case
+is 85 characters (90 columns). The ring record is unchanged, so its sighting settles the ring as the full line's does. The journal does not keep
+which line was typed, so a recovery Enter re-picks it by the same rule (compact where the full line does not fit), and a clear
+offers each line under the exact-text fences: words the box does not hold exactly get no key. `Parse` reads the compact line with
+no range. When neither line fits, the host types nothing, returns `doorbell-width`
 and logs `doorbell refused: reason=width` once per pointer text; the mail stays readable. A wider
 console or the next pointer rings as usual. Since #6669 slice 1 it also records the pointer's `m`
 range as unrung, once per new range, in `mailbox\unrung.txt`, a sidecar keyed with the journal's

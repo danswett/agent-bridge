@@ -43,6 +43,13 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         Fixture.Append(transcript, Copilot.TurnStart(second++));
     }
 
+    // A Copilot question card (a permission request) open until the next safe point; the footer stops reading as the plain prompt.
+    public void Ask()
+    {
+        picker = true;
+        Fixture.Append(transcript, Copilot.Event("permission.requested", new { requestId = "r", permissionRequest = new { kind = "shell" } }, second++));
+    }
+
     // The next reads show the box half drawn, as a redraw after a turn does.
     public void Redraw(int reads) => (lagging, undrawn) = (reads, Box.Length / 2);
 
@@ -174,6 +181,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     void Submit(SubmitKey key)
     {
         Submits.Add(key);
+        // A real Ctrl+U (#8504, Codex) from the cursor at the box's end empties it and submits nothing.
+        if (key == SubmitKey.Clear) { Box = ""; return; }
         // An open picker takes Enter or Tab as "select": the highlighted item replaces what was typed from the '#', so the
         // box no longer holds the host's words and nothing is recorded. A swallowed Enter leaves the box as it was.
         if (picker && key is SubmitKey.Enter or SubmitKey.Tab)
