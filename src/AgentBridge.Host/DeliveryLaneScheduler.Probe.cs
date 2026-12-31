@@ -54,8 +54,9 @@ internal sealed partial class DeliveryLaneScheduler
         {
             refile.Remove(session); // an unfiled hold whose reader closed is now the probe's
             // #9085 S3d: no probe can reach a session that refuses input (elevated), so its mail is held with no probe, wake or
-            // reader-unproven flag; its own inbox read proves it.
-            if (TargetRefusal?.Invoke(session) is not null) { holds.Remove(session); refusedUnprobed.Add(session); return (target, false, null); }
+            // reader-unproven flag; its own inbox read proves it. #9958 r5112362447: its next fyi expiry still wakes the lane, so the
+            // pass drops the stale notice (no probe, no typing).
+            if (TargetRefusal?.Invoke(session) is not null) { holds.Remove(session); refusedUnprobed.Add(session); return (target, false, NextExpiry(session)); }
             Hold(session, target, unfit.Contains(target) ? "probe-unfit" : "reader-unproven", now);
             // #7243 review P1: the probe's recovery window wakes the lane before the next Reprobe, so a probe left in an idle box is
             // submitted or cleared after ProbeWindow and never shadowed by the owed fresh probe, which cannot paste into it.
@@ -149,6 +150,10 @@ internal sealed partial class DeliveryLaneScheduler
     // at the box, and then while the box last read holds words.
     bool RecoveryDue(string session) => Probing(session) is { Owed: false, Target: var target } && Recoverable(target) && TargetRefusal?.Invoke(session) is null &&
         time.GetUtcNow() - probed[target] >= ProbeWindow && (!looked.Contains(target) || screen(session) is not { Idle: true, Empty: true });
+
+    // Under sync: #9958 r5112362447: a refusal's hold whose next notice has reached its TTL is pending work, for Expire alone.
+    bool RefusedExpiryDue(string session) => Probing(session) is { Owed: false, Wake: { } due } && TargetRefusal?.Invoke(session) is not null &&
+        due <= time.GetUtcNow();
 
     bool Recoverable(DoorbellTarget target) => probed.ContainsKey(target) && !unfit.Contains(target) && swept.GetValueOrDefault(target) < MaxSweeps;
 

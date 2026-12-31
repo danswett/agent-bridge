@@ -120,6 +120,22 @@ public sealed partial class MailboxActivationTests
         Assert.Empty(console.Sent); Assert.Empty(journal.Rings(S));
     }
 
+    // #9958 r5112362447: a session refusing input holds its agent fyi notice with no probe, ring or read to wake the lane, so the
+    // notice's own expiry must: the pump drops it at its TTL, with nothing typed and no reader proof.
+    [AgentBridge.Transport.Tests.WindowsFact("the queue store keeps items under DPAPI")]
+    public async Task A_held_notice_to_a_target_refusing_input_still_expires_at_its_ttl()
+    {
+        refusal = "the session runs as administrator";
+        var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "held notice", priority: "fyi");
+        Assert.Single(journal!.PendingRecords(S));
+        Assert.Equal(time.GetUtcNow() + MessageRetention.NoticeTtl, lane.WakeAt(S));
+        time.Advance(MessageRetention.NoticeTtl); await pump.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(journal.PendingRecords(S));
+        Assert.Null(lane.WakeAt(S));
+        Assert.Empty(journal.Mailbox(S)); Assert.Empty(console.Sent); Assert.Empty(journal.Rings(S));
+    }
+
     // #9958 review: a refusal that clears before the first reader proof leaves an unprobed held head with no refusal to
     // point at; the proof must still wake the pump so the backlog is filed rather than stranded until the next send.
     [AgentBridge.Transport.Tests.WindowsFact("the queue store keeps items under DPAPI")]
