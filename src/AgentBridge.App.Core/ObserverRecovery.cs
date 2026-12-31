@@ -276,7 +276,9 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     {
         try
         {
-            foreach (var aside in Directory.GetFiles(profileFolder, $"{HostLauncherContract.StopMarker}.*.clearing"))
+            // Q40: newest first (a move keeps the time it was written), so of two Stops set aside the newer is the one put back,
+            // and only the older is dropped.
+            foreach (var aside in Directory.GetFiles(profileFolder, $"{HostLauncherContract.StopMarker}.*.clearing").OrderByDescending(File.GetLastWriteTimeUtc))
             {
                 if (ReadShared(aside) == ours) { File.Delete(aside); continue; }
                 try { File.Move(aside, marker, overwrite: false); }

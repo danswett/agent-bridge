@@ -397,6 +397,32 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Equal([HostLauncherContract.StopMarker, HostLauncherContract.StopMarkerLock], Directory.GetFiles(profile).Select(Path.GetFileName).Order());
     }
 
+    // #10585 (Q40): two Stops left set aside (an older one, and a newer one this switch's clear caught before its put-back failed)
+    // are settled newest first on the retry: the newer Stop stands, and only the older is dropped.
+    [Fact]
+    public void Of_two_stops_left_set_aside_the_newer_stands_on_the_retry()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var older = $"{marker}.0.clearing";
+        File.WriteAllText(older, "stopped by a person");
+        File.SetLastWriteTimeUtc(older, DateTime.UtcNow.AddMinutes(-1));
+        var failing = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid))
+        {
+            Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T),
+            BeforeSwap = () => File.WriteAllText(marker, "stopped again, later"),
+            BeforePutBack = () => throw new IOException("the put-back failed"),
+        }.Actions;
+        Assert.False(failing.StartPreviousPair(Record));
+        Assert.False(File.Exists(marker));
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Equal("stopped again, later", File.ReadAllText(marker));
+        Assert.Empty(starts);
+        Assert.Equal([HostLauncherContract.StopMarker, HostLauncherContract.StopMarkerLock], Directory.GetFiles(profile).Select(Path.GetFileName).Order());
+    }
+
     // #10585 (CCR 5094654868): a Stop written after this switch's marker was compared, before the set-aside one replaces it, is the
     // newer token and stands; the older one set aside is dropped.
     [Fact]

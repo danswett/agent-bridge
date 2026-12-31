@@ -680,6 +680,7 @@ public sealed partial class HostManager
             (restore, apps) = (ReadParticipants(), ReadApps());
             ClearStopped();
         }
+        if (!unlessStopped) { ClearSetAsideStops(); }
         await RestoreParticipantsAsync(restore, ct);
         RestoreApps(apps);
         if (await IsRunningAsync(ct)) { return; }
@@ -850,6 +851,18 @@ public sealed partial class HostManager
         if (stoppingInstall is { Stopped: true } discarded) { stoppingInstall = discarded with { Stopped = false }; }
         try { File.Delete(StopMarker); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    // #10585 (Q34): a Stop a switch recovery set aside and never settled (the launcher counts it, LauncherFiles.Stopped) is
+    // over once a person starts the host, as the marker is.
+    void ClearSetAsideStops()
+    {
+        try
+        {
+            foreach (var aside in Directory.GetFiles(layout.ProfileFolder, $"{HostLauncherContract.StopMarker}.*.clearing")) { File.Delete(aside); }
+        }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"a stop set aside could not be cleared: {e.Message}"); }
     }
 
     // The task runs agent-bridge-hostw, which lasts as long as the host it waits for, and is

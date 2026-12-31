@@ -159,6 +159,42 @@ public sealed class HostLauncherProcessTests : IDisposable
         Assert.False(File.Exists(marker));
     }
 
+    // #10585 (Q34): a Stop a switch recovery set aside (ObserverRecovery.ClearOwnMarker) and never settled is forgotten by
+    // a launcher started after it, as the marker is; one set aside since stands.
+    [Fact]
+    public void The_launcher_forgets_a_stop_left_set_aside_before_it_started_and_keeps_one_set_aside_since()
+    {
+        var aside = Path.Combine(folder, $"{HostLauncherContract.StopMarker}.0123.clearing");
+        var started = new DateTime(2026, 11, 3, 8, 0, 0, DateTimeKind.Utc);
+        using var files = new LauncherFiles(folder, _ => { });
+        File.WriteAllText(aside, "stopped by a person");
+
+        File.SetLastWriteTimeUtc(aside, started.AddSeconds(1));
+        files.ClearStoppedBefore(started);
+        Assert.True(files.Stopped());
+
+        File.SetLastWriteTimeUtc(aside, started.AddSeconds(-1));
+        files.ClearStoppedBefore(started);
+        Assert.False(files.Stopped());
+        Assert.False(File.Exists(aside));
+    }
+
+    // #10585 (Q40): a folder whose files cannot be listed may hide a Stop set aside there, so the launcher counts itself
+    // stopped, and says why; a folder that is not there holds no Stop.
+    [Fact]
+    public void A_folder_that_cannot_be_listed_is_a_stop_and_one_not_there_is_none()
+    {
+        var notAFolder = Path.Combine(folder, "a file");
+        File.WriteAllText(notAFolder, "");
+        var logged = new List<string>();
+        using var unlisted = new LauncherFiles(notAFolder, logged.Add);
+        Assert.True(unlisted.Stopped());
+        Assert.Contains(logged, l => l.Contains("could not be listed", StringComparison.Ordinal));
+
+        using var missing = new LauncherFiles(Path.Combine(folder, "missing"), _ => { });
+        Assert.False(missing.Stopped());
+    }
+
     // The marker's lock (#478 review): a launcher clears an earlier stop only while it holds it,
     // and leaves the stop in place when it cannot have it; the lock's file, left behind by a
     // holder that has gone, blocks nothing.

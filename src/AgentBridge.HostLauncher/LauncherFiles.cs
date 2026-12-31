@@ -20,13 +20,21 @@ public sealed class LauncherFiles(string profileFolder, Action<string> log) : ID
     bool told;
 
     // #10585 (CCR 5112424866): a marker the app's switch recovery has moved aside to read (ObserverRecovery.ClearOwnMarker)
-    // is still a Stop until that recovery deletes or puts it back.
+    // is still a Stop until that recovery deletes or puts it back. A folder whose files cannot be listed may hide one, so it is
+    // a Stop too (Q40); one that is not there holds none.
     public bool Stopped()
     {
         if (File.Exists(Marker)) { return true; }
-        try { return Directory.EnumerateFiles(profileFolder, $"{HostLauncherContract.StopMarker}.*.clearing").Any(); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        try { return SetAside().Any(); }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"the profile's folder could not be listed for a stop set aside, so this launcher counts itself stopped: {e.Message}");
+            return true;
+        }
     }
+
+    IEnumerable<string> SetAside() => Directory.EnumerateFiles(profileFolder, $"{HostLauncherContract.StopMarker}.*.clearing");
 
     // Forgets a stop asked for before this launcher started: starting one (at sign-in, or the
     // app's Start, which clears the marker itself first) is a start on purpose. Not one asked for
@@ -34,12 +42,13 @@ public sealed class LauncherFiles(string profileFolder, Action<string> log) : ID
     // that stop stands, and the look before each start honours it (#420's review). The look at
     // its time and the delete are one step under the marker's lock, which the app writes it
     // under: between them, a Stop's new marker was deleted as the earlier one (#478 review,
-    // Copilot 4470090733). Without the lock nothing is deleted, and the stop stands.
+    // Copilot 4470090733). Without the lock nothing is deleted, and the stop stands. A Stop a switch recovery set aside and
+    // never settled (Stopped counts it) is forgotten the same way, by its time, which the move kept (#10585, Q34).
     public void ClearStoppedBefore(DateTime startedUtc)
     {
         try
         {
-            if (!File.Exists(Marker)) { return; }
+            if (!File.Exists(Marker) && !SetAside().Any()) { return; }
             using var held = HostLauncherContract.LockStopMarker(profileFolder, LockWait);
             if (held is null)
             {
@@ -51,6 +60,7 @@ public sealed class LauncherFiles(string profileFolder, Action<string> log) : ID
                 BetweenReadAndDelete?.Invoke();
                 File.Delete(Marker);
             }
+            foreach (var aside in SetAside().Where(a => File.GetLastWriteTimeUtc(a) < startedUtc).ToList()) { File.Delete(aside); }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"an earlier stop could not be cleared: {e.Message}"); }
     }
