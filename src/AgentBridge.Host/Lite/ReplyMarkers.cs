@@ -63,11 +63,6 @@ public sealed class ReplyMarkers(string profileFolder, Func<string?> account, Ti
         { return "replyMarkerUnwritable"; }
     }
 
-    internal bool Release(Guid correlation, VerifiedEnvelope reply)
-    {
-        try { return Open().Release(correlation, Guid.Parse(reply.Body.Request)); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { return false; }
-    }
     // #6430: production settlement goes through this wrapper; the receive path supplies evidence attributed to the exact
     // delivered request, never a transport ACK or a generic Working event.
     internal bool Delivered(Guid correlation, ReplyEvidence evidence) => Open().Delivered(correlation, evidence);

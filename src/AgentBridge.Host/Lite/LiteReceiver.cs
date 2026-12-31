@@ -56,7 +56,6 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     readonly RateCap receiptRates = new(time ?? TimeProvider.System);
     internal Action<LiteChannel, VerifiedEnvelope>? AuthenticatedActivity { get; set; }
     internal Func<VerifiedEnvelope, Guid, bool, string?>? ClaimReply { get; init; }
-    internal Action<VerifiedEnvelope, Guid>? ReleaseReply { get; init; }
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
@@ -164,7 +163,6 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
             { if (!replay) { Replays.Record(key, generation, "unconfirmed", refused); } return Refuse(refused, body.Request); }
             result = replay ? await query!.QueryAsync(verified, text, files, ct) : await deliver.DeliverAsync(verified, text, files, ct);
-            if (!replay && replyTo is { } claimed && result is { Typed: false, Outcome: null or LiteKind.Refused } && LiteDeliver.IsInboxBusy(result.Code)) { ReleaseReply?.Invoke(verified, claimed); }
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }

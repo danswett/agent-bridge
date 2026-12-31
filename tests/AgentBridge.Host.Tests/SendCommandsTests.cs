@@ -246,26 +246,6 @@ public sealed class SendCommandsTests
         Assert.Equal("busy", SingleReply(output).GetProperty("code").GetString());
     }
 
-    // #10727 review (P2b): the receiver lets a reply's marker go when its inbox refused busy, so that reply is retried like any inbox-busy.
-    [Fact]
-    public async Task Reply_to_retries_a_vouched_inbox_busy_refusal()
-    {
-        var marker = Guid.NewGuid();
-        var sends = 0;
-        var delays = new List<TimeSpan>();
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-        Assert.Equal(0, await SendCommands.RunAsync([.. Normal, "--reply-to", marker.ToString("D")], "unused", output, error, "fixture-only", (op, _) =>
-        {
-            if (op == LiteAgentSend.Op) { sends++; }
-            return Task.FromResult(JsonSerializer.SerializeToElement(sends == 1
-                ? new LiteSendReply("refused", "inbox-busy: backpressure: session", Guid.NewGuid().ToString("D"), NothingSent: true, ReplyTo: marker)
-                : new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), ReplyTo: marker), ProtocolJson.Options));
-        }, busyRetryDelay: delay => { delays.Add(delay); return Task.CompletedTask; }));
-        Assert.Equal(2, sends);
-        Assert.Equal([TimeSpan.FromSeconds(30)], delays);
-    }
-
     [Theory]
     [InlineData("delivered", 0, true)]
     [InlineData("queued", 6, true)]
