@@ -18,14 +18,14 @@ public sealed class InboxAdoptionTests : IDisposable
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
-    bool crash;
+    bool crash, stopOnRemove;
     void Append(byte[] line) { if (crash) { throw new IOException("the host stopped"); } lines.Add(line); }
 
     DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
     MailboxStore Mailbox(DeliveryJournal journal) => new(Path.Combine(root, "mail"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
-        blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
+        blobs.ContainsKey, id => { if (stopOnRemove) { throw new InvalidOperationException("the host stopped"); } blobs.Remove(id); }, () => 2L << 30, _ => { }, time, null);
 
     InboxStore Inbox() => InboxStore.Open(Path.Combine(root, "inbox"), "account", () => time.GetUtcNow());
 
@@ -85,6 +85,29 @@ public sealed class InboxAdoptionTests : IDisposable
         Assert.Equal(rows, inbox.Outbox(0).Count);
         Assert.Equal(("dropped", "inbox"), Assert.Single(restarted.Mailbox(Session)) is var e ? (e.State, e.Reason) : default);
         Assert.Empty(blobs);
+    }
+
+    // #6697 review: a crash after the close was durable but before the blob went: the rerun removes the blob, with nothing appended.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_rerun_after_a_crash_between_close_and_blob_removal_removes_the_blob()
+    {
+        var a = Item("first words");
+        using var inbox = Inbox();
+        using (var journal = Journal())
+        {
+            var mailbox = Mailbox(journal);
+            Assert.Equal(MailboxAdmission.Queued, mailbox.Accept(a, "agent", "normal"));
+            stopOnRemove = true;
+            Assert.ThrowsAny<Exception>(() => HandOver(inbox, mailbox, journal));
+            stopOnRemove = false;
+        }
+        Assert.True(blobs.ContainsKey(a.Request));
+        var rows = inbox.Outbox(0).Count;
+        using var restarted = Journal(lines.ToArray());
+        Assert.Equal(("dropped", "inbox"), Assert.Single(restarted.Mailbox(Session)) is var e ? (e.State, e.Reason) : default);
+        Assert.Equal((0, 0), HandOver(inbox, Mailbox(restarted), restarted) is var r ? (r.Moved, r.Left.Count) : default);
+        Assert.Empty(blobs);
+        Assert.Equal(rows, inbox.Outbox(0).Count);
     }
 
     // Never twice, never another's: a message a legacy read already served, mail of another account, and an id the inbox holds for a
