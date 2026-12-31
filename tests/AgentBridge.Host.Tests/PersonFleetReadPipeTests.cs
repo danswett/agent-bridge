@@ -79,8 +79,8 @@ public sealed class PersonFleetReadPipeTests : IAsyncLifetime
         // Read-only: no other agent op comes with it.
         var send = await Assert.ThrowsAnyAsync<Exception>(() => ch.CallAsync(AgentBridge.Host.Lite.LiteAgentSend.Op, new { machine = Machine, session = Node, text = "hi" }));
         Assert.DoesNotContain("delivered", send.Message);
-        // Audited as the person, before each read.
+        // Not audited: a roster read writes no audit row (#10743).
         var audited = string.Concat(Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Select(f => { try { return File.ReadAllText(f); } catch (IOException) { return ""; } }));
-        Assert.Contains(FleetList.PersonPrincipal, audited);
+        Assert.DoesNotContain(FleetList.PersonPrincipal, audited);
     }
 }

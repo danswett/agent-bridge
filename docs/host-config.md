@@ -1026,11 +1026,13 @@ An absent log, a false append or a thrown append before dispatch refuses the sen
 Early caller/input refusals write no record in A1.
 Authenticated agent `session.answer` calls write one local `refused` record and still cannot
 answer (#2011, #1401 A5). The target is a normalized session UUID, or `unknown` for malformed
-input. `fleet.find` and `fleet.list` write one local `attempted` record before reading the
-roster, with target `fleet`; lookup names and answer fields are never logged or hashed.
-These records use the credential's principal and chain and a fresh local attempt UUID.
+input. `fleet.find` and `fleet.list` are read-only roster lookups and write no record (owner
+decision Dec 31, 2026, 13:15 PT, [#10743](https://github.com/danswett/agent-bridge/issues/10743):
+one row per lookup made the audit lock the host's bottleneck); their scope and refusal checks
+are unchanged, and lookup names and answer fields are never logged or hashed.
+The `session.answer` records use the credential's principal and chain and a fresh local attempt UUID.
 An absent log, false append or thrown append returns `auditUnwritable`, with no answer
-dispatch or roster read. Unauthenticated refusals write no record. Person app/host-CLI
+dispatch. Unauthenticated refusals write no record. Person app/host-CLI
 `session.answer` calls now write an intent before typing and a terminal on confirmed
 delivery in `agents-*.jsonl` (#2522); an unwritable audit log refuses before typing.
 Other action wiring remains in later #1401 slices.

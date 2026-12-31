@@ -65,7 +65,7 @@ public sealed class AuditContinuityTests : IDisposable
 
     static AgentAuditEntry Listed() => new("local", Guid.NewGuid().ToString(), "agent:fixture/session", [], "fleet.list", "fleet", "attempted");
 
-    // fleet.list audits every call: its append must not re-parse the whole retained history (650-870 ms per call on a fleet host).
+    // An append must not re-parse the whole retained history (650-870 ms per call on a fleet host).
     [Fact]
     public void An_append_parses_only_the_rows_written_since_the_last_verified_chain()
     {
@@ -78,6 +78,44 @@ public sealed class AuditContinuityTests : IDisposable
         Assert.InRange(AgentAuditLog.ChainRowsRead, 1, 2);
         Assert.Equal((true, false), Writer().Verify());
         Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+    }
+
+    // #10743: re-hashing ~60 MB up to each memo, 2-3 times per append under the lock, made every other appender fail closed.
+    [Fact]
+    public void An_append_reads_a_few_lines_however_long_the_history_is()
+    {
+        Pair(false);
+        Pair(true);
+        var writer = Writer();
+        for (var i = 0; i < 300; i++) { Assert.True(writer.Append(Listed())); }
+        clock.Advance(TimeSpan.FromDays(1));
+        for (var i = 0; i < 300; i++) { Assert.True(writer.Append(Listed())); }
+        var history = Directory.GetFiles(Audit, "*.jsonl").Sum(f => new FileInfo(f).Length);
+        AgentAuditLog.ChainBytesRead = 0;
+        Assert.True(writer.Append(Listed()));
+        Assert.InRange(AgentAuditLog.ChainBytesRead, 1, 8 * 1024);
+        Assert.True(history > 100 * 1024, $"history is {history} bytes");
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_closed_day_changed_after_a_verified_read_is_still_found(bool replaced)
+    {
+        Pair(false);
+        Assert.True(Writer().Append(Listed()));
+        clock.Advance(TimeSpan.FromDays(1));
+        Pair(false);
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        var file = Path.Combine(Audit, "agents-2026-11-14.jsonl");
+        var written = File.GetLastWriteTimeUtc(file);
+        var changed = File.ReadAllText(file).Replace("\"ended\"", "\"endex\"", StringComparison.Ordinal);
+        if (replaced) { File.Delete(file); }
+        File.WriteAllText(file, changed);
+        File.SetLastWriteTimeUtc(file, written);
+        // Another file in its place parses in full; the same file rewritten in place with its time kept is the full check's to find.
+        if (replaced) { Assert.Equal("coverage-break", AgentAuditLog.Continuity(Profile, false, _ => { })); }
+        Assert.False(Writer().Verify().Intact);
     }
 
     [Fact]
