@@ -88,8 +88,9 @@ public sealed partial class AgentAuditLog
             var found = new Dictionary<(string, Guid), long>();
             var gated = new HashSet<string>(StringComparer.Ordinal);
             var grants = false;
-            foreach (var file in HasHeads(folder) ? Streams.SelectMany(s => Files(folder, s)) : [])
-            foreach (var raw in File.ReadLines(file))
+            var partial = false;
+            foreach (var (stream, file) in HasHeads(folder) ? Streams.SelectMany(s => Files(folder, s).Select(f => (s, f))) : [])
+            foreach (var raw in ReadReservationLines(file, stream && !LaunchAction(incoming.Action), ref partial))
             {
                 JsonDocument doc;
                 try { doc = JsonDocument.Parse(raw); }
@@ -108,9 +109,28 @@ public sealed partial class AgentAuditLog
                     Reserve(found, action.GetString()!, metadata, outcome.GetString()!, Encoding.UTF8.GetByteCount(raw));
                 }
             }
+            // A partial scan answers this append only: left uncached, retention keeps evidence as reserved.
+            // Drop the older cache too, so RememberReservation cannot stamp it as current.
+            if (partial) { reservations = null; return Unresolved(found, incoming); }
             reservations = found; reservationStamp = stamp; grantHistory = grants; gatedDays = gated;
         }
-        var unresolved = new Dictionary<(string, Guid), long>(reservations);
+        return Unresolved(reservations, incoming);
+    }
+
+    // A non-launch append never spends launch reservations, so a launches day held open elsewhere (a sharing violation) does not
+    // refuse it; Continuity and Retain still report that stream as unreadable. A launch append still refuses.
+    // On Unix the same unreadable stream shows as a permission denial rather than a sharing violation.
+    static IEnumerable<string> ReadReservationLines(string file, bool skipLocked, ref bool partial)
+    {
+        try { return File.ReadLines(file); }
+        catch (Exception e) when (skipLocked && (e is UnauthorizedAccessException
+            || e is IOException && OperatingSystem.IsWindows() && (e.HResult & 0xffff) is 32 or 33))
+        { partial = true; return []; }
+    }
+
+    static long Unresolved(Dictionary<(string, Guid), long> reserved, Line incoming)
+    {
+        var unresolved = new Dictionary<(string, Guid), long>(reserved);
         Reserve(unresolved, incoming.Action, incoming.Gate, incoming.Outcome, JsonSerializer.SerializeToUtf8Bytes(incoming, Json).Length);
         return unresolved.Where(p => LaunchAction(p.Key.Item1) == LaunchAction(incoming.Action)).Sum(p => p.Value);
     }
