@@ -158,11 +158,15 @@ public sealed class LiteDeliver(
     // A lane binding is history: it still answers for the node id it was addressed by.
     static bool NamesNode(string bound, string target) => SessionNodeId.For(bound) == target;
 
-    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
-        DecideAsync(envelope, text, [], envelope.Body.Target.Session ?? "", ct, query: true);
+    // #10732 (B2): a replay re-drives the inbox too, so its answer feeds the stall watch; a held one asked nothing, so it is not watched.
+    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => ((ILiteReplayQuery)this).QueryAsync(envelope, text, [], ct);
 
-    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct, bool held) =>
-        DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true, held: held);
+    async Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct, bool held)
+    {
+        var outcome = await DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true, held: held);
+        if (!held) { WatchStall(Clean(envelope.Body.Target.Session ?? ""), outcome); }
+        return outcome;
+    }
 
     async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false, object? token = null, bool held = false)
     {
