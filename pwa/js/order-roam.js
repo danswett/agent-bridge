@@ -70,9 +70,11 @@ const own = (floors, account, token, take, expect) => exclusive(floors, account,
   else if (!s.hold && (s.last ?? token) === token) { await floors.put({ ...s, hold: token, last: token }); }
   return s.stop ?? 0;
 });
-const release = (floors, account, token) => exclusive(floors, account, async () => {
+// Given a stop mark, the hold goes only while that mark is still stored: a stop that lands first leaves it
+// for the overtaken create's cleanup, which forgets the key under the same lock (#10316).
+const release = (floors, account, token, mark) => exclusive(floors, account, async () => {
   const { hold: was, ...s } = (await floors.get()) ?? {};
-  if (was === token) { await floors.put(s); }
+  if (was === token && (mark === undefined || (s.stop ?? 0) === mark)) { await floors.put(s); }
 });
 function tracked(account, op) {
   const all = inFlight.get(account) ?? new Set();
@@ -259,12 +261,13 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
       if (r.got) { got = r.got; failed = false; }
       // A committed create that another window's stop overtook keeps its hold for the cleanup below.
       const over = committed && generation(account) === began && await marked(floors).catch(() => mark) !== mark;
-      if (r.safe) { holds.delete(account); if (!over) { await release(floors, account, token).catch(() => {}); } }
+      if (r.safe) { holds.delete(account); if (!over) { await release(floors, account, token, committed ? mark : undefined).catch(() => {}); } }
       else { holds.set(account, token); await own(floors, account, token, false).catch(() => {}); }
     }
   } finally { booted(); bootstrap = null; }
   if (failed) { return await overtaken().catch(() => true) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
-  if (await overtaken()) {
+  // A floor read that fails here settles the start like one that fails during the pull (#10316).
+  if (await overtaken().catch(() => true)) {
     // Another window's stop overtook a create whose manifest committed. Its key is forgotten here
     // only once this device's own wrap holds it, so a later start recovers it rather than waiting, and
     // only while it still owns the hold: a later start in any window has taken over the key (#8193 review).
@@ -272,7 +275,7 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
       await exclusive(floors, account, async () => {
         const { hold: was, ...s } = (await floors.get()) ?? {};
         if (was !== token) { return; }
-        if (await recovers()) { await kept.delete(); await floors.put(s); }
+        if (await recovers()) { await kept.delete(); await floors.put(s); if (holds.get(account) === token) { holds.delete(account); } }
       }).catch(() => {});
     }
     return stopped;
