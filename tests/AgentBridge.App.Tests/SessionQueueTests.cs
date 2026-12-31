@@ -166,6 +166,28 @@ public sealed class SessionQueueTests
         Assert.Equal("{x:Bind DiscardId}", (string?)button.Attribute("AutomationProperties.AutomationId"));
     }
 
+    // A1/A2 for #10101's row actions: Move to urgent and Deliver now are named for their row and keyed by its request.
+    [Theory]
+    [InlineData("OnPromote", "Promote", "Move queued message from", "PromoteQueueMessage-")]
+    [InlineData("OnDeliver", "Deliver", "Deliver now: queued message from", "DeliverQueueMessage-")]
+    public async Task Each_promote_and_deliver_is_named_for_its_row_and_keyed_by_its_request(string click, string member, string start, string id)
+    {
+        var other = Message with { Request = "second", Sender = "Agent on other" };
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(new(true, 2, [Message, other], false)));
+        await queue.RefreshAsync();
+        string Get(QueueMessageRow row, string suffix) => (string)typeof(QueueMessageRow).GetProperty(member + suffix)!.GetValue(row)!;
+        var (first, second) = (queue.Messages[0], queue.Messages[1]);
+        Assert.StartsWith(start, Get(first, "Name"), StringComparison.Ordinal);
+        Assert.Contains("Agent on node", Get(first, "Name"), StringComparison.Ordinal);
+        Assert.Contains(first.QueuedTime, Get(first, "Name"), StringComparison.Ordinal);
+        Assert.NotEqual(Get(first, "Name"), Get(second, "Name"));
+        Assert.Equal(id + "request", Get(first, "Id"));
+        Assert.Equal(id + "second", Get(second, "Id"));
+        var button = QueueXaml().Descendants().Single(e => (string?)e.Attribute("Click") == click);
+        Assert.Equal($"{{x:Bind {member}Name}}", (string?)button.Attribute("AutomationProperties.Name"));
+        Assert.Equal($"{{x:Bind {member}Id}}", (string?)button.Attribute("AutomationProperties.AutomationId"));
+    }
+
     // ui.md §9.1 A6: WinUI raises no LiveRegionChanged when a bound TextBlock's text changes, so the view raises it.
     [Fact]
     public void The_action_status_line_is_announced_when_its_words_change()

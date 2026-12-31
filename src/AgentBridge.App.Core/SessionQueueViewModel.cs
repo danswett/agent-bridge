@@ -14,9 +14,13 @@ public sealed record QueueMessageRow(string Sender, string QueuedTime, string Me
     public bool Discardable { get; init; }
     public bool Promotable { get; init; }
     public bool Deliverable { get; init; }
-    // ui.md §9.1 A1/A2: each row's Discard names its row and takes its AutomationId from the stable request id.
+    // ui.md §9.1 A1/A2: each row's Discard, Move to urgent and Deliver now name their row and take their AutomationId from the stable request id.
     public string DiscardName => $"Discard queued message from {Sender}, {QueuedTime}";
     public string DiscardId => $"DiscardQueueMessage-{Request}";
+    public string PromoteName => $"Move queued message from {Sender}, {QueuedTime} to urgent";
+    public string PromoteId => $"PromoteQueueMessage-{Request}";
+    public string DeliverName => $"Deliver now: queued message from {Sender}, {QueuedTime} and every earlier one";
+    public string DeliverId => $"DeliverQueueMessage-{Request}";
 
     public static QueueMessageRow From(PendingMessage message) => new(message.Sender,
         $"Queued {message.QueuedAt.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)}",
