@@ -39,6 +39,12 @@ function timers() {
   return t;
 }
 const settle = () => new Promise((r) => { setTimeout(r, 0); });
+// Roaming fails closed without Web Locks, which Node 22 (CI) lacks: every test here gets one realm's.
+if (!globalThis.navigator?.locks) {
+  const tails = new Map();
+  const request = (name, fn) => { const run = (tails.get(name) ?? Promise.resolve()).then(() => fn()); tails.set(name, run.catch(() => {})); return run; };
+  Object.defineProperty(globalThis.navigator, 'locks', { value: { request }, configurable: true });
+}
 const where = { records: {}, identity: { deviceId: 'd' }, account: '12345' };
 
 function device(relay, { on = true, ready = () => 'ready', storage = new MemoryStorage(), account = 'alice', owner } = {}) {
@@ -352,7 +358,7 @@ test('turned off during its first manifest read, a start publishes nothing and k
     kv: { get: async (k) => kv.get(k), put: async (k, v) => { kv.set(k, v); }, delete: async (k) => { kv.delete(k); } },
   });
   const started = roaming.connected({ records, identity: { deviceId: 'ab'.repeat(16) }, account: '12345' });
-  await settle();
+  for (let i = 0; !answer; i++) { assert.ok(i < 50, 'the start never reached its manifest read'); await settle(); }
   await roaming.setEnabled(false);
   answer({ error: 'not-found' });
   await started;
@@ -365,11 +371,6 @@ test('turned off during its first manifest read, a start publishes nothing and k
 // while that PUT awaits its reply still lets the create keep its key and publish its own wrap
 // before the stop forgets the key; switched on again, it reads the key back through that wrap.
 test('turned off during its first manifest write, a start still wraps the key to this device', async () => {
-  if (!globalThis.navigator?.locks) {
-    const tails = new Map();
-    const request = (name, fn) => { const run = (tails.get(name) ?? Promise.resolve()).then(() => fn()); tails.set(name, run.catch(() => {})); return run; };
-    Object.defineProperty(globalThis.navigator, 'locks', { value: { request }, configurable: true });
-  }
   const rows = new Map();
   let reached, open;
   const arrived = new Promise((r) => { reached = r; }), held = new Promise((r) => { open = r; });

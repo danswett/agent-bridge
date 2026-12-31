@@ -670,6 +670,7 @@
                     TextAlignment="Center"
                     TextWrapping="Wrap"
                     AutomationProperties.AutomationId="UpdatingBody"
+                    local:ReceiptMarkView.Announcement="{x:Bind ViewModel.AppUpdate.UpdatingAnnouncement, Mode=OneWay}"
                     Text="{x:Bind ViewModel.AppUpdate.UpdatingBody, Mode=OneWay}" />
             </StackPanel>
         </Grid>

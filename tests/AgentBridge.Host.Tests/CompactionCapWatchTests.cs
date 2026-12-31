@@ -37,6 +37,20 @@ public sealed class CompactionCapWatchTests : IDisposable
         Driver = driver, Activity = new() { Compactions = compactions },
     };
 
+    // #10507: of the three ways a send ends pending, only a busy inbox took nothing, so only it is tried again; a held alert retried under a
+    // new request id would arrive once per retry. Each comes from its source, so a renamed code fails here.
+    [Fact]
+    public void Only_a_busy_inbox_leaves_an_alert_untaken_and_a_held_or_laned_one_counts_as_taken()
+    {
+        static bool? Taken(AgentBridge.Host.Lite.LiteDelivery d) => CompactionCapWatch.RemoteTaken(new(d.Outcome!.Value, d.Code, "r")).Taken;
+        Assert.False(Taken(AgentBridge.Host.Lite.LiteDeliver.FromInbox(new ReplyResult(AnswerOutcome.Busy, "account-mismatch"))));
+        Assert.True(Taken(AgentBridge.Host.Lite.LiteDeliver.FromInbox(new ReplyResult(AnswerOutcome.Queued, "inbox:queued"))));
+        Assert.True(Taken(AgentBridge.Host.Lite.LiteDeliver.FromLane(new(DeliveryOfferState.Pending, "Memory only; not durable acceptance."))));
+        Assert.True(CompactionCapWatch.RemoteTaken(new(AgentBridge.Host.Lite.LiteKind.Pending, AgentBridge.Host.Lite.AgentLiteSender.HeldText, "r")).Taken);
+        Assert.True(CompactionCapWatch.RemoteTaken(new(AgentBridge.Host.Lite.LiteKind.Pending, AgentBridge.Host.Lite.AgentLiteSender.HostUpdating, "r")).Taken);
+        Assert.False(CompactionCapWatch.RemoteTaken(new(AgentBridge.Host.Lite.LiteKind.Unconfirmed, null, "r")).Taken);
+    }
+
     [Fact]
     public async Task The_cap_is_flagged_once_it_is_reached_and_not_before()
     {
@@ -236,6 +250,22 @@ public sealed class CompactionCapWatchTests : IDisposable
         await watch.SweepAsync([At("a", 15)]);
         Assert.Equal(2, remote.Count);
         Assert.Equal(["c", "engineering-lead", "engineering-lead"], sent.Select(m => m.To));
+        Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
+    }
+
+    // #10484: the watch runs from early in startup, before its routes are wired; a sweep then must not make a final unrouted call.
+    [Fact]
+    public async Task A_sweep_before_the_host_finishes_wiring_its_routes_alerts_nobody_and_keeps_the_cap_reached()
+    {
+        var watch = Mailing();
+        watch.Ready = false;
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Empty(sent);
+        Assert.Equal("reached", watch.Get("a")?.Action);
+        watch.Remote = (role, capped, text) => { sent.Add((role, text)); return Task.FromResult<(bool?, string)>((true, "")); };
+        watch.Ready = true;
+        await watch.SweepAsync([At("a", 15)]);
+        Assert.Equal(["c", "engineering-lead"], sent.Select(m => m.To));
         Assert.Equal(CompactionCapWatch.Alerted, watch.Get("a")?.Action);
     }
 

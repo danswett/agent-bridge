@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Blueprint.Briefs;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
@@ -26,7 +27,11 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     // The exact full session id this launch replaces, recorded on the roster; never a name, and never with resume. Omitted when null.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null,
     // #9062 B2d: the committed work claim's ids, only with a claim (LaunchProtocol.Check); recorded with the launch for B2c to bind. Omitted when null.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchAssignment? Assignment = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchAssignment? Assignment = null,
+    // shared-launch-brief.md T2: the structured role and provider the prompt's standing brief was composed from, and its digest.
+    // The prompt is taken as bound (LaunchBrief.Receive), never composed again. Omitted when null, so a launch without one binds as before.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchBriefDigest? Brief = null);
+public sealed record LaunchBriefDigest(string Role, string Provider, string Digest);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -113,10 +118,12 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (input.WatchUntil is not null && input.Grant != Guid.Empty) { return "watchUntil"; }
         if (string.IsNullOrWhiteSpace(input.Name)) { return "name"; }
         if (input.Workspace is null || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)) { return "workspace"; }
-        // A resume reopens a stored session as it was, so any member it cannot carry refuses the resume itself.
+        // A resume reopens a stored session as it was, so any member it cannot carry refuses the resume itself; headless may ask
+        // for a headless resume (#8257).
         if (input.Resume is { } resume && (resume.Length is 0 or > 128 || resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
-            || input.Grant != Guid.Empty || !string.IsNullOrEmpty(input.Workspace) || input.Isolated || input.Headless is not null
-            || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null))
+            || input.Grant != Guid.Empty || !string.IsNullOrEmpty(input.Workspace) || input.Isolated
+            || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null
+            || input.Brief is not null)) // shared-launch-brief.md: a resume is not a new assignment
         { return "resume"; }
         if (!LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal)) { return "agent"; }
         if (input.Permissions is not (null or "ask" or "allowAll")) { return "permissions"; }
@@ -134,6 +141,12 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         { return "claim"; }
         if (input.Assignment is not null && LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim,
             DisplayRole = input.DisplayRole, Assignment = input.Assignment }) is not null) { return "assignment"; }
+        // shared-launch-brief.md T2: a composed prompt is received as bound: a known role and provider, and standing text that still
+        // matches the digest binding it to that role and provider.
+        if (input.Brief is { } brief && (!LaunchBrief.Roles.Contains(brief.Role, StringComparer.Ordinal)
+            || !LaunchBrief.Providers.Contains(brief.Provider, StringComparer.Ordinal)
+            || input.Prompt is null || LaunchBrief.Receive(input.Prompt, brief.Role, brief.Provider, brief.Digest).Problem is not null))
+        { return "brief"; }
         return LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
             EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null ? "endWhenIdle" : null;
     }
@@ -157,7 +170,28 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         { throw new FleetLaunchDenied("policy"); }
     }
 
+    // Owner S54: a seat launch with no replaces of its own replaces the seat's verified holder, read here, before the new session
+    // can claim the seat. No holder, an unreadable seat or the launcher itself records nothing. Null: seats are never read.
+    public AgentBridge.Host.Fleet.IRoleSeatClient? Seats { get; init; }
+    static readonly TimeSpan SeatReadTimeout = TimeSpan.FromSeconds(5);
+
     async Task<FleetLaunchContext> PrepareAsync(GrantSubject subject, string session, FleetLaunchInput input)
+    {
+        var context = await PrepareCoreAsync(subject, session, input);
+        return input.WatchUntil is null && context.Request is { SeatRole: { } role, Replaces: null } request
+            && await SeatHolderAsync(role) is { } holder && !string.Equals(holder, session, StringComparison.OrdinalIgnoreCase)
+            ? context with { Request = request with { Replaces = holder } } : context;
+    }
+
+    async Task<string?> SeatHolderAsync(string role)
+    {
+        if (Seats is null) { return null; }
+        using var timeout = new CancellationTokenSource(SeatReadTimeout);
+        try { return (await Seats.ReadAsync(role, timeout.Token)).Verified is { } id && FleetSessionId.IsCanonical(id) ? id : null; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    async Task<FleetLaunchContext> PrepareCoreAsync(GrantSubject subject, string session, FleetLaunchInput input)
     {
         var context = new FleetLaunchContext(input, subject, Bind(input));
         if (input.WatchUntil is null) { ReleaseEndedWorkers(); }

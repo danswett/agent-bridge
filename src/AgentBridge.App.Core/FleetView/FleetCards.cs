@@ -35,8 +35,8 @@ namespace AgentBridge.App.Core.FleetView
         public string State => card.State;
         public string? Line2 => card.Line2;
         public bool Online => card.Online;
-        // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
-        public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
+        // Health is the roster's load band word (F3, #7652); with no measured band, its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
+        public string HealthText => card.Online ? card.HealthWord ?? "Not measured yet" : card.OfflineLine ?? "Offline";
         public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
         // The figures and the measurement in words under it, from the load channel while the page is shown (FleetLoadWatch).
         public FleetHealthLines Health
@@ -156,16 +156,15 @@ namespace AgentBridge.App.Core
         readonly Lock rosterLock = new();
         bool fleetShown;
 
-        // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery sweeps.
+        // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery.
         public bool FleetShown
         {
             get => fleetShown;
-            set { if (Set(ref fleetShown, value)) { if (value) { _ = ReadRosterAsync(); } else { SyncFleetLoads(); } } }
+            set { if (Set(ref fleetShown, value)) { if (value) { rosterAt = null; _ = ReadRosterAsync(); Due(); } else { SyncFleetLoads(); } } }
         }
 
         // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
         public bool FleetNarrow { get; set; }
-        internal const int RosterEvery = 3;
         internal const int MaxRosterPages = 64;
 
         // The page's only source (owner rule, Dec 15): fleet.list from this machine's host, every page of one snapshot.
@@ -246,7 +245,7 @@ namespace AgentBridge.App.Core
         void SyncFleetCards()
         {
             var source = fleetRoster is null || rosterAccount != Fleet?.Account ? FleetRoster.Empty : rosterCurrent ? fleetRoster
-                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null, UpdateState = null } : m)], []);
+                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null, UpdateState = null, Load = null } : m)], []);
             var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId, fleetCanRun);
             var want = page.Cards.Select(card =>
             {

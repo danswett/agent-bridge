@@ -102,6 +102,7 @@ Only existing `LocalClient` `hello`, `session.get` and `session.answer` are used
 Supply a non-nil UUID for this intent; keep it only for that same session/question/choice. The command never retries automatically or retargets a request.
 `AgentAncestry.Inside` checks fresh, complete ancestry before connecting and immediately before submitting. Agent children and unknown/partial ancestry fail closed.
 Only an ordinary main-session Copilot approval's single `decision` choice is supported. Missing, stale, changed, delegated, at-machine, truncated, escaped, trust, form and unsupported shapes/choices are refused.
+An approval with `input` (P9a) prints it under "It runs:" after the message, and is refused if it would mislead a terminal, as its message is. Approve then sends `inputShown` (`QuestionInputs.Shown`, the vectors in [v1-sessions.md](protocol/v1-sessions.md)) to a host offering `sessions.approveInput`; Deny, and a host without it, send none.
 Exit 0 means delivered; 3 means unconfirmed (including a lost/malformed post-submit response); 4 means refused/stale/busy/unavailable; 2 means invalid syntax. Raw host reasons are not printed.
 This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4-evidence.md#c1---reconcile-the-person-cli-action-transport-and-caller-contract) at `0ebc6673898fd1d8b66d98bf7e356a9644a15eeb` is still a proposed follow-up, not a landed contract. Relay-only person-device trust/escaped approval and full S4/live qualification remain separate.
 
@@ -117,8 +118,8 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Copilot CLI | Permission prompts: a shell command, path access, a file edit or read, a URL, an MCP tool, a custom tool | Yes, beyond agent-ha-bridge (below): approve once or deny. Refused, `answerAtMachine`, when `permissions.remoteApproval` is off. A character not drawn where it runs and a right-to-left letter are shown escaped (#220); such an approval carries `escaped`, and Approve on it takes the two-step confirmation from a person's device this machine approved, through the relay only, or is held at the machine by `permissions.escapedApproval` (#803, [v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). Deny goes as for any approval. While other permission requests wait, such a character in the text Copilot was given for any of them, the listed one's own included, makes the listed one `answerAtMachine`, Deny included, unless it is only in a path request's access kind (#690, below) |
 | Copilot CLI | Other permission prompts (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read | Refused, `answerAtMachine` |
 | Claude Code | `AskUserQuestion`, one to four questions, each one option (`choice`) or several (`multi`, at least one, the first nine rows) | Yes |
-| Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question asked by itself, of one option (`choice`) or several (`multi`, beside any ticks; #42) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
-| Claude Code | Free text in any other `AskUserQuestion` (several questions) | Refused: no field offers `allowOther` (below) |
+| Claude Code | Free text in `AskUserQuestion` ("Type something else"): one question asked by itself, of one option (`choice`) or several (`multi`, beside any ticks; #42), or any question of a form whose questions all have a header (#42) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
+| Claude Code | Free text in a form with a question that has no header | Refused: no field offers `allowOther` (below) |
 | Claude Code | More than four questions, a question without options, two questions with the same text, a multi-select past its ninth option, input the host cannot read | Refused, `answerAtMachine`. Claude Code refuses every one of these shapes itself before drawing a prompt (#1001, below), so only a damaged transcript reaches them |
 | Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort. With `permissions.claudeApproval` on: approve or deny from a person's device through the relay only ([below](#claude-permission-prompts-1003)) |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
@@ -133,13 +134,12 @@ the machine.", after "Answer at the machine · *machine*". It changes no deliver
 These are what agent-ha-bridge answers, with two deliberate gaps and one deliberate
 addition. The addition, at the user's request: Copilot's permission prompts, which
 agent-ha-bridge only mirrors as an alert. The gaps: Claude's free
-text for several questions: agent-ha-bridge's only walk to
-"Type something" presses Down two rows past the options, Enter, the words and Enter, and
-its own code marks that path "not re-verified" (its README says `AskUserQuestion` never
-ran against a real question); a walk that misses answers in the person's name. One
-question of one option was walked live (Claude Code 2.1.340, #7947) and takes the words,
-and so does one list of several options (Claude Code 2.1.351, #42); several questions were
-captured but are not planned yet. And a Claude multi-select left
+text in a form with a question that has no header. Its review screen reads each answer
+back by its question's header, so without one the words cannot be held to what was
+typed; agent-ha-bridge's own walk to "Type something" was never verified against a real
+question either. Free text in one question of one option was walked live (Claude Code
+2.1.340, #7947), and in one list of several options and in a form whose questions all
+have a header (Claude Code 2.1.351, #42). And a Claude multi-select left
 empty, which agent-ha-bridge refuses for Claude too; it can be added once walked live.
 
 Claude's other refusals are guards, not gaps (#1001). Claude Code's own `AskUserQuestion`
@@ -780,13 +780,16 @@ hook proves the pipe it reaches is this host, then waits on it (`approval.wait`)
 and the prompt is listed as the session's approval and pushed as any question is. The PWA offers
 Approve or Deny on any held prompt. The Windows app and Home Assistant offer them only when the
 message is drawn as written (no misleading reference, and a shape they draw as is); otherwise, as
-with `Bash: echo hi | cat`, it shows there as answered at the machine. Nothing is typed into
+with a line of the command shaped as a fence (below), it shows there as answered at the machine. Nothing is typed into
 Claude: the hook prints the verdict.
 
 Only an answer from a person's device through the relay settles it. One on this machine's pipe,
-from Home Assistant or from an agent is refused, and the prompt keeps waiting. A prompt whose
-shown message (`tool: command`, tool name and escapes included) is longer than 300 characters, or
-one that changed since it was listed, is answered at the machine. Approve
+from Home Assistant or from an agent is refused, and the prompt keeps waiting. The prompt is listed
+as `Allow **<tool>**?` over the command (or the tool's whole input) in a fenced block, so the
+Windows app and Home Assistant draw it as written and offer the buttons even for `ls | sort` (#9707).
+They still leave it to the machine when a line of the command is shaped as a fence (```` ``` ```` or
+`~~~`). A listing longer than 300 characters (a command of about 280; tool name and escapes count), or a command that changed
+since it was listed, is answered at the machine. Approve
 on a prompt with escapes takes the #803 confirmation. No answer within the wait, or any failure,
 prints nothing, and Claude shows its own prompt at the machine: nothing is ever allowed by default,
 and nothing is remembered. Design: [claude-approval-channel.md](design/claude-approval-channel.md).
@@ -835,9 +838,10 @@ order, committed with its own Enter:
   console's output code page, read while attached. In 932, 936, 949, 950 or any double-byte
   code page, only printable ASCII is admitted and anything else is refused before any key
   (#8063). When the code page is not known (a failed read), the rule above holds alone and
-  the read-back stops an answer drawn wider than typed. The Enter that finishes a review screen (next) is never sent for words of your own:
-  this prompt submits directly, so that Enter, bound to no screen, would have nothing of the
-  answer to finish; words not recorded in time are unconfirmed.
+  the read-back stops an answer drawn wider than typed. For one question asked by itself, the
+  Enter that finishes a review screen (next) is never sent for words of your own: this prompt
+  submits directly, so that Enter, bound to no screen, would have nothing of the answer to
+  finish; words not recorded in time are unconfirmed.
 * **Words of your own in a list of several options** (#42; one question only). As captured
   from Claude Code 2.1.351: each option is "n. [ ] label", then "Type something else" in a
   box of its own, then an unnumbered "Submit", and the footer reads "space to toggle". The
@@ -853,10 +857,33 @@ order, committed with its own Enter:
   place is not answered.
   Claude records the ticked labels in list order and then the words, joined by ", ", so
   words holding a comma, or reading as one of the options, are refused before any key.
+* **Words of your own in a form of several questions** (#42). As captured from Claude
+  Code 2.1.351 (walk B): a row of tabs ("Ask  Size   Toppings   Submit", a tab marked
+  " √" once answered), one question drawn at a time, the next only once the one before it
+  is committed, and a list's free-text row followed by "Next" in place of "Submit". After
+  the last question comes a review: each answer as "Header:  answer" on a row of its own,
+  then "> 1. Submit answers" and "2. Cancel". So the form is typed a step at a time, in one
+  typing turn, each step planned from the screen as read then and held to it as above: the
+  first step only if the screen is that question as captured (or nothing is typed and the
+  answer is refused); each later one once the screen has changed and reads the same twice
+  running; a question answered with an option is Down to it and Enter, held to its row
+  selected and to the question's own row; and last a single Enter on the review, held to
+  every answer reading back as
+  Claude will record it and to "Submit answers" selected. Every question needs a header to
+  be read back by, so a form with one that has none offers no `allowOther`; a list needs
+  at least one tick or words (one submitted empty records nothing for it). Each question's
+  words are refused before any key just as one asked by itself: more than 64 characters,
+  or a character not proved one display cell wide (above), and in a list of several
+  options a comma or words reading as one of the options; and a list whose answer reads
+  "Not answered", which the review shows for a list left empty. Only the review's Enter
+  reports the answer typed. A later step
+  whose screen does not hold types nothing more: the answer is unconfirmed, with the rest
+  left for the person at the machine, and the unbound review Enter (next) is never sent.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
   is recorded for the call 1.5 s after the keys, and the transcript still shows it
   unanswered, the host presses Enter once, with the same last checks as the answer. Never
-  twice.
+  twice. A form answered with words of your own (above) is the exception: its review
+  Enter, held to the screen, is its one Enter, and this one is never sent.
 
 Delivered when the `tool_result` for the call's `tool_use` id records the answer typed:
 every question's answer in `toolUseResult.answers` (a multi-select's labels in list order

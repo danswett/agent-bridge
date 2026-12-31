@@ -101,6 +101,9 @@ public sealed class LiteLaunchLogTests : IDisposable
         Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(-400) }));
         Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(1500) }));
         Assert.True(LiteComposition.ProcessEnded(bound with { Id = int.MaxValue }));
+        // #8628: a seat restore or watch holds a reused pid (start outside the slack) as unproved, never as its holder running.
+        Assert.False(LiteComposition.ProcessGone(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(400) }));
+        Assert.Null(LiteComposition.ProcessGone(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(1500) }));
     }
 
     // #8939: on Linux a restarted host re-estimates a live process's start up to about a second off. The persisted grant

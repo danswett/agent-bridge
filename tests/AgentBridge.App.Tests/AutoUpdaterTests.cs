@@ -6119,17 +6119,33 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         var wait = new UpdateTurnWait(2, time.GetUtcNow().AddMinutes(10));
         var seen = new List<UpdateTurnWait?>();
-        auto.TurnWaitChanged += () => seen.Add(auto.TurnWait);
+        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        auto.TurnWaitChanged += () => { seen.Add(auto.TurnWait); shown.TrySetResult(); };
+        // #10469: no install under way, so a wait in host.status is not the app's to show.
+        await host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = wait });
+        await Wait.UntilAsync(() => connection.Status?.UpdateTurnWait == wait, "the wait in host.status");
+        Assert.Null(auto.TurnWait);
+        Assert.Empty(seen);
+        await host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = null });
+        await Wait.UntilAsync(() => connection.Status?.UpdateTurnWait is null, "the wait gone from host.status");
+        UpdateTurnWait? afterStop = default;
+        (LinkState, UpdateTurnWait?)? atApply = null;
+        updater.OnApply = () => { atApply = (connection.State, connection.Status?.UpdateTurnWait); afterStop = auto.TurnWait; };
         host.StopsWhenAsked(_ =>
         {
             host.SendAsync(HostOps.StatusEvent, host.Status with { UpdateTurnWait = wait }).GetAwaiter().GetResult();
-            SpinWait.SpinUntil(() => seen.Count > 0, TimeSpan.FromSeconds(5));
+            // Named and asserted: the stop is answered only once the app has seen the wait.
+            Assert.True(shown.Task.Wait(TimeSpan.FromSeconds(30)), "the app never raised TurnWaitChanged for the host's wait");
         });
         Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true)));
 
         Assert.True(updater.Applied);
         Assert.Equal(wait, seen[0]);
         Assert.All(seen.Skip(1), Assert.Null);
+        // #10469: still installing, but the host has gone: its last host.status no longer speaks for it.
+        Assert.NotEqual(LinkState.Connected, atApply!.Value.Item1);
+        Assert.Equal(wait, atApply.Value.Item2);
+        Assert.Null(afterStop);
         var screen = AppUpdateViewModel.For(auto);
         Assert.DoesNotContain("Waiting", screen.UpdatingBody, StringComparison.Ordinal);
     }
@@ -6358,7 +6374,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
         }
         Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
-        Assert.EndsWith("; \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn", auto.State.Waiting);
+        Assert.EndsWith("; \u201cFix the build\u201d, \u201cShip it\u201d and session 01234567 are in a turn; Restart to update on this machine installs, pausing those that run from this installation; the others keep running", auto.State.Waiting);
     }
 
     // #9044 (review on #9702): three 60-character CJK titles are 540 bytes, past Waiting's 512. The names are fitted to what
@@ -6388,7 +6404,37 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
         }
         Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
-        Assert.Matches("; \u201c\u6F22+\u2026?\u6F22*\u201d, \u201c\u5B57+\u2026?\u5B57*\u201d and \u201c\u8A9E+\u2026?\u8A9E*\u201d are in a turn$", auto.State.Waiting);
+        // The action is reserved first: the names shorten (or fewer are listed) to fit, and it is never cut.
+        Assert.EndsWith($" in a turn; {AutoUpdater.PausesAndInstalls}", auto.State.Waiting);
+        Assert.Contains("\u2026", auto.State.Waiting);
+        Assert.True(Encoding.UTF8.GetByteCount(auto.State.Waiting!) <= UpdateProtocol.Reason);
+    }
+
+    // #9044 slice C: titles that would only just fit without the action. Its bytes are reserved before the names are
+    // fitted, so they shorten further and the whole line, action included, stays within Waiting's 512.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Needs_you_names_the_restart_action_in_full_even_when_the_names_only_just_fit()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        string Title(char c) => new(c, 60);
+        await StartAsync(null, Make.Session("s1", title: Title('\u0416')), Make.Session("s2", title: Title('\u0434')), Make.Session("s3", title: Title('\u8A9E')));
+        host.On(HostOps.Stop, _ => throw new SessionsInTurnException(HostStopRequest.TurnsBusy(3, HostStopRequest.PersonTurnWait), ["s1", "s2", "s3"]));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held for turns");
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.EndsWith($" are in a turn; {AutoUpdater.PausesAndInstalls}", auto.State.Waiting);
+        Assert.True(Encoding.UTF8.GetByteCount(auto.State.Waiting!) <= UpdateProtocol.Reason);
     }
 
     // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the

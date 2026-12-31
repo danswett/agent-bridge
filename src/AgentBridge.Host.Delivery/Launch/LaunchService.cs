@@ -25,6 +25,9 @@ public interface ISessionLauncher
     bool Available { get; }
 
     Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default);
+    // #7697 H2: launch.options asked with ifVersion: null when what it would answer now is exactly what it answered at that version
+    // in this run, else the whole answer. A launcher that keeps no versions always answers in whole.
+    async Task<LaunchOptions?> OptionsSinceAsync(int version, CancellationToken cancellationToken = default) => await OptionsAsync(cancellationToken);
 
     Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default);
     // dispatch is asked again just before the process starts; a launcher with no start queue can only ask it now.
@@ -62,6 +65,8 @@ public interface ISessionLauncher
     bool WasFleetLaunched(string session) => false;
     bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
+    // The role the records of this one incarnation carry; a launcher without per-incarnation records answers LaunchRole.
+    string? LaunchRoleOf(string session, SessionProcess process) => LaunchRole(session);
     string? SessionRoleOf(string session, SessionProcess? process) => null;
     LaunchConfig? FleetConfig => null;
     IReadOnlyList<LaunchStatus> LaunchStatuses() => [];
@@ -157,8 +162,6 @@ public sealed class LaunchServiceOptions
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
     public IInputOwnership? InputOwnership { get; init; }
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
-    public bool HomeAssistantEnabled { get; init; }
-    public Uri? HomeAssistantBaseUrl { get; init; }
 
     // How long a launch request waits for the session to register before it answers
     // unconfirmed. Copilot registers in seconds; a first launch that has to sign in can take
@@ -217,7 +220,8 @@ public sealed class LaunchServiceOptions
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
     // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
     public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
-    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle.
+    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle,
+    // as is a resumable store's change or discovery's hold (#7697).
     public string? ConfigFolder { get; init; }
     public TimeSpan ConfigSettle { get; init; } = TimeSpan.FromSeconds(1);
 
@@ -404,11 +408,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (versionGate)
             {
                 source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+                source.HeldChanged += () => ResumableMoved(null);
                 var (revision, sessions) = source.RevisedSnapshot();
                 seeded = revision;
                 foreach (var live in sessions) { models[live.Id] = live.Model; }
             }
         }
+        resumable.Touched = ResumableMoved;
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
@@ -449,7 +455,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumes between their request and their launch's end, counted per session and held by file for other host processes
-    // (ResumableHold): ResumableRetention leaves them alone.
+    // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
     // How long a resume waits out a move before it is refused (tests shorten it).
@@ -636,6 +642,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public async Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => (await OptionsResolvedAsync(cancellationToken)).Options;
 
+    // #7697 H2: null only when this read moved nothing and matched, byte for byte, the answer stamped with that version. A trust
+    // question is shaped per peer after this (SessionService.ForPeer), so an answer that carries one is always sent whole.
+    public async Task<LaunchOptions?> OptionsSinceAsync(int version, CancellationToken cancellationToken = default)
+    {
+        var read = await OptionsResolvedAsync(cancellationToken);
+        return read.Same && read.Options.Version == version && read.Options.Trust is null ? null : read.Options;
+    }
+
     public async Task<LaunchOptions> NewLaunchOptionsAsync(CancellationToken cancellationToken = default) =>
         (await ResolveAsync(cancellationToken, listResumable: false)).Options;
 
@@ -670,18 +684,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         (int Version, Scan Scan, string Mark)? h;
         bool watched;
         lock (versionGate) { (watched, h) = (watching, watching && held is { } x && x.Version == before ? x : null); }
-        var mark = watched ? await MarkAsync() : null;
+        var moves = resumable.Moves;
+        var (mark, stored) = watched ? await MarkWithinAsync(budget.Token) : (null, null);
         var scan = h is { } k && k.Mark == mark && await OwnersUnmovedAsync(k.Scan, budget.Token) ? k.Scan : null;
         if (scan is not null) { scan = await ProfilesRereadAsync(scan); }
         var resolved = scan is null
             ? await ResolveAsync(CancellationToken.None, logged: true, budget.Token)
             : await FinishAsync(scan, CancellationToken.None, budget.Token);
-        var version = Compared(before, resolved.Options);
-        Hold(resolved, version, mark);
-        return resolved with { Options = resolved.Options with { Version = version } };
+        var (version, same) = Compared(before, resolved.Options);
+        Hold(resolved, version, resumable.Moves == moves && resolved.Scan?.Stored == stored ? mark : null);
+        return resolved with { Options = resolved.Options with { Version = version }, Same = same };
     }
 
-    // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept.
+    // Only a whole read, only while watched, and only at the version now current: a read the version moved under is not kept, nor
+    // one the resumable store moved under after its mark (#10068.5), which may have passed a session over that the mark listed, nor
+    // one whose stores listed other candidates than its mark did (r5085309578: a store changed and changed back, A to B to A).
     void Hold(Resolved resolved, int version, string? mark)
     {
         lock (versionGate)
@@ -690,10 +707,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
-    // What a read depends on that no event marks, cheap to take: where each agent is found, the workspaces configured, the
-    // resumable candidates (each store's list is kept until its watcher sees a change), and where git is and when it last changed.
-    async Task<string> MarkAsync()
+    // r5085251555: the mark's reads (a workspace or candidate folder on a dead share, git's stamp) can block, so the mark is taken off
+    // the caller within the read's budget. One not taken in time, or asked while a stuck one still runs, is no mark: the read is
+    // made in full and not held, and no second mark is started beside a stuck one.
+    Task<(string Mark, string Stored)>? marking;
+
+    async Task<(string? Mark, string? Stored)> MarkWithinAsync(CancellationToken budget)
     {
+        Task<(string Mark, string Stored)> task;
+        lock (versionGate)
+        {
+            if (marking is { IsCompleted: false }) { return (null, null); }
+            task = marking = Task.Run(MarkAsync, CancellationToken.None);
+        }
+        _ = task.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        try { return await task.WaitAsync(budget); }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested) { return (null, null); }
+    }
+
+    // What a read depends on that no event marks, cheap to take: where each agent is found, the workspaces configured, the
+    // resumable candidates (each store's list is kept until its watcher sees a change) and where each one's folder resolves now,
+    // and where git is and when it last changed. #10163: and what leaves a candidate out that its event may not have told yet:
+    // the sessions discovery lists (its Changed comes after its list moves) and those a launch here started that still run.
+    async Task<(string Mark, string Stored)> MarkAsync()
+    {
+        var stored = "";
         var mark = new System.Text.StringBuilder();
         var executables = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var l in Launchers.All)
@@ -706,15 +744,32 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var physical = Folders.Physical(w.Path);
             mark.Append(w.Label).Append('|').Append(w.Path).Append('|').Append(w.Isolate).Append('|').Append(physical).Append('|').Append(physical is not null && options.IsSystemDirectory(physical)).Append('\n');
         }
+        // r5085251599: and each one's agent and model, which the agents' model choices are taken from, resumable list or not.
+        foreach (var s in source.Snapshot().OrderBy(s => s.Id, StringComparer.OrdinalIgnoreCase)) { mark.Append("live ").Append(s.Id).Append('|').Append(s.Agent).Append('|').Append(s.Model).Append('\n'); }
         if (Config.ResumeCount > 0)
         {
-            // Round-trip times: a record's ToString drops the fraction of a second.
-            foreach (var e in await CandidatesAsync(executables, CancellationToken.None))
-            {
-                mark.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
-            }
+            var folders = new HashSet<string>(StringComparer.Ordinal);
+            var candidates = (await CandidatesAsync(executables, CancellationToken.None)).ToList();
+            mark.Append(stored = Stored(candidates));
+            foreach (var e in candidates) { if (e.Folder is { } folder) { folders.Add(folder); } }
+            // A start folder (Folders.StartFolder) is approved only once it exists.
+            foreach (var folder in folders.Order(StringComparer.Ordinal)) { mark.Append("folder ").Append(folder).Append('|').Append(Folders.Physical(folder)).Append('\n'); }
+            List<string> running;
+            lock (pendingGate) { running = [.. launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)]; }
+            foreach (var id in running.Order(StringComparer.OrdinalIgnoreCase)) { mark.Append("running ").Append(id).Append('\n'); }
         }
-        return mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString();
+        return (mark.Append("git ").Append((options.GitStamp ?? GitStamp)()).ToString(), stored);
+    }
+
+    // The stored candidates as a mark lists them. Round-trip times: a record's ToString drops the fraction of a second.
+    static string Stored(IEnumerable<ResumeEntry> candidates)
+    {
+        var lines = new System.Text.StringBuilder();
+        foreach (var e in candidates)
+        {
+            lines.Append(e.Id).Append('|').Append(e.Agent).Append('|').Append(e.Launcher).Append('|').Append(e.Summary).Append('|').Append(e.Folder).Append('|').Append(e.Updated?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+        }
+        return lines.ToString();
     }
 
     // The git a worktree check starts (by name, so off PATH) and its write time.
@@ -788,16 +843,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return true;
     }
 
-    int Compared(int before, LaunchOptions answer)
+    // Same: nothing moved while this was read and it is exactly what was last answered at the version it is stamped with.
+    (int Version, bool Same) Compared(int before, LaunchOptions answer)
     {
         var content = System.Text.Json.JsonSerializer.Serialize(answer, ProtocolJson.Options);
         lock (versionGate)
         {
             // Moved while this was read: stamped as it was asked, so the notice of the move makes a client ask again.
-            if (optionsVersion != before) { return before; }
-            if (answered is not null && answered != content) { OptionsStale(); }
+            if (optionsVersion != before) { return (before, false); }
+            var same = answered == content;
+            if (answered is not null && !same) { OptionsStale(); }
             answered = content;
-            return optionsVersion;
+            return (optionsVersion, same);
         }
     }
 
@@ -813,8 +870,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
 
-    // Sent but not advertised (#10056 review): a resumable store's change and an input no event marks move the options with no notice.
-    public bool Notices => false;
+    // #7697 H3: advertised now that a resumable store's change is told (H1) and a client asks with ifVersion when its Launch page opens
+    // (H2), which finds what no event marks (#10056 review).
+    public bool Notices => true;
 
     public void Watched(int count)
     {
@@ -876,9 +934,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
                 int before;
                 lock (versionGate) { before = optionsVersion; }
-                var mark = await MarkAsync();
+                var moves = resumable.Moves;
+                var (mark, stored) = await MarkWithinAsync(budget.Token);
                 var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
-                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options), mark); }
+                if (resolved.Omitted is null) { Hold(resolved, Compared(before, resolved.Options).Version, resumable.Moves == moves && resolved.Scan?.Stored == stored ? mark : null); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
             if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
@@ -932,6 +991,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // #7697: a resumable store's change, or discovery's hold, rechecks the options soon after while a channel watches, and the
+    // recheck tells a notice when the answer moved (a write can change nothing offered). Not a write of a session still live here
+    // (by discovery, or a launch's process still running): a live transcript changes every few seconds, and Moved tells its end.
+    void ResumableMoved(string? id)
+    {
+        lock (versionGate) { if (!watching || id is not null && models.ContainsKey(id)) { return; } }
+        if (id is not null) { lock (pendingGate) { if (launchedOn.TryGetValue(id, out var started) && starter.Running(started)) { return; } } }
+        Settle();
+    }
+
     // A session that came, went or changed model: the resumable list and each agent's models follow the live sessions.
     bool Moved(SessionChange change)
     {
@@ -953,7 +1022,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // The options, with what a launch needs that a client is not sent: each launcher's
     // executable and each resumable session's entry.
-    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null, Scan? Scan = null);
+    internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null, Scan? Scan = null)
+    {
+        public bool Same { get; init; }
+    }
 
     // logged: launch.options, the only call logged.
     // budget: expires the folder checks of launch.options; a launch has none.
@@ -1012,7 +1084,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             .ToList();
 
         Lap();
-        var (entries, omitted, owners) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null, []);
+        var (entries, omitted, owners, stored) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null, [], "");
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
@@ -1035,7 +1107,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             UpdatedAt = e.Entry.Updated,
         }).ToList();
 
-        var resolved = await FinishAsync(new Scan(agents, workspaces, resumableList, executables, [.. entries.Select(e => e.Entry)], omitted, owners), ct, budget);
+        var resolved = await FinishAsync(new Scan(agents, workspaces, resumableList, executables, [.. entries.Select(e => e.Entry)], omitted, owners) { Stored = stored }, ct, budget);
         if (logged)
         {
             // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
@@ -1047,7 +1119,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // #7698 S3: what a read finds by looking (agents, workspaces, resumable sessions), which a held answer keeps.
     internal sealed record Scan(IReadOnlyList<LaunchAgent> Agents, IReadOnlyList<LaunchWorkspace> Workspaces, IReadOnlyList<ResumableSession> Resumable,
-        IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Entries, Omission? Omitted, IReadOnlyList<(string Id, OwnershipRead Read)> Owners);
+        IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Entries, Omission? Omitted, IReadOnlyList<(string Id, OwnershipRead Read)> Owners)
+    {
+        // The candidates the stores listed to this read, as its mark lists them.
+        public string Stored { get; init; } = "";
+    }
 
     // The parts read at every ask, held or not: defaults, busy, trust, agent launch and headless, then the byte budget.
     async Task<Resolved> FinishAsync(Scan scan, CancellationToken ct, CancellationToken budget)
@@ -1152,10 +1228,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // store, each once and under its own agent, with the live ones left out (two CLIs on one
     // transcript would corrupt it) and only those in approved folders kept, before the list is
     // cut to resumeCount. Newest first.
-    async Task<(List<Offered> Offered, Omission? Omitted, List<(string Id, OwnershipRead Read)> Owners)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
+    async Task<(List<Offered> Offered, Omission? Omitted, List<(string Id, OwnershipRead Read)> Owners, string Stored)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
     {
-        if (Config.ResumeCount <= 0) { return ([], null, []); }
-        var candidates = await CandidatesAsync(executables, ct);
+        if (Config.ResumeCount <= 0) { return ([], null, [], ""); }
+        var candidates = (await CandidatesAsync(executables, ct)).ToList();
         var once = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = candidates.Where(e => once.Add(e.Id))
             .OrderByDescending(e => e.Updated ?? DateTimeOffset.MinValue)
@@ -1210,7 +1286,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         // #7698 S3: what a held answer reads again; a live session's was not read, and its end is an event.
         List<(string Id, OwnershipRead Read)> owners = [.. eligible.Where(x => x.Read is not null && !busy.Contains(x.Entry.Id)).Select(x => (x.Entry.Id, x.Read!.Value))];
-        return (offered, omitted, owners);
+        return (offered, omitted, owners, Stored(candidates));
     }
 
     // Approval can ask git (a worktree's top and marker), so each folder is asked once per pass,
@@ -1521,6 +1597,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 ? HeadlessReplayAsync(key, named, peer, null, request.Workspace ?? "its folder")
                 : Task.FromResult(Refused("that launch request already resumed a different session; send a new request id"));
         }
+        // #10373 review: a keeper that could not be spawned, a refusal or a busy answer (discovery held) leaves the adopted resume suspended;
+        // a retry runs the live checks and its resume again rather than being answered with that remembered outcome.
+        if (keeper.ResumeOwned(key))
+        { requests.Retire(key, new LaunchOwner(peer, RequestBinding(request)), r => r.Outcome is LaunchOutcome.Failed or LaunchOutcome.Refused or LaunchOutcome.Busy); }
         return LaunchOnceAsync(request, peer, null, dispatch: dispatch, worker: worker, audited: true);
     }
 
@@ -1561,6 +1641,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
+    public string? LaunchRoleOf(string session, SessionProcess process) => provenance.RoleOf(session, process);
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
@@ -1688,7 +1769,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (probe.Active() is { } active) { return Refused(active); }
             if (!Config.Enabled) { return Refused("launching is turned off on this machine (launch.enabled in the host's config)", KillSwitchCode); }
             if (starter.Unavailable() is { } unavailable) { return Refused(unavailable); }
-            if (ReplyPathNotReady() is { } replyPath) { return Refused(replyPath); }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
             if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
@@ -1930,7 +2010,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             proofFresh = proved.StillFresh ?? (() => null);
         }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
-            locator.ChildPath(), ReplyUrl());
+            locator.ChildPath());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         ApplyAccount(environment, account, login);
@@ -2120,6 +2200,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
                         { return "its launch records are unreadable"; }
                     }
+                    // Recovery admits like a launch: the workspace must still be approved and not excluded, checked again just before the resume starts.
+                    string? Admit() => Approved(s.Directory, ct) is not { } w ? "its workspace is not approved" : options.AgentExcludedWorkspace?.Invoke(w.Label) == true || InExcluded(s.Directory) ? "its workspace is excluded" : null;
                     var now = reopened.Contains(s.Key) ? "it was reopened" : Reopened();
                     if (now is null)
                     {
@@ -2134,22 +2216,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         }
                         var unfinished = provenance.Unfinished(s.Key);
                         await ResumeOneAsync(headless, s, "after an app update", ct,
-                            () => Reopened() is { } r ? Keep + r : (unfinished ? ResumeUnsettled(s) : null), keepHeld: true);
+                            () => Reopened() is { } r ? Keep + r : (unfinished ? ResumeUnsettled(s) : null) ?? Admit(), stillFresh: Admit, keepHeld: true);
                     }
-                    else if (now != "it was reopened") { log($"launch {Short(s.Key)}: not resumed, {now}; it stays suspended"); }
-                    else
-                    {
-                        // A reopen left unfinished by a crash is a new launch too: its policy is checked again before it starts.
-                        if (ResumeUnsettled(s) is { } unsettled)
-                        {
-                            log($"launch {Short(s.Key)}: its unfinished reopen is no longer allowed ({unsettled}); it is given up");
-                            headless.GiveUpResume(s.Key, s.Session, unsettled);
-                            AbandonGivenUp(headless, s.Key);
-                            continue;
-                        }
-                        if (await ResumeOneAsync(headless, s, "reopened after its keeper ended", ct, () => reopening.ContainsKey(s.Key) ? "its reopen is live" : (HeldBy(s.Session) is var h && h == "holders-unknown" ? Unsure + h : h) ?? ResumeUnsettled(s), keepHeld: true) is null)
-                        { _ = FollowHeadless(s.Key, s.Session, null, null, null); }
-                    }
+                    // #10367: a reopen left unfinished (refused, or cut off by the restart) is not resumed here: its caller's dispatch and slot proof
+                    // cannot be got again, so it stays suspended, its record kept, until a live caller reopens it (and takes it over).
+                    else { log($"launch {Short(s.Key)}: not resumed, {(now == "it was reopened" ? "its reopen's caller cannot be checked again" : now)}; it stays suspended"); }
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
@@ -2170,7 +2241,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // An agent's or a fleet worker's launch is admitted only while agents.enabled and agents.launch.enabled are on (AgentLaunchGate);
         // an unset switch is off (#9858 review).
         if (agent && options.AgentLaunchOn?.Invoke() != true) { return KillSwitchCode; }
-        if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
         if (Approved(s.Directory) is not { } workspace || InIsolatedRoot(s.Directory)) { return "workspace"; }
         return agent && (options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true || InExcluded(s.Directory)
             || options.AgentExcludedSession?.Invoke(s.Session) == true) ? "scope" : null;
@@ -2184,22 +2254,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its given-up record could not be dropped ({e.GetType().Name}); it is kept"); }
     }
 
+    // KeeperTurnWatch: a launch suspended for a turn that never ended, resumed as after an update; null once loaded, else why (retry: RetryPrefix, kept suspended; read-only too).
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
+
     // #8439 part 2: the one launch whose keeper a refresh suspended, resumed as an update's is (its account and credential made again).
     public async Task ResumeRefreshedAsync(Guid key, CancellationToken ct)
     {
         if (options.Headless is not { } headless || headless.Refreshed(key) is not { } s) { return; }
         await ResumeOneAsync(headless, s, "to refresh its keeper's release", ct);
     }
-
-    // The HA reply address a launched agent is given, when that path is on.
-    Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
-
-    // Why Home Assistant's reply path is not ready, as a launch and a conversion to headless both refuse it.
-    string? ReplyPathNotReady() => !options.HomeAssistantEnabled ? null
-        : options.HomeAssistantBaseUrl is not { } baseUrl ? "Home Assistant reply path is not ready: homeAssistant.baseUrl is not configured on this host"
-        : !baseUrl.IsAbsoluteUri || baseUrl.Query.Length > 0 || baseUrl.Fragment.Length > 0 || baseUrl.UserInfo.Length > 0
-            ? "Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo"
-        : null;
 
     // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
     // held, when given, is the last fence before the keeper loads it (ACP's load takes no lock): read after every wait the host makes, so a
@@ -2213,25 +2277,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal static TimeSpan UnsureRetry = TimeSpan.FromSeconds(2);
     string? HeldBy(string id) => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
-        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false, bool liveReopen = false)
+        (LaunchAccount Account, bool Login)? checkedAccount = null, Func<string?>? stillFresh = null, bool keepHeld = false, bool liveReopen = false, bool retry = false, Func<string?>? readOnly = null)
     {
         var unfinished = provenance.Unfinished(s.Key);
-        var failed = await ResumeAttemptAsync(headless, s, why, ct, held, checkedAccount, stillFresh, keepHeld, liveReopen);
+        var failed = await ResumeAttemptAsync(headless, s, why, ct, held, checkedAccount, stillFresh, keepHeld, liveReopen, retry, readOnly);
         // A held result keeps its record: the row stays suspended (#9858 Q29).
         if (failed is not null && unfinished && !failed.StartsWith(HeldPrefix, StringComparison.Ordinal)) { AbandonGivenUp(headless, s.Key); }
         return failed;
     }
 
     async Task<string?> ResumeAttemptAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held,
-        (LaunchAccount Account, bool Login)? checkedAccount, Func<string?>? stillFresh, bool keepHeld, bool liveReopen)
+        (LaunchAccount Account, bool Login)? checkedAccount, Func<string?>? stillFresh, bool keepHeld, bool liveReopen, bool retry, Func<string?>? readOnly)
     {
         var retained = await ResumingHoldAsync(s.Session, ct);
         using var hold = retained.Hold;
-        if (retained.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
+        string Refuse(string refusal) // a retried (stuck-turn) resume stays suspended, never a give-up (Eng R5)
+        {
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refusal}"); return HeadlessStart.RetryPrefix + refusal; }
+            headless.GiveUpResume(s.Key, s.Session, refusal); return refusal;
+        }
+        if (retained.Refused is { } unheld) { return Refuse(unheld); }
         var (account, login) = checkedAccount ?? await CheckAgentAccount(s.Key, "copilot", ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        if (account.Refusal is { } refused) { return Refuse(refused); }
+        if (readOnly?.Invoke() is { } serving) { log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})"); return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})"; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
-            locator.ChildPath(), ReplyUrl());
+            locator.ChildPath());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         ApplyAccount(environment, account, login);
@@ -2254,7 +2324,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // starts: the keeper may call this after the live caller has let go of its key (#9858 review).
                 if (adopting && !liveReopen) { _ = FollowHeadless(s.Key, session, null, null, null); }
             },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Retry = retry, Effort = s.Effort, Context = s.Context,
             StillFresh = keepHeld && stillFresh is not null ? () => stale = stillFresh() : stillFresh,
             // #8257 review: read again inside the nonce update, after any store wait.
             Holder = held is null ? null : () => late = held(),
@@ -2349,9 +2419,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Func<string, (string? Refusal, IDisposable? Hold)>? hold = null)
     {
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
-        // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
+        // Checked before /exit, as a launch is: launching turned off leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
-        if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
         if (!allowAll && !headless.AnswersPermissions) { return AskNotConverted; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
@@ -2380,6 +2449,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return refused; }
         var (kept, why) = headless.Reopenable(id);
         if (kept is null) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({why})"); return refused; }
+        // #10372 review (Jvzvx): a reopen still owned by its live caller is not taken over.
+        if (reopening.ContainsKey(kept.Key)) { log($"launch {Short(key)}: session {Short(id)} not reopened headless (its reopen is in progress)"); return refused; }
         if (input) { return Refused("a headless reopen carries no prompt or attachments; send them once it has started"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         var agent = agentPrincipal is not null || worker;
@@ -2406,7 +2477,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         var depth = agentPrincipal is not null ? 1 : kept.Depth;
         var (role, sessionRole, displayRole, agentOrigin) = (provenance.RoleKept(id), provenance.SessionRoleKept(id), provenance.DisplayRoleKept(id), provenance.AgentOriginKept(id));
-        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent); }
+        try { provenance.Preparing(key, id, fleet || worker ? "fleet" : null, role, depth: depth, sessionRole: sessionRole, displayRole: displayRole, agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker, agentCaller: agent, fresh: true, takesOver: kept.Key); }
         catch (InvalidOperationException e) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({e.Message})"); return Refused("the launch record could not be written"); }
         string? adoptHolder = null;
         reopening[key] = 0; // recovery must not resume a reopen its live caller owns
@@ -2416,6 +2487,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             log($"launch {Short(key)}: session {Short(id)} not reopened headless ({notAdopted})");
             return adoptHolder is not null && notAdopted == adoptHolder ? Refused(HeldPrefix + adoptHolder) : refused;
         }
+        // A source taken over (a reopen left unfinished): its record is abandoned, so it reaches no later adopt.
+        try { if (provenance.AbandonUnbound(kept.Key)) { credentials?.AbandonUnnamed(Provisional(kept.Key)); } }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         var launched = new LaunchedWith { Agent = "copilot", Resume = id, Cwd = kept.Directory, Model = kept.Model, Permissions = kept.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask };
         string? failed = null;
         try { failed = await ResumeOneAsync(headless, kept with { Key = key, Depth = depth }, "reopened after its keeper ended", ct, Held, account, () => Unsettled() ?? proofFresh?.Invoke(), keepHeld: true, liveReopen: true); }
@@ -3153,8 +3227,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "", bypassAccepted: bypassBy is not null);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
-                options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
-                ReplyUrl());
+                options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath());
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;

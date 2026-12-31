@@ -137,12 +137,15 @@ public static partial class ClaudeOther
         // table of which characters are Ambiguous (#8063). A code page not known keeps OneCell alone: the read-back, which
         // every send is held to, still stops a wrong submit there, and refusing every accent after a failed read would cost
         // the common case for a rare one.
-        if (screen.CodePage is { EastAsian: true } && !words.All(c => c is >= ' ' and <= '~'))
-        { return (null, $"\"{field.Name}\": Claude's console is in an East Asian code page, so only plain ASCII can be checked on its screen; answer at the machine"); }
+        if (NotOneCell(field, words, screen.CodePage) is { } wide) { return (null, wide); }
         if (field.Multi && screen.SubmitRow < 0) { return (null, Unseen); }
         var sends = field.Multi ? MultiSends(field, ticked, words, screen, Submit) : ChoiceSends(field, words, screen);
         return (Recorded(field, ticked, words, new KeyPlan(sends)), null);
     }
+
+    static string? NotOneCell(ClaudeField field, string? words, ConsoleCodePage? codePage) =>
+        codePage is { EastAsian: true } && words is not null && !words.All(c => c is >= ' ' and <= '~')
+            ? $"\"{field.Name}\": Claude's console is in an East Asian code page, so only plain ASCII can be checked on its screen; answer at the machine" : null;
 
     static List<KeySend> ChoiceSends(ClaudeField field, string words, ClaudeOtherScreen screen)
     {
@@ -220,20 +223,33 @@ public static partial class ClaudeOther
             if (string.IsNullOrWhiteSpace(field.Header)) { return (null, $"\"{field.Name}\": Claude's question has no header to read its answer back by; answer at the machine"); }
             if (!headers.Add(field.Header.Trim())) { return (null, $"\"{field.Name}\": two of Claude's questions have the same header, so their answers cannot be told apart; answer at the machine"); }
             var recorded = Recorded(field, ticked, words, new KeyPlan([]));
+            // The review shows a list left empty as "Header:  Not answered" (2.1.351 on #42), so an answer reading the same could
+            // not be told from one cleared at the machine before the review Enter (#9125 review).
+            if (field.Multi && recorded.Fields.Any(f => InjectableText.Flatten(f.Item2) == NotAnswered))
+            { return (null, $"\"{field.Name}\": Claude shows a list left empty as \"{NotAnswered}\", so that answer cannot be read back; answer at the machine"); }
             fields.AddRange(recorded.Fields);
             if (recorded.Ambiguous is { } a) { ambiguous.UnionWith(a); }
         }
         return (new(new KeyPlan([]), fields, ambiguous) { SubmitsDirectly = true }, null);
     }
 
-    // A form's step from its screen: a question's keys (Read, with Next under a list's free-text row). The review screen
-    // after the last question is not submitted from here yet (#42 part b-2), so that step types nothing.
-    public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows)
+    // A form's step from its screen: a question's keys (Read, with Next under a list's free-text row), or for the step after
+    // the last one Enter on the review screen, only while it shows each question's answer as Claude will record it and
+    // "Submit answers" selected (walk B, B4b): the review's Enter is the form's own submit, so it is held like the rest.
+    const string NotAnswered = "Not answered";
+
+    public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows, ConsoleCodePage? codePage = null)
     {
         if (step < 0 || step > form.Fields.Count) { return (null, $"Claude's form has no step {step.ToString(CultureInfo.InvariantCulture)}; answer at the machine"); }
         var (plan, refused) = Form(form, answer);
         if (plan is null) { return (null, refused); }
-        if (step == form.Fields.Count) { return (null, "Claude's review of the answers is not submitted from here; finish it at the machine"); }
+        // A list whose joined answer could read the same for another choice of its options cannot be told apart on the review,
+        // so its Enter could submit a selection changed at the machine (#9125 review, P2): such a form is refused before any key.
+        if (plan.Ambiguous is { Count: > 0 } ambiguous)
+        { return (null, $"\"{ambiguous.Order(StringComparer.Ordinal).First()}\": its choices could read the same joined together on Claude's review; answer at the machine"); }
+        // As Plan (#8063), for the words of every question, so a form is refused before any key (#9125 review, P2).
+        if (form.Fields.Select(f => NotOneCell(f, Part(f, answer).Words, codePage)).FirstOrDefault(p => p is not null) is { } wide) { return (null, wide); }
+        if (step == form.Fields.Count) { return Review(form, plan, rows); }
         var field = form.Fields[step];
         var (screen, problem) = Read(rows, field, inForm: true);
         if (screen is null) { return (null, problem); }
@@ -249,11 +265,34 @@ public static partial class ClaudeOther
         return (new KeyPlan(sends), null);
     }
 
-    // Whether the answer is words of the person's own for a question asked by itself: what AnswerService sends this
-    // way. Anything else (several questions) goes to ClaudePlanner, which refuses the words.
+    static (KeyPlan? Keys, string? Problem) Review(ClaudeForm form, ClaudePlan plan, IReadOnlyList<string> rows)
+    {
+        const string unseen = "Claude's review of the answers could not be read as typed; finish it at the machine";
+        var submit = -1;
+        for (var i = rows.Count - 1; i >= 0 && submit < 0; i--) { if (rows[i].Trim(' ') == "> 1. Submit answers") { submit = i; } }
+        if (submit < 0 || submit + 1 >= rows.Count || rows[submit + 1].Trim(' ') != "2. Cancel") { return (null, unseen); }
+        var footer = submit + 2;
+        for (; footer < rows.Count && rows[footer].Trim(' ').Length == 0; footer++) { }
+        if (footer >= rows.Count || !rows[footer].Contains("enter to select", StringComparison.OrdinalIgnoreCase)) { return (null, unseen); }
+        var held = new List<ScreenRow> { new(submit, rows[submit].TrimEnd(' ')), new(submit + 1, rows[submit + 1].TrimEnd(' ')), new(footer, rows[footer].TrimEnd(' ')) };
+        // Each answer on its own row straight above, as "Header:  answer", one row to a question in the form's order.
+        var at = submit - 1;
+        for (; at >= 0 && rows[at].Trim(' ').Length == 0; at--) { }
+        for (var f = form.Fields.Count - 1; f >= 0; f--, at--)
+        {
+            var prefix = form.Fields[f].Header + ":";
+            var shown = at < 0 ? "" : rows[at].Trim(' ');
+            if (!shown.StartsWith(prefix, StringComparison.Ordinal) || InjectableText.Flatten(shown[prefix.Length..].Trim(' ')) != InjectableText.Flatten(plan.Fields[f].Answer)) { return (null, unseen); }
+            held.Add(new(at, rows[at].TrimEnd(' ')));
+        }
+        return (new KeyPlan([new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, held)]), null);
+    }
+
+    // Whether the answer holds words of the person's own: what AnswerService sends this way. A question asked by itself
+    // is typed in one plan (Plan); a form of several, a step at a time (Form, Step; #42 part b).
     public static bool Asked(ClaudeForm form, AnswerRequest answer) =>
-        form.Fields is [var field] && answer.Fields is { } given && given.TryGetValue(field.Name, out var value)
-        && (field.Multi ? value.ValueKind == JsonValueKind.Array && value.EnumerateArray().Any(IsOther) : IsOther(value));
+        answer.Fields is { } given && form.Fields.Any(field => given.TryGetValue(field.Name, out var value)
+            && (field.Multi ? value.ValueKind == JsonValueKind.Array && value.EnumerateArray().Any(IsOther) : IsOther(value)));
 
     // What Claude should record for the words, with no keys: for an answer already typed that is read again later
     // (a resend, a restart), when there is no screen to plan from and nothing more to type.

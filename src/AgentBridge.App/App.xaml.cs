@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
@@ -33,6 +33,9 @@ public partial class App : Application
     readonly bool installed;
     MainWindow? window;
     TrayIcon? tray;
+    // The main view model's handlers, kept so Quit can take them off before the tray goes (#8854).
+    Action<string>? trayTip;
+    Action? turnsSettled;
     DispatcherTimer? timer;
     ResumeNotifier? dueResume;
     AutoUpdater? autoUpdater;
@@ -254,7 +257,8 @@ public partial class App : Application
             () => main.AllCards.Any(c => c.Reply?.Turns.Pending == true),
             due => { timingsDue.Stop(); if (due is { } d) { timingsDue.Interval = d + TimeSpan.FromMilliseconds(50); timingsDue.Start(); } }, ui.Post);
         timingsDue.Tick += UiCallbacks.TimerTicks((_, _) => timings.Report());
-        main.TurnsSettled += timings.Report;
+        turnsSettled = timings.Report;
+        main.TurnsSettled += turnsSettled;
         Machine Remote(FleetHost h) =>
             Build(h.Id, new HostConnection(ct => link!.OpenAsync(h.Id, ct), ui, AppLog.Write) { RetryDelay = TimeSpan.FromSeconds(options.Demo ? 0.5 : 5), RefusedRetryDelay = Fleet.RefusedRetryDelay }, new FoldStore(null), () => null, link!.Blobs, link);
         if (options.Demo)
@@ -385,7 +389,8 @@ public partial class App : Application
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
-        main.TrayTipChanged += tip => tray?.SetTip(tip);
+        trayTip = tip => tray?.SetTip(tip);
+        main.TrayTipChanged += trayTip;
         // Due-time, not a fixed tick (#7700): on screen when the next job is due (main.NextDue), and each
         // second while a start-up notice waits for the screen; off screen only when a toast is due.
         var tick = timer = new DispatcherTimer();
@@ -751,6 +756,7 @@ public partial class App : Application
         showWait?.Unregister(null);
         updateQuitWait?.Unregister(null);
         updateQuit?.Dispose();
+        if (main is not null) { main.TrayTipChanged -= trayTip; main.TurnsSettled -= turnsSettled; }
         takeOverWait?.Unregister(null);
         takeOverReady?.Dispose();
         tray?.Dispose();

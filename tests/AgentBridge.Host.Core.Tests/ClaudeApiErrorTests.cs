@@ -162,6 +162,18 @@ public sealed class ClaudeApiErrorTests
         Assert.Null(Read(skim, ApiError(2, "authentication_failed", 401), Claude.User("After /login", 3), Claude.Assistant(4, "end_turn", Claude.Text("Done."))).Attention);
     }
 
+    // #8787: only a reply dated after the sign-in error clears it; an undated one is no evidence it came later.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_undated_answer_leaves_a_dated_sign_in_error_skimmed_or_parsed(bool skim)
+    {
+        var undated = JsonNode.Parse(Claude.Assistant(4, "end_turn", Claude.Text("Done.")))!.AsObject();
+        undated.Remove("timestamp");
+
+        Assert.Equal(AttentionKind.SignInNeeded, Read(skim, ApiError(2, "authentication_failed", 401), undated.ToJsonString()).Attention?.Kind);
+    }
+
     // #8676 gap 1, end to end: the error lies before the parsed window, where only the skim reads it.
     [Fact]
     public async Task A_sign_in_error_before_the_parsed_window_is_restored_on_a_cold_read()
