@@ -646,19 +646,19 @@ public class LiteReceiverTests
     }
     static readonly LiteDelivery Taken = new(false, null) { Outcome = LiteKind.Queued, Durable = true };
     // #10727 review (Q35): one admission lease per id. While A holds it, B never re-drives admission, so A's busy stays true and R is admitted once.
+    // The retry's reclaim may admit R, so it is metered like a fresh send; limited, it records nothing and a later retry still reclaims R.
     [Fact]
     public async Task A_replay_during_an_attempt_and_a_retry_after_it_ended_busy_admit_the_id_once()
     {
-        var a = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously); var inbox = new InboxScript(_ => a.Task, _ => Task.FromResult(Taken));
-        using var r = new Rig(custom: inbox);
-        var first = r.Send(r.Request(id: Id("1")));
-        var b = r.Send(r.Request(id: Id("1")));
-        Assert.True(b.IsCompleted);
-        Assert.Equal(("unconfirmed", false), Vouch(await b));
+        var a = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously); var inbox = new InboxScript(n => n == 1 ? a.Task : Task.FromResult(Taken), _ => Task.FromResult(Taken)); using var r = new Rig(custom: inbox);
+        var first = r.Send(r.Request(id: Id("1"))); var b = r.Send(r.Request(id: Id("1")));
+        Assert.True(b.IsCompleted); Assert.Equal(("unconfirmed", false), Vouch(await b));
         a.SetResult(Backpressure);
         Assert.Equal(("refused", true), Vouch(await first));
+        for (var i = 2; i <= RateCap.PerMinute + 1; i++) { Assert.Equal("queued", (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
+        Refused(await r.Send(r.Request(id: Id("1"))), LiteReceiver.Rate); r.Time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal("queued", (await r.Send(r.Request(id: Id("1")))).Status);
-        Assert.Equal((1, 1), (inbox.Offers, inbox.Queries));
+        Assert.Equal((1 + RateCap.PerMinute, 1), (inbox.Offers, inbox.Queries));
     }
     [Theory, InlineData(false), InlineData(true)]
     public async Task Past_the_lifetime_a_live_id_resent_by_another_body_or_principal_is_refused_and_never_runs(bool otherPrincipal)

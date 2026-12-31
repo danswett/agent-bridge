@@ -159,7 +159,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         using var running = seen == ReplayStore.Result.Held ? null : new ReplayStore.Running(Replays, key, generation);
         long rateToken = 0;
         // Before reading durable history, a refusal (rate, or a reply marker used before a restart) cannot certify that an earlier attempt never typed.
-        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { Replays.Record(key, generation, "unconfirmed", Rate); return Stopped(Refuse(Rate, body.Request)); }
+        if ((!replay || reclaimed) && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { if (!replay) { Replays.Record(key, generation, "unconfirmed", Rate); } return Stopped(Refuse(Rate, body.Request)); }
         if (!replay) { AuthenticatedActivity?.Invoke(channel, verified); }
         LiteDelivery result; try
         {
@@ -175,7 +175,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         { return Stopped(new LiteAck("unconfirmed", result.Code![LiteDeliver.InboxBusy.Length..], body.Request, mode.KillEpoch, ReplyTo: replyTo)); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
-        if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
+        if ((!replay || reclaimed) && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         var attention = (deliver as ILiteAttention)?.Attention;
         // #8536: a message that went typed or was held, to a session this host's setting covers but whose reader never proved itself, says so.
         // #8562 review: the reason the deliverer recorded as it routed the message (inbox mail has none), never the reader's state read now.
