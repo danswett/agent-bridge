@@ -14,22 +14,30 @@ Quality or the Chief watcher arms or merges.
   is a new record; an old head's records are stale for it by construction.
 - **Claim**: compare-and-swap with a 15-minute lease on the relay's store time. Another reader's live claim is `held`; the
   holder renews or releases; a lapsed lease may be claimed by another reader. The holder is the relay-derived reader principal
-  (the socket's authenticated device and the reader's session), never a name a caller supplies. The family comes from the
-  reader host's own launch-status row for that session (model to family: `gpt` or `claude`; the sonnet read is `claude`), not
-  from the reader, and the relay checks that the writing session holds the claim for that family.
+  (the socket's authenticated device and the reader's session), never a name a caller supplies. The family is stated by the
+  reader's host; S2b-1 does not verify it against the host's launch-status model (a later slice binds it), so a record is not
+  yet evidence of a model family. The relay checks that the writing session holds the claim for that family, and one holder
+  never holds or writes two families at one head.
 - **Verdict**: `CLEAN` or `NOT CLEAN`, exactly as the verdict files carry it, written once by the live claim's holder at that
   exact head, with the reader session, the model id and at most 4 KB of findings summary (no source text, no secrets). The
   record is then final.
 - **Storage**: the relay's own table (not the seat table), one partition per account under its own fence row, as the seat
   store's; a record the relay cannot read fails the operation, never reads as absent. A head holds at most 8 families.
-- **Fencing**: the account kill and device revocation reach the store as the admission check made inside every fenced
-  attempt, so a killed account or a removed device writes nothing.
+- **Fencing**: device revocation and the account kill are ordered on this table's own fence row `F`: the seat fence's kill
+  state and `authorityVersion` (advanced by every kill, unkill and host revocation; never moves back) are mirrored onto `F`
+  before a kill, unkill or revocation completes. Row writes are refused while `F` says killed, and a write that read `F` before
+  a mirror loses its compare-and-swap and re-checks admission, so nothing commits after a kill or revocation completed (gpt
+  #7379 and #7288 P1s). A failed mirror answers `unavailable` and its retry mirrors again; a roster append or enforce is not
+  acknowledged until every removed host's revocation and mirror is confirmed. Reads and `F`-only commits are not refused.
 
 ## Slices
 
 - **S2a** `TableReviewRecordStore`: the store above.
-- **S2b**: the relay messages and options (`Relay:ReviewRecords`), the principal and family derivation, the kill and
-  admission wiring, and the read op CI's S1 command is a thin client of. Read access: the Quality and Chief principals read
+- **S2b-1** (`ReviewRecordIngress`, `Relay:ReviewRecords`, `reviewRecordsV1`): `review-claim {repository, pr, head, family,
+  readerSession, model}`, `review-release`, `review-verdict {..., verdict, summary?}`, each answered by a `review-result` with
+  only the caller's own record. From an admitted host for a session it publishes; holder `<device>/<readerSession>`; family
+  `gpt` or `claude`; one holder never takes two families at a head (`conflict`). Needs `Relay:RoleSeats` (the kill's fence).
+- **S2b-2**: the read op CI's S1 command is a thin client of. Read access: the Quality and Chief principals read
   every family at a head; a reader reads only its own claim and never another family's verdict before writing its own, so
   the two reads stay independent.
 - **S3**: the GitHub App webhook (pull_request opened, synchronize, ready_for_review) to the relay, HMAC-checked, delivery-id

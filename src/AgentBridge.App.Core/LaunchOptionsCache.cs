@@ -1,11 +1,12 @@
+using System.Text.Json;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
 // B2 (#7697): what one host's launch.options last answered, one per connection, so a page opened again draws at once from it. Fresh only
 // while the host announces its changes (LaunchProtocol.Notice), the answer is the one its last notice named, and the link has not dropped
-// since (the host may have changed, or restarted, meanwhile). Nothing here asks the host or keeps a timer: the Launch page asks when it is
-// not fresh, and a notice says so (Changed).
+// since (the host may have changed, or restarted, meanwhile). Nothing here keeps a timer: the Launch page asks, through ReadAsync, when it
+// opens or is not fresh, and a notice says so (Changed).
 public sealed class LaunchOptionsCache
 {
     readonly Lock gate = new();
@@ -15,6 +16,8 @@ public sealed class LaunchOptionsCache
     bool stale = true;
     // Turned over by each drop and each gap in the host's events: a read asked before one is drawn, never trusted as fresh.
     int generation;
+    // The generation the held answer was read in: only one read on this link is named as ifVersion.
+    int answeredIn = -1;
 
     // A notice that made what is held stale; raised on the thread the notice was handed to (the UI thread, by HostConnection).
     public event Action? Changed;
@@ -34,7 +37,35 @@ public sealed class LaunchOptionsCache
         {
             options = got;
             answered = got.Version;
+            answeredIn = asked;
             stale = asked != generation || announced is { } version && got.Version != version;
+        }
+    }
+
+    // #7697 H2: launch.options through call, naming the held answer's version when it was read on this link (a host stamps only the link it
+    // answered on, and numbers its answers from 1 again when it restarts). An unchanged answer keeps what is held, as fresh as a read now.
+    public async Task<LaunchOptions> ReadAsync(Func<object?, Task<JsonElement>> call)
+    {
+        LaunchOptions? held;
+        int asked;
+        lock (gate) { (held, asked) = (answeredIn == generation && options?.Version is not null ? options : null, generation); }
+        var got = await call(held is null ? null : new { ifVersion = held.Version });
+        if (got.ValueKind != JsonValueKind.Object || !got.TryGetProperty("unchanged", out _))
+        {
+            var read = Received.Read<LaunchOptions>(got);
+            Offer(read, asked);
+            return read;
+        }
+        if (held is null || Received.Read<LaunchOptionsUnchanged>(got).Version != held.Version)
+        {
+            throw new JsonException("launch.options answered unchanged for a version it was not asked about");
+        }
+        lock (gate)
+        {
+            // A newer answer taken meanwhile stays.
+            if (!ReferenceEquals(options, held)) { return options!; }
+            stale = asked != generation || announced is { } version && held.Version != version;
+            return held;
         }
     }
 

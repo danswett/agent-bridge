@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AgentBridge.Host.Core.Usage;
 
 namespace AgentBridge.Host.Delivery;
@@ -13,12 +14,14 @@ namespace AgentBridge.Host.Delivery;
 // for a github.com sign-in, so the launch.copilotAccount pin names one account, never a GHE namesake. That token is
 // checked like the PAT and handed to the child as the same variable, so GH_TOKEN or gh never picks the account.
 public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readToken = null, Action<string>? log = null,
-    Func<(string Login, string? Host)?>? signedIn = null, Func<string, string?>? stored = null) : ILaunchAccount
+    Func<(string Login, string? Host)?>? signedIn = null, Func<string, string?>? stored = null, string? machine = null) : ILaunchAccount
 {
     public const string Variable = "COPILOT_GITHUB_TOKEN";
 
     static readonly Uri Who = new("https://api.github.com/user");
     static readonly Uri Quota = new("https://api.github.com/copilot_internal/user");
+
+    readonly string host = string.IsNullOrWhiteSpace(machine) ? Environment.MachineName : machine;
 
     readonly Func<string?> read = readToken ?? UserToken;
     readonly Action<string> say = log ?? (_ => { });
@@ -50,7 +53,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         var signed = cli();
         var login = signed?.Login.Trim();
-        var fix = expectedLogin is { Length: > 0 } ? $"run copilot and /login as {expectedLogin}" : "run copilot and /login";
+        var fix = expectedLogin is { Length: > 0 } ? $"run copilot and /login as {Shown(expectedLogin)}" : "run copilot and /login";
         if (string.IsNullOrEmpty(login))
         {
             return Task.FromResult(LaunchAccount.Refuse(auth == CopilotAuth.Cli
@@ -59,19 +62,28 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (!string.Equals(signed!.Value.Host?.Trim().TrimEnd('/'), "https://github.com", StringComparison.OrdinalIgnoreCase))
         {
-            var where = signed.Value.Host is { Length: > 0 } h ? $"on {h}" : "on a host its config.json does not name";
-            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {login} {where}, not github.com, so no Copilot session was started; {fix} on github.com"));
+            var where = signed.Value.Host is { Length: > 0 } h ? $"on {ShownHost(h)}" : "on a host its config.json does not name";
+            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {Shown(login)} {where}, not github.com, so no Copilot session was started; {fix} on github.com"));
         }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {
-            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started; {fix}"));
+            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {Shown(login)}, not the account this host is set to launch with ({Shown(expectedLogin)}); no Copilot session was started; {fix}"));
         }
         if (storedToken(login!)?.Trim() is not { } signedInToken || !CopilotCredentials.LooksLikeToken(signedInToken))
         {
-            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {login}, but its stored sign-in cannot be read here, so no Copilot session was started; {fix}"));
+            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {Shown(login)}, but its stored sign-in cannot be read here, so no Copilot session was started; {fix}"));
         }
         // Its owner must be the login it is stored under, which the pin already matched.
         return Verify(signedInToken, "the Copilot CLI's sign-in", auth, login, cancellationToken);
+    }
+
+    // A named token (launch.tokens) read from the credential store at launch; reasons and logs name it, never its value.
+    // It is spent as a token, never swapped for the Copilot CLI's sign-in.
+    public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken)
+    {
+        token = token.Trim();
+        return CopilotCredentials.LooksLikeToken(token) ? Verify(token, $"token '{Launch.AgentToken.LogName(name)}'", CopilotAuth.Pat, expectedLogin, cancellationToken)
+            : Task.FromResult(LaunchAccount.Refuse($"token '{Launch.AgentToken.LogName(name)}' in the credential store is not a token ({token.Length} characters), so no Copilot session was started"));
     }
 
     async Task<LaunchAccount> Verify(string token, string source, CopilotAuth auth, string? expectedLogin, CancellationToken cancellationToken)
@@ -86,10 +98,10 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         string? login;
         try { login = user!.RootElement.ValueKind == JsonValueKind.Object && user.RootElement.TryGetProperty("login", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null; }
         finally { user!.Dispose(); }
-        if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse("could not check the account: GitHub did not say whose token this is; no Copilot session was started"); }
+        if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse($"could not check {Subject(source)}: GitHub did not say whose token this is; no Copilot session was started"); }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {
-            return LaunchAccount.Refuse($"{source} belongs to {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started");
+            return LaunchAccount.Refuse($"{source} belongs to {Shown(login)}, not the account this host is set to launch with ({Shown(expectedLogin)}); no Copilot session was started");
         }
 
         // A quota reading never refuses a launch (owner P0, Dec 13): none left, unreadable or not reported is logged and the
@@ -106,10 +118,17 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
                     : remaining <= 0 ? ", no premium interactions left this month (launching anyway)" : "";
             }
         }
-        say($"launch: Copilot account {login} from {source} (launch.copilotAuth {auth.ToString().ToLowerInvariant()}, token {token.Length} characters){note}");
+        say($"launch: Copilot account {Shown(login)} from {source} (launch.copilotAuth {auth.ToString().ToLowerInvariant()}, token {token.Length} characters){note}");
         return LaunchAccount.Allowed(token);
     }
 
+    // #9088: a reason is returned to the sender and logged, so a configured or reported value goes in only when it has the shape
+    // it claims; a token pasted into launch.copilotAccount is described by its length, never echoed, even when it is also
+    // login-shaped (sk-..., or a 32+ mixed run): AgentToken.IsLogin applies the same secret-shape rejection as a token name.
+    static string Shown(string? login) => login is { Length: > 0 } && LoginShape.IsMatch(login) && Launch.AgentToken.IsLogin(login) ? login : $"(not a GitHub login, {login?.Length ?? 0} characters)";
+    static string ShownHost(string host) => HostShape.IsMatch(host.Trim()) ? host.Trim() : $"(not a host URL, {host.Length} characters)";
+    static readonly Regex LoginShape = new("^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$", RegexOptions.CultureInvariant);
+    static readonly Regex HostShape = new(@"^https?://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?/?$", RegexOptions.CultureInvariant);
     // null when GitHub reported no figure: unknown is not zero.
     static double? Remaining(JsonElement response, out bool unlimited)
     {
@@ -120,6 +139,9 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         return premium.TryGetProperty("remaining", out var r) && r.ValueKind == JsonValueKind.Number && r.TryGetDouble(out var value) && double.IsFinite(value) ? value : null;
     }
 
+    // A named token is named, so its owner can tell which one failed; the environment variable and the sign-in keep the plain wording.
+    static string Subject(string source) => source.StartsWith("token '", StringComparison.Ordinal) ? $"the account for {source}" : "the account";
+
     async Task<(JsonDocument? Body, string? Problem)> Get(Uri uri, IReadOnlyList<KeyValuePair<string, string>> headers, string source, CancellationToken cancellationToken)
     {
         UsageHttpResponse response;
@@ -127,11 +149,12 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException && !cancellationToken.IsCancellationRequested)
         {
             // Never the exception's text: a client's message can name what was sent.
-            return (null, $"could not check the account: {(e is TaskCanceledException ? "the request to GitHub timed out" : "GitHub could not be reached")}; no Copilot session was started");
+            return (null, $"could not check {Subject(source)}: {(e is TaskCanceledException ? "the request to GitHub timed out" : "GitHub could not be reached")}; no Copilot session was started");
         }
         if (response.Status is 401 or 403)
         {
-            return (null, $"GitHub refused {source} ({response.Status}): it is expired or revoked, or the account has no Copilot access; no Copilot session was started");
+            // #9088: name the credential, the host and GitHub's answer, so the sender knows what to fix.
+            return (null, $"{source} on {host} was rejected by GitHub ({response.Status}): it is expired or revoked, or the account has no Copilot access; no Copilot session was started");
         }
         if (response.Status == 404 && uri == Quota)
         {
@@ -139,9 +162,9 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (response.Status is < 200 or >= 300)
         {
-            return (null, $"could not check the account: GitHub answered {response.Status}; no Copilot session was started");
+            return (null, $"could not check {Subject(source)}: GitHub answered {response.Status}; no Copilot session was started");
         }
         try { return (JsonDocument.Parse(response.Body), null); }
-        catch (JsonException) { return (null, "could not check the account: GitHub's answer could not be read; no Copilot session was started"); }
+        catch (JsonException) { return (null, $"could not check {Subject(source)}: GitHub's answer could not be read; no Copilot session was started"); }
     }
 }

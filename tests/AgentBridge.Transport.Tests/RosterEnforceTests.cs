@@ -126,8 +126,10 @@ public class RosterEnforceTests
         // Missing: the roster is gone from the store, and a latched account does not read that as "no roster".
         Assert.True(await inner.DeleteAsync(name, (await inner.ReadAsync(name, CancellationToken.None))!.ETag, CancellationToken.None));
         Assert.Equal(DeviceRoster.Admission.Unavailable, await roster.AdmissionAsync(Account, w.Id("X")));
+        Assert.Null(await roster.RemovedHostsAsync(Account));  // seat revocation must not ack the removal as "nothing removed"
         // An account this relay never latched, with no roster, is open as before.
         Assert.Equal(DeviceRoster.Admission.Open, await roster.AdmissionAsync("other", w.Id("X")));
+        Assert.Empty((await roster.RemovedHostsAsync("other"))!);
     }
 
     // The mode only moves one way, so a store that reads back observe, off or anything else for a latched account is not "no
@@ -151,6 +153,7 @@ public class RosterEnforceTests
         Assert.NotNull(await inner.WriteAsync(name, System.Text.Encoding.UTF8.GetBytes(body.ToJsonString()), current.ETag, CancellationToken.None));
 
         Assert.Equal(DeviceRoster.Admission.Unavailable, await roster.AdmissionAsync(Account, w.Id("X")));
+        Assert.Null(await roster.RemovedHostsAsync(Account));
         Assert.Equal(DeviceRoster.Admission.Open, await Make(w, inner).AdmissionAsync(Account, w.Id("X")));  // a relay that never latched it
     }
 

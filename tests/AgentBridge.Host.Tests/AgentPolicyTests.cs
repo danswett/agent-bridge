@@ -225,6 +225,20 @@ public sealed class AgentPolicyTests
     }
 
     [Fact]
+    public void Compaction_cap_alert_roles_are_none_unless_the_person_lists_valid_role_names()
+    {
+        Assert.Empty(Parse("""{ "agents": { "enabled": true } }""").Agents.CompactionCapAlert);
+        var listed = Parse("""{ "agents": { "enabled": true, "compactionCapAlert": ["chief", "engineering-lead"] } }""");
+        Assert.Empty(listed.AgentsProblems);
+        Assert.Equal(["chief", "engineering-lead"], listed.Agents.CompactionCapAlert);
+        foreach (var bad in new[] { "[\"a b\"]", "\"chief\"", "[1]" })
+        {
+            var s = Parse("{ \"agents\": { \"enabled\": true, \"compactionCapAlert\": " + bad + " } }");
+            Assert.Contains(s.AgentsProblems, p => p.Contains("agents.compactionCapAlert", StringComparison.Ordinal));
+            Assert.Empty(s.Agents.CompactionCapAlert);
+        }
+    }
+    [Fact]
     public void Resume_roles_are_off_unless_the_person_lists_valid_role_names()
     {
         Assert.Empty(Parse("""{ "agents": { "enabled": true } }""").Agents.ResumeRoles);

@@ -20,6 +20,8 @@ public interface IUpdater
     DateTimeOffset? DiscoveredAt => null;
     string? CheckSource => null;
     int? GitHubRemaining => null;
+    // A newer pre-release the last check passed over while "Include pre-releases" is off (#8409).
+    string? SkippedPrerelease => null;
     DateTimeOffset? GitHubQuotaAt => null;
     // Optional verified snapshot; null is unknown, never evidence that no releases are halted.
     HaltPolicySnapshot? HaltPolicy => null;
@@ -146,6 +148,7 @@ public sealed partial class SettingsViewModel : Observable
         setupExpiry = null;
         trust.Changed -= Refresh;
         host.Changed -= Refresh;
+        if (roaming is { } r) { r.Changed -= RoamChanged; }
     }
     public string InstalledText => updater.InstalledVersion is { } v ? $"Installed version {v}" : "Not installed (a development copy): updates are off";
     HostStatus? Status => host.Status;
@@ -699,6 +702,19 @@ public sealed partial class SettingsViewModel : Observable
     }
     public bool Toasts { get => prefs().Toasts; set { if (value != Toasts) { Save(prefs() with { Toasts = value }); } } }
     public bool FinishedToasts { get => prefs().FinishedToasts; set { if (value != FinishedToasts) { Save(prefs() with { FinishedToasts = value }); } } }
+    // The connected account's choice (#759 W7): another account's never counts, and with none connected there is none to set.
+    public bool SyncOrder
+    {
+        get => roaming?.Account is { } a && SyncOrderAccounts.Contains(a);
+        set
+        {
+            if (roaming?.Account is not { } a) { Raise(nameof(SyncOrder)); return; }
+            if (value == SyncOrder) { return; }
+            Save(prefs() with { SyncOrderAccounts = value ? [.. SyncOrderAccounts, a] : [.. SyncOrderAccounts.Where(x => x != a)] });
+        }
+    }
+    public bool CanSyncOrder => roaming?.Account is not null;
+    public IReadOnlyList<string> SyncOrderAccounts => prefs().SyncOrderAccounts ?? [];
     public bool Prereleases
     {
         get => prefs().Prereleases;
@@ -829,7 +845,13 @@ public sealed partial class SettingsViewModel : Observable
     // it fails, for the person to try again, as the banner's is (AutoUpdater.InstallAsync).
     string? Downloaded => updater.InstalledVersion is not null ? updater.Ready : null;
     static string Ready(string version) => AppUpdateViewModel.Ready(version);
-    string UpToDate => $"Up to date ({updater.InstalledVersion}).";
+    // A newer pre-release the check passed over is not "up to date" (#8409).
+    string UpToDate => updater.SkippedPrerelease is { } skipped
+        ? AppUpdateViewModel.SkippedLine(updater.InstalledVersion, skipped)
+        : $"Up to date ({updater.InstalledVersion}).";
+    // The no-update line a check here wrote, and the skipped pre-release it named: Reconcile follows background checks
+    // from it only while the line still says it, never over progress or an error.
+    string? noUpdateSaid, skippedSaid;
     // The app's Restart to update for the release downloaded (AutoUpdater.RestartToUpdateAsync),
     // given the confirmation to ask; unset, Settings stops the host and applies it itself. Null
     // from it: handed to Velopack; AutoUpdater.NotNow: the person chose not to; else why not.
@@ -902,11 +924,13 @@ public sealed partial class SettingsViewModel : Observable
                 updateVersion = null;
                 updateStatus = $"Version {found} is no longer the newest; check for updates again.";
             }
-            // "Up to date" from a check here, under a background download since gone: a newer
-            // release found since is said, never hidden behind it (Copilot, ac778916).
-            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater { Found: { } since } && updateStatus == UpToDate)
+            // "Up to date" (or a skipped pre-release) from a check here, under a background download since gone: a newer
+            // release found since is said, never hidden behind it (Copilot, ac778916); a background check that skipped a
+            // different pre-release since says that instead (#8409). Only while the line still says what the check here did.
+            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater observed && noUpdateSaid is { } wrote && updateStatus == wrote)
             {
-                updateStatus = $"Version {since} has been found since; check for updates again.";
+                if (observed.Found is { } since) { (updateStatus, noUpdateSaid) = ($"Version {since} has been found since; check for updates again.", null); }
+                else if (observed.SkippedPrerelease != skippedSaid) { (updateStatus, skippedSaid) = (UpToDate, observed.SkippedPrerelease); noUpdateSaid = updateStatus; }
             }
             return;
         }
@@ -1183,6 +1207,7 @@ public sealed partial class SettingsViewModel : Observable
         UpdateStatus = updateVersion is not { } v ? UpToDate
             : updater.Ready == v ? Ready(v)
             : $"Version {v} is available.";
+        (noUpdateSaid, skippedSaid) = updateVersion is null ? (updateStatus, updater.SkippedPrerelease) : (null, null);
         readyHere = updateVersion is { } found && updater.Ready == found ? found : null;
         foundAt = at;
         Raise(nameof(UpdateAvailable));
@@ -1274,7 +1299,7 @@ public sealed partial class SettingsViewModel : Observable
             {
                 UpdateStatus = "Restarting…";
                 updater.ApplyAndRestart(updateVersion!, AutoUpdater.HandedOver(prefs, savePrefs));
-            }, turnWait: HostStopRequest.PersonTurnWait);
+            }, turnWait: HostStopRequest.PersonTurnWait, overTurns: true);
         }
         // The automatic update got there first, and is installing (and recorded) it.
         catch (UpdateUnderWayException)

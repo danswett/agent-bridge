@@ -159,13 +159,22 @@ public static class LiteComposition
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             {
-                // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's.
-                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
-                    && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
-                Time = time, Current = adverts.Incarnation, Log = log,
+                // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's (#8927: within StartSlack).
+                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } } p, Session: { Activity: { } a } s }
+                    && p.Is(t.Pid, t.StartedAt) ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
+                Time = time, Current = adverts.Incarnation, Log = log, Ownership = ownership,
+                Inherit = (e, retained) => queue.TryLoad(e.Id) is { } item && item.Process.StartedAt is { } was && source.ProcessOf(item.Target) is { Id: > 0, StartedAt: { } at } live &&
+                    live != item.Process && was <= at
+                    // #8824 review: the reader's same-offer rule, so a replaced queue payload never inherits the journal's authority.
+                    && item.Request == e.Id && journal.SameOffer(item, e.Class) == true && MailboxStore.OwnerMatches(e.Class, item.Sender)
+                    // #8824: a person reply filed this run keeps its session authority (PersonReplyMailbox), never a Lite grant.
+                    && (retained && item.Sender.Owner && item.Owner is null && item.Relay != true ? RecoveryFence(source, _ => () => true, account) : recovery)(item with { Process = live }) is var r
+                    // #8824: the rebuilt fence's revocations latch, except a later relaunch, which Current judges anew. Q19 P1: behind the lane's live switch, as the offer was.
+                    ? (() => on() && r.Current(), () => r.Revoked() && (source.ProcessOf(item.Target) is not { Id: > 0, StartedAt: not null } now || now == live)) : null,
             };
-            opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
-                .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
+            var self = new Lazy<AgentBridge.Local.PeerProcess?>(() => AgentBridge.Local.ProcessChain.Read(Environment.ProcessId).Processes.FirstOrDefault());
+            opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item, () => recovery(item).Current()), () => source.Snapshot()
+                .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log) { Self = () => self.Value });
             delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
             return delivery;
         }
@@ -236,14 +245,17 @@ public static class LiteComposition
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
-            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
+            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process.Id != saved.Process.Id;
+        // #8939 design note: the same pid with a start outside StartSlack is held (Current refuses it), not revoked.
+        // #8927: the saved process is the live one within SessionProcess.StartSlack, so a restarted host's re-estimated start keeps it.
+        bool Same(SessionProcess? now) => now is not null && now.Is(saved.Process.Id, saved.Process.StartedAt?.UtcTicks);
         // #5672: a relay item needs the kill and messaging trust switches, not launch records, and stays Copilot-only until the
         // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting
         // status a question sets), which defers typing.
         var asking = admission && saved.Relay == true;
         bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke(saved) == true : targetFence(saved.Target)();
         bool Current() => account() == saved.Account && Trusted() &&
-            source.ProcessOf(saved.Target) == saved.Process &&
+            Same(source.ProcessOf(saved.Target)) &&
             source.GetForDelivery(saved.Target) is { } live && (asking || live.Question is null) &&
             SubmitGuard.Supports(live.Agent) && (saved.Relay != true || live.Agent == AgentKind.Copilot) && live.ProcessId == saved.Process.Id &&
             (live.Status is SessionStatus.Idle or SessionStatus.Working || asking && live.Status == SessionStatus.Waiting) &&
@@ -266,18 +278,24 @@ public static class LiteComposition
         };
     }
 
-    internal static bool ProcessEnded(SessionProcess bound)
+    internal static bool ProcessEnded(SessionProcess bound) => ProcessGone(bound) ?? false;
+
+    // Null when the probe cannot tell (access denied, say): neither the exact process running nor a proven exit.
+    internal static bool? ProcessGone(SessionProcess bound)
     {
         try
         {
             using var process = Process.GetProcessById(bound.Id);
-            return process.HasExited || new DateTimeOffset(process.StartTime.ToUniversalTime()) != bound.StartedAt;
+            // #8939 design note: only a verified exit (or an absent pid, below) ends the record; a start mismatch is held, not pruned.
+            // #8628: a live pid whose start is outside StartSlack (reuse) is unproved, so a seat neither runs on it nor ends.
+            return process.HasExited ? true
+                : bound.StartedAt is { } at && !SessionProcess.SameStart(at.UtcTicks, new DateTimeOffset(process.StartTime.ToUniversalTime()).UtcTicks) ? null : false;
         }
         catch (ArgumentException) { return true; }
-        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
     }
 
-    static SessionProcess? LiveProcess(ISessionSource source, string id)
+    internal static SessionProcess? LiveProcess(ISessionSource source, string id)
     {
         if (source.Get(id) is not { ProcessId: { } pid } || source.ProcessOf(id) is not { StartedAt: { } at } bound || bound.Id != pid) { return null; }
         try

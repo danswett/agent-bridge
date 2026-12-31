@@ -4,7 +4,8 @@ namespace AgentBridge.Host;
 
 // Older is what a client that predates the mailbox sees (design section 3): read maps to delivered,
 // expired, purged and accountChanged to deliveryDropped, targetEnded to its existing targetEnded.
-internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At);
+// Rung: a ring the agent sighted covers it (#9951 r5094148286), so a later refusal names no "no doorbell".
+internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At, bool Unrung = false, bool Rung = false);
 
 public sealed partial class DeliveryJournal
 {
@@ -31,8 +32,14 @@ public sealed partial class DeliveryJournal
             };
             if (mapped is not { } m) { return null; }
             var (outcome, older) = m;
-            return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt);
+            return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt, Unrung(e), Rung(target, DateTimeOffset.MinValue, DateTimeOffset.MaxValue, e.M));
         }
+    }
+
+    // #6669 slice 1: unread or TTL-expired mail that no ring ever announced because the console was too narrow.
+    internal bool Unrung(MailboxEntry e)
+    {
+        lock (gate) { return (e.State, e.Reason) is ("mailboxed", _) or ("dropped", "ttl") && Unrung(e.Accepted.Session, e.M, e.Closed ?? DateTimeOffset.MaxValue); }
     }
 
     // #5979 F3: an authentic acceptance binding this target and sender, held or not, so an unavailable outcome waits, never refuses.

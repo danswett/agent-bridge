@@ -16,6 +16,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public readonly FakeTimeProvider Clock = new();
         public readonly List<byte[]> Disk = [];
         public readonly List<string> Logs = [];
+        public readonly List<(string Session, string Text)> Flags = [];
         public readonly List<(string Id, string Reason)> Notices = [];
         public readonly List<(string Id, DeliveryNoticeCause Cause)> Causes = [];
         public readonly List<DeliveryHeader> Sent = [];
@@ -38,7 +39,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public Func<bool>? StillCurrent;
         public bool Active = true;
         public DeliverySender? LastSender;
-        public bool LastRequireIdle;
+        public bool LastRequireIdle, LastUrgent;
         public AgentKind Adapter = AgentKind.Copilot;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
         public string? Refusal;
@@ -62,6 +63,8 @@ public sealed partial class DeliveryLaneSchedulerTests
             }, n => { Assert.Equal("system", n.From); Notices.Add((n.Item.Id, n.Reason)); Causes.Add((n.Item.Id, n.Cause)); Noticing?.Invoke(); }, Clock)
             {
                 BatchDispatch = batch,
+                Log = Logs.Add,
+                Flag = (session, text) => Flags.Add((session, text)),
                 Adapter = _ => Adapter,
                 QueueStore = store,
                 TargetFailure = targetFailure,
@@ -77,7 +80,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                         BeforeLimit?.Invoke();
                         if (request.LimitHandoff?.Invoke(ComposerFit ?? (ComposerBudget > 0 ? t => System.Text.Encoding.UTF8.GetByteCount(t) <= ComposerBudget : null)) == false) { return new(AnswerOutcome.Refused); }
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
-                        LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
+                        LastSender = request.Sender; LastRequireIdle = request.RequireIdle; LastUrgent = request.Urgent;
                         var written = Disk.Count;
                         var frame = request.HandoffText!();
                         // As the replier: KeysGoing runs once before the first key, and a throw stops every key.
@@ -254,6 +257,34 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(id, "target", sender).State);
         Assert.Equal(LaneResult.Waiting, await f.Next());
         Assert.Equal(1, f.Dispatches);
+    }
+
+    [Fact]
+    public async Task A_lane_typed_lite_send_logs_one_terminal_line_per_request()
+    {
+        // #6258: the Offer's "accepted" line is not delivery; the lane logs the journal outcome once it types.
+        using var f = new Fake(dispatch: true) { Screen = (false, true) };
+        List<string> lines = []; f.Scheduler.Log = lines.Add;
+        var id = Guid.NewGuid(); var sender = new DeliverySender("sender");
+        f.Scheduler.Offer(id, "target", sender, "later", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.DoesNotContain(lines, l => l.Contains(id.ToString("D"), StringComparison.Ordinal));
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
+        Assert.Equal([$"lane deliver: to target request {id:D}: delivered"], lines.Where(l => l.StartsWith("lane deliver:", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task A_native_queued_lite_send_logs_unconfirmed_with_its_reason()
+    {
+        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Delivered) { Stage = ReplyStage.Queued, Reason = "queued in the agent" } };
+        List<string> lines = []; f.Scheduler.Log = lines.Add;
+        var id = Guid.NewGuid();
+        f.Scheduler.Offer(id, "target", new("sender"), "next turn", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        Assert.Equal([$"lane deliver: to target request {id:D}: unconfirmed (queued in the agent)"],
+            lines.Where(l => l.StartsWith("lane deliver:", StringComparison.Ordinal)));
     }
 
     [Fact]

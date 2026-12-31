@@ -1784,6 +1784,41 @@ public partial class MergeRuleTests
             facts.Checks.Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal));
     }
 
+    // #9161: promoting a fast-ring run to full (#8337) re-runs the same workflow run, and the gate's name changes.
+    // Only a newer, green full gate on the head retires the fast-ring gate; a pending or red one, or none, leaves it standing.
+    [Theory]
+    [InlineData("FAILURE", "COMPLETED", "SUCCESS", "quality-gate success")]
+    [InlineData("CANCELLED", "COMPLETED", "SUCCESS", "quality-gate success")]
+    [InlineData("FAILURE", "IN_PROGRESS", null, "quality-gate (fast ring) failure, quality-gate pending")]
+    [InlineData("FAILURE", "COMPLETED", "FAILURE", "quality-gate (fast ring) failure, quality-gate failure")]
+    [InlineData("FAILURE", null, null, "quality-gate (fast ring) failure")]
+    public void A_green_full_gate_retires_the_fast_ring_gate_it_promoted(string fastRing, string? fullStatus, string? fullConclusion, string expected)
+    {
+        object[] jobs = fullStatus is null
+            ? [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing)]
+            : [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing), Job(401, "quality-gate", fullStatus, fullConclusion)];
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head,
+            extraSuites: [Suite("github-actions", Workflow(40, "CI"), "COMPLETED", fullConclusion ?? "FAILURE", jobs)]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(expected, string.Join(", ", facts.Checks.Where(c => c.Name.StartsWith("quality-gate", StringComparison.Ordinal)).Select(c => $"{c.Name} {c.State}")));
+    }
+
+    // #9161: a green full gate on another commit retires nothing: only the head's checks are read.
+    [Fact]
+    public void A_green_full_gate_on_another_head_does_not_retire_the_fast_ring_gate()
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, commitOid: Older,
+            extraSuites: [Suite("github-actions", Workflow(40, "CI"), "COMPLETED", "SUCCESS",
+                Job(400, "quality-gate (fast ring)", "COMPLETED", "FAILURE"), Job(401, "quality-gate", "COMPLETED", "SUCCESS"))]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.False(facts.FullyRead);
+        Assert.DoesNotContain(facts.Checks, c => c.Name == "quality-gate" && c.State == "success");
+    }
+
     // Dec 15 (#7337 and armed others held on failure): a newer CI run, cancelled, never hides an older run of the same
     // workflow that finished otherwise (here its green re-run); a newer run still going does, and with every run cancelled
     // the newest counts.
@@ -1936,9 +1971,11 @@ public partial class MergeRuleTests
     //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
     //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
+    //   CI cluster (schedule every 30 min, workflow_run of CI, dispatch: a workflow_run run sits on the default branch's tip
+    //   whichever branch CI ran; it only reads and writes its summary, judges no pull request; quality/README.md §5).
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
-        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Codex clear lab", "Flake hunt",
+        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "CI cluster", "Codex clear lab", "Flake hunt",
         "Lab nightly (held)", "Lab release verification (held)",
         "FULL app preparation", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
@@ -2042,7 +2079,8 @@ public partial class MergeRuleTests
             var triggers = on.Children.Keys.Select(k => k.ToString()).ToArray();
             // No trigger that runs on a pull request's head; workflow_run only for CI finishing on main.
             Assert.All(triggers, t => Assert.Contains(t, new[] { "schedule", "workflow_dispatch", "workflow_call", "workflow_run" }));
-            if (on.Children.TryGetValue(new YamlScalarNode("workflow_run"), out var run))
+            // CI cluster wakes on CI finishing on any branch; a workflow_run run still sits on the default branch's tip.
+            if (name != "CI cluster" && on.Children.TryGetValue(new YamlScalarNode("workflow_run"), out var run))
             {
                 var branches = ((YamlSequenceNode)((YamlMappingNode)run).Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString());
                 // publish-pending also wakes on the train's FULL run by hand on train/<sha>, a ref it makes at a main commit; its job
@@ -2068,14 +2106,18 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void Only_completed_workflow_runs_dispatch_and_start_events_fail_the_pin()
+    // Completions, and starts only so CI starting on main can sweep (the evaluate job's if admits no other start, #6326).
+    // GitHub refuses this workflow a push trigger: every push run ended in startup_failure and main's generation went
+    // unrecorded until the cron sweep (#9909).
+    public void Only_completed_and_requested_workflow_runs_dispatch_and_other_events_fail_the_pin()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        foreach (var types in new[] { "in_progress, completed", "requested, completed", "requested, in_progress, completed" })
-            Assert.Throws<Xunit.Sdk.EqualException>(() => RequireCompletionOnly($"on:\n  workflow_run:\n    types: [{types}]\n"));
-        RequireCompletionOnly(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
+        foreach (var types in new[] { "completed", "requested", "in_progress, completed", "completed, requested, in_progress" })
+            Assert.ThrowsAny<Exception>(() => RequirePinnedTriggers($"on:\n  workflow_run:\n    types: [{types}]\n"));
+        Assert.ThrowsAny<Exception>(() => RequirePinnedTriggers("on:\n  workflow_run:\n    types: [completed, requested]\n  push:\n    branches: [main]\n"));
+        RequirePinnedTriggers(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
 
-        static void RequireCompletionOnly(string yaml)
+        static void RequirePinnedTriggers(string yaml)
         {
             var stream = new YamlStream();
             stream.Load(new StringReader(yaml));
@@ -2083,7 +2125,8 @@ public partial class MergeRuleTests
             var trigger = (YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")];
             var types = ((YamlSequenceNode)trigger.Children[new YamlScalarNode("types")]).Children.Select(n => n.ToString());
 
-            Assert.Equal(["completed"], types);
+            Assert.Equal(["completed", "requested"], types);
+            Assert.False(on.Children.ContainsKey(new YamlScalarNode("push")), "GitHub refuses merge-rule.yml a push trigger (#9909)");
         }
     }
 
@@ -4103,6 +4146,89 @@ public partial class MergeRuleTests
         }
     }
 
+    // #10436: #8248 merged on an older run's green while main's newest run, still going, had already failed Windows 8/9, and while a
+    // failed-jobs re-run of the run before it was queued. A run still going or cancelled is never evidence, but what it already failed holds.
+    [Theory]
+    [InlineData("going", "Main is red (CI c600000): named job light failed in run 6, which is still going")]
+    [InlineData("rerun", "Main is red (CI c600000): named job light failed in run 6, which is still going")]
+    [InlineData("cancelled", "Main is red (CI c600000): named job product (ubuntu-latest) ended cancelled in run 6, which was cancelled")]
+    public void A_required_job_already_failed_in_a_newer_main_run_still_going_or_cancelled_holds_main_red(string shape, string description)
+    {
+        var (posted, output) = JudgedWithRunSix(shape);
+
+        Assert.Contains($" failure merge-rule {description}", posted, StringComparison.Ordinal);
+        Assert.Contains("newer than run 5", output, StringComparison.Ordinal);
+    }
+
+    // Only a required job's last real result holds: one the re-run already passed, or a job main_green doesn't name, does not; nor does a run
+    // older than the evidence that decided.
+    [Theory]
+    [InlineData("passed-on-rerun")]
+    [InlineData("not-required")]
+    [InlineData("older-than-evidence")]
+    public void A_newer_main_run_still_going_holds_nothing_it_has_not_failed_in_a_required_job(string shape)
+    {
+        var (posted, _) = JudgedWithRunSix(shape);
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    // Attempts are read newest-first and the first real result decides: a failure its re-run already passed is never read, so its
+    // annotations failing to load (404/5xx) can't turn main to error while the re-run's shards still go (#10440 review r5076544208).
+    [Fact]
+    public void A_failure_a_newer_attempt_already_passed_is_never_read_for_infra_annotations()
+    {
+        var jobs = ProductRun().Where(job => job.Key != "light-node").Select((job, i) => (object)new { id = job.Key == "plan" ? PlanJobBase + 6 : 6000 + i, name = job.Key,
+            status = job.Key == "product (windows-latest)" ? "in_progress" : "completed", conclusion = job.Key == "product (windows-latest)" ? null : job.Value,
+            run_attempt = 1, runner_id = 1, steps = Array.Empty<object>() }).ToList();
+        jobs.Add(new { id = 6100, name = "light-node", status = "completed", conclusion = "failure", run_attempt = 1, runner_id = 1,
+            steps = new[] { new { name = "Set up job", status = "completed", conclusion = "failure" } } });
+        jobs.Add(new { id = 6200, name = "light-node", status = "completed", conclusion = "success", run_attempt = 2, runner_id = 1, steps = Array.Empty<object>() });
+
+        var (posted, _) = JudgeRealMain(new() { [5] = ProductRun() }, going: 6,
+            raw: new() { [6] = JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }) }, notes: "gh cut this short");
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    // Main: run 6 (shaped as asked) above green run 5, or for "older-than-evidence" a green finished run 7 above it.
+    static (string Posted, string Output) JudgedWithRunSix(string shape)
+    {
+        (string Name, string Status, string? Conclusion, int Attempt) Done(string name, int attempt = 1, string conclusion = "success") => (name, "completed", conclusion, attempt);
+        (string Name, string Status, string? Conclusion, int Attempt)[] jobs = shape switch
+        {
+            "going" or "older-than-evidence" => [Done("plan"), Done("light", conclusion: "failure"), Done("app (win-x64)"), Done("app (win-arm64)"), ("product (ubuntu-latest)", "in_progress", null, 1)],
+            "rerun" => [Done("plan"), Done("plan", 2), Done("light", conclusion: "failure"), ("light", "queued", null, 2), Done("app (win-x64)"), Done("app (win-x64)", 2),
+                Done("app (win-arm64)"), Done("app (win-arm64)", 2), Done("product (ubuntu-latest)"), Done("product (ubuntu-latest)", 2)],
+            "cancelled" => [Done("plan"), Done("light"), Done("app (win-x64)"), Done("app (win-arm64)"), Done("product (ubuntu-latest)", conclusion: "cancelled")],
+            "passed-on-rerun" => [Done("plan"), Done("plan", 2), Done("light", conclusion: "failure"), Done("light", 2), Done("app (win-x64)"), Done("app (win-x64)", 2),
+                Done("app (win-arm64)"), Done("app (win-arm64)", 2), ("product (ubuntu-latest)", "in_progress", null, 2)],
+            "not-required" => [Done("plan"), Done("attest", conclusion: "failure"), ("light", "in_progress", null, 1), ("product (ubuntu-latest)", "queued", null, 1)],
+            _ => throw new ArgumentOutOfRangeException(nameof(shape)),
+        };
+        var six = shape switch
+        {
+            "rerun" or "passed-on-rerun" => (6L, "queued", (string?)null, 2),
+            "cancelled" => (6L, "completed", "cancelled", 1),
+            _ => (6L, "in_progress", null, 1),
+        };
+        var runs = shape == "older-than-evidence" ? new[] { (7L, "completed", (string?)"success", 1), six, (5L, "completed", "success", 1) } : [six, (5L, "completed", "success", 1)];
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRuns(runs),
+            jobsByRun: new Dictionary<long, string> { [6] = JsonSerializer.Serialize(new { total_count = jobs.Length,
+                jobs = jobs.Select((j, i) => new { id = j.Name == "plan" ? PlanJobBase + 6 : i + 1, name = j.Name, status = j.Status, conclusion = j.Conclusion, run_attempt = j.Attempt }) }) });
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
+            return (Assert.Single(github.Posted), output.ToString());
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
     [Fact]
     public void The_fixes_main_label_exempts_only_the_main_check_so_a_sensitive_fix_still_needs_its_receipt()
     {
@@ -4249,17 +4375,20 @@ public partial class MergeRuleTests
     }
 
     // CI finishing on main must re-judge every pull request, so their verdicts follow main to red
-    // and back; main's other runs still start nothing, and nor does CI starting on main: main's verdict
-    // is its newest COMPLETED evidence, so a start changes none (#4104, the sweep backlog).
+    // and back; main's other runs still start nothing. CI starting on main (a push run) sweeps too: it is how
+    // the rule learns main moved and records its generation, once per move, since GitHub refuses this workflow
+    // a push trigger (#9909). No other start judges anything (#6326).
     [Theory]
     [InlineData("workflow_run", "completed", "CI", "main", "push", "danswett/agent-bridge", null, true)]
-    [InlineData("workflow_run", "requested", "CI", "main", "push", "danswett/agent-bridge", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "main", "push", "danswett/agent-bridge", null, true)]
+    [InlineData("workflow_run", "requested", "CI", "main", "push", "someone/fork", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "topic", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "in_progress", "CI", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "requested", "Pages", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "completed", "Pages", "main", "push", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "completed", "CI", "main", "workflow_dispatch", "danswett/agent-bridge", null, false)]
-    [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, true)]
-    [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, true)]
+    [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, false)]
+    [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, false)]
     [InlineData("workflow_run", "in_progress", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("workflow_run", "completed", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("status", null, null, null, null, null, "merge-rule", false)]
@@ -4268,6 +4397,7 @@ public partial class MergeRuleTests
     [InlineData("status", null, null, null, null, null, "independent-review", true)]
     [InlineData("schedule", null, null, null, null, null, null, true)]
     [InlineData("workflow_dispatch", null, null, null, null, null, null, true)]
+    [InlineData("push", null, null, "main", null, null, null, true)]
     [InlineData("pull_request_target", null, null, null, null, null, null, true)]
     [InlineData("check_suite", null, null, "main", null, null, null, false)]
     [InlineData("check_suite", null, null, "topic", null, null, null, true)]
@@ -4321,7 +4451,7 @@ public partial class MergeRuleTests
             github["github.event.check_suite.head_branch"] = branch;
             github["github.event.workflow_run.head_sha"] = eventName == "workflow_run" ? head : null;
             var sweep = eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch"
-                : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
+                : eventName == "push" || eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
             // Scoped admission cancels queued jobs, while the running writer's job guard survives cancellation.
@@ -4864,21 +4994,28 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    // A run cancelled after its required jobs passed: only a job main_green doesn't name ended cancelled, so it holds nothing (#10436).
+    static readonly string CancelledHoldingNothing = JsonSerializer.Serialize(new { total_count = 6, jobs =
+        new[] { "plan", "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "attest" }.Select((name, i) => new
+            { id = name == "plan" ? PlanJobBase + 8 : i + 1, name, status = "completed", conclusion = name == "attest" ? "cancelled" : "success", run_attempt = 1 }) });
+
     [Fact]
-    public void Main_skips_cancelled_runs_without_reading_them_and_a_running_one_whose_plan_is_not_done()
+    public void Main_passes_over_cancelled_runs_and_a_running_one_whose_plan_is_not_done()
     {
         foreach (var running in new[] { "in_progress", "completed" })
         {
             // A running run whose plan finished but whose product jobs aren't created yet is passed over, not malformed.
             var github = new FakeGitHub(GraphQLPullRequest(Head),
                 mainRuns: MainRuns((9, "in_progress", null, 1), (8, "completed", "cancelled", 1), (5, "completed", "success", 1)),
-                jobsByRun: new Dictionary<long, string> { [9] = $$"""{"total_count":1,"jobs":[{"id":1,"name":"plan","status":"{{running}}","conclusion":{{(running == "completed" ? "\"success\"" : "null")}},"run_attempt":1}]}""" });
+                jobsByRun: new Dictionary<long, string> { [9] = $$"""{"total_count":1,"jobs":[{"id":1,"name":"plan","status":"{{running}}","conclusion":{{(running == "completed" ? "\"success\"" : "null")}},"run_attempt":1}]}""",
+                    [8] = CancelledHoldingNothing });
             var config = WriteConfig();
             try
             {
-                MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+                var output = new StringWriter();
+                MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
                 Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-                Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/8/jobs?", StringComparison.Ordinal));
+                Assert.Contains("Main: ci.yml run 5 (attempt 1)", output.ToString(), StringComparison.Ordinal);
             }
             finally { File.Delete(config); }
         }
@@ -4923,19 +5060,22 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    // A cancelled run is never the evidence, whichever way it would judge: only once older evidence reads green is it read, for what it
+    // already failed (#10436).
     [Theory]
     [InlineData("success", "success")]
     [InlineData("failure", "failure")]
     public void Cancelled_runs_do_not_replace_the_newest_completed_non_cancelled_verdict(string conclusion, string state)
     {
         var github = new FakeGitHub(GraphQLPullRequest(Head),
-            mainRuns: MainRuns((6, "completed", "cancelled", 1), (5, "completed", conclusion, 1)));
+            mainRuns: MainRuns((6, "completed", "cancelled", 1), (5, "completed", conclusion, 1)),
+            jobsByRun: new Dictionary<long, string> { [6] = CancelledHoldingNothing.Replace($"{PlanJobBase + 8}", $"{PlanJobBase + 6}", StringComparison.Ordinal) });
         var config = WriteConfig();
         try
         {
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-            Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/6/jobs?", StringComparison.Ordinal));
+            Assert.Equal(state == "success", github.RestPaths.Any(p => p.Contains("/actions/runs/6/jobs?", StringComparison.Ordinal)));
         }
         finally { File.Delete(config); }
     }

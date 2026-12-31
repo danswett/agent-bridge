@@ -21,8 +21,7 @@ import { replyAccount } from '../reply-state.js';
 import { StopService } from '../stop-service.js';
 import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
-import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
-import { awayWords } from '../details-rows.js';
+import { VIEW_ONLY, linkWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER, transferSourcesOf } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
@@ -199,8 +198,8 @@ export class SessionsPage {
   // diagnose: a DiagnoseControl for each machine's Diagnose (#802), or null.
   // shell: the pages and app bar (./shell.js), or null: where a session shown goes, and where
   // machines online and a waiting folder-trust question are said.
-  constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
-    Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
+  constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, makeChief = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
+    Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, makeChief, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
     this.#loads = new LoadFeed({ onChange: () => this.drawMachines() });
     const current = (hostId) => hosts.route(hostId);
     const timing = retryMs ? { retryMs } : {};
@@ -247,6 +246,7 @@ export class SessionsPage {
       waiting: (on) => this.shell?.setAttention('launch', on),
       sessions: (hostId) => hosts.sessions.list().filter((e) => e.hostId === hostId).map((e) => e.session.id),
       session: (hostId, id) => hosts.sessions.get(hostId, id),
+      titles: () => hosts.sessions.list().map((e) => e.session.title).filter(Boolean),
     });
     this.launchOptions.watch((hostId) => this.launchPanel.cacheChanged(hostId));
     this.order = new SessionOrder({ storage });
@@ -341,7 +341,10 @@ export class SessionsPage {
       // A session registered may be the one a launch's machine was busy with, or the one a launch
       // reported unconfirmed started (#896).
       if (c?.type === 'upsert') { this.launchPanel.sessionSeen(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      this.launchPanel.rosterChanged?.();
       if (c?.type === 'upsert') { this.replies.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      // An answer a headless session's inbox queued is asked after as the session moves (#8467).
+      if (c?.type === 'upsert') { this.answers.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
       // A question that came or went in the session shown is said again (sessions.focus).
       if (c?.type === 'upsert') { this.#reportOpen(); }
     });
@@ -588,6 +591,8 @@ export class SessionsPage {
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),
       // Signs an escaped approval's confirmation for this machine (#803), or null.
       confirm: this.confirm(hostId),
+      // #10503 S2: signs and sends Make Chief for a session of this machine, or null.
+      makeChief: this.makeChief(hostId),
     };
   }
 
@@ -1134,7 +1139,7 @@ export class SessionsPage {
       ?? choices.find((m) => !m.disabled && entry(m.hostId))?.hostId ?? can[0]?.id ?? null;
     // Every machine that launches and is open is asked in the background, so its form is ready before it is picked.
     // Raw ask, not launchTarget().load: that one goes through the cache, which would wait on itself.
-    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id), notice: l.capabilities.includes(LAUNCH.notice) })));
+    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: (ifVersion) => this.#askMachine(l.id, ifVersion), notice: l.capabilities.includes(LAUNCH.notice) })));
     panel.setMachines(choices, pick);
     panel.setTarget(pick ? this.launchTarget(pick) : null);
     // The others shown only for their questions: a question on one lights the Launch way too.
@@ -1157,8 +1162,8 @@ export class SessionsPage {
 
   // Why the picker cannot launch on it now, from what this device holds of it, or null.
   #launchWhy(l) {
-    const away = l.phase === 'open' ? null : awayWords(this.hosts.staleOf(l.id));
-    return launchWhy({ away, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
+    const stale = l.phase === 'open' ? null : this.hosts.staleOf(l.id);
+    return linkWhy({ phase: l.phase, stale, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
   }
 
   // The account's other machines that hand sessions on to targetId (#7708, transfer.js transferSourcesOf): a linked one from this
@@ -1170,14 +1175,14 @@ export class SessionsPage {
     const keptOf = (id) => { const c = cache.get(id); return c?.options && !c.error ? c.options : Promise.reject(new Error(c?.error ?? 'not asked yet')); };
     return transferSourcesOf({
       presence: (this.connection.presence ?? []).filter((d) => !only || d.id === only), shown: hosts.links().map((l) => l.id).filter((id) => !only || id === only), skip: [this.me, targetId], linkOf: (id) => hosts.link(id), nameOf: (id) => hosts.nameOf(id),
-      read: (id) => (kept ? keptOf(id) : cache.current(id) ? cache.get(id).options : cache.ask(id, () => this.#askMachine(id))),
+      read: (id) => (kept ? keptOf(id) : cache.current(id) ? cache.get(id).options : cache.ask(id, (ifVersion) => this.#askMachine(id, ifVersion))),
       unlinked: kept ? () => null : unlinked,
     }).filter(Boolean);
   }
 
-  #askMachine(id) {
+  #askMachine(id, ifVersion = null) {
     const client = this.hosts.link(id)?.client;
-    return client ? client.launchOptions() : Promise.reject(new Error('not connected'));
+    return client ? client.launchOptions({ ifVersion }) : Promise.reject(new Error('not connected'));
   }
 
   // What the launch panel is told about a machine: a new object each time, for the same machine,
@@ -1198,7 +1203,7 @@ export class SessionsPage {
       os: link?.machine?.os ?? null,
       held,
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
-      load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
+      load: ({ fresh = false } = {}) => this.launchOptions.ask(id, (ifVersion) => this.#askMachine(id, ifVersion), { fresh }),
       cached: () => this.launchOptions.get(id),
       // Whether that answer is what it offers now, by its own change notices (#7707).
       current: () => !held && this.launchOptions.current(id),
@@ -1259,7 +1264,7 @@ export class SessionsPage {
       facts: this.facts,
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
-      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
+      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total, verified: c.verified } : null; },
       load: (id) => this.#loads?.load(id) ?? null,
       known: connection.known ?? null,
       forget: this.forget,

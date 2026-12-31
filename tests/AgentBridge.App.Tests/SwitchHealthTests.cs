@@ -154,4 +154,18 @@ public sealed class SwitchHealthTests
         }
         finally { Directory.Delete(home, recursive: true); }
     }
+
+    // A baseline session whose console is no real process (pid or start missing) is malformed: its absence could never be
+    // verified, so it is never taken for a session that ended.
+    [Theory]
+    [InlineData(0, 5000L)]
+    [InlineData(500, 0L)]
+    // #7343 review (Hveye): no console starts past DateTime.MaxValue, so such a start is no real identity either.
+    [InlineData(500, long.MaxValue)]
+    public void A_baseline_console_with_no_real_identity_is_malformed(int pid, long started)
+    {
+        var baseline = new SwitchHealthFiles.Baseline(Txn, 3, [new("s1", "i1", pid, started)]);
+
+        Assert.Equal((V.Failed, "malformed"), Judge(Result(), (_, _) => false, baseline));
+    }
 }
