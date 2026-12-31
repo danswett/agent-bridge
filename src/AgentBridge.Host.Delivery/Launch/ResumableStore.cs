@@ -48,6 +48,12 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
 
     internal int Scans(string agent) => Volatile.Read(ref kept[agent].Scans);
 
+    // #10068.5: moves with each read that passed a failure over, so a caller can tell a list that may have left a session out
+    // (and that a later full read could not tell apart by its mark) from a whole one. A change alone needs no count: a read after
+    // it lists what the next mark lists.
+    long moves;
+    internal long Moves => Interlocked.Read(ref moves);
+
     // Every agent's candidates, each list newest first. Reading them opens hundreds of files, so
     // concurrent askers wait for the one read and share it, and nothing is read again until it changes.
     public IReadOnlyList<ResumeEntry> Read(IReadOnlyCollection<string> agents)
@@ -80,6 +86,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             lock (gate)
             {
                 if (watched && !disposed && k.Version == version && failures == failed) { k.Entries = read; }
+                if (failures != failed) { Interlocked.Increment(ref moves); }
             }
             return read;
         }

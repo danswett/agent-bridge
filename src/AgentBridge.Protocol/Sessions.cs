@@ -580,6 +580,12 @@ public sealed record Activity
     public ToolCall? CurrentTool { get; init; }
     public IReadOnlyList<ToolCall>? History { get; init; }
     public string? UserMessage { get; init; }
+    // Whether the host cut UserMessage to Limits.UserMessage: known only in the host, never sent (Q35 on #10719).
+    [JsonIgnore]
+    public bool UserMessageCut { get; init; }
+    // The ids of the main agent's replies in Turn, in order (SessionState.ReplyIds): known only in the host, never sent (Q35 on #10719).
+    [JsonIgnore]
+    public IReadOnlyList<string?>? ReplyIds { get; init; }
     // Who wrote UserMessage when it was not the person (#489): a schedule, an agent, or something
     // else that is not someone typing. Absent means the person. Strict: read as absent, a prompt an
     // agent or a schedule sent would be shown as the person's own words.

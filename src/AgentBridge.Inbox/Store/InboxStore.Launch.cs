@@ -253,21 +253,28 @@ public sealed partial class InboxStore
     // #8864, a person's update waiting out turns: each given keeper registered to its named session and between turns is suspended now (so
     // no turn starts there) and the rest are named busy; called again until none is. Keepers dispatch on their own, so all-or-none might never
     // find every session idle at once. A hold given back (Unsuspend) restores the keeper at its old nonce.
-    public (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held) SuspendIdle(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    // #10714 (F2): one of between (its keeper says it is between turns) whose work in flight has not moved since stillSince is held as idle
+    // and named Stale; its receipts are left exactly as they are.
+    public (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held, IReadOnlyList<string> Stale) SuspendIdle(IReadOnlyCollection<(Guid Request, string Keeper)> keepers,
+        IReadOnlySet<string>? between = null, DateTimeOffset stillSince = default) => Progress(() =>
     {
         using var t = Begin();
-        var (busy, held) = (new List<string>(), new List<KeeperHold>());
+        var (busy, held, stale) = (new List<string>(), new List<KeeperHold>(), new List<string>());
         foreach (var (request, keeper) in keepers)
         {
             if (Launch(request) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { continue; }
-            if (InFlight(session)) { busy.Add(session); continue; }
+            if (InFlight(session))
+            {
+                if (between?.Contains(session) != true || InFlight(session, stillSince)) { busy.Add(session); continue; }
+                stale.Add(session);
+            }
             var hold = new KeeperHold(request, keeper, session, row.Nonce, Guid.NewGuid());
             Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", hold.Held,
                 $"{keeper} {session}");
             held.Add(hold);
         }
         Commit();
-        return ((IReadOnlyList<string>)busy, (IReadOnlyList<KeeperHold>)held);
+        return ((IReadOnlyList<string>)busy, (IReadOnlyList<KeeperHold>)held, (IReadOnlyList<string>)stale);
     });
 
     // A hold given back while still exactly as taken (nothing resumed or gave it up meanwhile): false otherwise, and the row is left as it is.
@@ -280,12 +287,14 @@ public sealed partial class InboxStore
         return true;
     });
 
-    bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
+    // movedSince (#10714): only work whose receipt last moved then or later (none recorded counts as moved).
+    bool InFlight(string session, DateTimeOffset movedSince = default) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
         " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($6, $8, $9, $10))" +
-        " AND NOT (r.state = $2 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($7, $8, $9)) AND IFNULL(r.reason, '') <> $11) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        " AND NOT (r.state = $2 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($7, $8, $9)) AND IFNULL(r.reason, '') <> $11) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))" +
+        " AND IFNULL((SELECT max(h.at) FROM receipt_history h WHERE h.op = r.op), $12) >= $12",
         session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
         (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled, Contract.Receipt.IdleSettled,
-        Contract.Receipt.TurnSettled, Contract.Receipt.RuntimeGone, Contract.Receipt.SteerUnconfirmed, TurnClosedByHost) > 0;
+        Contract.Receipt.TurnSettled, Contract.Receipt.RuntimeGone, Contract.Receipt.SteerUnconfirmed, TurnClosedByHost, movedSince.UtcTicks) > 0;
 
     // The reason a receipt is marked with when the host itself closed the turn its runtime took it in (CloseTurnByHost).
     public const string TurnClosedByHost = "turn-closed-by-host:idle-unanswered";

@@ -267,10 +267,22 @@ public sealed class TableRoleSeatStoreTests
     {
         await Open();
         Assert.Null((await store.KillAsync(Account, "host-a", 5)).Error);
+        Assert.Null((await store.UnkillAsync(Account)).Error);
         var fence = table.Rows.Single(r => r.Key.Row == RoleSeatFence.FenceRow).Value;
         if (stored is null) { fence.Remove("killEpochs"); } else { fence["killEpochs"] = stored; }
         Assert.Equal("unavailable", (await store.KillAsync(Account, "host-a", 5)).Error);
         Assert.Equal("unavailable", (await store.ReadAsync(Account)).Error);
+        Assert.True(await store.KilledAsync(Account));
+        Assert.Null(await store.AuthorityStateAsync(Account));
+    }
+
+    [Fact]
+    public async Task A_fence_without_its_kill_flag_is_killed_for_review_records()
+    {
+        await Open();
+        table.Rows.Single(r => r.Key.Row == RoleSeatFence.FenceRow).Value.Remove("killed");
+        Assert.True(await store.KilledAsync(Account));
+        Assert.Null(await store.AuthorityStateAsync(Account));
     }
 
     [Fact]

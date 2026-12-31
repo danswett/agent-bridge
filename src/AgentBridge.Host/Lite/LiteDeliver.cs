@@ -109,7 +109,37 @@ public sealed class LiteDeliver(
         }
         finally { if (Guid.TryParseExact(body.Request, "D", out var held)) { directs.TryRemove(KeyValuePair.Create(held, token)); } }
         log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: {(outcome.Typed ? "typed" : outcome.Code ?? outcome.Outcome?.ToString().ToLowerInvariant())}");
+        WatchStall(Clean(target), outcome);
         return outcome;
+    }
+
+    // #10725 (Dec 30, 2026): QL's inbox refused all ordinary mail at "backpressure: session" from 12:05 to 18:15 PT, each refusal
+    // one ordinary log line, and the fleet stalled waiting on mail it never got. A target that keeps refusing inbox-busy with nothing taken
+    // in between is said once as an alarm after StallAlarmAfter, and once more when it takes mail again.
+    internal static readonly TimeSpan StallAlarmAfter = TimeSpan.FromMinutes(15);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset Since, bool Alarmed, string Code)> stalls = new(StringComparer.Ordinal);
+
+    // Also run on the host's periodic tick (#10727 review), so a target refused once and then left silent still alarms.
+    internal void CheckStalls()
+    {
+        var now = time.GetUtcNow();
+        foreach (var (target, stall) in stalls) { Alarm(target, stall, now); }
+    }
+
+    void Alarm(string target, (DateTimeOffset Since, bool Alarmed, string Code) stall, DateTimeOffset now)
+    {
+        if (stall.Alarmed || now - stall.Since < StallAlarmAfter || !stalls.TryUpdate(target, stall with { Alarmed = true }, stall)) { return; }
+        log($"inbox stall alarm: {target} has refused mail ({stall.Code}) for {(int)(now - stall.Since).TotalMinutes} min; nothing was taken, so senders must resend once it clears");
+    }
+
+    void WatchStall(string target, LiteDelivery outcome)
+    {
+        var now = time.GetUtcNow();
+        if (outcome is { Outcome: LiteKind.Refused, Code: { } code } && IsInboxBusy(code)) { Alarm(target, stalls.GetOrAdd(target, (now, false, code)), now); }
+        else if (outcome.Outcome is LiteKind.Delivered or LiteKind.Queued && stalls.TryRemove(target, out var ended) && ended.Alarmed)
+        {
+            log($"inbox stall cleared: {target} took mail again after {(int)(now - ended.Since).TotalMinutes} min");
+        }
     }
 
     // A receipt probe: the lane's durable history (journal or mailbox row) for this sender's request to this target. Never initializes a
@@ -131,10 +161,10 @@ public sealed class LiteDeliver(
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
         DecideAsync(envelope, text, [], envelope.Body.Target.Session ?? "", ct, query: true);
 
-    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
-        DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true);
+    Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct, bool held) =>
+        DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true, held: held);
 
-    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false, object? token = null)
+    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false, object? token = null, bool held = false)
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
@@ -147,7 +177,7 @@ public sealed class LiteDeliver(
         string safe;
         string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(LiteAttachments.Bind(text, files)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
-        if (inboxTarget is not null) { return await InboxAsync(envelope, text, files, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
+        if (inboxTarget is not null) { return held ? new(false, InboxBusy + LiteReceiver.Replay) : await InboxAsync(envelope, text, files, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
         // S3: files go to a typed session directly, as a person's attached reply does (OwnerReplyQueue): the lane journals text only, so
         // they never enter it. The replier claims them under the sender's principal, stages them and mentions each as @path.
         var direct = files.Count > 0;
@@ -176,9 +206,9 @@ public sealed class LiteDeliver(
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason, envelope.Topic);
         var receiver = Receiver;
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit) :
-                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null, Func<bool>? trust = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit, trust: trust) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit, trust: trust);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -278,7 +308,8 @@ public sealed class LiteDeliver(
             // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
             // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
             var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
-            var offered = Offer(request, id, sender, laneBody, Current, Revoked, durable, fit);
+            // #8824 Q17: no launch capture; recovery judges the target anew
+            var offered = Offer(request, id, sender, laneBody, Current, Revoked, durable, fit, () => Signed() && (!byNode || FromNodeId(target) == id));
             var bell = DoorbellOff(id);
             if (offered.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped)) { RoutedDoorbell(request, sender, bell); }
             return Told(offered, bell);
@@ -538,25 +569,30 @@ public sealed class LiteDeliver(
             : delivery with { Code = delivery.Code is { Length: > 0 } code ? $"{demoted} {code}" : demoted };
     }
 
-    // An inbox that is busy answers pending having taken nothing, unlike a lane's pending or the sender's own hold (both keep the body), so
-    // its code says so and a sender that retries can tell them apart (#10507): its reasons are the store's own and vary.
+    // An inbox that is busy refused admission and took nothing (no row, no keys), so its code says so and a sender may vouch nothingSent and
+    // retry it (#10507): its reasons are the store's own and vary. #10725 (Dec 30, 2026): it was answered pending, which senders read as
+    // queued (exit 6, never resend), and mail to a backpressured inbox was lost for hours. An older receiver still answers it pending.
     internal const string InboxBusy = "inbox-busy: ";
-    internal static bool NothingTaken(LiteOutcome sent) => sent is { Kind: LiteKind.Pending, Code: { } code } && code.StartsWith(InboxBusy, StringComparison.Ordinal);
+    internal static bool IsInboxBusy(string? code) => code is not null && code.StartsWith(InboxBusy, StringComparison.Ordinal);
+    internal static bool NothingTaken(LiteOutcome sent) => sent.Kind is LiteKind.Refused or LiteKind.Pending && IsInboxBusy(sent.Code);
 
-    // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.
+    // An inbox outcome as the sender hears it: custody is queued (durable), and only the runtime taking it is delivered; busy took nothing,
+    // except an append that failed part way or a store unavailable, whose custody is unknown: unconfirmed, never inbox-busy (#10727 review).
     internal static LiteDelivery FromInbox(ReplyResult result) => new(result.Outcome == AnswerOutcome.Delivered,
-        result.Outcome == AnswerOutcome.Delivered ? null : result.Outcome == AnswerOutcome.Busy ? InboxBusy + result.Reason : result.Reason)
+        result.Outcome == AnswerOutcome.Delivered ? null : result.Outcome == AnswerOutcome.Busy && !Unknown(result) ? InboxBusy + result.Reason : result.Reason)
     {
         Outcome = result.Outcome switch
         {
             AnswerOutcome.Delivered => LiteKind.Delivered,
             AnswerOutcome.Queued => LiteKind.Queued,
-            AnswerOutcome.Busy => LiteKind.Pending,
             AnswerOutcome.Unconfirmed => LiteKind.Unconfirmed,
+            AnswerOutcome.Busy when Unknown(result) => LiteKind.Unconfirmed,
             _ => LiteKind.Refused,
         },
         Durable = result.Outcome == AnswerOutcome.Queued,
     };
+    // Eng R8: inbox:unavailable is not known to come before custody either (an older host's catch-all said it), so neither is vouched.
+    static bool Unknown(ReplyResult result) => result is { Outcome: AnswerOutcome.Busy, Reason: HostInboxDelivery.AppendUnknown or HostInboxDelivery.Unavailable };
 
     internal static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
         ? $"{status.Reason?.TrimEnd('.')}; deferred: {why.Reason} since {why.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}"

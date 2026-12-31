@@ -116,7 +116,7 @@ public sealed partial class AgentLiteDeliveryTests
     [Theory]
     [InlineData(AnswerOutcome.Delivered, LiteKind.Delivered)]
     [InlineData(AnswerOutcome.Queued, LiteKind.Queued)]
-    [InlineData(AnswerOutcome.Busy, LiteKind.Pending)]
+    [InlineData(AnswerOutcome.Busy, LiteKind.Refused)]
     [InlineData(AnswerOutcome.Unconfirmed, LiteKind.Unconfirmed)]
     [InlineData(AnswerOutcome.Refused, LiteKind.Refused)]
     public async Task Mail_to_an_inbox_owned_session_is_one_inbox_append_and_never_typed_or_read(AnswerOutcome inboxSays, LiteKind senderHears)
@@ -145,6 +145,62 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(2, routed.Count);
         Assert.Equal((mail.Id, mail.Request, mail.Text, mail.Sender, peer), (routed[1].Mail.Id, routed[1].Mail.Request, routed[1].Mail.Text, routed[1].Mail.Sender, routed[1].Peer));
         NothingTypedOrRead(f, reads);
+    }
+
+    // #10727 review (1): an append whose custody is unknown is unconfirmed (do not resend), never a vouched inbox-busy the sender retries.
+    [Theory]
+    [InlineData("inbox:append-unknown")]
+    [InlineData("inbox:unavailable")]
+    public async Task An_append_with_unknown_custody_is_unconfirmed_never_inbox_busy(string reason)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => () => true, () => f.Account)
+        {
+            Composition = lane, InputOwnership = new InboxOwned(Target), Receiver = new(new string('a', 32), "profile"),
+            InboxReply = (_, _, _) => Task.FromResult(new ReplyResult(AnswerOutcome.Busy, reason)),
+        };
+
+        var result = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        Assert.Equal(LiteKind.Unconfirmed, result.Outcome);
+        Assert.False(LiteDeliver.IsInboxBusy(result.Code));
+    }
+
+    // #10725 (Dec 30, 2026): an inbox stayed at "backpressure: session" for hours, every refusal one quiet log line among many, until
+    // the fleet stalled. A target refusing for StallAlarmAfter is said once as an alarm, and once more when it takes mail again.
+    [Fact]
+    public async Task A_target_refusing_inbox_busy_for_fifteen_minutes_alarms_once_and_clears_when_mail_lands()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var says = AnswerOutcome.Busy;
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => () => true, () => f.Account)
+        {
+            Composition = lane, InputOwnership = new InboxOwned(Target), Receiver = new(new string('a', 32), "profile"),
+            InboxReply = (_, _, _) => Task.FromResult(new ReplyResult(says, "backpressure: session")),
+        };
+        int Alarms() => f.Log.Count(l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
+
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        f.Clock.Advance(TimeSpan.FromMinutes(14));
+        deliver.CheckStalls();
+        Assert.Equal(0, Alarms());
+
+        // #10727 review (P2c): silence after the refusal still alarms, on the host's periodic sweep, and only once.
+        f.Clock.Advance(TimeSpan.FromMinutes(2));
+        deliver.CheckStalls();
+        deliver.CheckStalls();
+        Assert.Equal(1, Alarms());
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        var alarm = Assert.Single(f.Log, l => l.Contains("inbox stall alarm", StringComparison.Ordinal));
+        Assert.Contains(Target, alarm);
+        Assert.Contains("backpressure: session", alarm);
+
+        says = AnswerOutcome.Queued;
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        Assert.Single(f.Log, l => l.Contains("inbox stall cleared", StringComparison.Ordinal));
+        Assert.Equal(1, Alarms());
     }
 
     [Theory]
@@ -221,6 +277,17 @@ public sealed partial class AgentLiteDeliveryTests
 
         Assert.Equal((false, LiteCodes.Busy), (result.Typed, result.Code));
         NothingTypedOrRead(f, reads);
+    }
+
+    // #10727 review (Q35): a replay held off by another attempt's lease never admits, even to a session that moved lane->inbox since.
+    [Fact]
+    public async Task A_held_replay_of_a_session_that_became_inbox_owned_never_admits_it()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask); var routed = new List<(ReplyRequest Mail, string? Peer)>(); var owners = new InboxOwned("someone-else");
+        var query = (ILiteReplayQuery)InboxDeliver(f, routed, owners: owners); owners.Ids.Add(Target);
+        Assert.True(LiteDeliver.IsInboxBusy((await query.QueryAsync(Envelope("hello"), "hello", [], default, held: true)).Code) && routed.Count == 0);
+        await query.QueryAsync(Envelope("hello"), "hello", [], default);
+        Assert.Single(routed);
     }
 
     [Fact]

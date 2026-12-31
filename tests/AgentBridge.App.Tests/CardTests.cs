@@ -65,9 +65,10 @@ public sealed class CardTests : IAsyncLifetime
         card.Detach();
     }
 
-    // What a wait for the whole saw: how often it was asked for, and the link's connection, state and log.
-    Func<string> Asked(HostConnection c) => () =>
-        $"asked {host.Sent(QuestionProtocol.Op).Count}; connection {c.ConnectionNumber}, {c.State} ({c.StateDetail ?? "no detail"}); link log: {string.Join(" | ", linkLog)}";
+    // What a wait for the whole saw: how often it was asked for, what became of the card's last ask (#10581), and the link's
+    // connection, state and log.
+    Func<string> Asked(HostConnection c, SessionCardViewModel? card = null) => () =>
+        $"asked {host.Sent(QuestionProtocol.Op).Count}; card: {card?.WholeFetch ?? "-"}; connection {c.ConnectionNumber}, {c.State} ({c.StateDetail ?? "no detail"}); link log: {string.Join(" | ", linkLog)}";
 
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
@@ -3103,7 +3104,7 @@ public sealed class CardTests : IAsyncLifetime
             await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
             // The whole comes from the ask on the new connection while the first one's answer is still held, so the
             // lost reply is what's tested, not a first answer that came late enough to be taken.
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
             Assert.Equal((2, false), (host.Sent(QuestionProtocol.Op).Count, Volatile.Read(ref firstAnswered)));
             Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
         }
@@ -3124,7 +3125,7 @@ public sealed class CardTests : IAsyncLifetime
         var card = Owned(c, new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c)));
         try
         {
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
             Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
             var asked = Assert.Single(host.Sent(QuestionProtocol.Op));
             Assert.Equal("q1", asked.GetProperty("question").GetString());
@@ -3155,15 +3156,39 @@ public sealed class CardTests : IAsyncLifetime
         var card = Owned(c, new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 1 }), Whole(c)));
         try
         {
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
             var before = host.Sent(QuestionProtocol.Op).Count;
             Volatile.Write(ref listed, 2);
             card.Update(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 2 }));
             await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count > before, "asked again");
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question again", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question again", why: Asked(c, card));
             card.Question!.Choose(card.Question.Fields[0].Options[1]);
             await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
             Assert.Equal("d2", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+        }
+        finally { Release(card); }
+    }
+
+    // #10581: an ask for the whole that failed on a connection still up was never made again until the next connection, so
+    // the card stayed cut and unanswerable. The next change on that connection asks again.
+    [Fact]
+    public async Task A_whole_question_whose_ask_failed_is_asked_for_again_on_the_next_change()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect(log: linkLog.Enqueue);
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var asks = 0;
+        host.On(QuestionProtocol.Op, _ => Interlocked.Increment(ref asks) == 1
+            ? throw new IOException("the host's read failed")
+            : new QuestionResult { Question = Make.Choice() with { Waiting = 1 }, Digest = "d1" });
+        var card = Owned(c, new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 1 }), Whole(c)));
+        try
+        {
+            await Wait.UntilAsync(() => card.WholeFetch.StartsWith("failed", StringComparison.Ordinal), "the first ask failed", why: Asked(c, card));
+            card.CurrentChanged();
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
+            Assert.Equal(2, host.Sent(QuestionProtocol.Op).Count);
+            Assert.Equal(1, c.ConnectionNumber);
         }
         finally { Release(card); }
     }
@@ -3186,7 +3211,7 @@ public sealed class CardTests : IAsyncLifetime
             await Task.Delay(300);
             Assert.False(card.Question?.Answerable == true, "a whole for another Waiting was taken");
             card.Update(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 2 }));
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question once listed alike", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question once listed alike", why: Asked(c, card));
             card.Question!.Choose(card.Question.Fields[0].Options[1]);
             await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
             Assert.Equal("d2", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
@@ -3214,7 +3239,7 @@ public sealed class CardTests : IAsyncLifetime
             host.Start();
             await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
             card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question from the new connection", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question from the new connection", why: Asked(c, card));
             Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
             Assert.Equal(2, host.Sent(QuestionProtocol.Op).Count);
         }
@@ -3237,7 +3262,7 @@ public sealed class CardTests : IAsyncLifetime
             c.Start();
             await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
             card.CurrentChanged();
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
             Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
         }
         finally { Release(card); }
@@ -3257,7 +3282,7 @@ public sealed class CardTests : IAsyncLifetime
         var card = Owned(c, new SessionCardViewModel(Make.Session(question: listed), Whole(c)));
         try
         {
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
             card.Question!.Fields[0].Text = "because";
             var before = c.ConnectionNumber;
             await host.StopAsync();
@@ -3265,7 +3290,7 @@ public sealed class CardTests : IAsyncLifetime
             host.Start();
             await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
             card.Update(Make.Session(question: listed));
-            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2 && card.Question is { Fields.Count: 1 }, "the whole question again", why: Asked(c));
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2 && card.Question is { Fields.Count: 1 }, "the whole question again", why: Asked(c, card));
             Assert.Equal("because", card.Question!.Fields[0].Text);
         }
         finally { Release(card); }
@@ -3286,7 +3311,7 @@ public sealed class CardTests : IAsyncLifetime
         var card = Owned(c, new SessionCardViewModel(Make.Session(question: listed), Whole(c)));
         try
         {
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
             card.Question!.Fields[0].Text = "because";
             var before = c.ConnectionNumber;
             await host.StopAsync();
@@ -3294,7 +3319,8 @@ public sealed class CardTests : IAsyncLifetime
             host.Start();
             await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
             card.Update(Make.Session(question: listed));
-            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2, "the refetch");
+            // At least: the refused refetch may be asked once more on the same connection (#10581).
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count >= 2, "the refetch");
             Assert.True(card.HasDraft);
 
             card.Update(Make.Session(question: Make.Choice() with { Id = "other" }));
@@ -3321,7 +3347,7 @@ public sealed class CardTests : IAsyncLifetime
         var card = Owned(c, new SessionCardViewModel(Make.Session(question: listed), Whole(c)));
         try
         {
-            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question", why: Asked(c, card));
             card.Question!.Fields[0].Options[0].IsSelected = true;
             card.Question.Fields[1].Text = "because";
             var before = c.ConnectionNumber;

@@ -74,6 +74,7 @@ public sealed partial class MainViewModel : Observable
         Order = order ?? new SessionOrder(null);
         Order.Dirtied += Due;
         toldSort = Order.Sort;
+        Order.AccountUsed += () => fleet?.ReadSeatsSoon();
         Machines.Add(new MachineChoice(null, "All machines"));
         selected = Machines[0];
         Add(local);

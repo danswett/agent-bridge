@@ -316,6 +316,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     internal Action? BeforeFencePublish { get; init; }
     // And one written while the marker is open to be read.
     internal Action? WhileMarkerOpen { get; init; }
+    // And one written after this switch's marker was compared, before a Stop set aside replaces it.
+    internal Action? BeforeSwap { get; init; }
 
     // #10585 (CCR 5090754379): read sharing write and delete, so an app whose wait for the lock ran out is never refused its unlocked Stop
     // (that writer swallows a failed write, #10583) by this read.
@@ -371,7 +373,17 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
                 try { File.Move(aside, marker, overwrite: false); }
                 catch (IOException) when (File.Exists(marker))
                 {
-                    if (ReadShared(marker) == ours) { File.Move(aside, marker, overwrite: true); } else { File.Delete(aside); }
+                    // CCR 5094654868: never overwrite. This switch's own marker is cleared as ClearOwnMarker does (moved aside in one
+                    // step and read there), then the Stop set aside goes back with no overwrite: a newer Stop in place stands.
+                    if (ReadShared(marker) != ours) { File.Delete(aside); continue; }
+                    BeforeSwap?.Invoke();
+                    if (!ClearOwnMarker(marker, ours))
+                    {
+                        if (File.Exists(marker) && ReadShared(marker) != ours) { File.Delete(aside); continue; }
+                        return false;
+                    }
+                    try { File.Move(aside, marker, overwrite: false); }
+                    catch (IOException) when (File.Exists(marker)) { File.Delete(aside); continue; }
                 }
                 Log("switch recovery: a stop set aside earlier is kept");
             }

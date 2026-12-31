@@ -84,9 +84,159 @@ public sealed class HeadlessHistoryTests
         Assert.Equal("kept", ((HistoryResult)(await pending.WaitAsync(TimeSpan.FromSeconds(10)))!).Turns!.Single().Prompt!.Text);
     }
 
-    static void Listed(Fixture fixture, string id, int pid)
+    // #10386: the keeper names a turn apart from activity.turn, so the newest page's last turn says activity's id when it is activity's prompt.
+    [Fact]
+    public async Task The_newest_pages_last_turn_says_activitys_id_when_it_has_activitys_prompt()
     {
-        Fixture.Append(fixture.CopilotSession(id, pid), Copilot.User("own", 1), Copilot.TurnEnd(2));
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 101);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var live = source.Get(Headless)!.Activity.Turn;
+        Assert.NotNull(live);
+        HistoryTurn Turn(string id, string text, bool? cut = null) => new() { Id = id, Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = text, Truncated = cut } };
+        var kept = new HistoryResult();
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        async Task<string> Read(string? before = null) => string.Join(",", ((HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op,
+            JsonSerializer.SerializeToElement(new { id = Headless, before }, ProtocolJson.Options)))!).Turns!.Select(t => t.LiveId ?? "-"));
+
+        kept = new() { Turns = [Turn("k1", "own"), Turn("k2", "own\r\n")] };
+        Assert.Equal($"-,{live}", await Read());
+        Assert.Equal("-,-", await Read("k3"));
+        kept = new() { Turns = [Turn("k1", "ow", cut: true)] };
+        Assert.Equal(live, await Read());
+        kept = new() { Turns = [Turn("k1", "own"), Turn("k2", "other")] };
+        Assert.Equal("-,-", await Read());
+        kept = new() { Turns = [Turn("k1", "ow")] };
+        Assert.Equal("-", await Read());
+    }
+
+    // Q35 (#10719): activity's prompt is the start of the keeper's only when the host cut it, not when it is whole and merely long.
+    [Theory]
+    [InlineData(-4)]
+    [InlineData(0)]
+    public async Task A_whole_long_prompt_is_not_the_start_of_a_longer_kept_one(int under)
+    {
+        using var fixture = new Fixture();
+        var whole = new string('a', Limits.UserMessage + under);
+        Listed(fixture, Headless, 101, whole);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var live = source.Get(Headless)!.Activity.Turn;
+        HistoryTurn Turn(string text) => new() { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = text } };
+        var kept = new HistoryResult();
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        async Task<string?> Read() => ((HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op,
+            JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!).Turns![0].LiveId;
+
+        kept = new() { Turns = [Turn(whole + "b")] };
+        Assert.Null(await Read());
+        kept = new() { Turns = [Turn(whole)] };
+        Assert.Equal(live, await Read());
+    }
+
+    [Fact]
+    public async Task A_prompt_the_host_cut_is_the_start_of_the_kept_one()
+    {
+        using var fixture = new Fixture();
+        var full = new string('a', Limits.UserMessage) + "tail";
+        Listed(fixture, Headless, 101, full);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var live = source.Get(Headless)!.Activity.Turn;
+        Assert.NotEqual(full, source.Get(Headless)!.Activity.UserMessage);
+        var kept = new HistoryResult { Turns = [new HistoryTurn { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = full } }] };
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        var page = (HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op, JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!;
+        Assert.Equal(live, page.Turns![0].LiveId);
+    }
+
+    // Q35 (#10719): the keeper names its turn's replies by place, so the page names them by the ids activity gives them, in order, the latest with
+    // activity's whole words: a reply the keeper has only begun is that reply, and two replies of the same words stay two.
+    [Fact]
+    public async Task The_live_turns_replies_are_named_by_place_as_activity_names_them()
+    {
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 101, "own", Copilot.Assistant("same", 2, tools: ["c1"]), Copilot.ToolStart("c1", "powershell", new { }, 3), Copilot.Assistant("same, and more", 4));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var activity = source.Get(Headless)!.Activity;
+        HistoryPart Reply(string id, string text) => new() { Id = id, Kind = HistoryPartKind.Response, At = DateTimeOffset.UnixEpoch, Text = text };
+        var tool = new HistoryPart { Id = "c1", Kind = HistoryPartKind.Tool, At = DateTimeOffset.UnixEpoch, Tool = new ToolCall { Id = "c1", Name = "powershell", Status = ToolStatus.Done, StartedAt = DateTimeOffset.UnixEpoch } };
+        var kept = new HistoryResult();
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        async Task<IReadOnlyList<HistoryPart>> Read() => ((HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op,
+            JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!).Turns![0].Parts;
+        HistoryTurn Turn(params HistoryPart[] parts) => new() { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = "own" }, Parts = parts };
+
+        kept = new() { Turns = [Turn(Reply("r1", "same"), tool, Reply("r3", "same"))] };
+        var parts = await Read();
+        Assert.Equal(activity.ResponseId, parts[2].Id);
+        Assert.Equal("same, and more", parts[2].Text);
+        Assert.NotEqual("r1", parts[0].Id);
+        Assert.NotEqual(parts[0].Id, parts[2].Id);
+        kept = new() { Turns = [Turn(Reply("r1", "same"))] };
+        Assert.Equal(parts[0].Id, (await Read()).Single().Id);
+        kept = new() { Turns = [Turn(Reply("r1", "same"), tool, Reply("r3", "same"), Reply("r4", "?"))] };
+        Assert.Equal(["r1", "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
+    }
+
+    static HistoryTurn Said(string id, string prompt, params string[] replies) => new()
+    {
+        Id = id, Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = prompt },
+        Parts = [.. replies.Select((r, i) => new HistoryPart { Id = $"r{i}", Kind = HistoryPartKind.Response, At = DateTimeOffset.UnixEpoch, Text = r })],
+    };
+
+    // #10719 review: a reply skimmed is the main agent's own; one whose whole words the host lacks is not the live one finished.
+    [Fact]
+    public void The_live_reply_takes_the_main_agents_own_words_and_none_it_lacks()
+    {
+        var activity = new Activity { Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "e2", ReplyIds = ["e2"], Own = new OwnActivity { Response = "whole reply" } };
+        var part = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", "whole")] }, activity).Turns![0].Parts.Single();
+        Assert.Equal(("e2", "whole reply"), (part.Id, part.Text));
+        part = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", "whole")] }, activity with { Own = null }).Turns![0].Parts.Single();
+        Assert.Equal(("r0", "whole"), (part.Id, part.Text));
+    }
+
+    // #10719 review: the live reply's whole words can outgrow the page the keeper fitted; it then holds the newest turns that fit.
+    [Fact]
+    public void A_page_its_live_reply_outgrows_holds_its_newest_turns_that_fit()
+    {
+        var turns = Enumerable.Range(0, 30).Select(i => Said($"o{i}", new string('p', 4000))).Append(Said("k9", "own", "w")).Reverse().ToList();
+        var page = new HistoryResult { Turns = [.. turns.Take(HistoryBudget.FitsInPage(turns)).Reverse()], Before = "o0" };
+        var activity = new Activity { Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "e2", ReplyIds = ["e2"], Response = new string('w', Limits.Response) };
+        var live = SessionService.Live(page, activity);
+        Assert.Equal(new string('w', Limits.Response), live.Turns![^1].Parts.Single().Text);
+        Assert.Equal(live.Turns.Count, HistoryBudget.FitsInPage([.. live.Turns.Reverse()]));
+        Assert.True(live.Turns.Count < page.Turns.Count);
+        Assert.Equal(live.Turns[0].Id, live.Before);
+    }
+
+    // Q35 R2 (#10719): the keeper joins replies with no tool between them into one part, which no reply's id names.
+    [Fact]
+    public async Task Replies_the_keeper_joined_are_not_named_by_place()
+    {
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 102, "own", Copilot.Assistant("one", 2), Copilot.Assistant("two", 3));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var part = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", "one two")] }, source.Get(Headless)!.Activity).Turns![0].Parts.Single();
+        Assert.Equal(("r0", "one two"), (part.Id, part.Text));
+    }
+
+    // Q35 R2 (#10719): a turn the live reply outgrows is cut, and the page says it is partial.
+    [Fact]
+    public void A_turn_its_live_reply_outgrows_makes_the_page_partial()
+    {
+        var activity = new Activity { Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "e3", ReplyIds = ["e1", "e2", "e3"], Response = new string('w', Limits.Response) };
+        var live = SessionService.Live(new HistoryResult { Turns = [Said("k1", "own", new string('a', 16000), new string('b', 16000), "w")], Start = new() }, activity);
+        Assert.True(live.Turns![0].Truncated);
+        Assert.True(live.Partial);
+    }
+
+    static void Listed(Fixture fixture, string id, int pid, string said = "own", params string[] replies)
+    {
+        Fixture.Append(fixture.CopilotSession(id, pid), [Copilot.User(said, 1), .. replies, Copilot.TurnEnd(9)]);
         fixture.Processes.Run(AgentKind.Copilot, pid);
     }
 
