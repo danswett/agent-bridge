@@ -14,6 +14,9 @@ public sealed record QueueMessageRow(string Sender, string QueuedTime, string Me
     public bool Discardable { get; init; }
     public bool Promotable { get; init; }
     public bool Deliverable { get; init; }
+    // ui.md §9.1 A1/A2: each row's Discard names its row and takes its AutomationId from the stable request id.
+    public string DiscardName => $"Discard queued message from {Sender}, {QueuedTime}";
+    public string DiscardId => $"DiscardQueueMessage-{Request}";
 
     public static QueueMessageRow From(PendingMessage message) => new(message.Sender,
         $"Queued {message.QueuedAt.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)}",
@@ -197,7 +200,7 @@ public sealed class SessionQueueViewModel(
             catch (HostErrorException e) { return Say(Tone.Bad, $"{verb.Not}: {e.Message.TrimEnd('.')}."); }
             catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or ObjectDisposedException or JsonException or MalformedRecordException)
             {
-                await RefreshAsync().ConfigureAwait(false);
+                await RereadAsync().ConfigureAwait(false);
                 return Say(Tone.Warn, $"Not confirmed: {e.Message.TrimEnd('.')}. The queue was read again.");
             }
             switch (result.Outcome)
@@ -205,18 +208,26 @@ public sealed class SessionQueueViewModel(
                 case QueueActionOutcome.Refused:
                     return Say(Tone.Warn, result.Reason is { Length: > 0 } why ? $"{verb.Not}: {why.TrimEnd('.')}." : $"{verb.Not}: the host refused.");
                 case QueueActionOutcome.Done:
-                    await RefreshAsync().ConfigureAwait(false);
+                    await RereadAsync().ConfigureAwait(false);
                     return Say(Tone.Ok, verb.Done);
                 case QueueActionOutcome.Gone:
-                    await RefreshAsync().ConfigureAwait(false);
+                    await RereadAsync().ConfigureAwait(false);
                     return Say(Tone.Ok, "Already gone: it was typed or removed first.");
                 default:
-                    await RefreshAsync().ConfigureAwait(false);
+                    await RereadAsync().ConfigureAwait(false);
                     return Say(Tone.Bad, $"Not confirmed: {(result.Reason is { Length: > 0 } r ? r.TrimEnd('.') : "the host failed")}. The queue was read again.");
             }
         }
         finally { acting = false; }
     }
+
+    // A read already on its way may have started before the discard, so wait it out and read again.
+    async Task RereadAsync()
+    {
+        while (pending is { IsCompleted: false } before) { await before.ConfigureAwait(false); }
+        await RefreshAsync().ConfigureAwait(false);
+    }
+
     string Say(Tone tone, string text)
     {
         ui.Post(() =>
