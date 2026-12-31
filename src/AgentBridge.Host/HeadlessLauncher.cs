@@ -1489,7 +1489,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     public static readonly TimeSpan MaxHeld = TimeSpan.FromMinutes(10);
 
     // #10714 (F2, Eng R8): work in flight none of which has moved for this long, on a session whose keeper says it is between turns, is not
-    // a turn: its runtime took it and never said so (VM5, Dec 30: "acp-turn" receipts admitted hours before held every unattended update).
+    // a turn: its runtime took it and never said so (a host, Dec 30: "acp-turn" receipts admitted hours before held every unattended update).
     public static readonly TimeSpan StaleTurn = TimeSpan.FromMinutes(30);
 
     // #10714 (F3, owner, Dec 30): how long an unattended update's tries may refuse for turns before one goes over them. A try that starts

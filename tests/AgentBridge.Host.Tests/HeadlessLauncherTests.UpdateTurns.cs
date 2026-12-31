@@ -119,7 +119,7 @@ public sealed partial class HeadlessLauncherTests
         StillTheKeepersClaim(working.Op!.Value);
     }
 
-    // #10714 (F2, Eng R8): VM5 could not update for hours: a session whose keeper said it was between turns kept receipts its runtime took
+    // #10714 (F2, Eng R8): a host could not update for hours: a session whose keeper said it was between turns kept receipts its runtime took
     // and never settled, so it counted as in a turn forever. Unmoved for StaleTurn with its keeper between turns, that is no turn: it is held
     // as an idle one is, its receipts left exactly as they are. One whose keeper has said nothing is still waited for.
     [Fact]
