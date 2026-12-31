@@ -147,6 +147,43 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.True(JsonSerializer.Deserialize<ObserverRecovery.Journal>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)))!.HistoryLost);
     }
 
+    ObserverRecovery.Journal ReadJournal() =>
+        JsonSerializer.Deserialize<ObserverRecovery.Journal>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)))!;
+
+    // #10585 (CCR 5112424890): a generation accounted again (by the same recovery, or a fresh one after a restart) is counted
+    // once; a later generation is added beside it, and earlier failures are kept.
+    [Fact]
+    public void Each_generation_is_accounted_once_and_earlier_failures_are_kept()
+    {
+        var actions = Actions;
+        actions.Account(Record);
+        actions.Account(Record);
+        Actions.Account(Record);
+        Actions.Account(Record with { Generation = 4 });
+        Actions.Account(Record with { Generation = 4 });
+
+        var journal = ReadJournal();
+        Assert.False(journal.HistoryLost);
+        Assert.Equal([3, 4], journal.Failures.Select(f => f.Generation));
+        Assert.All(journal.Failures, f => Assert.Equal(Record.Release, f.Release));
+    }
+
+    // #10585 (CCR 5112424890): a journal missing beside damaged evidence (a crash after it was set aside) says history was lost,
+    // and keeps saying so as failures are added.
+    [Fact]
+    public void A_journal_missing_beside_damaged_evidence_keeps_history_lost()
+    {
+        File.WriteAllText(Path.Combine(root, "switch-failures.damaged-1.json"), "{damaged");
+
+        Actions.Account(Record);
+        Assert.True(ReadJournal().HistoryLost);
+        Actions.Account(Record with { Generation = 4 });
+
+        var journal = ReadJournal();
+        Assert.True(journal.HistoryLost);
+        Assert.Equal([3, 4], journal.Failures.Select(f => f.Generation));
+    }
+
     // The launcher's id reused between the census and the look at its parent: that parent is no alias of the failed pair.
     [Fact]
     public void A_launcher_whose_id_was_reused_has_an_unknown_alias()
@@ -342,6 +379,29 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Equal(stands, File.ReadAllText(marker));
         Assert.Empty(starts);
         Assert.Equal([HostLauncherContract.StopMarker, HostLauncherContract.StopMarkerLock], Directory.GetFiles(profile).Select(Path.GetFileName).Order());
+    }
+
+    // #10585 (CCR 5112424866): while a person's Stop is set aside to be read, a live launcher still finds itself stopped
+    // (LauncherFiles.Stopped), so its restart checks never start a host in that window.
+    [Fact]
+    public void A_stop_set_aside_while_this_switchs_marker_is_cleared_still_stops_a_live_launcher()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        using var launcher = new AgentBridge.HostLauncher.LauncherFiles(profile, _ => { });
+        bool? stoppedMeanwhile = null;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid))
+        {
+            Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T),
+            BetweenReadAndDelete = () => File.WriteAllText(marker, "stopped by a person"),
+            BeforePutBack = () => stoppedMeanwhile = launcher.Stopped(),
+        }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.True(stoppedMeanwhile);
+        Assert.Equal("stopped by a person", File.ReadAllText(marker));
+        Assert.True(launcher.Stopped());
     }
 
     // #10585 (CCR 5090754379): the marker is read sharing write and delete, so an app's unlocked Stop written meanwhile is not refused.

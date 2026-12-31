@@ -20,7 +20,14 @@ public sealed class LauncherFiles(string profileFolder, Action<string> log, stri
     FileStream? record;
     bool told;
 
-    public bool Stopped() => File.Exists(Marker);
+    // #10585 (CCR 5112424866): a marker the app's switch recovery has moved aside to read (ObserverRecovery.ClearOwnMarker)
+    // is still a Stop until that recovery deletes or puts it back.
+    public bool Stopped()
+    {
+        if (File.Exists(Marker)) { return true; }
+        try { return Directory.EnumerateFiles(profileFolder, $"{HostLauncherContract.StopMarker}.*.clearing").Any(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
 
     // Forgets a stop asked for before this launcher started: starting one (at sign-in, or the
     // app's Start, which clears the marker itself first) is a start on purpose. Not one asked for
