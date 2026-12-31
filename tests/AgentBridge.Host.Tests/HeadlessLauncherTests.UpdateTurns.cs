@@ -145,10 +145,9 @@ public sealed partial class HeadlessLauncherTests
 
     // #10714 (F3, owner, Dec 30): an unattended update refused for turns on every try for OverTurnsAfter goes over them, naming the session
     // that held it. Tries further apart than CarryHolds are a new run: a refusal long before counts for nothing.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task An_unattended_update_refused_for_turns_for_an_hour_goes_over_them_naming_the_session()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var now = DateTimeOffset.UtcNow - TimeSpan.FromHours(2);
         var headless = Open(clock: () => now);
         headless.InPackage = _ => true;
