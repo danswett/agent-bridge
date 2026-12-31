@@ -1161,6 +1161,27 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(adapter.SendAsync(Env("third"), default).IsCompleted);
         Assert.Equal(Outcome.Unknown, (await adapter.QueryOutcomeAsync(id, default)).Outcome);
     }
+    // #10725 follow-up (QL bdfe71af, 75 receipts never settled): at the cap the oldest settled identity makes room, never the one that just
+    // settled. That one's receipt may not have read its end yet, and once forgotten nothing settles it.
+    [Fact]
+    public async Task At_the_cap_the_oldest_settled_identity_is_evicted_not_the_newest()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", capacity: 3);
+        await Ready();
+        async Task<Guid> Run(string text)
+        {
+            var env = Env(text);
+            _ = adapter.SendAsync(env, default);
+            agent.Reply(await Prompted(text), """{"stopReason":"end_turn"}""");
+            for (var i = 0; i < 100 && (await adapter.QueryOutcomeAsync(env.Fields.OperationId, default)).State != S.Processed; i++) { await Task.Delay(10); }
+            return env.Fields.OperationId;
+        }
+        var (a, b, _) = (await Run("a"), await Run("b"), await Run("c"));
+        var d = await Run("d"); // evicts a, the oldest
+        await Run("e");         // must evict b, the oldest left, not d
+        Assert.Equal((Outcome.Unknown, Outcome.Unknown), ((await adapter.QueryOutcomeAsync(a, default)).Outcome, (await adapter.QueryOutcomeAsync(b, default)).Outcome));
+        Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(d, default) is var q ? (q.Outcome, q.State) : default);
+    }
     [Fact]
     public async Task A_response_without_result_or_error_faults_its_request()
     {
