@@ -615,6 +615,22 @@ public class LiteReceiverTests
         for (var i = 2; i <= RateCap.PerMinute; i++) { Assert.Equal("delivered", (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
         Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);    // six deliveries in the minute: the seventh is limited
     }
+    // #10727 review: the first attempt of R may still admit it after a concurrent replay of R meets backpressure, so the replay never says
+    // inbox-busy (a sender vouches that nothingSent and resends under a new id: a duplicate), whatever the refusal. Only a first-seen R is busy.
+    [Theory]
+    [InlineData("backpressure: session")]
+    [InlineData("inbox:not-owned")]
+    public async Task A_replay_that_meets_an_inbox_refusal_is_unconfirmed_never_inbox_busy(string refusal)
+    {
+        var original = new TaskCompletionSource<LiteDelivery>();
+        using var r = new Rig(custom: new RefusingQuery(LiteDeliver.InboxBusy + refusal, original.Task));
+        var request = r.Request(id: Id("1"));
+        var first = r.Send(request);                                       // paused before admission
+        var replay = await r.Send(request);
+        Assert.Equal(("unconfirmed", false), (replay.Status, LiteDeliver.IsInboxBusy(replay.Code)));
+        original.SetResult(new LiteDelivery(false, null) { Outcome = LiteKind.Queued, Durable = true });
+        Assert.Equal("queued", (await first).Status);
+    }
     [Fact]
     public async Task A_result_that_did_not_type_and_carries_no_code_stays_spent()
     {

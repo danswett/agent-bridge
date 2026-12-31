@@ -531,7 +531,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(Reply(), "phone", default)).Outcome);
         Assert.Equal(["s1"], woken);
 
-        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:not-owned"), await delivery.ReplyAsync(Reply("legacy"), "phone", default));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Unconfirmed, "inbox:not-owned"), await delivery.ReplyAsync(Reply("legacy"), "phone", default));
         readOnly = "read-only for now";
         Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "read-only for now"), await delivery.ReplyAsync(Reply(), "phone", default));
         readOnly = null;
@@ -540,6 +540,21 @@ public sealed class HostInboxDeliveryTests : IDisposable
         account = "acct";
         Assert.Single(inbox.OrCreate()!.Outbox(0));
         Assert.Equal(["s1"], woken);
+    }
+
+    // #10727 review: ownership is read before the store finds a request it already took, so a session that left the inbox is unconfirmed,
+    // never a not-owned busy that its sender would vouch nothingSent and resend: a replay of a reply taken before the flip may be queued.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_replay_of_a_taken_reply_to_a_session_no_longer_inbox_owned_is_unconfirmed_not_busy()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        var taken = Reply();
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(taken, "phone", default)).Outcome);
+        Assert.Null(inbox.OrCreate()!.SetOwner("s1", InputOwner.Inbox, InputOwner.Legacy));
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Unconfirmed, "inbox:not-owned"), await delivery.ReplyAsync(taken, "phone", default));
+        Assert.Single(inbox.OrCreate()!.Outbox(0));
     }
 
     // The launch answers Started before its first prompt is appended; a reply arriving in between, or while the host is read-only, never

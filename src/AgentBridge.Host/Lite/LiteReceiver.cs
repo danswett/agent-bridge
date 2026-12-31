@@ -167,6 +167,10 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
         catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
+        // #10727 review: the first attempt may still admit this id after a replay meets inbox backpressure, so a replay is never inbox-busy
+        // (vouched nothingSent, resent under a new id): unconfirmed. Only a first-seen id at backpressure is busy.
+        if (replay && LiteDeliver.IsInboxBusy(result.Code))
+        { return Stopped(new LiteAck("unconfirmed", result.Code![LiteDeliver.InboxBusy.Length..], body.Request, mode.KillEpoch, ReplyTo: replyTo)); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
