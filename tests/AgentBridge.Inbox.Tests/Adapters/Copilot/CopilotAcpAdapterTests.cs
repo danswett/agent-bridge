@@ -1173,7 +1173,9 @@ public sealed class CopilotAcpAdapterTests
             var env = Env(text);
             _ = adapter.SendAsync(env, default);
             agent.Reply(await Prompted(text), """{"stopReason":"end_turn"}""");
-            for (var i = 0; i < 100 && (await adapter.QueryOutcomeAsync(env.Fields.OperationId, default)).State != S.Processed; i++) { await Task.Delay(10); }
+            // Each op's own turn end (emitted once settled) before the next is admitted: a late one never lets the next evict around it.
+            await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:end_turn" && e.OperationId == env.Fields.OperationId).AsTask().WaitAsync(HangGuard);
+            Assert.Equal(S.Processed, (await adapter.QueryOutcomeAsync(env.Fields.OperationId, default)).State);
             return env.Fields.OperationId;
         }
         var (a, b, _) = (await Run("a"), await Run("b"), await Run("c"));
