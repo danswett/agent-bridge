@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Xml.Linq;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -122,6 +123,71 @@ public sealed class SessionQueueTests
         Assert.Equal(status, queue.ActionStatus);
         Assert.Equal(reads, calls);
     }
+
+    // Q41 on #10092: a read already on its way when the discard went may predate it, so the reread is a fresh one.
+    [Fact]
+    public async Task A_discard_reads_the_queue_again_after_a_read_already_on_its_way()
+    {
+        var calls = 0;
+        var stale = new TaskCompletionSource<SessionQueue?>();
+        var queue = new SessionQueueViewModel(() => ++calls switch
+        {
+            1 => Task.FromResult<SessionQueue?>(Snapshot()),
+            2 => stale.Task,
+            _ => Task.FromResult<SessionQueue?>(new(true, 0, [])),
+        })
+        { Discarder = (_, _) => Task.FromResult(new QueueActionResult(QueueActionOutcome.Done)) };
+        await queue.RefreshAsync();
+        var inflight = queue.RefreshAsync();
+        var discard = queue.DiscardAsync(queue.Messages[0], () => Task.FromResult<string?>("stale"));
+        stale.SetResult(Snapshot());
+        Assert.Equal("Discarded: it will not be typed.", await discard);
+        await inflight;
+        Assert.Equal(3, calls);
+        Assert.Empty(queue.Messages);
+    }
+
+    // ui.md §9.1 A1/A2: each row's Discard is named for its row and has an AutomationId from its stable key.
+    [Fact]
+    public async Task Each_discard_is_named_for_its_row_and_keyed_by_its_request()
+    {
+        var other = Message with { Request = "second", Sender = "Agent on other" };
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(new(true, 2, [Message, other], false)));
+        await queue.RefreshAsync();
+        var (first, second) = (queue.Messages[0], queue.Messages[1]);
+        Assert.StartsWith("Discard", first.DiscardName, StringComparison.Ordinal);
+        Assert.Contains("Agent on node", first.DiscardName, StringComparison.Ordinal);
+        Assert.Contains(first.QueuedTime, first.DiscardName, StringComparison.Ordinal);
+        Assert.NotEqual(first.DiscardName, second.DiscardName);
+        Assert.Equal("DiscardQueueMessage-request", first.DiscardId);
+        Assert.Equal("DiscardQueueMessage-second", second.DiscardId);
+        var button = QueueXaml().Descendants().Single(e => (string?)e.Attribute("Click") == "OnDiscard");
+        Assert.Equal("{x:Bind DiscardName}", (string?)button.Attribute("AutomationProperties.Name"));
+        Assert.Equal("{x:Bind DiscardId}", (string?)button.Attribute("AutomationProperties.AutomationId"));
+    }
+
+    // ui.md §9.1 A6: WinUI raises no LiveRegionChanged when a bound TextBlock's text changes, so the view raises it.
+    [Fact]
+    public void The_action_status_line_is_announced_when_its_words_change()
+    {
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var line = QueueXaml().Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "QueueActionStatus");
+        Assert.Equal("Polite", (string?)line.Attribute("AutomationProperties.LiveSetting"));
+        var name = (string?)line.Attribute(x + "Name");
+        Assert.NotNull(name);
+        var code = File.ReadAllText(Path.Combine(AppRoot(), "SessionQueueView.xaml.cs"));
+        Assert.Contains($"{name}.RegisterPropertyChangedCallback(TextBlock.TextProperty", code, StringComparison.Ordinal);
+        Assert.Contains($"CreatePeerForElement({name})?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged)", code, StringComparison.Ordinal);
+    }
+
+    static string AppRoot()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent; }
+        return Path.Combine(root!.FullName, "src", "AgentBridge.App");
+    }
+
+    static XDocument QueueXaml() => XDocument.Load(Path.Combine(AppRoot(), "SessionQueueView.xaml"));
 
     [Fact]
     public async Task A_lost_reply_is_not_called_a_discard_and_rereads_the_queue()

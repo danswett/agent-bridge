@@ -1,5 +1,6 @@
 using AgentBridge.App.Core;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 
 namespace AgentBridge.App;
@@ -18,6 +19,11 @@ public sealed partial class SessionQueueView : UserControl
     public SessionQueueView()
     {
         InitializeComponent();
+        // ui.md §9.1 A6: a bound TextBlock's new text raises no LiveRegionChanged, so the outcome of a discard is announced here.
+        ActionLine.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+        {
+            if (ActionLine.Text.Length > 0) { FrameworkElementAutomationPeer.CreatePeerForElement(ActionLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged); }
+        });
         Loaded += (_, _) => Bindings.Update();
         Unloaded += (_, _) => { if (!IsLoaded) { Bindings.StopTracking(); } };
     }
