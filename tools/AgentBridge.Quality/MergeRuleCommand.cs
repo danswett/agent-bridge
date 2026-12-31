@@ -232,7 +232,7 @@ static partial class MergeRuleCommand
 
     static string Fragment(bool checks) => """
         fragment pr on PullRequest {
-          number title state isDraft baseRefName headRefOid
+          number title state isDraft baseRefName headRefOid createdAt
         """ + (checks ? " body" : "") + """
 
           labels(first: 100) { totalCount nodes { name } }
@@ -430,12 +430,25 @@ static partial class MergeRuleCommand
             bool dirty;
             // A scoped coalesced writer, head-locked or not, holds its head after HeadLockPasses judgements while main moves.
             var scoped = args.Contains("--head-lock") || args.Contains("--coalesce") && !args.Contains("--all");
+            // With stack tops judged a sweep reads more, and a read that keeps failing leaves it undrained with no problem to
+            // stop on: it would repeat until the job's timeout and never record its checkpoint (Dec 17: merge-rule silent for
+            // seven hours; Dec 18: three test runs spun for twenty minutes on exactly this). So such a sweep is bounded.
+            var bounded = args.Contains("--all") && !scoped && (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on";
             var passes = 0;
             do
             {
                 var lastPass = scoped && passes >= HeadLockPasses - 1;
                 result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty, lastPass);
                 passes++;
+                if (dirty && bounded && passes >= SweepPasses)
+                {
+                    // Incomplete, as a sweep with a problem ends: no checkpoint or marker was written, and the next event or cron sweeps again.
+                    var gaveUp = $"the sweep was still not drained after {SweepPasses} passes; ended incomplete, with no checkpoint";
+                    output.WriteLine($"::warning::merge-rule: {gaveUp}.");
+                    if (args.ToList().IndexOf("--summary") is >= 0 and var at && at + 1 < args.Count)
+                        File.AppendAllText(args[at + 1], $"{Environment.NewLine}merge-rule: {gaveUp}.{Environment.NewLine}");
+                    return result | 1;
+                }
             } while (dirty);
             return result;
         }
@@ -870,6 +883,8 @@ static partial class MergeRuleCommand
 
     /// <summary>How many times a head-locked writer judges its head while main keeps changing under it.</summary>
     internal const int HeadLockPasses = 3;
+    /// <summary>How many passes a sweep makes while stack tops are judged before it ends incomplete (Run).</summary>
+    internal const int SweepPasses = 3;
     internal const string HoldDescription = "Main changed while this head was judged; waiting for a sweep to judge it again";
     internal const string UnrecordedDescription = "Judged on a main generation not recorded yet; waiting for a sweep to record and judge it";
 
@@ -1058,14 +1073,86 @@ static partial class MergeRuleCommand
     /// </summary>
     static MainFact ReadMain(Session session, out string log)
     {
+        var fact = ReadMainEvidence(session, out log, out var decided);
+        if (fact.State != "success" || decided is not { } by) { return fact; }
+        try
+        {
+            if (FailedAhead(session, by) is not { } held) { return fact; }
+            log += $"\nMain: {held.Log}";
+            return fact with { State = "failure", Reason = MergeRule.Printable(held.Reason) };
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            log += $"\nMain: couldn't read the runs newer than run {by}: {e.Message}";
+            return new MainFact("error", MergeRule.Printable($"couldn't read {session.Config.Base}'s CI: {e.Message}")) { Transient = GhCli.Unavailable(e.Message) };
+        }
+    }
+
+    // A main run still going, or cancelled, is never evidence, so older finished runs decide past it. But a required job it already failed
+    // is a red main that a pass over would hide (#10436: #8248 merged on 733b729's green while 94d337a0's Windows 8/9 had failed and its
+    // Linux shards were still queued). So once older evidence reads green, each such run newer than it is read for a required job whose last
+    // real result, in any attempt, failed or was cancelled. A failed-jobs re-run keeps the hold until the job passes: the re-run is still
+    // going, and the failure it re-runs is still its last real result. Infra-only failures and waived arm64 jobs hold nothing, as in Judge.
+    static (string Reason, string Log)? FailedAhead(Session session, long decided)
+    {
         var config = session.Config;
+        var seen = 0;
+        for (var page = 1; page <= 5; page++)
+        {
+            var doc = session.RestOnce($"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&per_page=20&page={page}", RunsCompleted);
+            var runs = doc.GetProperty("workflow_runs").EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64()).ToList();
+            foreach (var run in runs.Where(r => r.GetProperty("id").GetInt64() > decided && UnfinishedOrCancelled(r)))
+            {
+                // Only a run whose jobs were read can hold: one unreadable (a fresh run can 404 briefly, a cancelled one may never answer) is
+                // passed over, as RunningGreen and the walk pass one over.
+                List<JsonElement> jobs;
+                try
+                {
+                    (jobs, var unreadable) = RunJobsTask(session, run).GetAwaiter().GetResult();
+                    if (unreadable) { continue; }
+                }
+                catch (Exception e) when (IsReadFailure(e)) { continue; }
+                var sha = run.GetProperty("head_sha").GetString();
+                if (!IsCommitSha(sha)) { throw new InvalidOperationException("CI run has no valid commit SHA"); }
+                var green = GreenAt(session, sha!).Green;
+                var stems = green.LegFamilies.SelectMany(f => f).Select(n => n.Split(" (", StringSplitOptions.None)[0]).ToHashSet(StringComparer.Ordinal);
+                bool Required(string name) => name == "plan" || (!session.PostMerge.Contains(name)
+                    && (stems.Contains(name.Split(" (", StringSplitOptions.None)[0]) || green.Jobs.Any(n =>
+                        n == name || (!n.Contains(" (", StringComparison.Ordinal) && name.StartsWith($"{n} (", StringComparison.Ordinal)))));
+                bool Waived(string name, string? conclusion) => session.Arm64Waiver && config.Arm64Waiver?.Allows(name, conclusion) == true;
+                foreach (var name in jobs.Select(j => j.GetProperty("name").GetString()!).Distinct(StringComparer.Ordinal).Where(Required).Order(StringComparer.Ordinal))
+                {
+                    // Newest attempt first, stopping at the first real result: an older failure a re-run already passed is never read, so its
+                    // annotations can't fail the read (#10440 review).
+                    var real = jobs.Where(j => j.GetProperty("name").GetString() == name && j.GetProperty("status").GetString() == "completed")
+                        .OrderByDescending(RunAttempt).ThenByDescending(j => j.GetProperty("id").GetInt64()).Cast<JsonElement?>()
+                        .FirstOrDefault(j => j!.Value.GetProperty("conclusion").GetString() == "success"
+                            || (j!.Value.GetProperty("conclusion").GetString() is not (null or "skipped" or "neutral") && !InfraOnly(session, j!.Value)));
+                    if (real is not { } last || last.GetProperty("conclusion").GetString() is not { } ended || ended == "success" || Waived(name, ended)) { continue; }
+                    var id = run.GetProperty("id").GetInt64();
+                    var state = Cancelled(run) ? "was cancelled" : "is still going";
+                    var how = ended == "failure" ? "failed" : $"ended {ended}";
+                    return ($"{config.Base} is red (CI {MergeRule.Short(sha!)}): named job {name} {how} in run {id}, which {state}",
+                        $"{config.MainGreen.Workflow} run {id} on {MergeRule.Short(sha!)} {state}, newer than run {decided}; its required job {name} {how} (attempt {RunAttempt(last)}), so main is red.");
+                }
+            }
+            seen += runs.Count;
+            if (runs.Count == 0 || runs.Any(r => r.GetProperty("id").GetInt64() <= decided) || seen >= doc.GetProperty("total_count").GetInt32()) { return null; }
+        }
+        return null;
+    }
+
+    static MainFact ReadMainEvidence(Session session, out string log, out long? decided)
+    {
+        var config = session.Config;
+        decided = null;
         try
         {
             // A run still going, newer than main's newest finished run, counts once its own jobs make it green and its reliance is covered
             // (owner P0, Dec 13 2026): every required job finished and passed, so a slow job that doesn't hold main (an Arm64 installer,
             // publish) no longer leaves main judged by an older finished run. Judged as the walk below would judge it, against finished older
             // runs only. Any other verdict passes it over, and the walk below, which never reads a run still going, decides as before.
-            if (RunningGreen(session) is { } running) { log = running.Log; return running.Fact; }
+            if (RunningGreen(session) is { } running) { log = running.Log; decided = running.Run; return running.Fact; }
             var skipped = new List<long>();
             string? relied = null;
             using var evidence = CompletedMain(session, skipped).GetEnumerator();
@@ -1120,6 +1207,7 @@ static partial class MergeRuleCommand
                 log = $"Main: {config.MainGreen.Workflow} run {reliedRun.GetProperty("id").GetInt64()}: {relied}.";
                 return new("failure", MergeRule.Printable($"{config.Base} is red (CI {MergeRule.Short(reliedRun.GetProperty("head_sha").GetString() ?? "")}): {relied}"));
             }
+            decided = evidence.Current.Run.GetProperty("id").GetInt64();
             var fact = Judge(session, evidence, skipped, out log);
             if (waiting.Count > 0) { log += $"\nMain: passed over for an older run, waiting on a relied-on parent: {string.Join("; ", waiting)}."; }
             return fact;
@@ -1144,7 +1232,7 @@ static partial class MergeRuleCommand
     // The newest run still going that is green by its own jobs and covered by its reliance, if one is newer than every finished run.
     // The runs list is the walk's own first read, so its failure is the walk's error. Anything after it that can't be read or judged
     // (a run still going is read afresh, and the walk never reads one) leaves the decision to the walk.
-    static (MainFact Fact, string Log)? RunningGreen(Session session)
+    static (MainFact Fact, string Log, long Run)? RunningGreen(Session session)
     {
         // Only when main's newest (not cancelled) run is still going: otherwise nothing more is read than the walk reads.
         var config = session.Config;
@@ -1171,7 +1259,7 @@ static partial class MergeRuleCommand
                 alone.MoveNext();
                 var fact = Judge(probe, alone, [], out var log);
                 if (fact.State != "success" || alone.AskedForOlder) { continue; }
-                return (fact, log + $"\nMain: run {candidate.Run.GetProperty("id").GetInt64()} is still going; its required jobs all finished green.");
+                return (fact, log + $"\nMain: run {candidate.Run.GetProperty("id").GetInt64()} is still going; its required jobs all finished green.", candidate.Run.GetProperty("id").GetInt64());
             }
         }
         catch (Exception e) when (IsReadFailure(e)) { }
@@ -1940,7 +2028,25 @@ static partial class MergeRuleCommand
     {
         var facts = FetchOne(session, number, checks: true, history: true);
         var (files, complete, whole) = FilesOf(session, SizeBase(session, facts), facts.HeadSha);
-        return facts with { Files = files, FilesComplete = complete, Whole = whole };
+        facts = facts with { Files = files, FilesComplete = complete, Whole = whole };
+        return facts with { MissingDocs = MissingDocs(session, facts) };
+    }
+
+    /// <summary>
+    /// design_line's typo guard: the docs the Design: line names that the diff doesn't change, looked up at the head. Only a 404 means
+    /// missing; any other failed read throws, so the verdict errors rather than guesses.
+    /// </summary>
+    static List<string> MissingDocs(Session session, PullRequestFacts facts)
+    {
+        var missing = new List<string>();
+        if (session.Config.DesignLine is not { } rule || !rule.Applies(facts))
+            return missing;
+        foreach (var doc in DesignLineConfig.Docs(facts.Body).Where(d => !facts.Files.Contains(d, StringComparer.Ordinal)))
+        {
+            try { using var _ = session.Rest($"repos/{session.Slug}/contents/{doc}?ref={facts.HeadSha}"); }
+            catch (InvalidOperationException e) when (e.Message.Contains("(HTTP 404)", StringComparison.Ordinal)) { missing.Add(doc); }
+        }
+        return missing;
     }
 
     /// <summary>
@@ -2153,7 +2259,7 @@ static partial class MergeRuleCommand
     /// that fails after a page was read, or a pull request on the head that can't be read, gives
     /// the error with what was read, as FetchOpen does: no head gets success from it.
     /// </summary>
-    static (List<PullRequestFacts> Prs, string? Error) FetchOnHead(Session session, string head, PullRequestFacts? known)
+    static (List<PullRequestFacts> Prs, string? Error) FetchOnHead(Session session, string head, PullRequestFacts? known, bool tops = true)
     {
         var (owner, name) = Split(session.Slug);
         var numbers = new List<int>();
@@ -2207,7 +2313,7 @@ static partial class MergeRuleCommand
         }
         if (known is not null && prs.All(p => p.Number != known.Number))
             prs.Add(known);
-        return session.StackTops ? StackJudged(session, prs, error) : (prs, error);
+        return session.StackTops ? StackJudged(session, prs, error, tops) : (prs, error);
     }
 
     /// <summary>
@@ -2215,11 +2321,11 @@ static partial class MergeRuleCommand
     /// native stack, its top, since a layer's review, checks or push change the top's verdict. A layer by itself, or a pull
     /// request into another branch that is in no stack, is not judged.
     /// </summary>
-    static (List<PullRequestFacts> Prs, string? Error) StackJudged(Session session, List<PullRequestFacts> prs, string? error)
+    static (List<PullRequestFacts> Prs, string? Error) StackJudged(Session session, List<PullRequestFacts> prs, string? error, bool tops)
     {
         var judged = prs.Where(p => p.BaseRef == session.Config.Base || p.StackTop).ToList();
         foreach (var pr in prs)
-            if (!session.HeadLock && StackOf(session, pr) is { Top: { } top } && judged.All(j => j.Number != top))
+            if (tops && !session.HeadLock && StackOf(session, pr) is { Top: { } top } && judged.All(j => j.Number != top))
                 try
                 {
                     FetchOne(session, top, checks: false, history: false, out var light);
@@ -2347,6 +2453,8 @@ static partial class MergeRuleCommand
         {
             Title = pr.TryGetProperty("title", out var title) ? title.GetString() ?? "" : "",
             Body = pr.TryGetProperty("body", out var prBody) && prBody.ValueKind == JsonValueKind.String ? prBody.GetString() ?? "" : "",
+            CreatedAt = pr.TryGetProperty("createdAt", out var opened) && opened.ValueKind == JsonValueKind.String
+                ? DateTimeOffset.Parse(opened.GetString()!, CultureInfo.InvariantCulture) : null,
             Checks = checks,
             FullyRead = checksRead,
             LabelsComplete = !Truncated(pr.GetProperty("labels"), labels.Count),
@@ -2379,6 +2487,9 @@ static partial class MergeRuleCommand
         return jobs.GetArrayLength() > 0 && !Truncated(checkRuns, jobs.GetArrayLength())
             && jobs.EnumerateArray().All(cr => cr.GetProperty("name").GetString() == config.CopilotReviewer);
     }
+
+    const string QualityGate = "quality-gate";
+    const string FastRingGate = "quality-gate (fast ring)";
 
     /// <summary>
     /// The head's check runs, as the verdict reads them. A workflow that ran more than once on the
@@ -2475,7 +2586,19 @@ static partial class MergeRuleCommand
             // that needs the others) hasn't started yet.
             if (status != "COMPLETED")
                 checks.Add(new CheckFact(workflow, "pending", status?.ToLowerInvariant()));
-            var jobs = runs.GroupBy(cr => cr.GetProperty("name").GetString() ?? "")
+            // A fast-ring attempt names its gate "quality-gate (fast ring)"; the full re-run that
+            // promotes it (#8337) names it "quality-gate". Grouping by name would keep the retired
+            // fast-ring gate's failure next to the green full gate, so a later full gate retires it,
+            // but only once it is green: a pending or red full gate leaves the fast-ring gate standing.
+            var fullGate = runs.Where(cr => cr.GetProperty("name").GetString() == QualityGate)
+                .OrderByDescending(cr => cr.GetProperty("databaseId").GetInt64()).FirstOrDefault();
+            var retiredBelow = fullGate.ValueKind == JsonValueKind.Object
+                && fullGate.GetProperty("status").GetString() == "COMPLETED"
+                && fullGate.GetProperty("conclusion").GetString() == "SUCCESS"
+                    ? fullGate.GetProperty("databaseId").GetInt64() : long.MinValue;
+            var jobs = runs.Where(cr => cr.GetProperty("name").GetString() != FastRingGate
+                    || cr.GetProperty("databaseId").GetInt64() > retiredBelow)
+                .GroupBy(cr => cr.GetProperty("name").GetString() ?? "")
                 .Select(g => Classify(g.Key, g.MaxBy(cr => cr.GetProperty("databaseId").GetInt64())))
                 .Select(c => arm64Waiver && id > 0 && workflow == "CI"
                     && suite.GetProperty("app") is { ValueKind: JsonValueKind.Object } source

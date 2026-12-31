@@ -38,7 +38,7 @@ static class RunnerPoolPolicy
             if: steps.pool-credentials.outputs.available == 'true'
             continue-on-error: true
             timeout-minutes: 1
-            uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+            uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
             with:
               app-id: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY != '' && vars.AB_CI_RUNNER_POOL_APP_ID || '6005029' }}
               private-key: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
@@ -58,6 +58,7 @@ static class RunnerPoolPolicy
               RUN_ATTEMPT: ${{ github.run_attempt }}
               BORROW: ${{ github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_BORROW_PR || '' }}
               PUSH_SHARDS: ${{ vars.AB_CI_MAIN_PUSH_SHARDS }}
+              PR_POOL_WAIT: ${{ vars.AB_CI_PR_POOL_WAIT }}
             run: |
               $shards = @()
               $borrow = @()
@@ -162,7 +163,9 @@ static class RunnerPoolPolicy
                     $labels = @($_.labels.name)
                     $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
                   }).Count
-                  if ($online -ge 3) {
+                  # AB_CI_PR_POOL_WAIT=true holds all Windows shards even when no release is in flight (exactly true, case-sensitive; unset or anything else: off).
+                  if ($online -ge 3 -and $env:PR_POOL_WAIT -ceq 'true') { $shards = $eligible; $reason = 'none (AB_CI_PR_POOL_WAIT: every Windows shard waits for ab-ci-pr)' }
+                  elseif ($online -ge 3) {
                     try {
                       $env:GH_TOKEN = $env:RUN_TOKEN
                       $runs = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=100")

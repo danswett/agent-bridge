@@ -15,6 +15,8 @@ sealed record AppOptions
     public bool Background { get; init; }
     // Windows started this process to deliver a toast click (the activator's command line).
     public bool ToastActivated { get; init; }
+    // Started to replace this profile's running window (#8404): hidden until the old one lets go.
+    public bool TakeOver { get; init; }
     // Started by slots off from the app it replaces (AppHandover), which still holds this profile's lock as it closes.
     public bool Handover { get; init; }
     // A pretend host inside the app, for trying it without agents and for CI.
@@ -39,6 +41,7 @@ sealed record AppOptions
                 case "--profile" when i + 1 < args.Length && Identity.IsValidProfile(args[i + 1]): o = o with { Profile = args[++i] }; break;
                 case "--background": o = o with { Background = true }; break;
                 case "-ToastActivated" or "--toast-activated": o = o with { ToastActivated = true }; break;
+                case "--take-over": o = o with { TakeOver = true }; break;
                 case AppHandover.Argument: o = o with { Handover = true }; break;
                 case "--demo": o = o with { Demo = true }; break;
                 case "--self-test" when i + 1 < args.Length: o = o with { SelfTest = Path.GetFullPath(args[++i]), Demo = true }; break;
@@ -127,15 +130,26 @@ static class AppLog
         lock (RecentGate) { return Recent.ToArray(); }
     }
 
-    public static void Write(string line)
+    public static void Write(string line) => WriteLines([line]);
+
+    // One locked append for many entries (#7529: a layout cycle summary is up to 131 lines, written off the UI thread).
+    public static void WriteLines(IReadOnlyList<string> entries)
     {
-        var entry = $"{DateTime.Now:O} {FeedbackRedactor.Redact(line)}";
-        var lines = entry.Split('\n').TakeLast(40).Select(l => l.TrimEnd('\r'))
-            .Select(l => l.Length <= 2048 ? l : l[..2048]).ToArray();
+        if (entries.Count == 0) { return; }
+        var now = DateTime.Now;
+        var text = new System.Text.StringBuilder();
+        var recentLines = new List<string>();
+        foreach (var line in entries)
+        {
+            var entry = $"{now:O} {FeedbackRedactor.Redact(line)}";
+            text.Append(entry).Append('\n');
+            recentLines.AddRange(entry.Split('\n').TakeLast(40).Select(l => l.TrimEnd('\r'))
+                .Select(l => l.Length <= 2048 ? l : l[..2048]));
+        }
         // The watchdog must not wait for the UI thread's disk write to finish.
         lock (RecentGate)
         {
-            foreach (var recent in lines)
+            foreach (var recent in recentLines.TakeLast(40))
             {
                 Recent.Enqueue(recent);
                 if (Recent.Count > 40) { Recent.Dequeue(); }
@@ -148,14 +162,13 @@ static class AppLog
                 Directory.CreateDirectory(Paths.AppData);
                 var file = Path.Combine(Paths.AppData, "app.log");
                 if (File.Exists(file) && new FileInfo(file).Length > 1_000_000) { File.Move(file, file + ".1", overwrite: true); }
-                File.AppendAllText(file, entry + "\n");
+                File.AppendAllText(file, text.ToString());
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
 }
-
 // View models change on the UI thread; the host's events arrive on the pipe's.
 sealed class QueueDispatcher(DispatcherQueue queue) : IUiDispatcher
 {

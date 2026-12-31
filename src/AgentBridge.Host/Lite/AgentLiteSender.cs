@@ -35,7 +35,7 @@ public interface ILiteLink
 
 // AP5-lite L3 (#728, #1351): sends a signed own-agent envelope to a present host of the same account (no pin) and reports
 // one typed outcome. Never resends, and never reports delivered without the receiver's acknowledgement.
-public sealed class AgentLiteSender(
+public sealed partial class AgentLiteSender(
     ILiteMode mode, ILiteLink link, Func<AgentCredential, bool> credentialLive, Func<(IEnvelopeSigner Sign, byte[] Point)?> signer,
     byte[] staticPublic, TimeProvider? time = null, TimeSpan? ackTimeout = null, TimeSpan? watchEvery = null) : ILiteSender
 {
@@ -56,6 +56,7 @@ public sealed class AgentLiteSender(
     readonly byte[] fileKey = RandomNumberGenerator.GetBytes(32);
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> seen = new(StringComparer.Ordinal);
+    readonly LiteReceiptRecords receipts = new(time ?? TimeProvider.System);
 
     // Records which hosts are present now for this account and forgets any not seen for Remembered (memory only: a sender restart forgets).
     internal void Observe()
@@ -192,9 +193,11 @@ public sealed class AgentLiteSender(
     async Task<(IReadOnlyList<LiteFile>? Files, LiteOutcome? Refused)> StageAsync(AgentCredential caller, LiteSendInput input, string request, string peerId,
         string account, Func<bool> open, CancellationToken ct)
     {
-        LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true };
-        var blobs = Blobs!;
         var sealedNow = new List<(LiteFile File, BlobRef Blob)>();
+        // Once read, every refusal names the files with their sizes and sha256 for the audit (#8435), though none was sent.
+        IReadOnlyList<LiteFile>? read = null;
+        LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true, Files = read };
+        var blobs = Blobs!;
         // #8433: this host's own deadline, from the start: hashing, sealing and the target's fetch all end by it, within the caller's wait.
         var deadline = time.GetUtcNow() + StageFor;
         using var expiry = new CancellationTokenSource(StageFor, time);
@@ -203,6 +206,7 @@ public sealed class AgentLiteSender(
         try
         {
             var hashed = await LiteAttachments.HashAsync(LiteAttachments.Peer(link.Self, caller.Session), input.Files, blobs.MaxBytes, token, request, fileKey).ConfigureAwait(false);
+            read = [.. hashed.Select(h => h.Item1)];
             foreach (var (file, path) in hashed) { sealedNow.Add((file, await blobs.PutAsync(peerId, path, file.Sha256, token).ConfigureAwait(false))); }
         }
         catch (ArgumentException e) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {e.Message}")); }
@@ -301,7 +305,7 @@ public sealed class AgentLiteSender(
 
     LiteSender From(string account, AgentCredential caller, bool script) =>
         new(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
-            Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
+            Tag(caller), script ? "" : "agent", script ? "" : "agent-bridge",
             script ? "script" : "agent", script ? caller.Principal : null);
 
     // LiteSenderResend: a held item proven never to have left is sent again under its request id, re-sealed for the principal it was
@@ -318,15 +322,18 @@ public sealed class AgentLiteSender(
         return await FlyAsync(from, input, input.Request!, item.Peer, item.Account, key, Open, custodial.ResendAsync, ct).ConfigureAwait(false);
     }
 
+    internal bool Overlapped(Guid id) => link is CustodialLiteLink c && c.Overlapped(id);
+    internal void EndResend(Guid id) { if (link is CustodialLiteLink c) { c.EndResend(id); } }
+
     async Task<LiteOutcome> FlyAsync(LiteSender from, LiteSendInput input, string request, string peerId, string account, (IEnvelopeSigner Sign, byte[] Point) key,
         Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText, int? retryAfter = null,
         IReadOnlyList<LiteFile>? files = null)
     {
-        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
         files ??= [];
         var data = LiteAttachments.Bind(input.Text, files);
         byte[] envelope;
         var issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
+        LiteOutcome Out(LiteKind kind, string? code) => Remember(new(kind, code, request) { NothingSent = kind == LiteKind.Refused }, from, peerId, input.Session, issuedAt, data, input.ReplyTo is not null);
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
 
@@ -349,6 +356,8 @@ public sealed class AgentLiteSender(
         }
         var watcher = WatchAsync();
         LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !Open() ? ModeSwitchedOff : code);
+        // A receiver refusal: an expects-reply caller reads it unconfirmed (it may follow typing), so its record is kept for a lookup.
+        LiteOutcome Refusal(string code) => input.ExpectsReply ? Remember(new(LiteKind.Refused, code, request), from, peerId, input.Session, issuedAt, data, input.ReplyTo is not null, keep: true) : new(LiteKind.Refused, code, request);
         try
         {
             var message = new Dictionary<string, object?>
@@ -364,20 +373,23 @@ public sealed class AgentLiteSender(
             if (switchedOff || !Open()) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
-            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return Refusal(LiteReceiver.Off); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             if (input.ReplyTo is not null && ack.ReplyTo != input.ReplyTo && ack.Status is "delivered" or "pending" or "queued")
             { return Out(LiteKind.Unconfirmed, BadAck); }
             return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null) with { At = ack.At?.ToUniversalTime() },
+                // #10725 (Dec 30, 2026): an inbox-busy refusal took nothing (no row, no keys), so it is vouched; an older receiver answers it pending.
+                "refused" or "pending" when LiteDeliver.IsInboxBusy(ack.Code) => Refusal(ack.Code!) with { NothingSent = true },
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
                 // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
-                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
+                "refused" => Refusal(ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo,
+                Doorbell = LiteDoorbell.IsCode(ack.Doorbell) && ack.Status is "delivered" or "pending" or "queued" or "unconfirmed" ? ack.Doorbell : null };
         }
         catch (LitePeerOfflineException e)
         { return switchedOff || !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : e.Fate switch { LiteCustodyFate.Held => Out(LiteKind.Pending, heldText) with { ReplyTo = input.ReplyTo, RetryAfter = retryAfter }, LiteCustodyFate.Kept => Out(LiteKind.Unconfirmed, OfflineKept), _ => Out(LiteKind.Undeliverable, OfflineText) }; }
@@ -458,7 +470,7 @@ public sealed class AgentLiteSender(
     public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic, LiteSenderOutbox? outbox = null,
         Func<AttachmentStore?>? files = null, ILiteBlobs? blobs = null) =>
         new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, outbox ?? new LiteSenderOutbox(profileFolder)) : link,
-            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic) { Files = files, Blobs = blobs, Requests = link as IFleetLaunchLink };
+            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic) { Files = files, Blobs = blobs, Requests = link as IFleetLaunchLink, Probes = link };
 
     // The agent signing key is made on first use while the mode is on (no pin or setup step), then held.
     // A damaged key file is refused, never replaced.

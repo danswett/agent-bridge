@@ -30,6 +30,18 @@ internal sealed class SessionState
     // drawing the latest turn must not put that reply under the new prompt.
     public string? ResponseTurn;
     public string? ResponseId;
+    // The main agent's replies in TurnId, in order, by ResponseId (null where a reply has none): a keeper names a turn's replies by
+    // place, and the host names its page's by these (#10719). Replaced, never changed, so activity built twice is equal.
+    public IReadOnlyList<string?>? ReplyIds;
+    // Whether the main agent asked for tools since its latest reply. A keeper joins a reply said straight after another into one part,
+    // which neither id names: the two have one place, unnamed (Q35, #10719).
+    public bool ToolsSince;
+    public void Replied()
+    {
+        if (ResponseTurn is null || ResponseTurn != TurnId || ReplyIds?.Count >= 256 || ResponseId is not null && ReplyIds?.Contains(ResponseId) == true) { return; }
+        ReplyIds = ReplyIds is [.., _] && !ToolsSince ? [.. ReplyIds.SkipLast(1), null] : [.. ReplyIds ?? [], ResponseId];
+        ToolsSince = false;
+    }
     // activity.responseRef (#4245): which reply the latest one is, kept when ResponseId is lost.
     public string? ResponseRef;
     public Transcripts.MainTextPublication? MainText;
@@ -77,6 +89,7 @@ internal sealed class SessionState
 
     public SessionStatus Status = SessionStatus.Idle;
     public DateTimeOffset? StatusSince;
+    SessionStatus statusSeen;
 
     public readonly ToolHistory Tools = new();
     // Work started in the background that outlives the turn (Copilot's agents and shells).
@@ -143,17 +156,20 @@ internal sealed class SessionState
 
     public SessionStatus Effective => Asking.Count > 0 ? SessionStatus.Waiting : Status;
     public DateTimeOffset? EffectiveSince;
+    // Whether EffectiveSince is the time of a status change this transcript records (#8458): metadata alone dates the default Idle but is not
+    // the runtime's own idle.
+    public bool StatusDated;
 
     public void Reset()
     {
         FirstUserMessage = null;
         CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; TurnStartedAt = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
-        Notice = null; ResponseId = null; ResponseRef = null;
+        Notice = null; ResponseId = null; ResponseRef = null; ReplyIds = null;
         MainText = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;
-        Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null;
+        Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null; StatusDated = false; statusSeen = SessionStatus.Idle;
         Tools.Clear();
         Background.Clear();
         Pending.Clear();
@@ -174,6 +190,8 @@ internal sealed class SessionState
         if (!visible) { return; }
         if (at is { } t && (UpdatedAt is null || t > UpdatedAt)) { UpdatedAt = t; }
         if (Effective != before || EffectiveSince is null) { EffectiveSince = at ?? EffectiveSince; }
+        if (Effective != before) { StatusDated = at is not null; }
+        if (Status != statusSeen || StatusSince is null) { StatusSince = at ?? StatusSince; statusSeen = Status; }
     }
 
     public void SetStatus(SessionStatus status) => Status = status;
@@ -189,8 +207,12 @@ internal sealed class SessionState
     readonly Queue<string> askedOrder = new();
     public bool Knows(string id) => askedIds.Contains(id);
 
+    // Whether the line being applied carried no time (its asks' AskedAt is then when it was read).
+    public bool Undated { get; set; }
+
     public void Ask(Question question)
     {
+        if (Undated) { question = question with { AskedAtGuessed = true }; }
         if (askedIds.Add(question.Id))
         {
             askedOrder.Enqueue(question.Id);

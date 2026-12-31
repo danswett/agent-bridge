@@ -35,6 +35,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     PumpState state;
     bool stopping => state != PumpState.Running;
     bool started;
+    Task warming = Task.CompletedTask;
 
     public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log, bool startHeld = false)
     {
@@ -51,15 +52,37 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         if (!startHeld) { Start(); }
     }
 
-    internal void Start()
+    // background: the host's start. The first wake opens the lane (journal replay, then every queued payload read and decrypted),
+    // which took 20 to 100 s on a busy machine, and the relay connection must not wait for it: a machine is unreachable until it
+    // connects. The payload files are read once first, outside the lane's lock, so the open's own hold of that lock (which offers
+    // and the published health wait on) is the warm read of a few seconds rather than the cold one.
+    internal void Start(bool background = false)
     {
         lock (run.Sync)
         {
             if (started || state == PumpState.Stopped) { return; }
             started = true;
             if (stopping) { return; }
+            if (background) { warming = Task.Run(Warm); return; }
         }
         WakePending();
+    }
+
+    void Warm()
+    {
+        try
+        {
+            lane.Prefetch(() => { lock (run.Sync) { return stopping; } });
+            // A stop during the warm ends it here: the lane stays unopened, and no recovery probe is left to hold back the backlog
+            // for its 30 s should the stop be called off (AbortStop wakes the pending work itself).
+            lock (run.Sync) { if (stopping) { return; } }
+            WakePending();
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            Stop(true, lane.Uncertain || lane.JournalUncertain ? lane.UncertainReason : "pump-exception");
+            log($"lane pump failed at start ({e.GetType().Name}); stopped for this host run, no retry");
+        }
     }
 
     void WakePending()
@@ -84,7 +107,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         {
             // A wake with nothing pending still keeps a due look (after a restart, say) without refreshing the console.
             // #6858: a session holding a lingering watch goes on to a flight instead, which reads that watch keyless.
-            if (lane.WakeAt(session) is { } at && !lane.Lingering(session))
+            if (lane.WakeAt(session) is { } at && !lane.Lingering(session) && !lane.Sighting(session))
             {
                 if (!Available() || !lane.Enabled()) { return; }
                 lock (run.Sync)
@@ -98,7 +121,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 return;
             }
             // The deadline can pass between the two reads: look at pending work once more before giving up.
-            if (!lane.HasPending(session) && !lane.Lingering(session)) { return; }
+            if (!lane.HasPending(session) && !lane.Lingering(session) && !lane.Sighting(session)) { return; }
         }
         if (!Available() || !lane.Enabled()) { return; }
         lock (run.Sync)
@@ -142,6 +165,8 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                     // #6858: no console refresh and no key, only the lingering watches' transcript reads.
                     if (lane.Lingering(session) && lane.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } watcher })
                     { await watcher.ObserveLingeringAsync(session); }
+                    // Chief S54: and a Submitted ring's sighting, read the same way inside its proof window.
+                    if (lane.Sighting(session) && lane.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } sighter }) { sighter.ObserveSighting(session); }
                     drained = true; break;
                 }
                 lock (run.Sync) { slot.Dirty = false; }
@@ -150,8 +175,11 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 if (!Current(session, slot) || !Available() || !lane.Enabled()) { return; }
                 var result = await scheduler.DeliverNextAsync(session);
                 // Handed-off UUIDs are already removed and journaled; only later items may reach the next screen refresh.
-                var reason = scheduler.ReadDeferral(session)?.LaneError;
-                if (reason is not null && reason != slot.Deferral) log($"lane parked {session} reason={reason}; retry at safe point");
+                var deferral = scheduler.ReadDeferral(session);
+                var reason = deferral?.LaneError;
+                // Chief S54: a doorbell park names itself and its missing proof; a typed park's wire reason alone already says what it is.
+                var ring = deferral is { Reason: "doorbell-parked" } ? $" (doorbell ring not yet seen in the transcript, blocker={deferral.Blocker ?? "unknown"})" : "";
+                if (reason is not null && reason != slot.Deferral) log($"lane parked {session} reason={reason}{ring}; retry at safe point");
                 slot.Deferral = reason;
                 if (!Current(session, slot) || !Available()) { return; }
                 if (!lane.HasPending(session)) { drained = true; return; }
@@ -249,6 +277,9 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
 
     internal async Task WhenIdleAsync()
     {
+        Task first;
+        lock (run.Sync) { first = warming; }
+        await first;
         while (true)
         {
             Task[] flights;

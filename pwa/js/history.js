@@ -13,6 +13,8 @@ export { NO_TIME, readPrompt } from './protocol.js';
 export const HISTORY = Object.freeze({
   op: Ops.sessionHistory,
   capability: Capabilities.sessionsHistory,
+  // A host that offers this says, asked with the newest page, how many replies it recorded (#9100).
+  repliesCapability: Capabilities.sessionsHistoryReplies,
   // Turns a page asks for when the client names no limit, and the most it may (H3).
   defaultTurns: 20,
   maxTurns: 50,
@@ -108,7 +110,13 @@ export function readPart(raw) {
 // sender is not text: left out of its page, the turns around it kept (rule 2).
 export function readTurn(raw) {
   const t = readTurnHeader(raw);
-  return t ? { ...t, parts: Array.isArray(raw.parts) ? raw.parts.map(readPart).filter(Boolean) : [] } : null;
+  if (!t) { return null; }
+  const parts = Array.isArray(raw.parts) ? raw.parts.map(readPart).filter(Boolean) : [];
+  // A headless session's latest turn, named by its keeper, is held under the id activity names it by (#10386); later
+  // pages, which name it as its keeper does, find it by that wire id and time, as a repeated id's turn is found. Its replies are named
+  // as activity names them (Q35 R2, #10719).
+  return typeof raw.liveId === 'string' && raw.liveId && raw.liveId !== t.id
+    ? { ...t, id: raw.liveId, wireId: t.id, activityNamed: true, parts } : { ...t, parts };
 }
 
 // Where the history a host serves begins: { at } the session's first record, { limited } the host
@@ -129,6 +137,17 @@ function collisionId(turn, used) {
 
 // A repeated page is an update; different dated turns sharing a wire id are not.
 export function alignHistoryTurns(held, page, retain = false, latest = null) {
+  // A turn held under its keeper's id before activity named it (#10386) is the one a page now says is activity's: the provisional
+  // turn activity added for it goes, its live words and replies kept on the held turn, which the page's turn then finds by wire id and time.
+  for (const t of page) {
+    const kept = t.wireId ? held.findIndex((h) => !h.provisional && h.id === t.wireId && h.at === t.at) : -1;
+    const live = kept >= 0 ? held.findIndex((h) => h.provisional && h.id === t.id) : -1;
+    if (live >= 0) {
+      const { live: words, parts } = held[live];
+      held = held.map((h, i) => (i === kept ? { ...h, ...(words ? { live: words } : {}), parts: [...h.parts, ...parts.filter((p) => !h.parts.some((q) => q.id === p.id))] } : h))
+        .filter((_, i) => i !== live);
+    }
+  }
   const out = held.slice();
   const used = new Set([...held, ...page].map((t) => t.id));
   let duplicates = 0;
@@ -207,5 +226,9 @@ export function readHistoryResult(raw) {
     before: r.before ? r.before : null,
     start,
     partial: r.partial === true,
+    // Read as the host reads them: one of the wrong type is absent, and the page is still a page.
+    ...(Number.isSafeInteger(r.replyCount) && r.replyCount >= 0 ? { replyCount: r.replyCount } : {}),
+    ...(typeof r.lastReply === 'string' ? { lastReply: r.lastReply } : {}),
+    ...(typeof r.lastReplyTurn === 'string' ? { lastReplyTurn: r.lastReplyTurn } : {}),
   };
 }

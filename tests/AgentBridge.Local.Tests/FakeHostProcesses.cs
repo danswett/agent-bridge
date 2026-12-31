@@ -84,6 +84,8 @@ sealed class FakeHostProcesses : IHostProcesses
     public FakeHostProcesses(InstallState record) { Record = record with { Generation = 1 }; Began = Time.GetUtcNow(); }
 
     public TimeSpan Elapsed => Time.GetUtcNow() - Began;
+    // Journal times are written and read in the invariant culture, so At parses them on a comma-decimal machine too.
+    string Stamp => Elapsed.TotalSeconds.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
     public IEnumerable<Running> AliveNow => Processes.Where(p => !p.Ended && !(p.ExitsAt <= Time.GetUtcNow()));
     public IEnumerable<string> Effects => Journal.Select(line => line[(line.IndexOf(' ') + 1)..]);
     public TimeSpan At(string effect) => TimeSpan.FromSeconds(double.Parse(Journal.Single(line => line.EndsWith(' ' + effect)).Split(' ')[0],
@@ -108,9 +110,10 @@ sealed class FakeHostProcesses : IHostProcesses
         var (idle, from) = (System.Diagnostics.Stopwatch.StartNew(), Elapsed);
         while (!task.IsCompleted)
         {
+            // Checked before firing: a sequence that keeps scheduling retries always has a timer to fire.
+            Assert.True(Elapsed - from < TimeSpan.FromMinutes(2), "the sequence is still waiting after two minutes of fake time");
             if (Time.FireNext()) { idle.Restart(); continue; }
             Assert.True(idle.Elapsed < TimeSpan.FromSeconds(10), "the sequence awaits something that no clock ends");
-            Assert.True(Elapsed - from < TimeSpan.FromMinutes(2), "the sequence is still waiting after two minutes of fake time");
             Thread.Yield();
         }
         return task.GetAwaiter().GetResult();
@@ -142,7 +145,7 @@ sealed class FakeHostProcesses : IHostProcesses
     {
         Guard();
         var process = Processes.SingleOrDefault(p => p.Seen.Pid == pid && p.Seen.Started == started);
-        if (process is { CannotBeEnded: true }) { Journal.Add($"{Elapsed.TotalSeconds:0.000} end refused {pid}"); return false; }
+        if (process is { CannotBeEnded: true }) { Journal.Add($"{Stamp} end refused {pid}"); return false; }
         if (process is not null && AliveNow.Contains(process)) { process.Ended = true; Did($"end {pid}", "end"); }
         return true;
     }
@@ -151,7 +154,7 @@ sealed class FakeHostProcesses : IHostProcesses
     {
         Guard();
         Assert.DoesNotContain(AliveNow, p => p.Seen.Profile == profile);   // two hosts of one profile never run
-        if (CannotStart.Contains(version.Version)) { Journal.Add($"{Elapsed.TotalSeconds:0.000} start refused {version.Version}"); return null; }
+        if (CannotStart.Contains(version.Version)) { Journal.Add($"{Stamp} start refused {version.Version}"); return null; }
         var seen = Run(profile, version);
         if (ExitsAtStart.Contains(version.Version)) { Processes[^1].ExitsAt = Time.GetUtcNow(); }
         Did($"start {version.Version}", "start");
@@ -160,6 +163,7 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public async Task<Proof?> ReadProof(HostSeen host, CancellationToken ct)
     {
+        Guard();
         var process = Processes.Single(p => p.Seen == host);
         var proof = ProofOf.TryGetValue(process.Version.Version, out var says) ? await says(Time.GetUtcNow() - process.StartedAt) : Serving;
         if (proof is { Serving: true }) { Did($"proof {process.Version.Version}", "proof"); }
@@ -172,7 +176,7 @@ sealed class FakeHostProcesses : IHostProcesses
     {
         kind ??= effect;
         done[kind] = done.GetValueOrDefault(kind) + 1;
-        Journal.Add($"{Elapsed.TotalSeconds:0.000} {effect}");
+        Journal.Add($"{Stamp} {effect}");
         if (CrashAfter == $"{kind}:{done[kind]}") { crashed = true; }
     }
 

@@ -26,9 +26,11 @@ public sealed class UiCallbacksSourceTests
     public void Every_queued_callback_and_timer_tick_runs_inside_the_guard()
     {
         var all = AppLines().ToList();
-        // The quit's close and the update's quit are the exceptions: a quit that fails midway must still end the process.
+        // The quit's close, the update's quit and the window hand-over's answer are the exceptions: a quit that fails midway
+        // must still end the process.
         var raw = all.Where(l => l.Text.Contains(".TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("Guarded(", StringComparison.Ordinal)
-            && !l.Text.Contains("closing.DispatcherQueue.TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("queue.TryEnqueue(AnswerUpdateQuit)", StringComparison.Ordinal));
+            && !l.Text.Contains("closing.DispatcherQueue.TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("queue.TryEnqueue(AnswerUpdateQuit)", StringComparison.Ordinal)
+            && !l.Text.Contains("queue.TryEnqueue(() => AnswerTakeOver(appData))", StringComparison.Ordinal));
         var ticks = all.Where(l => Regex.IsMatch(l.Text, @"\.Tick \+= (?!UiCallbacks\.(Timer)?Ticks\()") && !l.Text.Contains("Tick += OnSaveSoon;", StringComparison.Ordinal));
         Assert.Empty(raw.Concat(ticks).Select(l => $"{l.File}:{l.Line}: {l.Text.Trim()}"));
         // The one tick handler kept by name (it is removed and added again) guards its own body.

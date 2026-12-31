@@ -9,7 +9,7 @@ import { Capabilities, Events, Ops, readAnswerResult, readReplyResult, readAttac
 import { PatchError, applyPatch, readPatch, readHandles, resolveId } from './session-patch.js';
 import { USAGE, readUsage } from './usage.js';
 import { UPDATE, readUpdateState } from './update.js';
-import { LAUNCH, TRUST, readLaunchOptions, readLaunchResult, readTrustResult } from './launch.js';
+import { LAUNCH, TRUST, readLaunchOptions, readLaunchOptionsAnswer, readLaunchResult, readTrustResult } from './launch.js';
 import { SIGN_IN } from './auth-state.js';
 import { Limits, hostJsonBytes } from './answers.js';
 import { checkReply } from './replies.js';
@@ -200,8 +200,8 @@ export class HostClient {
   // result arrived, or the host sent one this app cannot read. It sends nothing a host would
   // refuse, and does not look at capabilities: the caller asks only a host that offers
   // sessions.history (history-store.js).
-  async history(id, { before, limit } = {}) {
-    const data = { id, ...(before === undefined || before === null ? {} : { before }), ...(limit === undefined || limit === null ? {} : { limit }) };
+  async history(id, { before, limit, replies } = {}) {
+    const data = { id, ...(before === undefined || before === null ? {} : { before }), ...(limit === undefined || limit === null ? {} : { limit }), ...(replies === true ? { replies } : {}) };
     const refused = checkHistoryRequest(data);
     if (refused) { throw new HostError(Ops.sessionHistory, refused); }
     const result = readHistoryResult(await this.request(Ops.sessionHistory, data));
@@ -257,8 +257,12 @@ export class HostClient {
     return result;
   }
 
-// launch.options: what session.launch can name on this machine now.
-  async launchOptions() { return readLaunchOptions(await this.request(LAUNCH.options)); }
+// launch.options: what session.launch can name on this machine now. ifVersion: the version of the answer kept from this channel
+  // (#7697 H2), when the host may answer { unchanged: true, version } instead.
+  async launchOptions({ ifVersion = null } = {}) {
+    if (!Number.isSafeInteger(ifVersion)) { return readLaunchOptions(await this.request(LAUNCH.options)); }
+    return readLaunchOptionsAnswer(await this.request(LAUNCH.options, { ifVersion }));
+  }
 
   // Launches or resumes a session: data is session.launch's settings with a request. A host
   // answers once the session has registered, which it waits up to a minute for, after making a

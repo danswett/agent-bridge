@@ -23,8 +23,8 @@ public static class AgentProtocol
     // How long an adoption waits for its session to ask, before it lapses unused.
     public const int AdoptionMinutes = 10;
 
-    // Adopted at most up to read+reply: launching other sessions is granted by a launch (§3.3).
-    public static readonly IReadOnlyList<string> AdoptableScopes = [ScopeRead, ScopeReadReply];
+    // A person may adopt up to read+reply+launch (#10155: the Chief launches and ends sessions); depth stays 0 (§3.3).
+    public static readonly IReadOnlyList<string> AdoptableScopes = [ScopeRead, ScopeReadReply, ScopeReadReplyLaunch];
 
     // The credential's prefix, so secret scanners and log redaction can recognise it (§3.3).
     public const string TokenPrefix = "abat1_";

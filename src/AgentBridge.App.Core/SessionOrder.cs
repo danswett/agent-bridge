@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBridge.Protocol;
 
@@ -59,6 +60,7 @@ public sealed class SessionOrder
     // Rows shown whose machine hasn't sent its whole list: they have no place yet to move from or to.
     HashSet<string> pending = new(StringComparer.Ordinal);
     bool seenDirty;
+    bool ownEdit;
     // Role continuity (#4977 R9, RoleSeats): which session (lower case) holds which role now. A held role's row is the
     // role's, so its successor inherits its place, pin and group. Every public method takes a row's own key.
     IReadOnlyDictionary<string, string> holders = new Dictionary<string, string>();
@@ -73,6 +75,18 @@ public sealed class SessionOrder
         public Dictionary<string, DateTimeOffset> GroupListed { get; set; } = [];
         public List<string> CollapsedGroups { get; set; } = [];  // this device's, never roamed
         public string? GroupDeviceTag { get; set; }
+        public JsonObject? Staged { get; set; }  // a synced record written but not yet drawn (OrderSync Write, before ReleaseBatch)
+        public string? Account { get; set; }  // whose Pinned, Order, GroupRecords, GroupListed and Staged these are; null is this device's own
+        public Dictionary<string, Scoped> Accounts { get; set; } = [];  // the others, set aside by UseAccount; "" is this device's own
+    }
+
+    sealed class Scoped
+    {
+        public List<string> Pinned { get; set; } = [];
+        public List<string> Order { get; set; } = [];
+        public GroupRecordSet GroupRecords { get; set; } = new();
+        public Dictionary<string, DateTimeOffset> GroupListed { get; set; } = [];
+        public JsonObject? Staged { get; set; }
     }
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -90,17 +104,20 @@ public sealed class SessionOrder
         if (!Usable) { state.Sort = SessionSort.Recent; }
         if (!Guid.TryParseExact(state.GroupDeviceTag, "N", out _)) { state.GroupDeviceTag = Guid.NewGuid().ToString("N"); }
         state.GroupRecords ??= new();
+        state.GroupRecords.Rows = OrderMerge.MergeOrder(new JsonObject { ["rows"] = state.GroupRecords.Rows?.DeepClone() }, null)["rows"]!.AsObject();
+        state.Staged = state.Staged is null ? null : OrderMerge.MergeOrder(state.Staged, null);
         state.CollapsedGroups ??= [];
         Groups = new(state.GroupRecords.Groups ??= [], state.GroupRecords.Membership ??= [], state.GroupListed ??= [],
             state.GroupDeviceTag, this.time, Save, key =>
             {
-                if (!IsPinned(key)) { state.Order.Remove(key); state.Order.Insert(0, key); }
+                if (!IsPinned(key)) { state.Order.Remove(key); state.Order.Insert(0, key); Project(key); }
             }, members =>
             {
                 var moved = state.Order.Where(members.Contains).ToList();
                 state.Order.RemoveAll(members.Contains);
                 state.Order.InsertRange(0, moved);
-            }, () => shownSessions) { Map = K };
+                foreach (var k in moved) { Project(k); }
+            }, () => shownSessions) { NextCounter = () => NextCounter(), Map = K };
     }
 
     // A row's key as kept: its role's, if its session holds one.
@@ -118,7 +135,192 @@ public sealed class SessionOrder
         return true;
     }
 
+    // Raised after a save that wrote a register on this device (a move, pin or group change), never for a synced record.
+    public event Action? OwnEdited;
+    // Raised after ApplyBatch draws a synced record: redraw the list.
+    public event Action? BatchApplied;
+    // Raised after UseAccount draws another account's order, its role holders dropped: read the seats again.
+    public event Action? AccountUsed;
+
+    JsonObject Drawn() => new()
+    {
+        ["rows"] = state.GroupRecords.Rows.DeepClone(),
+        ["membership"] = JsonSerializer.SerializeToNode(state.GroupRecords.Membership),
+        ["groups"] = JsonSerializer.SerializeToNode(state.GroupRecords.Groups),
+    };
+
+    // Every register this device holds, drawn or staged.
+    JsonObject All() => OrderMerge.MergeOrder(Drawn(), state.Staged);
+
+    long NextCounter()
+    {
+        ownEdit = true;
+        return (long)OrderMerge.NextCounter(All());
+    }
+
+    // A person's move or pin is a row register, so it can roam (§5). The moved row, and any row in its list without one yet,
+    // get fractional keys between their neighbours in the drawn order; a list whose keys disagree with that order, or have no
+    // room left, is re-keyed whole.
+    void Project(string key)
+    {
+        var pinned = IsPinned(key);
+        var list = (pinned ? state.Pinned : state.Order).Where(k => !k.StartsWith('\n')).ToList();
+        if (!list.Contains(key)) { return; }
+        var rows = All()["rows"]!.AsObject();
+        var keys = list.Select(k => k != key && rows[k] is JsonObject r && r["tombstone"]?.GetValueKind() != JsonValueKind.True
+            && (r["value"]?["pinned"]?.GetValueKind() == JsonValueKind.True) == pinned ? r["value"]?["key"]?.ToString() : null).ToList();
+        var fresh = new List<(string, string)>();
+        var lo = "";
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (keys[i] is { } known)
+            {
+                if (string.CompareOrdinal(known, lo) <= 0) { fresh.Clear(); break; }
+                lo = known;
+                continue;
+            }
+            if (OrderRows.KeyBetween(lo, keys.Skip(i + 1).FirstOrDefault(x => x is not null)) is not { } f) { fresh.Clear(); break; }
+            fresh.Add((list[i], f));
+            lo = f;
+        }
+        if (fresh.Count == 0) { fresh = [.. list.Zip(OrderRows.Spread(list.Count))]; }
+        var counter = NextCounter();
+        foreach (var (k, f) in fresh)
+        {
+            state.GroupRecords.Rows[k] = new JsonObject
+            {
+                ["value"] = new JsonObject { ["key"] = f, ["pinned"] = pinned },
+                ["counter"] = counter++,
+                ["deviceTag"] = state.GroupDeviceTag,
+            };
+        }
+    }
+
+    // The order store OrderSync reconciles (session-order-roaming.md §7; pwa/js/session-order.js syncStore). Read is this
+    // device's registers, drawn and staged, as a canonical record; Write stages a merged record without changing the list;
+    // ApplyBatch draws it. Registers only grow by merge, so a local edit made while a record is staged survives the batch.
+    public IOrderStore SyncStore(Func<int>? nowDay = null) =>
+        new Store(this, nowDay ?? (() => (int)(time.GetUtcNow().ToUnixTimeMilliseconds() / 86400000)));
+
+    sealed class Store(SessionOrder o, Func<int> nowDay) : IOrderStore
+    {
+        // Bound to the account drawn when made (#759 W7): a cycle still in flight after a switch fails rather than reading or
+        // staging another account's registers.
+        readonly string? account = o.Account;
+        void Mine() { if (o.Account != account) { throw new OrderRecordException("account"); } }
+
+        public bool Staged => o.Account == account && o.state.Staged is not null;
+
+        public string Read()
+        {
+            Mine();
+            var today = nowDay();
+            DateLegacyTombstones(today);
+            var all = o.All();
+            foreach (var map in new[] { "rows", "membership" })
+            {
+                var m = all[map]!.AsObject();
+                // This machine's own rows are keyed under the local sentinel, which means nothing on another device.
+                foreach (var k in m.Select(p => p.Key).Where(k => k.StartsWith('\n') || k.StartsWith(Machine.LocalKey + "\n", StringComparison.Ordinal)).ToList()) { m.Remove(k); }
+            }
+            var text = OrderRecord.Canonical(OrderRecord.FromMergeForm(all, today));
+            OrderRecord.ParseOrder(text);
+            return text;
+        }
+
+        // A tombstone kept before tombstones carried a day gets one, once, so every export after it agrees (§7 merge
+        // refuses one tombstone seen with two days). A staged copy of the same register keeps the day it already roamed with.
+        void DateLegacyTombstones(int today)
+        {
+            var changed = false;
+            foreach (var (name, map) in new[] { ("groups", o.state.GroupRecords.Groups), ("membership", o.state.GroupRecords.Membership) })
+            {
+                foreach (var (k, r) in map.Where(p => p.Value.Tombstone && p.Value.Day is null).ToList())
+                {
+                    var staged = o.state.Staged?[name]?[k];
+                    var day = staged is not null && staged["tombstone"]?.GetValueKind() == JsonValueKind.True
+                        && staged["counter"]?.GetValue<double>() == r.Counter && staged["deviceTag"]?.ToString() == r.DeviceTag
+                        && staged["day"] is JsonValue d ? (int)d.GetValue<double>() : today;
+                    map[k] = r with { Day = day };
+                    changed = true;
+                }
+            }
+            if (changed) { o.Save(); }
+        }
+
+        public void Write(string text)
+        {
+            Mine();
+            o.Kept();
+            o.state.Staged = OrderMerge.MergeOrder(o.state.Staged, OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
+            o.Save();
+            o.Kept();
+        }
+
+        public void ApplyBatch(string text)
+        {
+            Mine();
+            o.Kept();
+            var s = o.state;
+            var merged = OrderMerge.MergeOrder(OrderMerge.MergeOrder(o.Drawn(), s.Staged), OrderRecord.ToMergeForm(OrderRecord.ParseOrder(text)));
+            s.Staged = null;
+            s.GroupRecords.Rows = merged["rows"]!.AsObject();
+            foreach (var (name, map) in new[] { ("groups", s.GroupRecords.Groups), ("membership", s.GroupRecords.Membership) })
+            {
+                map.Clear();
+                foreach (var (k, v) in merged[name]!.AsObject())
+                {
+                    if (v.Deserialize<GroupRegister>() is { } r) { map[k] = r; }
+                }
+            }
+            (s.Pinned, s.Order) = OrderRows.ArrangeRows(merged, s.Pinned, s.Order);
+            o.Save();
+            o.BatchApplied?.Invoke();
+        }
+    }
+
+    void Kept()
+    {
+        if (!Usable) { throw new OrderRecordException("unavailable"); }
+    }
+
     public SessionGroups Groups { get; }
+
+    // The order that roams is one account's (#759 W7): that account's order is drawn, and the one drawn before is set aside until its
+    // account comes back. Null is this device's own order, as kept before roaming knew accounts: it never roams. Sort, unread and
+    // collapse stay the device's. True when the drawn order changed.
+    public string? Account => state.Account;
+
+    public bool UseAccount(string? account)
+    {
+        if (state.Account == account) { return false; }
+        var g = state.GroupRecords;
+        state.Accounts ??= [];
+        state.Accounts[state.Account ?? ""] = new()
+        {
+            Pinned = state.Pinned, Order = state.Order, Staged = state.Staged, GroupListed = new(state.GroupListed),
+            GroupRecords = new() { Rows = g.Rows, Groups = new(g.Groups), Membership = new(g.Membership) },
+        };
+        var next = state.Accounts.Remove(account ?? "", out var s) ? s : new Scoped();
+        state.Account = account;
+        state.Pinned = (next.Pinned ?? []).Where(k => k is not null).Distinct(StringComparer.Ordinal).ToList();
+        state.Order = (next.Order ?? []).Where(k => k is not null && !state.Pinned.Contains(k)).Distinct(StringComparer.Ordinal).ToList();
+        state.Staged = next.Staged is null ? null : OrderMerge.MergeOrder(next.Staged, null);
+        g.Rows = OrderMerge.MergeOrder(new JsonObject { ["rows"] = next.GroupRecords?.Rows?.DeepClone() }, null)["rows"]!.AsObject();
+        foreach (var (to, from) in new[] { (g.Groups, next.GroupRecords?.Groups), (g.Membership, next.GroupRecords?.Membership) })
+        {
+            to.Clear();
+            foreach (var (k, v) in from ?? []) { if (v is not null) { to[k] = v; } }
+        }
+        state.GroupListed.Clear();
+        foreach (var (k, v) in next.GroupListed ?? []) { state.GroupListed[k] = v; }
+        // The role seats read were the account before's; the next account's are read anew.
+        holders = new Dictionary<string, string>(StringComparer.Ordinal);
+        (shownPinned, shownSessions, pending) = ([], [], new(StringComparer.Ordinal));
+        Save();
+        AccountUsed?.Invoke();
+        return true;
+    }
 
     // Collapse is this device's (session-order-roaming.md §3): kept in the local file beside the order, never in the group registers.
     public bool IsGroupCollapsed(string id) => state.CollapsedGroups.Contains(id) && Groups.Items.Any(g => g.Id == id);
@@ -259,7 +461,9 @@ public sealed class SessionOrder
         var placed = state.Pinned.Concat(state.Order).ToHashSet(StringComparer.Ordinal);
         var fresh = entries.Where(e => !placed.Contains(K(e.Key))).ToList();
         fresh.Sort(Newer);
+        var clean = !Dirty;
         changed = Groups.Remember(liveEntries, settled) || fresh.Count > 0 || changed;
+        if (clean && Dirty) { Dirtied?.Invoke(); }
         state.Order.InsertRange(0, fresh.Select(e => K(e.Key)).Distinct(StringComparer.Ordinal));
         foreach (var e in all)
         {
@@ -356,6 +560,7 @@ public sealed class SessionOrder
         var list = state.Pinned.Contains(target, StringComparer.Ordinal) ? state.Pinned : state.Order;
         var at = list.IndexOf(target);
         list.Insert(at < 0 ? list.Count : after ? at + 1 : at, key);
+        Project(key);
         Save();
     }
 
@@ -373,6 +578,7 @@ public sealed class SessionOrder
         key = K(key);
         Drop(key);
         if (pinned) { state.Pinned.Add(key); } else { state.Order.Insert(0, key); }
+        Project(key);
         Save();
     }
 
@@ -385,7 +591,9 @@ public sealed class SessionOrder
     {
         if (string.IsNullOrEmpty(responseTurn) || (state.SeenTurns.TryGetValue(key, out var seen) && seen == responseTurn)) { return; }
         state.SeenTurns[key] = responseTurn;
+        var clean = !Dirty;
         seenDirty = true;
+        if (clean) { Dirtied?.Invoke(); }
     }
 
     // Writes seen turns and exact group listing times: every few seconds and when the app quits.
@@ -393,6 +601,15 @@ public sealed class SessionOrder
     {
         if (seenDirty || Groups.ListingDirty) { Save(); }
     }
+
+    // A Flush has something to write (#7700: the sweep is due for it).
+    public bool Dirty => seenDirty || Groups.ListingDirty;
+
+    // It became Dirty: a Flush is due within the sweep's five seconds.
+    public event Action? Dirtied;
+
+    // When each ended session ended: its "ended 3m ago" moves on with the clock.
+    public IEnumerable<DateTimeOffset> EndedTimes => ended.Select(e => e.EndedAt);
 
     // A session a host removed has ended.
     public void Ended(string machine, Session session)
@@ -422,7 +639,10 @@ public sealed class SessionOrder
     {
         seenDirty = false;
         Groups.Saved();
-        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id));  // a deleted group takes its collapse with it
+        // A deleted group takes its collapse with it; one set aside with its account (UseAccount) keeps it.
+        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id)
+            && !(state.Accounts ?? []).Values.Any(s => s.GroupRecords?.Groups is { } gs && gs.TryGetValue(id, out var r) && r is { Tombstone: false }));
+        if (ownEdit) { ownEdit = false; OwnEdited?.Invoke(); }
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         if (Failure == SessionOrderFailure.LoadFailed || path is null) { return; }
         try

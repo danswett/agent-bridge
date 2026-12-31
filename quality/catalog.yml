@@ -163,8 +163,10 @@ suites:
     runner: local
     project: tests/AgentBridge.Transport.Tests
     command: dotnet test tests/AgentBridge.Transport.Tests -c Release
-    where: ci.yml product
-    baseline: { tests: 122, skipped: 2, seconds: 13 }
+    # relay.yml relay-tests runs this whole suite as the relay's own deploy gate (#10355).
+    where: ci.yml product; relay.yml relay-tests
+    # Re-measured 2026-12-29 (win-x64, local, Release) for the whole suite (#10561).
+    baseline: { tests: 1919, skipped: 3, seconds: 163 }
     status: exists
 
   - id: feedback-inbox
@@ -191,6 +193,21 @@ suites:
     project: tests/AgentBridge.Inbox.Tests
     command: dotnet test tests/AgentBridge.Inbox.Tests -c Release
     where: ci.yml product
+    status: exists
+
+  - id: blueprint
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Blueprint.Tests
+    triggers: [blueprints/fleet/briefs/*.txt]
+    # The fleet launch brief composer and its pinned standing rules (docs/design/shared-launch-brief.md).
+    command: dotnet test tests/AgentBridge.Blueprint.Tests -c Release
+    where: ci.yml product
+    baseline: { tests: 24, seconds: 1 }
     status: exists
 
   - id: roster
@@ -443,6 +460,7 @@ suites:
 
   # #8419: docs/design/update-holds.md is under no_test_paths, and the update-hold tags it checks live in any source file
   # it scans, so neither selects quality-tool. This focused suite runs only its check on those changes (#8720's review).
+  # Any docs Markdown, not just the list: some holds name a doc as their Site (H37, H74, H77; #9178).
   - id: update-holds
     validation_plan: native
     kind: unit
@@ -451,8 +469,53 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [docs/design/update-holds.md, 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
+    triggers: ['docs/**/*.md', 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~UpdateHoldsListTests"
+    where: ci.yml product
+    status: exists
+
+  # #2925: docs Markdown and HTML are no_test_paths, so neither selects quality-tool. This focused suite runs only the
+  # docs machine-name guard on those changes (#9630's review).
+  - id: docs-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['docs/**/*.md', 'docs/**/*.html', tests/AgentBridge.Quality.Tests/DocsMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~DocsMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
+  # #2925: quality-tool has no design triggers, so a canvas-only change doesn't select it. This focused suite runs only
+  # the canvas machine-name guard on those changes (#9632's review).
+  - id: canvas-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['design/canvas/**/*.html', 'design/canvas/**/*.json', tests/AgentBridge.Quality.Tests/CanvasMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~CanvasMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
+  # #2924: neither a PWA spec nor a Home Assistant test selects quality-tool, and ha-callsite-guard leaves this class out. This
+  # focused suite runs only the spec machine-name guard on those changes (#9629's review).
+  - id: spec-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['pwa/test/**/*.spec.mjs', 'tests/AgentBridge.Home*.Tests/**/*.cs', tests/AgentBridge.Quality.Tests/SpecMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~SpecMachineNameGuardTests"
     where: ci.yml product
     status: exists
 
@@ -761,6 +824,20 @@ suites:
     where: ci.yml product, stale-pwa.yml check
     status: exists
 
+  - id: merge-rule-freeze
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The merge-rule freeze alarm (Dec 17, #8341/#8345): judge heartbeat, startup failure, zero jobs, stuck judge job; fake gh.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/MergeRuleFreezeCommand.cs, tests/AgentBridge.Quality.Tests/MergeRuleFreezeCommandTests.cs, .github/workflows/merge-rule-freeze.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~MergeRuleFreeze"
+    where: ci.yml product, merge-rule-freeze.yml check
+    status: exists
+
   - id: host-shards
     validation_plan: native
     kind: unit
@@ -801,6 +878,21 @@ suites:
     triggers: [tools/AgentBridge.Quality/RerunKnownFlakesCommand.cs, tools/AgentBridge.Quality/KnownFlakes.cs, tests/AgentBridge.Quality.Tests/RerunKnownFlakesTests.cs, .github/workflows/rerun-known-flakes.yml]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RerunKnownFlakesTests"
     where: ci.yml product; rerun-known-flakes.yml rerun
+    status: exists
+
+  - id: ci-cluster
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The shared-failure detector (C1a): clustering, TRX parsing, main classification and the download
+    # caps, against stand-ins for gh and artifact downloads. Nothing reaches GitHub.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/CiCluster*.cs, tests/AgentBridge.Quality.Tests/CiCluster*.cs, tests/AgentBridge.Quality.Tests/CommandPins/ci-cluster.json, .github/workflows/ci-cluster.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~CiCluster"
+    where: ci.yml product; ci-cluster.yml cluster
     status: exists
 
   - id: main-red
@@ -855,6 +947,17 @@ suites:
     command: gh workflow run beta-acceptance.yml --ref <branch>
     where: beta-acceptance.yml accept, report
     status: partial
+  - id: codex-clear-lab
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # Codex Clear key (agent-bridge-keys 4) live check on a hosted runner; by hand from main only.
+    platforms: [win-x64]
+    runner: device
+    command: gh workflow run codex-clear-lab.yml --ref main -f ref=<candidate sha>
+    where: codex-clear-lab.yml lab
+    status: exists
   - id: relay-container
     validation_plan: native
     kind: packaging
@@ -862,6 +965,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
+    # The image builds from the relay's project references (Protocol, Roster); builds follows them, forks included.
+    builds: src/AgentBridge.Relay
     triggers: [src/AgentBridge.Relay/**, src/AgentBridge.Transport/**, .dockerignore]
     command: see ci.yml "Relay container builds and serves"
     where: ci.yml product
@@ -1542,6 +1647,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
+    # The image builds from the relay's project references (Protocol, Roster); builds follows them, forks included.
+    builds: src/AgentBridge.Relay
     triggers: [src/AgentBridge.Relay/**, src/AgentBridge.Transport/**, nuget.config, .github/actions/install-trivy/**]
     # Blocks on a fixable HIGH or CRITICAL vulnerability (none on main when added, #433); unfixed
     # ones go to code scanning from main only. relay.yml scan holds staging and production back.
