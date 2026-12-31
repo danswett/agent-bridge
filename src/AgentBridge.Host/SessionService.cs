@@ -593,10 +593,49 @@ public sealed class SessionService
         var limit = request.Limit ?? HistoryLimits.DefaultTurns;
         // A headless session's page is its keeper's, redacted for another reader as any other's is (#8316 review).
         var headless = HeadlessHistory is { } keeper ? await source.KeptHistoryAsync(request.Id, () => keeper(request.Id, request.Before, limit)) : null;
+        if (headless is not null && request.Before is null) { headless = Live(headless, source.GetUnbudgeted(request.Id)?.Activity); }
         var result = headless ?? await source.HistoryAsync(request.Id, request.Before, limit);
         // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
         if (headless is null && request.Replies == true && request.Before is null && source.ServesReplies) { result = source.WithReplies(request.Id, result); }
         return person() || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
+    }
+
+    // A headless session's turns are named by its keeper, not as activity.turn names the latest (#10386): the newest page's last
+    // turn, when its prompt is activity's (its line endings and ends aside, or the start of it where either was cut to its limit),
+    // says the id activity gives it, so a client holds it once. None does when a turn on the page already has that id. Activity's
+    // prompt is the start of the keeper's only when the host cut it: a whole one is not a longer prompt it begins (Q35, #10719).
+    // Activity's whole words can outgrow the page the keeper fitted: it then holds as many of its newest turns as fit (#10719 review).
+    internal static HistoryResult Live(HistoryResult page, Activity? activity)
+    {
+        if (page.Turns is not { Count: > 0 } turns || Named(turns, activity) is not { } named || ReferenceEquals(named, turns)) { return page; }
+        var fit = HistoryBudget.FitsInPage([.. named.Reverse()]);
+        // A reply cut to fit its turn makes the page partial, as the keeper's own cuts do (Q35, #10719).
+        page = page with { Partial = page.Partial == true || named.Any(t => t.Truncated == true) ? true : null };
+        return fit == named.Count ? page with { Turns = named }
+            : page with { Turns = [.. named.Skip(named.Count - fit)], Before = named[^fit].Id, Start = null };
+    }
+
+    static IReadOnlyList<HistoryTurn> Named(IReadOnlyList<HistoryTurn> turns, Activity? activity)
+    {
+        static string Plain(string text) => text.ReplaceLineEndings("\n").Trim();
+        if (activity is not { Turn: { } live, UserMessage: { } said } || turns[^1].Prompt is not { } prompt || turns.Any(t => t.Id == live)) { return turns; }
+        var (kept, now) = (Plain(prompt.Text), Plain(said));
+        var same = kept == now || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
+            || (activity.UserMessageCut && Plain(Limits.KeepStart(prompt.Text, Limits.UserMessage)!) == now);
+        if (!(kept.Length > 0 && same)) { return turns; }
+        var named = turns[^1] with { LiveId = live };
+        // Its replies, numbered by place, are activity's in order (Q35, #10719): each named as activity names it, so a client holds each
+        // reply once, and the latest with activity's whole words, which the keeper may have only begun. Not when the keeper dropped any.
+        // Replies the keeper joins into one have one unnamed place (SessionState.Replied): that one keeps the keeper's name (Q35, #10719).
+        if (activity.ReplyIds is { } ids && activity.ResponseTurn == live && named.PartsMore is null or 0
+            && named.Parts.Count(p => p.Kind == HistoryPartKind.Response) <= ids.Count)
+        {
+            // As the card's main voice: the main agent's own words when the host skimmed them; a reply it lacks whole is not the live one finished.
+            var (n, (whole, cut)) = (0, activity.Source?.Response is null && activity.Response is not null ? (activity.Response, activity.ResponseTruncated) : (activity.Own?.Response, activity.Own?.ResponseTruncated));
+            named = HistoryBudget.Fit(named with { Parts = [.. named.Parts.Select(p => p.Kind != HistoryPartKind.Response || ids[n++] is not { } id ? p
+                : id != activity.ResponseId ? p with { Id = id } : whole is not null && cut != true ? p with { Id = id, Text = whole, Truncated = null } : p)] });
+        }
+        return [.. turns.Take(turns.Count - 1), named];
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
