@@ -26,6 +26,8 @@ import { OrderRecordError, parseOrder, toMergeForm } from './order-record.js';
 import { fitOrder } from './order-writer.js';
 
 const KEY = 'agent-bridge.app.order';
+// Which adoption of the bare order won: the first account's to claim it.
+const CLAIM = `${KEY}.claimed`;
 export const SORTS = Object.freeze(['yours', 'recent', 'machine']);
 export const SORT_LABELS = Object.freeze({ yours: 'Your order', recent: 'Most recent', machine: 'Machine' });
 // Group 1 of the Sort menu before sync exists (session-order-roaming.md §2 rule 1): only this, named for what it is. The option's visible words stay short; its accessible name says where.
@@ -76,8 +78,13 @@ function read(raw) {
     adopted: adoptedFrom(v?.adopted),
     // A synced record written but not yet drawn (order-sync.js write, before releaseBatch).
     staged: v?.staged && typeof v.staged === 'object' ? mergeOrder(v.staged) : null,
+    // Stored by a build without row seeding (main's state has groupRecords but no row registers):
+    // its pins and order are keyed once when roaming starts. This build always writes the flag.
+    seedRows: v?.seedRows === true || (!!v && typeof v === 'object' && !('seedRows' in v)),
     // Rows this device saw end: their registers stay shared, but a batch does not list them again.
     endedRows: [...new Set(strings(v?.endedRows))],
+    // An adoption of the bare order not yet claimed (SessionOrder's constructor).
+    bareClaim: typeof v?.bareClaim === 'string' ? v.bareClaim : null,
   };
 }
 
@@ -98,6 +105,7 @@ export class SessionOrder {
   #state;
   #usable = true;
   #pinListeners = new Set();
+  #changeListeners = new Set();
   #told;
   #ended = [];
   // What the last arrange() showed, by group: moves are among the rows on screen, not among
@@ -113,16 +121,59 @@ export class SessionOrder {
   // and a seat names a session, not its machine, so neither row is the role's.
   #twice = new Set();
 
-  constructor({ storage = globalThis.localStorage, now = () => Date.now() } = {}) {
+  // account: whose order this is. Each account keeps its own (session-order-roaming.md §7), so
+  // another account signed in here never draws or roams it. The order kept before that, under
+  // the bare key, is adopted once by the first account to sign in, then removed. Two windows
+  // signing in to two accounts can both read it before either removes it, so each adoption is
+  // tagged and only the first to claim it keeps it (#8195 review): `adoption` settles to whether
+  // this order kept what it adopted, and nothing roams before it settles.
+  constructor({ storage = globalThis.localStorage, now = () => Date.now(), account = null } = {}) {
     this.storage = storage;
     this.now = now;
-    let raw = null;
+    this.account = account || null;
+    this.key = this.account ? `account:${JSON.stringify(this.account)}:${KEY}` : KEY;
+    let raw = null, adopted = false;
     try {
       if (!storage) { throw new Error('no storage'); }
-      raw = storage.getItem(KEY);
+      raw = storage.getItem(this.key);
+      adopted = raw === null && this.key !== KEY && (raw = storage.getItem(KEY)) !== null;
     } catch { this.#usable = false; }
     this.#state = read(raw);
+    if (adopted) {
+      this.#state.bareClaim = globalThis.crypto.randomUUID();
+      try { if (this.#write()) { storage.removeItem(KEY); } } catch { /* removed by the next adoption */ }
+    }
     this.#told = JSON.stringify(this.pinnedKeys);
+    this.adoption = this.#state.bareClaim ? this.#claimBare().catch(() => false) : Promise.resolve(true);
+  }
+
+  async #claimBare() {
+    const claim = () => {
+      const mine = this.#state.bareClaim;
+      if (!mine) { return true; }
+      let held;
+      try {
+        try { held = JSON.parse(this.storage.getItem(CLAIM)); } catch { held = null; }
+        if (typeof held?.nonce !== 'string') {
+          held = { account: this.account, nonce: mine };
+          this.storage.setItem(CLAIM, JSON.stringify(held));
+        }
+      } catch { return false; }
+      if (held.nonce === mine) {
+        this.#state.bareClaim = null;
+      } else if (held.account === this.account) {
+        // Another window of this account won: the copy kept is the same order, perhaps edited since.
+        let stored = null;
+        try { stored = this.storage.getItem(this.key); } catch { /* keep this window's */ }
+        this.#state = { ...(stored === null ? this.#state : read(stored)), bareClaim: null };
+      } else {
+        this.#state = { ...read(null), groupDeviceTag: this.#state.groupDeviceTag };
+      }
+      this.#save(false);
+      return held.account === this.account;
+    };
+    const locks = globalThis.navigator?.locks;
+    return locks?.request ? locks.request(CLAIM, claim) : claim();
   }
 
   // Whether the order can be kept on this device. When it can't, the list is Most recent.
@@ -163,6 +214,10 @@ export class SessionOrder {
   }
 
   onPinsChange(fn) { this.#pinListeners.add(fn); return () => this.#pinListeners.delete(fn); }
+
+  // A listener for this device's own edits (order roaming pushes them); a merged record
+  // written or drawn by syncStore() is not one. Returns what removes the listener.
+  onChange(fn) { this.#changeListeners.add(fn); return () => this.#changeListeners.delete(fn); }
 
   get groups() {
     return Object.entries(this.#state.groupRecords.groups)
@@ -659,9 +714,25 @@ export class SessionOrder {
   // The order store order-sync.js reconciles (session-order-roaming.md §7). read() is this
   // device's registers, drawn and staged, as a canonical S2 record; write() stages a merged
   // record without changing the list; applyBatch() draws it. Registers only grow by merge, so
-  // a local edit made while a record is staged survives the batch.
+  // a local edit made while a record is staged survives the batch. staged() says one waits to draw.
   syncStore({ nowDay = () => Math.floor(this.now() / 86400000) } = {}) {
     const s = this.#state;
+    // #8195 review: an order adopted from before accounts whose claim was never kept (its marker
+    // or its lock failed) is not known to be this account's, so it does not roam until a reload claims it.
+    if (s.bareClaim) { throw new OrderRecordError('unavailable'); }
+    // #8195 review: pins and an order kept from before row registers are only in these lists, so
+    // such a state's lists with no register yet are keyed once, at counter 0: any register a
+    // device wrote wins. A state stored since never is: its placements stay local.
+    if (s.seedRows) {
+      for (const [pinned, list] of [[true, s.pinned], [false, s.order]]) {
+        const rows = list.filter(isOrderKey);
+        if (!rows.length || rows.some((k) => this.#all().rows[k])) { continue; }
+        s.groupDeviceTag ??= globalThis.crypto.randomUUID().replaceAll('-', '');
+        spread(rows.length).forEach((key, i) => { s.groupRecords.rows[rows[i]] = { value: { key, pinned }, counter: 0, deviceTag: s.groupDeviceTag }; });
+      }
+      s.seedRows = false;
+      this.#save(false);
+    }
     const kept = () => { if (!this.#usable) { throw new OrderRecordError('unavailable'); } };
     return Object.freeze({
       read: () => {
@@ -681,9 +752,10 @@ export class SessionOrder {
       write: (text) => {
         kept();
         s.staged = mergeOrder(s.staged, toMergeForm(parseOrder(text)));
-        this.#save();
+        this.#save(false);
         kept();
       },
+      staged: () => s.staged !== null,
       applyBatch: (text) => {
         kept();
         const remote = toMergeForm(parseOrder(text));
@@ -722,15 +794,20 @@ export class SessionOrder {
     }
   }
 
-  #save() {
+  #save(own = true) {
     this.#tellPins();
+    if (own) {
+      for (const fn of this.#changeListeners) {
+        try { fn(); } catch (e) { console.error(e); }
+      }
+    }
     this.#write();
   }
 
   #write() {
     if (!this.#usable) { return false; }
     try {
-      this.storage.setItem(KEY, JSON.stringify(this.#state));
+      this.storage.setItem(this.key, JSON.stringify(this.#state));
     } catch {
       // Full or blocked: an order that can't be kept would be lost at the next reload, so the
       // list says Most recent rather than pretend.

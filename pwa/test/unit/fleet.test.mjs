@@ -158,6 +158,76 @@ test('a machine is not asked again within the minute, and is afterwards', async 
   assert.deepEqual(connection.opened, ['a', 'a']);
 });
 
+// Sign-out keeps the relay up while order roaming finishes (#8195 review): a look queued before,
+// or a presence change meanwhile, must not open a channel to the signed-out account's machines.
+test('after sign-out clears it, no look already queued or asked for later opens a channel to a machine', async () => {
+  const { connection, fleet } = fleetWith({
+    a: { machine: { hostVersion: '0.1.0' }, capabilities: [] },
+    b: { machine: { hostVersion: '0.1.0' }, capabilities: [] },
+  });
+  fleet.probe();
+  await new Promise((r) => { setImmediate(r); });
+  fleet.clear();
+  await fleet.idle();
+  connection.emit('presence');
+  connection.emit('ready');
+  fleet.probe();
+  await fleet.idle();
+  assert.deepEqual(connection.opened, ['a'], 'only the look already opening when it was cleared');
+  await assert.rejects(fleet.call('b', 'update.check', {}));
+  assert.deepEqual(connection.opened, ['a'], 'a press after sign-out opens nothing either');
+});
+
+// The relay stays up for roaming after sign-out (#8195 review), so a press already waiting on its
+// channel or on its signed payload when sign-out clears the fleet must still send nothing.
+test('a press under way when sign-out clears the fleet sends nothing and closes its short channel', async () => {
+  for (const sign of [false, true]) {
+    const { connection, fleet } = fleetWith({ b: { machine: {}, capabilities: [] } });
+    const channels = [];
+    const open = connection.openChannel;
+    connection.openChannel = async (...a) => { const c = await open(...a); channels.push(c); return c; };
+    const press = fleet.call('b', 'update.install', sign ? () => { fleet.clear(); return {}; } : {});
+    if (!sign) { fleet.clear(); }
+    await assert.rejects(press);
+    assert.equal(connection.hosts.b.requests, undefined, sign ? 'cleared while signing' : 'cleared while opening');
+    assert.deepEqual(channels.map((c) => c.closed), [true]);
+  }
+});
+
+// #8195 review: a look under way at sign-out asks nothing more, and a machine shown after is not read.
+for (const stage of ['opening', 'usage']) {
+  test(`a look ${stage === 'opening' ? 'opening its channel' : 'waiting on usage'} when sign-out clears the fleet asks the machine nothing more and closes its channel`, async () => {
+    let answer, opened;
+    const gate = new Promise((r) => { opened = r; });
+    const asked = [];
+    const b = { machine: {}, capabilities: ['usage', 'update', 'signin.devices'], get fail() { asked.push('hello'); return false; }, get usage() { asked.push('usage'); return new Promise((r) => { answer = r; }); }, get update() { asked.push('update'); return found; } };
+    const { connection, fleet } = fleetWith({ b });
+    const channels = [];
+    const open = connection.openChannel;
+    let opening = false;
+    connection.openChannel = async (...a) => { opening = true; if (stage === 'opening') { await gate; } const c = await open(...a); channels.push(c); return c; };
+    fleet.probe();
+    while (stage === 'opening' ? !opening : !answer) { await flush(); }
+    fleet.clear();
+    opened();
+    answer?.({ agents: [] });
+    await fleet.idle();
+    assert.deepEqual(asked, stage === 'opening' ? [] : ['hello', 'usage']);
+    assert.equal(b.requests, undefined);
+    assert.deepEqual(channels.map((c) => c.closed), [true]);
+  });
+}
+
+test('a machine shown after sign-out clears the fleet is not read', async () => {
+  const { hosts, fleet } = fleetWith({});
+  fleet.clear();
+  const asked = [];
+  const client = { synced: true, on: () => {}, subscribeUpdate: async () => { asked.push('update'); }, subscribeUsage: async () => { asked.push('usage'); return {}; }, request: async (op) => { asked.push(op); return {}; } };
+  hosts.view({ id: 'v', client, machine: {}, capabilities: ['sessions.read', 'usage', 'update', 'signin.devices'] });
+  await flush();
+  assert.deepEqual(asked, []);
+});
+
 test('a machine that does not answer is not asked again in a hot loop, and its channel is closed', async () => {
   const { connection, fleet } = fleetWith({ a: { fail: true } });
   fleet.probe();
