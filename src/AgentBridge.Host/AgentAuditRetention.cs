@@ -48,9 +48,10 @@ public sealed partial class AgentAuditLog
     static Dictionary<string, JsonObject[]> Rows(string[] files) => files.ToDictionary(file => file, file => File.ReadLines(file).Skip(1)
         .Select(raw => JsonNode.Parse(raw) as JsonObject ?? throw new JsonException("invalid audit row")).ToArray());
 
+    // fleet.find is a roster read like fleet.list: no longer written (#10743), but a host's retained days still hold its rows.
     static bool Optional(JsonObject row) => Known(row) && !Gated(row) &&
         row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
-        (name is "agent.send" or "agent.reply" or "send" or "fleet.list" or "agent.renew" or "lookup" && row["coverage"] is null ||
+        (name is "agent.send" or "agent.reply" or "send" or "fleet.list" or "fleet.find" or "agent.renew" or "lookup" && row["coverage"] is null ||
             name == CheckpointAction && row["coverage"] is JsonObject);
 
     static bool Classified(JsonObject row) => Known(row) && (Optional(row) ||
@@ -146,6 +147,20 @@ public sealed partial class AgentAuditLog
             CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(proof.Mac));
     }
 
+    // #10743: a compaction that freed nothing (no optional rows, nothing retirable, a chain it cannot vouch for) ran again,
+    // with its whole-history verify and parse under the audit lock, on every later append that was then refused for quota.
+    // Its answer is kept while the streams' files, lengths and heads, the day, and the grant hold are unchanged, and an
+    // append needing at least as much room cannot fare better; anything else compacts again.
+    (string Stamp, DateTime Day, bool Grant, long Required)? futile;
+    void CompactUnlessFutile(string folder, DateTimeOffset now, long required, bool grant)
+    {
+        var stamp = ReservationStamp(folder);
+        if (futile is { } f && f.Stamp == stamp && f.Day == now.UtcDateTime.Date && (grant || !f.Grant) && required >= f.Required) { return; }
+        futile = null;
+        Compact(folder, now, required, grant);
+        if (ReservationStamp(folder) == stamp) { futile = (stamp, now.UtcDateTime.Date, grant, required); }
+    }
+
     void Compact(string folder, DateTimeOffset now, long required, bool grant)
     {
         // The profile answer: compaction waits for both streams, as when one head carried both (#7041 A2).
@@ -192,11 +207,14 @@ public sealed partial class AgentAuditLog
                 "profile", "compacted", "", null, null, PreviousSha256: previous, Coverage: proof);
             var last = JsonSerializer.Serialize(checkpoint, Json);
             Write(last);
-            if (image.Length > maxBytes - otherBytes - required)
+            // #10743: compaction re-verifies and rewrites the whole history, so it frees room down to a low-water mark (a
+            // quarter of the cap below it) where retirable days allow, and the appends after it do not cross the cap again
+            // at once. Days that cannot be retired stay; the image is still written once it fits under the cap.
+            if (image.Length > maxBytes - otherBytes - required - maxBytes / 4)
             {
                 var file = files.FirstOrDefault(f => !retired.Contains(f));
-                if (file is null || !Retirable(file, days[file], grants, held, now)) { return; }
-                retired.Add(file); continue;
+                if (file is not null && Retirable(file, days[file], grants, held, now)) { retired.Add(file); continue; }
+                if (image.Length > maxBytes - otherBytes - required) { return; }
             }
             if (image.Length >= source.Length) { return; }
             var data = image.ToArray();

@@ -109,7 +109,7 @@ public sealed partial class AuditStorageBoundTests : IDisposable
     }
 
     [Theory]
-    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup")]
+    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup"), InlineData("fleet.find")]
     public void Routine_rows_compact_under_pressure_without_expiring_an_unresolved_run(string action)
     {
         var writer = Writer(16000);
@@ -175,6 +175,47 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         clock.Advance(TimeSpan.FromDays(31));
         Assert.False(Writer(budget).Append(Optional()));
         Assert.Equal(3, GateAuditProjection.Load(Profile).Rows.Count(r => r.Action == "future.required-evidence"));
+    }
+
+    // #10743: a compaction that freed nothing re-verified and re-parsed the whole history on every later (refused) append.
+    [Fact]
+    public void A_compaction_that_frees_nothing_is_not_tried_again_until_something_changes()
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(8000);
+        while (writer.Append(push)) { }
+        var rows = File.ReadLines(Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"))).Count();
+        AgentAuditLog.ChainRowsRead = 0;
+        Assert.False(writer.Append(push));
+        Assert.False(writer.Append(Optional()));
+        Assert.InRange(AgentAuditLog.ChainRowsRead, 0, 6);
+        Assert.True(rows > 20, $"{rows} rows");
+        // The next day may retire, so it is tried again.
+        clock.Advance(TimeSpan.FromDays(1));
+        AgentAuditLog.ChainRowsRead = 0;
+        writer.Append(push);
+        Assert.True(AgentAuditLog.ChainRowsRead >= rows, $"{AgentAuditLog.ChainRowsRead} of {rows} rows");
+    }
+
+    // #10743: a compaction frees room down to a quarter below the cap, so the next appends do not compact again.
+    [Fact]
+    public void A_compaction_retires_days_down_to_its_low_water_mark()
+    {
+        const long budget = 20000;
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(budget);
+        for (var day = 0; day < 6; day++)
+        {
+            for (var i = 0; i < 8; i++) { Assert.True(writer.Append(push)); }
+            clock.Advance(TimeSpan.FromDays(1));
+        }
+        string Checkpoint() => Directory.GetFiles(Audit, "agents-*.jsonl").SelectMany(File.ReadLines).SingleOrDefault(l => l.Contains("\"audit.checkpoint\"", StringComparison.Ordinal)) ?? "";
+        while (Checkpoint().Length == 0) { Assert.True(writer.Append(Optional()), string.Join("\n", messages)); }
+        Assert.InRange(Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length), 1, budget * 3 / 4);
+        var compacted = Checkpoint();
+        Assert.True(writer.Append(Optional()));
+        Assert.Equal(compacted, Checkpoint());
+        Assert.True(writer.Verify().Intact);
     }
 
     [Theory]

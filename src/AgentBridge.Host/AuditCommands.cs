@@ -103,7 +103,7 @@ public static class AuditCommands
                 var terminated = true;
                 if (length > 0) { stream.Seek(-1, SeekOrigin.End); terminated = stream.ReadByte() == '\n'; stream.Position = 0; }
                 var held = known.GetValueOrDefault(name);
-                if (terminated && Extend(stream, length, held, name) is { } prefix)
+                if (terminated && Extend(stream, length, held, name, seen.Handle(name)) is { } prefix)
                 {
                     kept[name] = prefix;
                     foreach (var line in prefix.Lines) { Emit(line); }
@@ -159,10 +159,13 @@ public static class AuditCommands
 
     // Every launch confirmation and launch intent loads the whole projection, and re-parsing every retained day made each
     // one cost O(history), past the two seconds a writer waits for the lock. So, as the chain memo does, a read remembers
-    // per day file what the lines up to its final LF parsed to, bound to the SHA-256 of exactly those bytes. A later read
-    // hashes that prefix and parses only what follows; changed, shorter or torn files are read from the first byte as
-    // before, so the rows, errors and verdict are exactly a cold read's. Rows are immutable records; callers get new lists.
-    sealed record Prefix(long Length, byte[] Sha256, ImmutableArray<Parsed> Lines, int Count);
+    // per day file what the lines up to its final LF parsed to, and a later read parses only what follows; changed, shorter,
+    // replaced or torn files are read from the first byte as before, so the rows, errors and verdict are exactly a cold read's.
+    // Rows are immutable records; callers get new lists. #10743: the prefix was trusted only after re-hashing it, one pass
+    // over the whole history (~60 MB) on every fleet end and, under the audit lock, every launch intent. It is now trusted
+    // as the chain memo is, through the same AgentAuditLog.Stamp: the same file, no shorter, its last remembered line
+    // byte-identical, and an unchanged length also keeps its change time; an unreadable stamp is never trusted.
+    sealed record Prefix(long Length, byte[] Tail, string Id, string Changed, ImmutableArray<Parsed> Lines, int Count);
     static readonly Dictionary<string, ImmutableDictionary<string, Prefix>> Prefixes = new(StringComparer.Ordinal);
     static readonly List<string> PrefixOrder = [];
     internal static void ForgetPrefixes(string folder)
@@ -171,33 +174,30 @@ public static class AuditCommands
         lock (Prefixes) { Prefixes.Remove(key); PrefixOrder.Remove(key); }
     }
 
-    // A file that ends in LF, read from its remembered prefix when that still hashes the same. Null: read it whole.
-    static Prefix? Extend(Stream stream, long length, Prefix? held, string name)
+    // A file that ends in LF, read from its remembered prefix when that is still the same file's. Null: read it whole.
+    static Prefix? Extend(Stream stream, long length, Prefix? held, string name, Microsoft.Win32.SafeHandles.SafeFileHandle? handle)
     {
         try
         {
             stream.Position = 0;
             // An LF byte is a line end only in UTF-8: a UTF-16 or UTF-32 byte-order mark keeps the whole-file read.
             if (length == 0 || stream.ReadByte() is 0x00 or 0xFE or 0xFF) { return null; }
-            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            // Without an identity and change time nothing can be trusted later: read whole, as a cold read does.
+            if ((handle is null ? null : AgentAuditLog.Stamp(handle)) is not { } stamp) { return null; }
+            var (id, changed) = stamp;
             var lines = ImmutableArray.CreateBuilder<Parsed>();
             var (from, number) = (0L, 0);
-            if (held is not null && held.Length <= length)
+            if (held is not null && held.Id == id && held.Length <= length && (length > held.Length || changed == held.Changed)
+                && AgentAuditLog.LastLine(stream, held.Length).AsSpan().SequenceEqual(held.Tail))
             {
-                stream.Position = 0;
-                new AgentAuditLog.Window(stream, held.Length, sha).CopyTo(Stream.Null);
-                if (sha.GetCurrentHash().AsSpan().SequenceEqual(held.Sha256))
-                {
-                    if (held.Length == length) { return held; }
-                    (from, number) = (held.Length, held.Count);
-                    lines.AddRange(held.Lines);
-                }
-                else { sha.GetHashAndReset(); }
+                if (held.Length == length) { return held; }
+                (from, number) = (held.Length, held.Count);
+                lines.AddRange(held.Lines);
             }
             stream.Position = from;
             // As the whole-file read: a byte-order mark is detected only at the file's start, and every later window starts just past an LF.
-            using (var reader = from == 0 ? new StreamReader(new AgentAuditLog.Window(stream, length, sha), new UTF8Encoding(false, true))
-                : new StreamReader(new AgentAuditLog.Window(stream, length - from, sha), new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false))
+            using (var reader = from == 0 ? new StreamReader(new AgentAuditLog.Window(stream, length, null), new UTF8Encoding(false, true))
+                : new StreamReader(new AgentAuditLog.Window(stream, length - from, null), new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false))
             {
                 while (reader.ReadLine() is { } raw)
                 {
@@ -206,7 +206,7 @@ public static class AuditCommands
                     if (line.Row is not null || line.Error is not null) { lines.Add(line); }
                 }
             }
-            return new(length, sha.GetHashAndReset(), lines.ToImmutable(), number);
+            return new(length, AgentAuditLog.LastLine(stream, length), id, changed, lines.ToImmutable(), number);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException or JsonException) { return null; }
     }

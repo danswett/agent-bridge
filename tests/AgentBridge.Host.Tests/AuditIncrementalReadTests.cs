@@ -25,7 +25,14 @@ public sealed class AuditIncrementalReadTests(ITestOutputHelper output) : IDispo
 
     // Valid chained days written directly (an fsync per row would take minutes), each stream with the head an append leaves.
     // Every day has launch intent+terminal pairs in launches-*, and padding plus one gated stop pair in agents-*.
-    long Seed(int days, int pairsPerDay, int padPerDay, int pad = 600) => Seed(Audit, today, days, pairsPerDay, padPerDay, pad);
+    // The folder is made private as a host's first write would: that narrowing moves every day's change time once, which
+    // rightly invalidates what a read remembered, so a fixture starts from the state a running host is in.
+    long Seed(int days, int pairsPerDay, int padPerDay, int pad = 600)
+    {
+        var sequence = Seed(Audit, today, days, pairsPerDay, padPerDay, pad);
+        Delivery.Staging.PrivateFolder.Ensure(Audit);
+        return sequence;
+    }
     internal static long Seed(string Audit, DateTimeOffset today, int days, int pairsPerDay, int padPerDay, int pad = 600)
     {
         Directory.CreateDirectory(Audit);
@@ -256,6 +263,52 @@ public sealed class AuditIncrementalReadTests(ITestOutputHelper output) : IDispo
         var after = Equivalent();
         Assert.True(after.Rows.Length < before.Rows.Length);
         Assert.False(GateAuditProjection.Load(Profile).Complete);
+    }
+
+    // #10743: every fleet end loads the projection, and every launch intent loads it under the audit lock; re-hashing each
+    // remembered prefix made both cost a pass over the whole history.
+    [Fact]
+    public void An_end_or_a_launch_intent_reads_a_few_lines_however_long_the_history_is()
+    {
+        Seed(days: 4, pairsPerDay: 20, padPerDay: 400);
+        var history = Directory.GetFiles(Audit, "*.jsonl").Sum(f => new FileInfo(f).Length);
+        Assert.True(history > 1024 * 1024, $"history is {history} bytes");
+        var audit = new AgentAuditLog(Profile, log: output.WriteLine);
+        var warm = Intent(Guid.NewGuid().ToString("D"), Guid.NewGuid());
+        Assert.True(audit.Append(warm));
+        Assert.True(audit.Append(Terminal(warm, Guid.NewGuid().ToString("D"))));
+        Assert.True(GateAuditProjection.Load(Profile).Complete);
+        var intent = Intent(Guid.NewGuid().ToString("D"), Guid.NewGuid());
+        (AgentAuditLog.ChainBytesRead, AuditCommands.LinesParsed) = (0, 0);
+        Assert.True(audit.Append(intent));
+        Assert.InRange(AgentAuditLog.ChainBytesRead, 1, 48 * 1024);
+        Assert.InRange(AuditCommands.LinesParsed, 0, 3);
+        Assert.True(audit.Append(Terminal(intent, Guid.NewGuid().ToString("D"))));
+        (AgentAuditLog.ChainBytesRead, AuditCommands.LinesParsed) = (0, 0);
+        var (rows, complete) = GateAuditProjection.Load(Profile);
+        Assert.InRange(AgentAuditLog.ChainBytesRead, 1, 48 * 1024);
+        Assert.InRange(AuditCommands.LinesParsed, 1, 3);
+        Assert.True(complete);
+        Assert.Contains(rows, r => r.Request == intent.Request && r.Outcome == "started");
+        Assert.Equal(Cold().Rows.Length, rows.Count);
+    }
+
+    // Another file in a day's place, with its length, last line and last-write time kept, is read from its first byte.
+    [Fact]
+    public void A_replaced_day_with_its_length_tail_and_time_kept_reads_as_cold()
+    {
+        Seed(days: 3, pairsPerDay: 4, padPerDay: 20, pad: 40);
+        var before = Equivalent();
+        var file = Directory.GetFiles(Audit, "agents-*.jsonl").Order(StringComparer.Ordinal).First();
+        var written = File.GetLastWriteTimeUtc(file);
+        var text = File.ReadAllText(file);
+        var at = text.IndexOf("xxxx", StringComparison.Ordinal);
+        File.Delete(file);
+        File.WriteAllText(file, text[..at] + "y" + text[(at + 1)..]);
+        File.SetLastWriteTimeUtc(file, written);
+        var after = Equivalent();
+        Assert.Contains(after.Rows, r => r.Contains("yxxx", StringComparison.Ordinal));
+        Assert.NotEqual(before.Rows, after.Rows);
     }
 
     // A caller changing a row it was given never changes what a later read of the same bytes gives.

@@ -166,7 +166,8 @@ public sealed partial class AgentAuditLog
                 if (evidence) { Bootstrap(folder); }
                 if (entry.Gate is { } metadata)
                 {
-                    metadata = metadata with { Sequence = checked(new[] { LastGateSequence(folder, false), LastGateSequence(folder, true),
+                    metadata = metadata with { Sequence = checked(new[] { LastGateSequence(folder, false, bound: ReadHead(folder, false)),
+                        LastGateSequence(folder, true, bound: ReadHead(folder, true)),
                         ReadHead(folder, false)?.Sequence ?? 0, ReadHead(folder, true)?.Sequence ?? 0 }.Max() + 1) };
                     if (!metadata.Valid(entry.Action, entry.Target, entry.Outcome)) { throw new IOException("invalid gate audit metadata"); }
                     if (entry.Action == "session.launch" && metadata is { Phase: "intent", LaunchBinding: not null })
@@ -184,7 +185,7 @@ public sealed partial class AgentAuditLog
                 if (!launch && PayloadBytes(folder, false) > maxBytes - required)
                 { Retain(folder, now, ageOnly: true); }
                 if (!launch && PayloadBytes(folder, false) > maxBytes - required)
-                { Compact(folder, now, required, grant); reserve = CompletionReserve(folder, line); }
+                { CompactUnlessFutile(folder, now, required, grant); reserve = CompletionReserve(folder, line); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 // #7041 A2: each head keeps its own stream's fault; a fault in the other stream must not stick to this one.
@@ -767,7 +768,9 @@ public sealed partial class AgentAuditLog
         }
     }
 
-    long LastGateSequence(string folder, bool launch, string? onlyFile = null)
+    // bound: the stream's head, whose sequence already covers every row up to its tail and length (#10743: the scan back to
+    // the last gated row could otherwise parse a whole stream of ungated sends under the lock on every gated append).
+    long LastGateSequence(string folder, bool launch, string? onlyFile = null, Head? bound = null)
     {
         var warned = false;
         IEnumerable<string> selected = onlyFile is { } path ? new[] { path } : Files(folder, launch).Reverse();
@@ -775,7 +778,8 @@ public sealed partial class AgentAuditLog
         {
             using var stream = File.OpenRead(file);
             var end = stream.Length;
-            while (end > 0)
+            var floor = bound is { } head && Path.GetFileName(file) == head.Tail && head.Length <= end ? head.Length : 0;
+            while (end > floor)
             {
                 var start = PreviousNewline(stream, end - 1) + 1;
                 var bytes = new byte[checked((int)(end - start))];
@@ -794,6 +798,7 @@ public sealed partial class AgentAuditLog
                     if (!warned) { warned = true; log("gate audit sequence scan skipped a malformed record; evidence remains incomplete"); }
                 }
             }
+            if (floor > 0) { return 0; }
         }
         return 0;
     }
@@ -833,7 +838,7 @@ public sealed partial class AgentAuditLog
     // change time. Linux: device and inode, then mtime and ctime. ext4 hands a freed inode straight to the next new file, so a
     // day deleted and written again keeps its number (#10743, found on Linux CI); ctime, which no caller can set back, still
     // tells them apart, and so does Windows' change time, which an edit moves even when the write time is restored.
-    static (string Id, string Changed)? Stamp(SafeFileHandle handle)
+    internal static (string Id, string Changed)? Stamp(SafeFileHandle handle)
     {
         try
         {
@@ -880,7 +885,7 @@ public sealed partial class AgentAuditLog
     static extern int FStat(int descriptor, byte[] stat);
 
     // The SHA-256 of the line that ends at end (its LF included), for a chain memo's boundary.
-    static byte[] LastLine(Stream stream, long end)
+    internal static byte[] LastLine(Stream stream, long end)
     {
         var start = PreviousNewline(stream, end - 1) + 1;
         stream.Position = start;
