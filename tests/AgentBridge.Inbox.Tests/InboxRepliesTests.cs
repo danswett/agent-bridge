@@ -132,6 +132,22 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.InRange(unsettled, 1, 120);
     }
 
+    // #10727 review: only backpressure is a busy known to have taken nothing (its sender is told nothingSent and retries under a new id). A
+    // replay of a reply delivered and collected a day ago is refused sequence-closed: it may have been taken, so it is unconfirmed, never busy.
+    [Fact]
+    public async Task A_replay_of_a_collected_reply_is_unconfirmed_not_busy()
+    {
+        var replies = Replies();
+        var request = Request();
+        Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(request, "phone", default)).Outcome);
+        var id = Guid.Parse(request.Request);
+        Assert.Null(store!.Transition(id, store.Outcome(id)!.Value.Revision, new(ReceiptState.Processed)));
+        store.AckSettled("ls", Verb.Append);
+        now += InboxStore.Retention;
+        Assert.Equal(1, store.Collect());
+        Assert.Equal(new ReplyResult(AnswerOutcome.Unconfirmed, "sequence-closed"), await replies.ReplyAsync(request, "phone", default));
+    }
+
     // Attachments the host staged go as an InboxPrompt body naming them, words optional; the files must be the request's, one for one.
     [Fact]
     public async Task A_reply_with_staged_files_appends_them_with_its_words_and_needs_no_words()

@@ -49,6 +49,10 @@ public interface ISessionSource : IAsyncDisposable
     // One coherent, untrimmed stop-safety read, including process bindings and transcript
     // read success. Unsupported, incomplete or in-progress acquisition is unknown.
     SessionStopSafetySnapshot? CaptureStopSafety() => null;
+    // A discovery pass whose transcript searches look again rather than trust a cached "none": a switch's health report
+    // runs one first, so every pass it reads proves a transcript's absence by a search made since it began (Q35 R1 on #10559).
+    // A source that caches no search has nothing to bypass: its pass is RefreshAsync's.
+    Task SearchAfreshAsync(CancellationToken cancellationToken = default) => RefreshAsync(cancellationToken);
     // Changes for every discovery/tailing pass, even when presentation Revision does not.
     // Null while a pass is in progress or after one failed.
     long? StopSafetyGeneration => null;
@@ -171,8 +175,16 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
 }
 
 // LastEventAt: the transcript's last record of any kind, including model and hook records that show no activity.
+// TranscriptDropped: part of the transcript was not applied: a record dropped or malformed, or skimmed or skipped by a bounded cold read
+// (failed closed until #10563).
 public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete,
-    DateTimeOffset? LastEventAt = null);
+    DateTimeOffset? LastEventAt = null)
+{
+    public bool TranscriptDropped { get; init; }
+    public bool TranscriptMissing { get; init; }
+    // How far the transcript was read (just past its last complete line); null when this pass did not read one.
+    public long? TranscriptLength { get; init; }
+}
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }

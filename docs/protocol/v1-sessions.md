@@ -937,7 +937,7 @@ permission prompts goes beyond it, at the user's request:
 | Copilot CLI | `ask_user`: free text, or a form of `choice`, `multi`, `boolean`, `text` and `number` fields | `form` | Yes, for a form the host can read on screen; free text, and a form it cannot, is `answerAtMachine` ([host answers](../host-answers.md)). Not with Other words for now: a lone list has `otherUnavailable` (`otherNotSendable`, a temporary exception to #876), since the host cannot yet prove its pinned box empty | Its `human_response.recorded` (or, for free text, its completion) holds the answer typed |
 | Copilot CLI | Permission request for a shell command, path access, a file edit or read, a URL, an MCP tool or a custom tool | `approval` | Yes, with `sessions.approve`: approve once or deny, nothing that grants more | Its `permission.completed` for that request records `approved` (approve), or `denied-interactively-by-user` with no message or `cancelled` followed by the session's abort of the turn (deny) |
 | Copilot CLI | Any other permission request (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read, or any on a host with `permissions.remoteApproval` off | `approval` | No: `answerAtMachine` | |
-| Claude Code | `AskUserQuestion`: one to four questions, each a `choice` or a `multi` of its options | `form` | Yes. Free text only for one question asked by itself, a `choice` or a `multi` (beside its ticks, without a comma; #42), whose field has `allowOther` (up to 64 one-cell characters; #7947); no other field has it, and a `multi` needs at least one option | The `tool_result` for its `tool_use` id records every question's answer as typed |
+| Claude Code | `AskUserQuestion`: one to four questions, each a `choice` or a `multi` of its options | `form` | Yes. Free text in one question asked by itself, or in each question of a form whose questions all have a header, a `choice` or a `multi` (beside its ticks, without a comma; #42), whose field has `allowOther` (up to 64 one-cell characters; #7947); a form with a question without a header has none, and a `multi` needs at least one option | The `tool_result` for its `tool_use` id records every question's answer as typed |
 | Claude Code | Permission prompt (from agent-ha-bridge's hook) | `approval` | No: `answerAtMachine` | |
 | Codex | Approval recorded by its `PermissionRequest` hook (agent-ha-bridge's, or this host's intake) | `approval`: `Allow **<tool>**?` and the whole command in a fence longer than any run of backticks inside it. One whose marker holds only the hook's 300-character preview, or whose command is past 16,384 characters, is `truncated` (#209). Its `id` is `<DecisionId>#<digest>`: the marker's generation and 16 lowercase hex digits of a digest of what is shown (tool, whole command, whether it was cut, the hook's preview line, the message, and whether it is `truncated` or answered at the machine), so a generation Codex lists again with another command is another question (#958) | Yes, unless `truncated`; the host rebuilds the question from the marker as it reads immediately before typing and types nothing unless its id is still the one answered | Never: Codex records nothing that says how an approval was answered, so a typed one is `unconfirmed` |
 | Codex | Approval seen only in the rollout, or one agent-ha-bridge already typed into | `approval` | No: `answerAtMachine` | |
@@ -1163,9 +1163,10 @@ until the delivery path implements it.
 
 **Owner normal and urgent (#6850).** On the host's owner reply lane, `mode: "queue"` is
 the owner's normal priority: the reply never joins the running turn; it takes an agent's
-normal send's path. With `agentMessaging.copilotBusyQueue` off (the default) it waits for
-the session to be idle; with it on, a working Copilot gets it through its native queue
-(Ctrl+Q), which runs it after the turn. `steer`, or `mode` absent, is urgent and joins
+normal send's path. A working Copilot gets it at once through its native queue (Ctrl+Q),
+which runs it after the turn, whatever `agentMessaging.copilotBusyQueue` says (#6805,
+owner Dec 11, 2026); the key is chosen after the paste, so a session that is idle then gets
+Enter. Other agents still wait for the session to be idle. `steer`, or `mode` absent, is urgent and joins
 the running turn, as before. A normal reply offered again under a fresh id (nothing
 typed, or a cut-off paste taken back out) stays normal. The lane's result `mode` is the lane the
 reply was saved in (`queue` or `steer`); a retry or replay with another `mode` reports the
@@ -2858,8 +2859,8 @@ A woken agent is the same entry working again, never a new one.
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | The agent's tool call id |
-| `name` | string | Tool name, e.g. `powershell`, `edit`, `Bash` |
-| `summary` | string? | One line for display: the tool's `description` argument if it has one, else a short form of its main argument. At most 200 bytes |
+| `name` | string | Tool name, e.g. `powershell`, `edit`, `Bash`. A headless session's call (read over ACP) has no tool name, so it is the call's ACP `kind`, e.g. `execute`, `read`, `edit` |
+| `summary` | string? | One line for display: the tool's `description` argument if it has one, else a short form of its main argument. At most 200 bytes. In history it is never a shell command (#10512); a headless session's call has one only from its `description` argument (#10499) |
 | `status` | `"running"` \| `"done"` \| `"failed"` | |
 | `startedAt` | time | |
 | `endedAt` | time? | |

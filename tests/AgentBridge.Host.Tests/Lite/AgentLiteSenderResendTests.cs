@@ -240,6 +240,7 @@ public partial class AgentLiteSenderTests
     [Theory]
     [InlineData(LiteReceiver.Rate, true)]
     [InlineData(LiteReceiver.Off, true)]
+    [InlineData(LiteDeliver.InboxBusy + "backpressure: session", true)] // #10727 review (2): the inbox took nothing and may take it later
     [InlineData(LiteReceiver.Target, false)]
     [InlineData(LiteReceiver.Sender, false)]
     public async Task A_resend_refused_before_delivery_is_resent_later_or_released_never_kept_silently(string code, bool again)

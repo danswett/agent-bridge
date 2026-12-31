@@ -124,7 +124,7 @@ public sealed partial class ReplyService
     // began; Pressed survives a failed look after a clear; Lost, once the box showed anything else, means nothing is ever
     // pressed for it again; Probed, once the end-of-line look went (#8962 review), means the host's words are out and the box is
     // never cleared again, whichever take-back looks next.
-    internal sealed class Taking(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was)
+    internal sealed class Taking(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was, string? placeholder)
     {
         public AgentKind Agent { get; } = agent;
         public int Pid { get; } = pid;
@@ -134,6 +134,7 @@ public sealed partial class ReplyService
         public Func<bool> Unchanged { get; } = unchanged;
         public bool RequireIdle { get; } = requireIdle;
         public IReadOnlyList<ScreenRow> Was { get; } = was;
+        public string? Placeholder { get; } = placeholder;
         public bool Pressed;
         public bool Lost;
         public bool Probed;
@@ -147,8 +148,10 @@ public sealed partial class ReplyService
     // empty before any; ForeignDraft when the box holds anything that is not, character for character, the start of the
     // `Typed` characters of these words the sends put there (or ever did); TranscriptAdvanced when the transcript moved past
     // the handoff's boundary before a press or before an empty box could be credited to one; "composer-unverified" when it
-    // cannot be shown either way. Codex is never pressed: it ignores control characters sent as characters (only real key
-    // events edit its box), so its words are left marked instead.
+    // cannot be shown either way. Codex ignores control characters sent as characters (only real key events edit its box), so
+    // its Ctrl+U is the real key (SubmitKey.Clear, #8504). Its footer's "? for shortcuts" is taken to show only while nothing is
+    // typed, but that is not probed live, so an empty Codex box is credited only while its row is still the placeholder it
+    // showed before the sends (#10593 review, Q40, Q37); words of a person's or ours under that footer stay unverified.
     async Task<string?> WithdrawAsync(Taking t)
     {
         long? emptySince = null;
@@ -179,6 +182,12 @@ public sealed partial class ReplyService
             else { emptySince = null; }
             if (box.Empty && (!t.Pressed || t.Lost)) { return EmptiedUnpressed; }
             if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
+            // #10593 review (Copilot): the placeholder alone on its row, the row under it blank and the caret on its first cell.
+            if (box.Empty && t.Agent == AgentKind.Codex)
+            {
+                return box.Rows[0].Text == t.Placeholder && (box.Rows.Count < 2 || string.IsNullOrWhiteSpace(box.Rows[1].Text))
+                    && screen.Cursor == new ScreenCell(2, box.Rows[0].Row) ? null : "composer-unverified";
+            }
             // #8962 review: trimmed rows hide a person's space past the cursor, so after the Ctrl+E look only a known cursor on the
             // box's first cell credits the clear (Find already reads any other known cursor as a box not empty).
             if (box.Empty && t.Probed) { return screen.Cursor == new ScreenCell(2, box.Rows[1].Row) ? null : "composer-unverified"; }
@@ -191,20 +200,24 @@ public sealed partial class ReplyService
             // someone else, even ones that match the handoff's start.
             if (!box.Empty && t.Probed) { t.Lost = true; return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
-            if (!box.Empty && (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed, screen.Cursor) : !box.Holds(t.Owned) && !box.Begins(t.Owned))) { t.Lost = true; return ForeignDraft; }
-            // #8527 review (GsvUR): read before any reason not to press (Codex, a moved fence, the last round), so words
+            // #8742 P1 (Q17): Codex too, now that it is pressed: a respaced or longer box is a person's edit.
+            if (!box.Empty && !box.BeginsExactly(t.Agent, t.Owned, t.Typed, screen.Cursor)) { t.Lost = true; return ForeignDraft; }
+            // #8527 review (GsvUR): read before any reason not to press (a moved box or fence, the last round), so words
             // that may have been sent are never parked as unverified and offered again.
             if (!t.Unchanged()) { return TranscriptAdvanced; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (t.Agent == AgentKind.Codex && t.Was.Count > 0 && box.Rows[0].Row != t.Was[0].Row) { return "composer-unverified"; }
-            if (!box.Empty && (round >= WithdrawRounds || t.Agent == AgentKind.Codex || t.Fence() is not null)) { return "composer-unverified"; }
+            if (!box.Empty && (round >= WithdrawRounds || t.Fence() is not null)) { return "composer-unverified"; }
             var pinned = box.ForHandoff(t.Agent, rows, t.RequireIdle);
             // Copilot review (#8962): the cursor BeginsExactly accepted is held at the keys, as AgentClearOwn's, so a space typed
             // after this read moves it and nothing is pressed; Ctrl+U then erases only up to it, never Ctrl+E first.
             if (screen.Cursor is { } cursor) { pinned = pinned with { Checks = [.. pinned.Checks!, ScreenRowCheck.Cursor(cursor)] }; }
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
             string? Fenced() => t.Fence() ?? (t.Unchanged() ? null : "the transcript moved");
-            var plan = new KeyPlan([new KeySend(box.Empty ? "\u0005" : "\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fenced, Final = Fenced };
+            var key = box.Empty ? new KeySend("\u0005", false, 0, 0, pinned.Rows, pinned.Checks)
+                : t.Agent == AgentKind.Codex ? new KeySend("", SubmitKey.Clear, 0, 0, pinned.Rows, pinned.Checks)
+                : new KeySend("\u0015", false, 0, 0, pinned.Rows, pinned.Checks);
+            var plan = new KeyPlan([key]) { Proceed = Fenced, Final = Fenced };
             InjectionResult result;
             try { result = await ResumeKeysAsync(t.Pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }

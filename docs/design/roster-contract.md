@@ -151,6 +151,8 @@ Direct escalation re-fences the recorded lead pair, never just its session UUID.
 A replacement activation is not that lead: successor routing must resolve
 `launch.leadRoleId` through the current verified role binding and seat-routing
 rules, without rewriting historical launch attribution or inheriting grants.
+A seat launch with no explicit `replaces` records that seat's verified holder
+at launch time as `replaces`; no verified holder, or the launcher itself, records nothing.
 
 ### Health, assignment, model and usage
 
