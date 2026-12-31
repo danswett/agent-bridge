@@ -489,12 +489,17 @@ public sealed class SessionService
                 var who = NotAPerson(channel);
                 var link = $"{bypass}|{who}";
                 int? since = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("ifVersion", out var held) && held.ValueKind == JsonValueKind.Number
-                    && held.TryGetInt32(out var v) && Volatile.Read(ref sent.Value) == new OptionsSent(v, link) ? v : null;
+                    && held.TryGetInt32(out var v) && sent.Value == new OptionsSent(v, link) ? v : null;
                 var options = since is { } ifVersion ? await launcher.OptionsSinceAsync(ifVersion) : await launcher.OptionsAsync();
                 if (options is null) { return new LaunchOptionsUnchanged { Version = since!.Value }; }
-                if (options.Version is { } version) { Volatile.Write(ref sent.Value, new OptionsSent(version, link)); }
                 options = options with { Bypass = bypass ? true : null };
-                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q, who))] };
+                options = options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q, who))] };
+                if (options.Version is not { } version) { return options; }
+                // #10595: the relay sends each reply after its handler returns, so whole answers on one link may go out in either order. The
+                // version is remembered once its answer is sent, and not at all if whole answers overlapped: the next ask is answered whole.
+                if (channel is not SecureChannel) { sent.Sent(new(version, link), shaped: false); return options; }
+                sent.Shaping();
+                return new ChannelReply(options, _ => { sent.Sent(new(version, link), shaped: true); return Task.CompletedTask; });
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
             // Host to host, through the relay only: another machine of the account asking for a
@@ -1322,8 +1327,30 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     // the machine, through the relay; never this machine's pipe, which agents and the MCP server
     // reach. So a card never offers buttons that would only be refused.
     // #7697 H2: the launch.options version each link was last sent, with the presence reading it was shaped by (null: none yet).
-    readonly System.Runtime.CompilerServices.ConditionalWeakTable<IProtocolChannel, System.Runtime.CompilerServices.StrongBox<OptionsSent?>> optionsSent = [];
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<IProtocolChannel, OptionsLink> optionsSent = [];
     sealed record OptionsSent(int Version, string Link);
+
+    // #10595: a whole answer being shaped clears what the link was sent; once sent it is remembered, unless another overlapped it. A reply
+    // that is never sent never ends its shaping, so its link is answered whole from then on.
+    sealed class OptionsLink
+    {
+        readonly Lock gate = new();
+        OptionsSent? value;
+        int shaping;
+        bool overlapped;
+        public OptionsSent? Value { get { lock (gate) { return value; } } }
+        public void Shaping() { lock (gate) { value = null; overlapped |= shaping++ > 0; } }
+        public void Sent(OptionsSent sent, bool shaped)
+        {
+            lock (gate)
+            {
+                if (!shaped) { value = sent; return; }
+                if (--shaping > 0) { return; }
+                if (!overlapped) { value = sent; }
+                overlapped = false;
+            }
+        }
+    }
 
     // Why the relay says this link's device is not a person's now; read once per answer, so what is sent is what is remembered.
     string? NotAPerson(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers ? answers.NotAPerson(secure.PeerId) : null;

@@ -147,6 +147,12 @@ export function readLaunchOptionsChanged(raw) {
   return { version: Number.isSafeInteger(raw?.version) ? raw.version : 0 };
 }
 
+// launch.options asked with ifVersion (#7697 H2): { unchanged: true, version } when the answer carries unchanged at all (a version
+// missing or of the wrong type is 0, which no ask names), else the whole answer.
+export function readLaunchOptionsAnswer(raw) {
+  return obj(raw) && Object.hasOwn(raw, 'unchanged') ? { unchanged: true, ...readLaunchOptionsChanged(raw) } : readLaunchOptions(raw);
+}
+
 export function readLaunchOptions(raw) {
   const o = obj(raw) ?? {};
   const agents = (Array.isArray(o.agents) ? o.agents : []).map((a) => {
