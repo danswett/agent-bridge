@@ -1379,6 +1379,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // ones no retry adopts within CarryHolds are given back. Disposing the hold, or a cancelled wait, gives them back at once.
     public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default, bool overTurns = false)
     {
+        var started = clock();
         var carry = TakeCarried();
         if (Existing() is not { } current)
         {
@@ -1406,15 +1407,24 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 var at = clock();
                 if (total > 0 && at >= until)
                 {
-                    // Q2: only a person's press (overTurns) goes on; an unattended install refuses, its holds kept for the retry.
-                    if (!overTurns)
+                    // Q2: only a person's press (overTurns) goes on; an unattended install refuses, its holds kept for the retry, until its
+                    // tries have refused for OverTurnsAfter (F3): then it goes on as a press does, naming the sessions that held it.
+                    var since = refusing is { } run && started - run.Last <= CarryHolds ? run.Since : started;
+                    var named = string.Concat(busy.Select(s => $"; {s[..Math.Min(8, s.Length)]} {InTurn(s)}"));
+                    if (!overTurns && at - since < OverTurnsAfter)
                     {
                         log($"not stopping for the update: {total} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
-                            + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)"
-                            + string.Concat(busy.Select(s => $"; {s[..Math.Min(8, s.Length)]} {InTurn(s)}")));
+                            + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)" + named);
+                        refusing = (since, at);
                         Carry(current, holds);
                         holds = [];
                         throw new TurnsBusyException(total, wait, busy);
+                    }
+                    if (!overTurns)
+                    {
+                        refusing = null;
+                        log($"stopping for the update over turns: its tries have refused for {(at - since).TotalMinutes:0} min, {total} headless session(s) still in a turn" + named);
+                        return new(this, current, holds, overTurns: true);
                     }
                     log($"stopping for the update: {total} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min");
                     return new(this, current, holds, overTurns);
@@ -1481,6 +1491,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     // #10714 (F2, Eng R8): work in flight none of which has moved for this long, on a session whose keeper says it is between turns, is not
     // a turn: its runtime took it and never said so (VM5, Dec 30: "acp-turn" receipts admitted hours before held every unattended update).
     public static readonly TimeSpan StaleTurn = TimeSpan.FromMinutes(30);
+
+    // #10714 (F3, owner, Dec 30): how long an unattended update's tries may refuse for turns before one goes over them. A try that starts
+    // more than CarryHolds after the last refusal begins a new run.
+    public static readonly TimeSpan OverTurnsAfter = TimeSpan.FromHours(1);
+    (DateTimeOffset Since, DateTimeOffset Last)? refusing;
 
     // The sessions whose keepers said, on their current connection, that they are between turns.
     HashSet<string> Between(InboxStore current, IEnumerable<Guid> requests, DateTimeOffset now) =>
