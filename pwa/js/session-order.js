@@ -139,6 +139,8 @@ export class SessionOrder {
       adopted = raw === null && this.key !== KEY && (raw = storage.getItem(KEY)) !== null;
     } catch { this.#usable = false; }
     this.#state = read(raw);
+    // A record staged before a reload stays staged: the next sync engine sees staged() and draws
+    // it once the list is quiet (#8195 review), so a reload never moves rows under the reader.
     if (adopted) {
       this.#state.bareClaim = globalThis.crypto.randomUUID();
       try { if (this.#write()) { storage.removeItem(KEY); } } catch { /* removed by the next adoption */ }
@@ -764,25 +766,31 @@ export class SessionOrder {
           staged: s.staged, pinned: s.pinned, order: s.order, collapsedGroups: s.collapsedGroups,
         };
         const before = s.groupRecords.membership;
-        s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
+        this.#draw(remote);
         // A membership another device wrote is kept from now, not from when the one it replaced was listed.
         for (const [k, r] of Object.entries(s.groupRecords.membership)) {
           if (sameRegister(before[k], r)) { continue; }
           if (this.groupFor(k) === null) { delete s.groupListed[k]; } else { s.groupListed[k] = this.now(); }
         }
-        s.staged = null;
-        const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
-        const shown = (k) => !s.endedRows.includes(k);
-        s.pinned = lists.pinned.filter(shown);
-        s.order = lists.order.filter(shown);
-        const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
-        s.collapsedGroups = s.collapsedGroups.filter(live);
         // A batch a reload would lose is not drawn: the list stays as it was, staged included.
         if (!this.#write()) { Object.assign(s, was); }
         this.#tellPins();
         kept();
       },
     });
+  }
+
+  // Draws the staged registers, and remote ones if given, into the list.
+  #draw(remote = null) {
+    const s = this.#state;
+    s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
+    s.staged = null;
+    const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
+    const shown = (k) => !s.endedRows.includes(k);
+    s.pinned = lists.pinned.filter(shown);
+    s.order = lists.order.filter(shown);
+    const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
+    s.collapsedGroups = s.collapsedGroups.filter(live);
   }
 
   #tellPins() {
