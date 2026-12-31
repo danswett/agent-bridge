@@ -61,6 +61,8 @@ export class SessionListView {
   #recentTimer = null;
   #scrollTimer = null;
   #recentHolds = new Set();
+  // Called when the list goes quiet again; roamed order waits for that (session-order-roaming.md §6).
+  onQuiet = null;
   #recentFocus = null;
   #recentListeners = new AbortController();
   #needsSeen = new Set();
@@ -94,6 +96,7 @@ export class SessionListView {
     Object.assign(this, { container, sessions, history, fetchDetail, fetchDelegate, machine, machineNameOf, answering, order, shows, settled, layout, viewing, stale, heading, awake, showEmptyGroups });
     // A session is read once open, visible and focused for about a second (session-order-roaming.md section 8).
     this.dwell = new ReadDwell({ mark: (key, at) => { this.order.markSeen(key, at); this.render(); }, timers });
+    this.#menu.onClose = () => this.#quieted();
     for (const [target, event] of [[globalThis.window, 'focus'], [globalThis.window, 'blur'], [globalThis.document, 'visibilitychange']]) { target?.addEventListener?.(event, () => this.schedule()); }
     this.views = views ?? h('div');
     sessions.onChange((change) => {
@@ -564,6 +567,7 @@ export class SessionListView {
       const was = this.#recentHolds.has(key);
       if (on) { this.#recentHolds.add(key); } else { this.#recentHolds.delete(key); }
       if (was !== on && this.order.sort === 'recent') { this.schedule(); }
+      if (was && !on) { this.#quieted(); }
     };
     c.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') { hold('pointer', true); } }, { signal });
     c.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') { hold('pointer', false); } }, { signal });
@@ -941,6 +945,7 @@ export class SessionListView {
         this.#moved(el, () => this.render());
         this.#say('Moved');
       } else if (held) { this.render(); }
+      this.#quieted();
     };
     const up = (ev) => { if (ev.pointerId === e.pointerId) { finish(true); } };
     const cancel = (ev) => { if (ev.pointerId === e.pointerId) { finish(false); } };
@@ -1000,9 +1005,14 @@ export class SessionListView {
     this.#moved(card.element, () => this.#draw());
     card.handle.focus({ preventScroll: true });
     const where = this.#where(card);
-    if (!where) { return; }
-    this.#say(drop ? `Dropped ${titleOf(card)} at ${where.text} in ${where.group}.` : `Move cancelled. ${titleOf(card)} is back at ${where.text}.`);
+    if (where) { this.#say(drop ? `Dropped ${titleOf(card)} at ${where.text} in ${where.group}.` : `Move cancelled. ${titleOf(card)} is back at ${where.text}.`); }
+    this.#quieted();
   }
+
+  // No pointer or touch on the list, no drag or grab, no row menu open: rows may move.
+  get quiet() { return this.#recentHolds.size === 0 && !this.#dragging && !this.#grab && !this.#menu.open; }
+
+  #quieted() { if (this.quiet) { try { this.onQuiet?.(); } catch (e) { console.error(e); } } }
 
   // Whether a machine takes answers may have changed: every question of its sessions (of every
   // session, without one) is drawn again, keeping what was typed.

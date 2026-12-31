@@ -61,7 +61,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
                 var sender = MailboxSenderClass.Of(saved.Sender);
                 (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender,
-                    Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!));
+                    Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!, PersonUrgent: record.State == "promoted"));
                 recoverable.Add(id);
             }
             // #6428: a payload the journal never routed (a crash before its append) or is done with is collected.

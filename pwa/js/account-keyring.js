@@ -88,7 +88,9 @@ export class Keyring {
     const me = this.identity.deviceId;
     let key = await this.#kept(m);
     if (!key && (m.holders.includes(me) || m.pending.some((p) => p.id === me))) {
-      key = await this.#unwrap(m);
+      const unwrapped = await this.#unwrap(m);
+      if (unwrapped.error) { return { state: 'unavailable', reason: unwrapped.error }; }
+      key = unwrapped.key;
       if (key) { this.#selfWrapped = true; }
     }
     if (!key) {
@@ -113,16 +115,18 @@ export class Keyring {
     return null;
   }
 
+  // A wrap the relay refused to read is that error; a missing or unusable one is no key yet.
   async #unwrap(m) {
     const me = this.identity.deviceId;
     const wrap = await this.records.get('keywrap', me);
-    if (wrap.error || wrap.body?.length !== 163) { return null; }
+    if (wrap.error && wrap.error !== 'not-found') { return { key: null, error: wrap.error }; }
+    if (wrap.body?.length !== 163) { return { key: null, error: null }; }
     const c = this.#context(m, me, await addHash(this.identity.key.public));
     try {
       const epochKey = await unwrapEpochKey(this.identity.key.privateKey, c, wrap.body, tryBase64Url(m.commitment));
       await this.store.put({ epoch: m.epoch, epochKey });
-      return { epochKey, epoch: m.epoch };
-    } catch { return null; }
+      return { key: { epochKey, epoch: m.epoch }, error: null };
+    } catch { return { key: null, error: null }; }
   }
 
   async #create() {
@@ -147,7 +151,7 @@ export class Keyring {
     await this.store.put({ epoch, epochKey });
     // Its own wrap (§4), so it can recover the key if this browser's storage is cleared.
     m.hash = await manifestHash(m);
-    this.#selfWrapped = await this.#wrapTo(m, epochKey, { id: this.identity.deviceId, point: this.identity.key.public }).catch(() => false);
+    this.#selfWrapped = await this.#wrapTo(m, epochKey, { id: this.identity.deviceId, point: this.identity.key.public }).catch(() => 'retry') === 'wrapped';
     return { state: 'ready', key: { epochKey, epoch } };
   }
 
@@ -164,7 +168,7 @@ export class Keyring {
         return true;
       } catch { /* not this key's wrap: replace it */ }
     }
-    return this.#wrapTo(m, epochKey, { id: me, point }).catch(() => false);
+    return await this.#wrapTo(m, epochKey, { id: me, point }).catch(() => 'retry') === 'wrapped';
   }
 
   async #ask(m) {
@@ -174,22 +178,30 @@ export class Keyring {
     await this.records.put('manifest', P1.id, m.version, encodeManifest(next));
   }
 
+  // 'refused' means no retry can succeed: the wrap can't be built, or the relay rejects it as malformed.
   async #wrapTo(m, epochKey, { id, point }) {
-    const sealed = await wrapEpochKey(epochKey, this.#context(m, id, await addHash(point)), point);
+    let sealed;
+    try {
+      sealed = await wrapEpochKey(epochKey, this.#context(m, id, await addHash(point)), point);
+    } catch { return 'refused'; }
     const current = await this.records.get('keywrap', id);
-    if (current.error && current.error !== 'not-found') { return false; }
-    return !(await this.records.put('keywrap', id, current.error ? 0 : current.version, sealed)).error;
+    if (current.error && current.error !== 'not-found') { return 'retry'; }
+    const { error } = await this.records.put('keywrap', id, current.error ? 0 : current.version, sealed);
+    if (!error) { return 'wrapped'; }
+    return error === 'bad-request' || error === 'too-large' ? 'refused' : 'retry';
   }
 
-  // Wraps to every pending device, then moves those it wrapped to into holders (§6 Flow 3).
+  // Wraps to every pending device, then moves those it wrapped to into holders and drops those
+  // the relay refused (§6 Flow 3).
   async #serve(m, epochKey) {
-    const moved = [];
+    const moved = [], refused = [];
     for (const p of m.pending) {
       if (m.holders.length + moved.length >= P1.holders) { break; }
-      if (await this.#wrapTo(m, epochKey, p).catch(() => false)) { moved.push(p.id); }
+      const outcome = await this.#wrapTo(m, epochKey, p).catch(() => 'retry');
+      if (outcome === 'wrapped') { moved.push(p.id); } else if (outcome === 'refused') { refused.push(p.id); }
     }
-    const next = { ...m, holders: [...m.holders, ...moved], pending: m.pending.filter((p) => !moved.includes(p.id)) };
-    if (moved.length === 0 && m.dropped === 0) { return; }
+    const next = { ...m, holders: [...m.holders, ...moved], pending: m.pending.filter((p) => !moved.includes(p.id) && !refused.includes(p.id)) };
+    if (moved.length === 0 && refused.length === 0 && m.dropped === 0) { return; }
     await this.records.put('manifest', P1.id, m.version, encodeManifest(next));
   }
 }
