@@ -696,8 +696,9 @@ not wait either. Probe state is in memory, so a restarted host may probe a sessi
 administrator), so such a session gets no doorbell, no probe and no recovery key. For a proven reader
 its mail is still filed, no ring is recorded or tried, nothing is pending, and the sender's status reads
 `Mailbox: queued; no doorbell: <the refusal>.` (S3c). Unproven, its agent and system mail is held in the
-lane as any unproven reader's is, but with no probe owed, no wake, no `mailbox hold:` line and no
-`reader-unproven` stuck flag, since no probe could reach it (S3d). It proves itself instead: the session
+lane as any unproven reader's is, but with no probe owed, no `mailbox hold:` line and no
+`reader-unproven` stuck flag, since no probe could reach it (S3d). Its only wake is a held fyi
+notice's TTL, which expires the notice untyped. It proves itself instead: the session
 runs `agent-bridge-host inbox wait --session-id <id>`, whose first `inbox.unread` carries
 `prove: "reader"` ([local-pipe.md](../protocol/local-pipe.md#inboxunread-and-the-inbox-wait-command-9085)).
 That gives its bound incarnation the same CLI reader proof a successful `inbox.read` gives, reading,
