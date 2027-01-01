@@ -29,7 +29,7 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "fleet.machineRole", "load.enabled",
-        "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.claude", "agents.headless.forms", "agents.headless.cancelStuckTurns", "agents.roster.shareMetadata",
+        "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.claude", "agents.headless.forms", "agents.headless.cancelStuckTurns", "agents.roster.shareMetadata", "agents.chiefWake",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.resumableKeep", "launch.resumableMinAgeDays", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",

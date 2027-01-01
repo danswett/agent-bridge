@@ -924,19 +924,30 @@ async Task<int> ServeAsync(HostHandover handover)
     // Each attempt is a new request: the lane keeps a refusal under its request id and answers a retry of it with the same refusal.
     compactionCap.AlertRoles = () => HostSettings.Load(identity.Folder).Settings.Agents.CompactionCapAlert;
     compactionCap.Seats = role => [.. source.Snapshot().Where(s => s.Status != SessionStatus.Ending && launcher.LaunchRole(s.Id) == role).Select(s => s.Id)];
-    compactionCap.Send = async (to, text) =>
+    var hostSender = new DeliverySender("agent-bridge-host");
+    async Task<bool> HostMailAsync(string to, Guid request, string text)
     {
-        var request = Guid.NewGuid();
-        var sender = new DeliverySender("agent-bridge-host");
         if (Owned(to))
         {
-            var taken = await inboxDelivery.ReplyAsync(new ReplyRequest { Id = to, Request = request.ToString(), Text = text, Sender = sender }, null, stop.Token);
+            var taken = await inboxDelivery.ReplyAsync(new ReplyRequest { Id = to, Request = request.ToString(), Text = text, Sender = hostSender }, null, stop.Token);
             return taken.Outcome is AnswerOutcome.Queued or AnswerOutcome.Delivered;
         }
         if (laneComposition is null || source.ProcessOf(to) is not { } process) { return false; }
-        var item = new DeliveryQueueItem(request, to, to, sender, text, identity.Account?.AccountId ?? "", process, DateTimeOffset.UtcNow);
-        return laneComposition.Offer(request, to, sender, text, () => true, durable: item).State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped);
-    };
+        var item = new DeliveryQueueItem(request, to, to, hostSender, text, identity.Account?.AccountId ?? "", process, DateTimeOffset.UtcNow);
+        return laneComposition.Offer(request, to, hostSender, text, () => true, durable: item).State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped);
+    }
+    compactionCap.Send = (to, text) => HostMailAsync(to, Guid.NewGuid(), text);
+    // S59: host mail still waiting for its session to take it: queued in its inbox (not yet ingested), or held in the lane.
+    bool HostMailPending(string to, Guid request)
+    {
+        try
+        {
+            return Owned(to)
+                ? hostInbox.OrCreate()?.Outcome(request)?.Receipt.State is AgentBridge.Inbox.Contract.ReceiptState.Queued or AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted
+                : laneComposition?.Status(request, to, hostSender)?.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return true; }
+    }
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
     source.MailboxStuck = laneComposition is null ? null : laneComposition.ReadStuck;
     await using var lanePump = liteDeliver.Pump;
@@ -1243,6 +1254,15 @@ async Task<int> ServeAsync(HostHandover handover)
         LiteAttach = new AgentBridge.Host.Lite.LiteAttachments.Receiver(liteMode, () => attachments),
     };
     loadService.Pausable = service.Pausable;
+    // S59 (owner, Jan 1, 2027): agents.chiefWake, the host's own wake of the seated Chief, from host start.
+    var chiefWake = new ChiefWake(TimeProvider.System, Log)
+    {
+        Minutes = () => HostSettings.Load(identity.Folder).Settings.Agents.ChiefWake,
+        Holder = () => ChiefWake.Seated(identity.Folder, HostSettings.Load(identity.Folder) is ({ } wakeSettings, null) ? wakeSettings.Agents.ChiefRole : null, service.SeatLive),
+        Send = HostMailAsync,
+        Pending = HostMailPending,
+    };
+    _ = chiefWake.RunAsync(stop.Token);
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an
     // agent session, which may not manage it (§6.3 invariant 13).

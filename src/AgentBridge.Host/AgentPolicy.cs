@@ -77,6 +77,8 @@ public sealed record AgentPolicy
     // agents.chiefRole (#6860): the coordinator role, set only by the person, whose sessions are the Chief; null means nobody is.
     // It moves to FleetRoleAccountPolicy.ChiefRole when the account store ships.
     public string? ChiefRole { get; init; }
+    // agents.chiefWake (S59, owner Jan 1, 2027): minutes between the host's wakes of the seated Chief (ChiefWake); 0 is off.
+    public int ChiefWake { get; init; }
     // agents.compactionCapAlert (#10391): the roles whose sessions on this host are alerted when a session reaches the compaction cap; empty: none.
     public IReadOnlyList<string> CompactionCapAlert { get; init; } = [];
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
@@ -256,6 +258,10 @@ public sealed record AgentPolicy
                 case "chiefRole":
                     if (p.Value.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(p.Value.GetString())) { policy = policy with { ChiefRole = p.Value.GetString() }; }
                     else { problems.Add("agents.chiefRole is one coordinator role name (letters, digits and hyphens, up to 64); nobody is the Chief"); }
+                    break;
+                case "chiefWake":
+                    if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out var wakeOff) && wakeOff == 0) { policy = policy with { ChiefWake = 0 }; }
+                    else { policy = policy with { ChiefWake = Int(p.Value, "agents.chiefWake", AgentBridge.Host.ChiefWake.MinMinutes, AgentBridge.Host.ChiefWake.MaxMinutes, 0, problems) }; }
                     break;
                 case "compactionCapAlert":
                     var alerted = Strings(p.Value, "agents.compactionCapAlert", problems);
