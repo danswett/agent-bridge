@@ -218,6 +218,55 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         Assert.True(writer.Verify().Intact);
     }
 
+    // A day no one else may read for a while: a sharing violation on Windows, no permission elsewhere.
+    static IDisposable Unreadable(string file)
+    {
+        if (OperatingSystem.IsWindows()) { return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None); }
+        var mode = File.GetUnixFileMode(file);
+        File.SetUnixFileMode(file, UnixFileMode.None);
+        return new Restore(() => { if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(file, mode); } });
+    }
+    sealed class Restore(Action undo) : IDisposable { public void Dispose() => undo(); }
+
+    // #10754 review: a compaction that stopped because its verify could not read a day is not "nothing to free".
+    [Fact]
+    public void A_compaction_stopped_by_a_transient_fault_is_tried_again_by_the_next_append()
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(64000);
+        for (var day = 0; day < 3; day++)
+        {
+            Assert.True(writer.Append(push));
+            for (var i = 0; i < 4; i++) { Assert.True(writer.Append(Optional())); }
+            clock.Advance(TimeSpan.FromDays(1));
+        }
+        var days = Directory.GetFiles(Audit, "agents-*.jsonl").Order(StringComparer.Ordinal).ToArray();
+        // A small row that fits first, so this writer's reservations are read before a day becomes unreadable.
+        writer = Writer(days.Sum(f => new FileInfo(f).Length) + 700);
+        Assert.True(writer.Append(Lookup), string.Join("\n", messages));
+        using (Unreadable(days[1])) { Assert.False(writer.Append(Optional())); }
+        Assert.True(writer.Append(Optional()), string.Join("\n", messages));
+        Assert.True(writer.Verify().Intact);
+    }
+
+    // #10754 review: a head write lost after a gated row, then an ungated append that advances the head's length but not
+    // its sequence, must not let the next gated append reuse that row's sequence.
+    [Fact]
+    public void A_lost_head_write_then_an_ungated_append_never_reuses_a_gate_sequence()
+    {
+        var writer = Writer(64000);
+        Assert.True(writer.Append(Intent()));
+        var head = Path.Combine(Audit, "agents.head");
+        var before = File.ReadAllBytes(head);
+        Assert.True(writer.Append(Intent()));
+        File.WriteAllBytes(head, before);
+        Assert.True(writer.Append(Lookup), string.Join("\n", messages));
+        Assert.True(writer.Append(Intent()), string.Join("\n", messages));
+        var sequences = GateAuditProjection.Load(Profile).Rows.Where(r => r.Gate is not null).Select(r => r.Gate!.Sequence).ToArray();
+        Assert.Equal(3, sequences.Length);
+        Assert.Equal(sequences.Length, sequences.Distinct().Count());
+    }
+
     [Theory]
     [InlineData("previousTailIncomplete", false), InlineData("futureEvidence", false)]
     [InlineData("previousTailIncomplete", true), InlineData("futureEvidence", true)]

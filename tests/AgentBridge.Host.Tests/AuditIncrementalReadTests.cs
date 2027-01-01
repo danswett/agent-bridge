@@ -293,6 +293,47 @@ public sealed class AuditIncrementalReadTests(ITestOutputHelper output) : IDispo
         Assert.Equal(Cold().Rows.Length, rows.Count);
     }
 
+    // #10750 review rule, for the projection (mirrors AuditContinuityTests' A_row_changed_right_after_an_append_is_found_without_a_check_in_between):
+    // this host's own append carries the remembered prefix forward, but must not excuse a same-size edit made just after it.
+    [Fact]
+    public void A_row_changed_right_after_an_append_is_not_served_from_the_remembered_prefix()
+    {
+        Seed(days: 3, pairsPerDay: 4, padPerDay: 20, pad: 40);
+        var audit = new AgentAuditLog(Profile, log: output.WriteLine);
+        AgentAuditEntry Reply() => new("local", Guid.NewGuid().ToString(), Principal, [], "agent.reply", "target", "delivered");
+        Assert.True(audit.Append(Reply()));
+        Assert.True(audit.Append(Reply()));
+        Equivalent();
+        Assert.True(audit.Append(Reply()));
+        var file = Directory.GetFiles(Audit, "agents-*.jsonl").Order(StringComparer.Ordinal).Last();
+        // Past the file system's coarse timestamp tick (a few ms on Linux), so the edit's change time differs from the append's.
+        Thread.Sleep(20);
+        var text = File.ReadAllText(file);
+        using (var stream = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+        {
+            stream.Position = Encoding.UTF8.GetByteCount(text[..text.IndexOf("\"delivered\"", StringComparison.Ordinal)]);
+            stream.Write("\"deliverex\""u8);
+        }
+        var warm = Read();
+        Assert.Contains(warm.Rows, r => r.Contains("deliverex", StringComparison.Ordinal));
+        Assert.Equal(Cold().Rows, warm.Rows);
+    }
+
+    // #10750 review rule: growth alone is never trusted. An edit made beside another writer's append reads as cold.
+    [Fact]
+    public void A_day_edited_and_grown_by_another_writer_reads_as_cold()
+    {
+        Seed(days: 3, pairsPerDay: 4, padPerDay: 20, pad: 40);
+        var before = Equivalent();
+        var file = Directory.GetFiles(Audit, "agents-*.jsonl").Order(StringComparer.Ordinal).Last();
+        var text = File.ReadAllText(file);
+        var at = text.IndexOf("xxxx", StringComparison.Ordinal);
+        File.WriteAllText(file, text[..at] + "y" + text[(at + 1)..] + text[text.LastIndexOf('\n', text.Length - 2)..].TrimStart('\n'));
+        var warm = Read();
+        Assert.Contains(warm.Rows, r => r.Contains("yxxx", StringComparison.Ordinal));
+        Assert.NotEqual(before.Rows, warm.Rows);
+    }
+
     // Another file in a day's place, with its length, last line and last-write time kept, is read from its first byte.
     [Fact]
     public void A_replaced_day_with_its_length_tail_and_time_kept_reads_as_cold()

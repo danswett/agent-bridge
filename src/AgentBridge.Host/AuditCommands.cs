@@ -163,15 +163,30 @@ public static class AuditCommands
     // replaced or torn files are read from the first byte as before, so the rows, errors and verdict are exactly a cold read's.
     // Rows are immutable records; callers get new lists. #10743: the prefix was trusted only after re-hashing it, one pass
     // over the whole history (~60 MB) on every fleet end and, under the audit lock, every launch intent. It is now trusted
-    // as the chain memo is, through the same AgentAuditLog.Stamp: the same file, no shorter, its last remembered line
-    // byte-identical, and an unchanged length also keeps its change time; an unreadable stamp is never trusted.
-    sealed record Prefix(long Length, byte[] Tail, string Id, string Changed, ImmutableArray<Parsed> Lines, int Count);
+    // by the chain memo's rule, through the same AgentAuditLog.Stamp: only while the day is unchanged since it was stamped
+    // (same file, length and change time, its last remembered line byte-identical). Growth alone is never trusted: this
+    // host's own append carries the stamp forward (Advance, under the lock), and any other change reads the day whole. An
+    // unreadable stamp is never trusted. Stamped is the length the stamp was taken at; Length is how far lines were parsed.
+    sealed record Prefix(long Length, byte[] Tail, string Id, string Changed, long Stamped, ImmutableArray<Parsed> Lines, int Count);
     static readonly Dictionary<string, ImmutableDictionary<string, Prefix>> Prefixes = new(StringComparer.Ordinal);
     static readonly List<string> PrefixOrder = [];
     internal static void ForgetPrefixes(string folder)
     {
         var key = Path.GetFullPath(folder);
         lock (Prefixes) { Prefixes.Remove(key); PrefixOrder.Remove(key); }
+    }
+
+    // Called by AgentAuditLog under the append lock once it has appended to a day: a prefix that described the day just
+    // before that write (before, at length) now describes the day as written; any other prefix of that day is dropped.
+    internal static void Advance(string folder, string name, (string Id, string Changed) before, long length, (string Id, string Changed)? after, long written)
+    {
+        var key = Path.GetFullPath(folder);
+        lock (Prefixes)
+        {
+            if (!Prefixes.TryGetValue(key, out var days) || !days.TryGetValue(name, out var held)) { return; }
+            Prefixes[key] = after is { } now && held.Id == before.Id && held.Changed == before.Changed && held.Stamped == length
+                ? days.SetItem(name, held with { Changed = now.Changed, Stamped = written }) : days.Remove(name);
+        }
     }
 
     // A file that ends in LF, read from its remembered prefix when that is still the same file's. Null: read it whole.
@@ -187,7 +202,7 @@ public static class AuditCommands
             var (id, changed) = stamp;
             var lines = ImmutableArray.CreateBuilder<Parsed>();
             var (from, number) = (0L, 0);
-            if (held is not null && held.Id == id && held.Length <= length && (length > held.Length || changed == held.Changed)
+            if (held is not null && held.Id == id && held.Stamped == length && held.Changed == changed && held.Length <= length
                 && AgentAuditLog.LastLine(stream, held.Length).AsSpan().SequenceEqual(held.Tail))
             {
                 if (held.Length == length) { return held; }
@@ -206,7 +221,7 @@ public static class AuditCommands
                     if (line.Row is not null || line.Error is not null) { lines.Add(line); }
                 }
             }
-            return new(length, AgentAuditLog.LastLine(stream, length), id, changed, lines.ToImmutable(), number);
+            return new(length, AgentAuditLog.LastLine(stream, length), id, changed, length, lines.ToImmutable(), number);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException or JsonException) { return null; }
     }

@@ -149,32 +149,34 @@ public sealed partial class AgentAuditLog
 
     // #10743: a compaction that freed nothing (no optional rows, nothing retirable, a chain it cannot vouch for) ran again,
     // with its whole-history verify and parse under the audit lock, on every later append that was then refused for quota.
-    // Its answer is kept while the streams' files, lengths and heads, the day, and the grant hold are unchanged, and an
-    // append needing at least as much room cannot fare better; anything else compacts again.
+    // Only a compaction that verified the history and then found nothing to free is remembered: its answer is kept while the
+    // streams' files, lengths and heads, the payload (archived and retired copies included), the day and the grant hold are
+    // unchanged, and an append needing at least as much room cannot fare better. A compaction that stopped before that
+    // decision (no key, a fault, a check that could not read the files) is never remembered, so the next append tries again.
     (string Stamp, DateTime Day, bool Grant, long Required)? futile;
     void CompactUnlessFutile(string folder, DateTimeOffset now, long required, bool grant)
     {
-        var stamp = ReservationStamp(folder);
+        var stamp = ReservationStamp(folder) + "|" + PayloadBytes(folder, false);
         if (futile is { } f && f.Stamp == stamp && f.Day == now.UtcDateTime.Date && (grant || !f.Grant) && required >= f.Required) { return; }
         futile = null;
-        Compact(folder, now, required, grant);
-        if (ReservationStamp(folder) == stamp) { futile = (stamp, now.UtcDateTime.Date, grant, required); }
+        if (Compact(folder, now, required, grant)) { futile = (stamp, now.UtcDateTime.Date, grant, required); }
     }
 
-    void Compact(string folder, DateTimeOffset now, long required, bool grant)
+    // True only when it read and verified the whole history and found nothing it may free.
+    bool Compact(string folder, DateTimeOffset now, long required, bool grant)
     {
         // The profile answer: compaction waits for both streams, as when one head carried both (#7041 A2).
         if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head || Continuity(profile, true, log) != "none" ||
-            VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return; }
+            VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return false; }
         var emptyAdoption = head.Adopted && head.AdoptedGatedRows == 0 && head.AdoptedPrefix is { } adopted &&
             TryCountAdoptedRows(folder, false, adopted, out var count) && count == 0;
         var files = Files(folder, false).ToArray();
         var name = FileFor(now, false);
-        if (files.Length == 0 || StringComparer.Ordinal.Compare(Path.GetFileName(files[^1]), name) > 0) { return; }
+        if (files.Length == 0 || StringComparer.Ordinal.Compare(Path.GetFileName(files[^1]), name) > 0) { return false; }
         var header = File.ReadLines(files[0]).First();
         Dictionary<string, JsonObject[]> days;
         try { days = Rows(files); }
-        catch (JsonException) { log("audit compaction skipped: partial evidence"); return; }
+        catch (JsonException) { log("audit compaction skipped: partial evidence"); return false; }
         var grants = grant || days.Values.SelectMany(r => r).Any(GrantRow);
         var retired = new HashSet<string>(StringComparer.Ordinal);
         var held = ScanRuns(folder, now).Held;
@@ -214,9 +216,9 @@ public sealed partial class AgentAuditLog
             {
                 var file = files.FirstOrDefault(f => !retired.Contains(f));
                 if (file is not null && Retirable(file, days[file], grants, held, now)) { retired.Add(file); continue; }
-                if (image.Length > maxBytes - otherBytes - required) { return; }
+                if (image.Length > maxBytes - otherBytes - required) { return true; }
             }
-            if (image.Length >= source.Length) { return; }
+            if (image.Length >= source.Length) { return true; }
             var data = image.ToArray();
             var next = head with { Root = name, RootSha256 = rootHash, Tail = name,
                 TailSha256 = Hash(Encoding.UTF8.GetBytes(last)), Length = data.Length, RetiringRoot = null,
@@ -230,7 +232,7 @@ public sealed partial class AgentAuditLog
             CompactionStep?.Invoke(1);
             FinishCompaction(folder);
             reservations = null;
-            return;
+            return false;
         }
     }
 
