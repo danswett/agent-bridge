@@ -192,7 +192,7 @@ internal static class ManageAgents
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { done = false; }
         access.Audit(change.ChiefSession ?? "clear", done ? "done" : "failed");
         return done ? (ManageOutcome.Done, null, Summary(change))
-            : (ManageOutcome.Failed, ManageReason.Unavailable, $"{(recorded ? "the Chief seat could not be written" : "that session's launch record could not be restored here; try again")}{(configWritten ? "; the other agent settings were" : "; nothing was changed")}");
+            : (ManageOutcome.Failed, ManageReason.Unavailable, $"{(recorded ? "the Chief seat could not be written" : "that session is still being recovered, or its launch record could not be restored here; try again")}{(configWritten ? "; the other agent settings were" : "; nothing was changed")}");
     }
 
     static string Summary(AgentsChange c) => string.Join(", ", new[]

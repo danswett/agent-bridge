@@ -405,6 +405,8 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             Check();
+            // r5115322055: a launch of the session prepared while owns ran (outside this lock) leaves it unfinished: nothing moves.
+            if (origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process is null)) { return []; }
             var moved = new List<SessionProcess>();
             foreach (var (key, was) in owned)
             {
@@ -427,6 +429,8 @@ internal sealed class LaunchProvenance
             Check();
             Unfinished(session);
             if (process is not { Id: > 0, StartedAt: not null } || !SeatableHistory(session)) { return false; }
+            // r5115322072: a person record beside an earlier process whose recovery holds its tree would keep that hold from ever being released.
+            if (origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.RecoveryPending)) { return false; }
             if (origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && Same(o.Process, process))) { return false; }
             // Under the launch key of the keeper that runs it, when one does, so its next resume follows it (Follow).
             var key = keeper is { } k && !origins.ContainsKey(k) ? k : Guid.NewGuid();

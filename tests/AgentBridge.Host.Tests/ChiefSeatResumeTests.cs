@@ -30,7 +30,8 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
         // Its keeper also runs the live runtime a lost-record seat finds (7300), when it is that keeper's.
         public int Also, KeeperFails;
         public bool Proven = true;
-        public bool Owns(Guid k, SessionProcess process) => Proven && k == key && (process.Id == 7100 || process.Id == Also);
+        public Action? OnOwns;
+        public bool Owns(Guid k, SessionProcess process) { OnOwns?.Invoke(); return Proven && k == key && (process.Id == 7100 || process.Id == Also); }
         public Guid? KeeperOf(string session, SessionProcess process) =>
             KeeperFails-- > 0 ? throw new IOException("the launch store is busy") : session == Session && Owns(key, process) ? key : null;
     }
@@ -184,6 +185,43 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
         };
         if (followedFirst) { Assert.NotEmpty(launcher.Follow(Session, live)); }
         Assert.Equal(chief, sessions.HoldsSeat(KeeperCredential(), 7099, Before));
+    }
+
+    // r5115322055: a launch of the session prepared while its keeper is checked (outside the record's lock) leaves it unfinished, so
+    // neither its record nor the Chief seat follows.
+    [Fact]
+    public async Task A_launch_prepared_while_the_keeper_is_checked_keeps_the_record_and_seat_from_following()
+    {
+        Assert.True(ChiefSeat.Write(Seats, new(ChiefSeat.Version, "chief", Session, Before, "person", 7099, Before)));
+        var key = Guid.NewGuid();
+        var resuming = new Resuming(f, key, app);
+        var launcher = Launcher(Config(), headless: resuming);
+        launcher.Provenance.Preparing(key, Session, headless: true);
+        launcher.Provenance.Bound(key, Session, new(7099, Before));
+        ChiefSeat.Track(launcher, Seats);
+        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        await source.RefreshAsync();
+        resuming.OnOwns = () => { resuming.OnOwns = null; launcher.Provenance.Preparing(Guid.NewGuid(), Session, headless: true); };
+        Assert.Empty(launcher.Follow(Session, source.ProcessOf(Session)!));
+        Assert.Equal(7099, ChiefSeat.Read(Seats).Seat!.Pid);
+    }
+
+    // r5115322072: while an earlier process's recovery holds its tree, a person record beside it would keep the hold from being released.
+    [Fact]
+    public async Task A_session_still_being_recovered_is_not_seated_until_it_is_tried_again()
+    {
+        var launcher = await LiveWithoutRecord();
+        var key = Guid.NewGuid();
+        var earlier = new SessionProcess(7299, Before);
+        launcher.Provenance.Preparing(key, Session, "fleet", agentOrigin: true);
+        launcher.Provenance.Bound(key, Session, earlier);
+        Assert.True(launcher.Provenance.HoldRecoveryTree(Session, earlier, pending: true));
+        var sessions = Sessions(launcher);
+        var (outcome, _, said) = ManageAgents.Apply(Seats, MakeChief(Session), new(sessions.PersonSeatableProcess, (_, _) => true, sessions.RecordSeat));
+        Assert.Equal((ManageOutcome.Failed, null), (outcome, ChiefSeat.Read(Seats).Seat));
+        Assert.Contains("still being recovered", said);
+        Assert.True(launcher.Provenance.IsAgentLaunched(Session, earlier));
     }
 
     [Theory]
