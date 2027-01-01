@@ -224,6 +224,8 @@ public sealed partial class AgentAuditLog
                 if (used > limit - data.Length - (torn ? 1 : 0) - reserve) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
+                // Taken before the write, so the append advances only a memo that still describes the file it is about to extend.
+                var before = Exists(file) ? StampOf(file) : null;
                 using (var stream = OpenForAppend(file, options, onFailure))
                 {
                     // A crash mid-write can leave a partial line: start on a fresh one so it can't swallow this event.
@@ -233,6 +235,7 @@ public sealed partial class AgentAuditLog
                 }
                 if (OperatingSystem.IsWindows()) { NarrowFileWindows(file); }
                 else { File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+                Advance(folder, launch, file, before, length);
                 if (anchored) { WriteHead(folder, launch, expected, line.Gate?.Sequence ?? expected?.Sequence ?? 0, fault); }
                 RememberReservation(folder, file, line);
                 if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
@@ -346,12 +349,13 @@ public sealed partial class AgentAuditLog
     // Parsing all retained days on every append made an append cost O(history). A chain check therefore remembers, per day
     // file, the state it proved at the file's last LF and the state entering the file, and a later check parses only the rows
     // after it. #10743: the memo used to be trusted only after re-hashing the file up to that LF, 2-3 passes over ~60 MB per
-    // append under the audit lock, which held the lock half the time and failed other appenders closed. It is now trusted when
-    // the file is the same file (Stamp), no shorter, its last proven line is byte-identical, and an unchanged length also
-    // keeps its change time. A file whose identity or change time cannot be read is never trusted: it parses from the first
-    // byte, as does anything else. This check is integrity against damage, not authenticity: a same-user writer able to
-    // rewrite a middle row without changing these could equally rewrite the chain and its head. Verify, compaction and
-    // archive still parse every row in full.
+    // append under the audit lock, which held the lock half the time and failed other appenders closed. It is now trusted only
+    // while the file is unchanged since it was proven: the same file (Stamp), the same length and change time, and the same
+    // last proven line. Growth alone is never trusted, because an edit made beside it would hide in it (Copilot on #10750):
+    // this host's own append instead carries the memo forward to the file it just wrote (Advance), and any other writer's
+    // change parses the file from its first byte. A file whose identity or change time cannot be read is never trusted. This
+    // check is integrity against damage, not authenticity: a same-user writer able to rewrite a middle row without changing
+    // these could equally rewrite the chain and its head. Verify and compaction still parse every row in full.
     readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment);
     sealed record ChainMemo(ChainState Entry, long Boundary, byte[] Tail, ChainState State, string Id, long Length, string Changed);
     static readonly Dictionary<string, Dictionary<bool, ImmutableDictionary<string, ChainMemo>>> Proven = new(StringComparer.Ordinal);
@@ -480,7 +484,7 @@ public sealed partial class AgentAuditLog
                     var stamp = held is null ? null : Stamp(held);
                     var from = 0L;
                     if (stamp is { } current && known.TryGetValue(name, out var memo) && memo.Entry == entry && memo.Id == current.Id
-                        && memo.Boundary <= boundary && (length > memo.Length || length == memo.Length && current.Changed == memo.Changed)
+                        && length == memo.Length && current.Changed == memo.Changed && memo.Boundary <= boundary
                         && LastLine(stream, memo.Boundary).AsSpan().SequenceEqual(memo.Tail))
                     { (previous, chained, legacy, gated, index, fragment) = memo.State; from = memo.Boundary; }
                     foreach (var raw in Lines(stream, from, boundary, null)) { if (!Row(raw)) { return false; } }
@@ -878,6 +882,32 @@ public sealed partial class AgentAuditLog
 
     [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
     static extern int FStat(int descriptor, byte[] stat);
+
+    static (string Id, string Changed)? StampOf(string file)
+    {
+        using var handle = File.OpenHandle(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return Stamp(handle);
+    }
+
+    // Under the append lock, after this host appended to file: a memo that still matched the file just before the write now
+    // describes the file as written, so the rows past its boundary are parsed next time and nothing before it is. A memo that
+    // no longer matched stays as it was, and never matches again. What another writer changes between the write and the stamp
+    // taken after it is blessed with the write: that window is this process's own, inside the lock.
+    static void Advance(string folder, bool launch, string file, (string Id, string Changed)? before, long length)
+    {
+        if (before is null) { return; }
+        var key = Path.GetFullPath(folder);
+        var name = Path.GetFileName(file);
+        lock (Proven)
+        {
+            if (!Proven.TryGetValue(key, out var streams) || !streams.TryGetValue(launch, out var known)
+                || !known.TryGetValue(name, out var memo) || memo.Id != before.Value.Id || memo.Changed != before.Value.Changed
+                || memo.Length != length) { return; }
+            var after = StampOf(file);
+            streams[launch] = after is { } now && now.Id == memo.Id
+                ? known.SetItem(name, memo with { Length = new FileInfo(file).Length, Changed = now.Changed }) : known.Remove(name);
+        }
+    }
 
     // The SHA-256 of the line that ends at end (its LF included), for a chain memo's boundary.
     static byte[] LastLine(Stream stream, long end)
