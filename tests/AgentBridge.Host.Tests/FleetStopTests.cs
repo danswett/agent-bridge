@@ -1556,6 +1556,20 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(("refused", "kill-switch", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.True(credentials.LaunchGate.SessionEnded(id));
     }
+    // #10752 review: a listed session whose start was never read, its bound pid reused by a live process during the discovery wait, is not gone.
+    [Fact]
+    public async Task A_bound_pid_reused_while_the_end_waits_for_discovery_is_not_ended_as_gone()
+    {
+        source.Binding = _ => new(700, null);
+        control.Exited = true;
+        Assert.True(credentials.LaunchGate.CheckLaunch("origin", "reused", new('a', 64)).Allowed);
+        credentials.LaunchGate.LaunchStarted("origin", "reused", id);
+        source.BeforeForget = () => control.Exited = false;
+        var receipt = await EndByRecord(Provenance((_, _) => false));
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Single(source.Snapshot());
+        Assert.True(credentials.LaunchGate.SessionEnded(id));
+    }
     // #10752 review (Q43 P2-1): a listed row is gone only when every process a launch here recorded for it has exited too, as an unlisted one.
     [Fact]
     public async Task A_listed_session_whose_recorded_process_still_runs_is_not_ended_as_gone()

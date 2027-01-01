@@ -404,7 +404,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 string? refused = null;
                 if (!await source.ForgetGoneAsync(session, goneProcess, remove => sessions.WhileRecorded(session, recorded =>
                 {
-                    if (!RecordedGone(recorded) || (refused = Machine()) is not null) { return false; }
+                    // The bound process too: a pid reused by a resume during the discovery wait is alive, so not gone (start unread or not).
+                    if (goneProcess is not null && !Ended(goneProcess) || !RecordedGone(recorded) || (refused = Machine()) is not null) { return false; }
                     remove();
                     credentials.LaunchGate.SessionEnded(session);
                     return true;
