@@ -527,6 +527,59 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #10768 review: what came after a steer is told by its order, not its time: a chunk on the steer's own clock tick is still the steer's.
+    [Fact]
+    public void A_chunk_on_the_steers_own_tick_is_the_steers()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder, () => DateTimeOffset.UnixEpoch);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.Apply(Update("b"));
+            kept.Serve("sess_1");
+            kept.Flush();
+            string[] Said() => [.. KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text)))];
+            Assert.Equal(["p:a", "steer:b"], Said());
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Equal(["p:a", "steer:b"], Said());
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #10768 review: a keeper restarted mid-turn (an app update) replays the turn whole, as one reply; the steer saved with it still holds
+    // what came after it, and what the replay adds since the save.
+    [Fact]
+    public void A_replay_of_a_turn_saved_running_keeps_its_steer()
+    {
+        var folder = Folder();
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder, () => now);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("agent_message_chunk", "a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.Apply(Update("agent_message_chunk", "b"));
+            kept.Serve("sess_1");
+            kept.Flush();
+            now = now.AddSeconds(5);
+            var resumed = new KeeperTranscript(folder, () => now);
+            resumed.BeginReplay();
+            foreach (var (kind, text) in new[] { ("user_message_chunk", "p"), ("agent_message_chunk", "a"), ("agent_message_chunk", "b"), ("agent_message_chunk", "c") }) { resumed.ApplyReplay(Update(kind, text)); }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var turns = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(["p:a", "steer:bc"], turns.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text))));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // A cut prompt loses no part, so even in a turn over half the byte budget the saved answer must equal the replayed one (#9599 review:
     // a 4097-char prompt of U+0080 and nothing else).
     [Fact]
