@@ -364,14 +364,15 @@ internal sealed class LaunchProvenance
         }
     }
 
-    // #10751: some launch here bound this session to a process, read without throwing: unavailable, or unfinished, is not recorded.
-    public bool Recorded(string session)
+    // #10751: the processes launches here bound this session to, whether or not they still run: none when no launch recorded it; null
+    // when that cannot be read (unavailable, or a launch of it is unfinished and bound to nothing yet).
+    public IReadOnlyList<SessionProcess>? Recorded(string session)
     {
         lock (gate)
         {
             try { Check(); Unfinished(session); }
-            catch (InvalidOperationException) { return false; }
-            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process is not null);
+            catch (InvalidOperationException) { return null; }
+            return [.. origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process is not null).Select(o => o.Process!)];
         }
     }
 

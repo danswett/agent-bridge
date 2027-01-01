@@ -1481,9 +1481,24 @@ public sealed partial class FleetStopTests : IDisposable
         var handler = Recorded("grant");
         source.Sessions = [];
         source.Binding = _ => null;
+        control.Exited = true;
         var receipt = await handler.HandleRemoteAsync(GrantRemote(), JsonSerializer.SerializeToElement(
             new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Device), ProtocolJson.Options));
         Assert.Equal(("ended", null, id, 0), (receipt.Outcome, receipt.Reason, receipt.SessionId, injector.Calls));
+    }
+    // Review of #10752 (P1): a running -p one-shot is bound in the launch record but never listed. Its recorded process still runs, so the end
+    // is refused as before, and nothing the host keeps of it (its live launch slot) is forgotten.
+    [Fact]
+    public async Task An_unlisted_one_shot_whose_recorded_process_still_runs_is_still_refused()
+    {
+        var handler = Recorded("grant");
+        source.Sessions = [];
+        source.Binding = _ => null;
+        Assert.True(credentials.LaunchGate.CheckLaunch("origin", "one-shot", new('a', 64)).Allowed);
+        credentials.LaunchGate.LaunchStarted("origin", "one-shot", id);
+        var receipt = await EndByRecord(handler);
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.True(credentials.LaunchGate.SessionEnded(id));
     }
     [Fact]
     public async Task An_agent_still_cannot_end_its_own_session_once_its_process_is_gone()

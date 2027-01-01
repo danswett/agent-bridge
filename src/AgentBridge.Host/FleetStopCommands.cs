@@ -328,15 +328,29 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                     ? "working" : null;
             }
             // #10751 (owner, Dec 31): a session this host lists, or a launch here bound, whose process is gone is ended as already gone, so a
-            // dead row can be cleared by any agent; an id the host never knew is still refused. The process it was bound to, if any, must be
-            // proven exited (a start the source could not read cannot tell it from a live one).
+            // dead row can be cleared by any agent; an id the host never knew is still refused. The process it was bound to must be proven
+            // exited: a listed row's by its pid (its start unread), an unlisted one's every recorded process by pid and start (a running -p
+            // one-shot is bound but never listed, review of #10752). Placed() is not asked: nothing is typed or terminated here, and the owner
+            // wants no extra restriction on ending.
             string? Gone()
             {
                 if (string.Equals(selected, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
                 if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
-                if (!sessions.Knows(selected)) { return "target-not-found"; }
+                var observe = inspect ?? FleetGrantLaunch.Observe;
+                // Exited, or its pid now another process's (a different start).
+                bool Ended(SessionProcess p) => p.StartedAt is { } at && observe(p.Id) is var seen && (seen.Status == GrantProcessStatus.Exited
+                    || seen is { Status: GrantProcessStatus.Live, Instance: { } now } && !SessionProcess.SameStart(at.UtcTicks, now.StartedAt.UtcTicks));
                 var bound = source.ProcessOf(selected);
-                if (bound is not null && (inspect ?? FleetGrantLaunch.Observe)(bound.Id).Status != GrantProcessStatus.Exited) { return Scope("no-process"); }
+                if (source.Get(selected) is not null)
+                {
+                    if (bound is not null && observe(bound.Id).Status != GrantProcessStatus.Exited) { return Scope("no-process"); }
+                }
+                else
+                {
+                    var recorded = sessions.Recorded(selected);
+                    if (recorded is { Count: 0 }) { return "target-not-found"; }
+                    if (recorded is null || !recorded.All(Ended)) { return Scope("no-process"); }
+                }
                 if (Machine() is { } machine) { return machine; }
                 (alreadyGone, goneProcess) = (true, bound);
                 target = new(selected, new(bound?.Id ?? 0, bound?.StartedAt ?? DateTimeOffset.UnixEpoch));
