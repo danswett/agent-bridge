@@ -120,6 +120,27 @@ public sealed class AuditContinuityTests : IDisposable
         Assert.False(Writer().Verify().Intact);
     }
 
+    // The append's own chain check remembers the day as it was before the append wrote, so the growth that write made must not
+    // also excuse a same-size edit made just after it (Copilot review on #10750).
+    [Fact]
+    public void A_row_changed_right_after_an_append_is_found_without_a_check_in_between()
+    {
+        Pair(false);
+        var writer = Writer();
+        for (var i = 0; i < 3; i++) { Assert.True(writer.Append(Listed())); }
+        var file = Directory.GetFiles(Audit, "agents-*.jsonl").Single();
+        // Past the file system's coarse timestamp tick (a few ms on Linux), so the edit's change time differs from the append's.
+        Thread.Sleep(20);
+        var text = File.ReadAllText(file);
+        Assert.Contains("\"ended\"", text, StringComparison.Ordinal);
+        using (var stream = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+        {
+            stream.Position = System.Text.Encoding.UTF8.GetByteCount(text[..text.IndexOf("\"ended\"", StringComparison.Ordinal)]);
+            stream.Write("\"endex\""u8);
+        }
+        Assert.Equal("coverage-break", AgentAuditLog.Continuity(Profile, false, _ => { }));
+    }
+
     [Fact]
     public void Opening_a_65th_two_stream_folder_evicts_only_the_oldest_folder()
     {
